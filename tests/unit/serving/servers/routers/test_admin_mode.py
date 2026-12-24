@@ -41,13 +41,16 @@ class _PlaygroundAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         yield self.format_stream_chunk(model=self.config.id, content="hello ")
-        yield (
-            'data: {"id":"chunk-1","object":"chat.completion.chunk","created":123,'
-            f'"model":"{self.config.id}","choices":[{{"index":0,"delta":{{"content":"world"}},'
-            '"finish_reason":null}],"_routing":{"provider":"test","base_url":"http://secret"}}\n\n'
-        )
+        yield {
+            "id": "chunk-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": self.config.id,
+            "choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": None}],
+            "_routing": {"provider": "test", "base_url": "http://secret"},
+        }
         yield make_final_usage_chunk(
             model=self.config.id,
             messages=messages,

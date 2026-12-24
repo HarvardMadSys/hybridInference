@@ -357,9 +357,10 @@ won't switch such a model to `routewise`, and the router logs
 **Quota sources.** `quota_source:` gives a `provider`, `usage_label` and `unit`
 that must exactly match a usage record from that provider's quota fetcher.
 
-- The gateway ships no fetchers; a backend extension registers one with
-  `register_quota_fetcher` (see
-  [Quota reporting](../developer/backend-extensions.md#quota-reporting)).
+- A backend extension registers a fetcher with `register_quota_fetcher` (see
+  [Quota reporting](../developer/backend-extensions.md#quota-reporting)). The
+  gateway's only built-in one, for OpenCode Go, reports percentages, which
+  RouteWise refuses.
 - A source that never matches silently leaves the route unready and skipped,
   so check it against its fetcher. The
   [local quota example](../../config/examples/models.routewise.quota.json)
@@ -510,7 +511,7 @@ that bypasses admission invalidates its view of the queue.
 These requests go straight to the cloud routes:
 
 - a `tool_choice` that forces a call;
-- `parallel_tool_calls: false`;
+- `parallel_tool_calls: false` with nonempty `tools` and `tool_choice` other than `none`;
 - the legacy `functions` and `function_call` fields;
 - a `response_format` other than text that the route doesn't take.
 
@@ -754,6 +755,8 @@ section). Otherwise they get 404 and aren't listed.
 when:
 
 - the caller may not use its model;
+- its model is a `model_type: completion` model, which takes no chat request
+  (boot logs a warning for it);
 - none of its endpoints is admitted;
 - the request needs tools or an input kind the model lacks;
 - the prompt estimate (times 1.25, plus `max_tokens`) doesn't fit its smallest

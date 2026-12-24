@@ -72,7 +72,7 @@ from serving.experiments.filters import (
     requested_stream,
 )
 from serving.experiments.pairs import PairRegistry
-from serving.experiments.prompts import PromptNotEditable, change_messages, change_prompt
+from serving.experiments.prompts import PromptNotEditable, change_prompt
 from serving.experiments.research_policy import is_research_id
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
@@ -527,7 +527,6 @@ class ExperimentRunner:
             request = ShadowRequest(
                 surface=capture.surface,
                 body=capture.raw_body,
-                legacy_prompt=capture.legacy_prompt,
                 origin=_shadow_origin(capture.origin, ip),
                 user_ctx=shadow_caller(
                     capture.user_ctx, experiment_id=experiment.experiment_id, client_ip=ip
@@ -604,9 +603,7 @@ class ExperimentRunner:
             raw = body.get("messages")
             logged = [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
             return logged, needs
-        messages, params = request_messages(
-            capture.surface, capture.body, legacy_prompt=capture.legacy_prompt
-        )
+        messages, params = request_messages(capture.surface, capture.body)
         streams = await self._streams_upstream(capture, route, features.stream, params)
         return messages, request_needs(messages, params, streams=streams)
 
@@ -629,14 +626,9 @@ class ExperimentRunner:
             return dataclasses.replace(
                 needs, context_tokens=estimate_prefill_tokens(prompt_text, tools=tools)
             )
-        if capture.legacy_prompt:
-            # Its prompt is served as one user message, which the shadow changes.
-            messages, params = request_messages(capture.surface, capture.body, legacy_prompt=True)
-            messages = change_messages(messages, prompt)
-        else:
-            messages, params = request_messages(
-                capture.surface, change_prompt(capture.surface, capture.body, prompt)
-            )
+        messages, params = request_messages(
+            capture.surface, change_prompt(capture.surface, capture.body, prompt)
+        )
         return request_needs(messages, params, streams=needs.streams)
 
     async def _streams_upstream(

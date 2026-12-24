@@ -210,6 +210,32 @@ def test_a_sample_checks_the_source_and_the_target_against_the_inventory():
     )
 
 
+def test_a_completion_model_is_no_target_since_every_shadow_is_a_chat_request():
+    base = _upstream("base-b:candidate", api_key="sk-base", model_type="completion")
+    chat = _upstream("chat-b:candidate", api_key="sk-chat")
+    table = FakeRouteTable(
+        {
+            "chat-a": [(_upstream("chat-a:prod"), 1.0)],
+            "base-b": [(base, 0.0)],
+            "chat-b": [(chat, 0.0)],
+        },
+        roles={"base-b": "admin", "chat-b": "admin"},
+    )
+    inventory = build_inventory(table, {})
+
+    def check(model: str):
+        variant = engine_variant(model=model)
+        return check_variant(table, experiment(variant=variant), inventory, text_storage=False)
+
+    refused = check("base-b")
+    assert refused.problem == (
+        "The target model 'base-b' is a completion model, which takes no chat request"
+    )
+    assert refused.routes == ()
+    # The same route of a chat model is a target.
+    assert check("chat-b").problem is None
+
+
 def test_what_a_request_needs_of_its_route():
     plain = request_needs([{"role": "user", "content": "hello " * 100}], {}, streams=False)
     assert (plain.tools, plain.structured_output, plain.modalities, plain.streams) == (
@@ -378,7 +404,7 @@ async def test_a_route_stream_opens_with_the_targets_routing_and_closes_the_upst
     # Nothing is sent before the stream is read.
     assert upstream.calls == []
     chunks = [chunk async for chunk in stream]
-    assert '"endpoint_id": "chat-b:candidate"' in chunks[0]
+    assert chunks[0]["_routing"]["endpoint_id"] == "chat-b:candidate"
     assert chunks[1:] == frames("B")
     assert upstream.closed == 1
     failing = _upstream("chat-b:candidate", stream_frames=frames("B"), error=ConnectionError("x"))

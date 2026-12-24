@@ -271,7 +271,9 @@ describe('Routing → Providers: quotas', () => {
     await openQuotas('No quota data to display.');
 
     expect(
-      screen.getByText('Quota reporting requires a configured backend extension and data source.'),
+      screen.getByText(
+        "The gateway reads OpenCode Go's usage itself. Other providers need a backend extension.",
+      ),
     ).toBeInTheDocument();
     const docsLink = screen.getByRole('link', { name: 'Quota reporting documentation' });
     expect(docsLink).toHaveAttribute(

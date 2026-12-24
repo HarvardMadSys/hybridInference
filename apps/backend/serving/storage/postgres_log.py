@@ -35,6 +35,7 @@ from serving.storage.erasure_fence import (
     establish_erasure_fence,
     fence_account_digest,
     insert_api_logs_row,
+    insert_api_logs_rows,
     validate_or_init_fingerprint,
 )
 from serving.storage.payload_dedup import strip_duplicated_payload_keys
@@ -55,7 +56,7 @@ from serving.utils.single_flight import SingleFlightCache
 from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     import asyncpg
 
@@ -188,6 +189,52 @@ _LOG_VALUES = """
     $34, $35, $36, $37, $38, $39,
     $40, $41
 """
+_LOG_UNNEST_TYPES = (
+    "text",
+    "text",
+    "text",
+    "float8",
+    "float8",
+    "int4",
+    "int4",
+    "bool",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "numeric",
+    "text",
+    "text",
+    "text",
+    "int4",
+    "text",
+    "text",
+    "text",
+    "text",
+    "text",
+    "numeric",
+    "int4",
+    "int4",
+    "int4",
+    "int4",
+    "float4",
+    "int8",
+    "text",
+    "text",
+    "text",
+    "text",
+    "int8",
+    "text",
+    "numeric",
+    "text",
+)
+_LOG_JSONB_COLUMNS = frozenset({"request_payload", "metadata", "tools"})
+if len([col.strip() for col in _LOG_COLUMNS.split(",") if col.strip()]) != len(_LOG_UNNEST_TYPES):
+    raise RuntimeError("_LOG_COLUMNS and _LOG_UNNEST_TYPES must stay aligned")
 
 
 async def _read_account_usage(conn: asyncpg.Connection, user_id: str) -> dict[str, Any]:
@@ -226,6 +273,10 @@ def _window_usage(window: dict[str, Any]) -> dict[str, Any]:
 
 class PostgresLogStore(LogStore):
     """LogStore backed by an asyncpg connection pool."""
+
+    #: Advertise :meth:`log_requests` batch writes explicitly so test mocks do
+    #: not accidentally opt in via ``MagicMock`` attribute synthesis.
+    batch_log_requests = True
 
     def __init__(
         self,
@@ -313,7 +364,7 @@ class PostgresLogStore(LogStore):
 
     # -- request logging -----------------------------------------------------
 
-    async def log_request(
+    def _prepare_log_row(
         self,
         *,
         request_id: str,
@@ -333,26 +384,10 @@ class PostgresLogStore(LogStore):
         request_payload: dict[str, Any] | None = None,
         served_model_id: str | None = None,
         unfiltered_response: dict[str, Any] | None = None,
-    ) -> None:
-        """Insert a single request log row.
-
-        upstream_cost_usd: OpenRouter-reported per-request upstream cost (USD),
-        or None for non-OpenRouter routes.
-
-        served_model_id: the model that actually served the request, when it
-        diverges from the client-requested ``model_id`` (aliasing / rerouting).
-        Defaults to ``model_id``. The served endpoint is recovered from the
-        routing ``metadata`` and stored alongside it.
-
-        unfiltered_response: the response before reasoning the client asked not
-        to get was removed, when ``response`` is without it. Only its flags are
-        kept (``response_flags``): a reply cut off while reasoning isn't empty.
-
-        Nothing is written under an experiment's shadow, which keeps its row
-        (:mod:`serving.experiments.isolation`).
-        """
+    ) -> tuple[str, tuple[Any, ...], list[str]] | None:
+        """Sanitize and shape one request log payload into SQL args and fence keys."""
         if isolation.breach(isolation.API_LOG):
-            return
+            return None
         normalized_usage = normalize_usage(usage)
         usage = normalized_usage if normalized_usage is not None else usage
 
@@ -498,60 +533,155 @@ class PostgresLogStore(LogStore):
             user_id=_row_user_id,
             credential_owner_id=_row_credential_owner,
         )
+        args = (
+            request_id,
+            model_id,
+            provider,
+            (params or {}).get("temperature"),
+            (params or {}).get("top_p"),
+            clamp_int32((params or {}).get("max_tokens")),
+            seed,
+            (params or {}).get("stream"),
+            ttft_ms,
+            latency_ms,
+            clamp_int32((usage or {}).get("prompt_tokens")),
+            clamp_int32((usage or {}).get("completion_tokens")),
+            clamp_int32((usage or {}).get("reasoning_tokens")),
+            clamp_int32((usage or {}).get("total_tokens")),
+            clamp_int32((usage or {}).get("cache_read_tokens")),
+            clamp_int32((usage or {}).get("cache_write_tokens")),
+            cost_usd,
+            prompt_str,
+            response_str,
+            request_payload_str,
+            status_code,
+            sanitized_error,
+            (sanitized_metadata or {}).get("user_id"),
+            (sanitized_metadata or {}).get("session_id"),
+            json.dumps(json_safe(sanitized_metadata)) if sanitized_metadata else None,
+            json.dumps(json_safe(sanitized_tools)) if sanitized_tools else None,
+            upstream_cost_usd,
+            num_turns,
+            num_user_turns,
+            num_tool_calls,
+            last_user_msg_chars,
+            last_user_msg_entropy,
+            last_user_msg_hash,
+            served_model,
+            served_endpoint,
+            (sanitized_metadata or {}).get("agent_job_id"),
+            (sanitized_metadata or {}).get("batch_job_id"),
+            (sanitized_metadata or {}).get("api_key_id"),
+            (sanitized_metadata or {}).get("project_id"),
+            # Native accounting amount + currency (USD compatibility above)
+            cost_amount,
+            policy.currency,
+        )
+        return request_id, args, fence_keys
 
+    async def _write_single_prepared(
+        self, request_id: str, args: tuple[Any, ...], fence_keys: list[str]
+    ) -> None:
         async with self.pool.acquire() as conn:
             fenced = await insert_api_logs_row(
                 conn,
                 columns=_LOG_COLUMNS,
                 values=_LOG_VALUES,
                 fence_keys=fence_keys,
-                args=(
-                    request_id,
-                    model_id,
-                    provider,
-                    (params or {}).get("temperature"),
-                    (params or {}).get("top_p"),
-                    clamp_int32((params or {}).get("max_tokens")),
-                    seed,
-                    (params or {}).get("stream"),
-                    ttft_ms,
-                    latency_ms,
-                    clamp_int32((usage or {}).get("prompt_tokens")),
-                    clamp_int32((usage or {}).get("completion_tokens")),
-                    clamp_int32((usage or {}).get("reasoning_tokens")),
-                    clamp_int32((usage or {}).get("total_tokens")),
-                    clamp_int32((usage or {}).get("cache_read_tokens")),
-                    clamp_int32((usage or {}).get("cache_write_tokens")),
-                    cost_usd,
-                    prompt_str,
-                    response_str,
-                    request_payload_str,
-                    status_code,
-                    sanitized_error,
-                    (sanitized_metadata or {}).get("user_id"),
-                    (sanitized_metadata or {}).get("session_id"),
-                    json.dumps(json_safe(sanitized_metadata)) if sanitized_metadata else None,
-                    json.dumps(json_safe(sanitized_tools)) if sanitized_tools else None,
-                    upstream_cost_usd,
-                    num_turns,
-                    num_user_turns,
-                    num_tool_calls,
-                    last_user_msg_chars,
-                    last_user_msg_entropy,
-                    last_user_msg_hash,
-                    served_model,
-                    served_endpoint,
-                    (sanitized_metadata or {}).get("agent_job_id"),
-                    (sanitized_metadata or {}).get("batch_job_id"),
-                    (sanitized_metadata or {}).get("api_key_id"),
-                    (sanitized_metadata or {}).get("project_id"),
-                    # Native accounting amount + currency (USD compatibility above)
-                    cost_amount,
-                    policy.currency,
-                ),
+                args=args,
             )
         if fenced:
             logger.info("log_request suppressed: erasure fence hit for request %s", request_id)
+
+    async def log_request(
+        self,
+        *,
+        request_id: str,
+        model_id: str,
+        provider: str,
+        prompt: list[dict[str, Any]] | str,
+        response: dict[str, Any] | str | None,
+        usage: dict[str, Any] | None,
+        latency_ms: int,
+        status_code: int,
+        error: str | None = None,
+        params: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        ttft_ms: int | None = None,
+        pricing: dict[str, str] | None = None,
+        upstream_cost_usd: float | None = None,
+        request_payload: dict[str, Any] | None = None,
+        served_model_id: str | None = None,
+        unfiltered_response: dict[str, Any] | None = None,
+    ) -> None:
+        """Insert a single request log row.
+
+        upstream_cost_usd: OpenRouter-reported per-request upstream cost (USD),
+        or None for non-OpenRouter routes.
+
+        served_model_id: the model that actually served the request, when it
+        diverges from the client-requested ``model_id`` (aliasing / rerouting).
+        Defaults to ``model_id``. The served endpoint is recovered from the
+        routing ``metadata`` and stored alongside it.
+
+        unfiltered_response: the response before reasoning the client asked not
+        to get was removed, when ``response`` is without it. Only its flags are
+        kept (``response_flags``): a reply cut off while reasoning isn't empty.
+
+        Nothing is written under an experiment's shadow, which keeps its row
+        (:mod:`serving.experiments.isolation`).
+        """
+        prepared = self._prepare_log_row(
+            request_id=request_id,
+            model_id=model_id,
+            provider=provider,
+            prompt=prompt,
+            response=response,
+            usage=usage,
+            latency_ms=latency_ms,
+            status_code=status_code,
+            error=error,
+            params=params,
+            metadata=metadata,
+            ttft_ms=ttft_ms,
+            pricing=pricing,
+            upstream_cost_usd=upstream_cost_usd,
+            request_payload=request_payload,
+            served_model_id=served_model_id,
+            unfiltered_response=unfiltered_response,
+        )
+        if prepared is None:
+            return
+        await self._write_single_prepared(*prepared)
+
+    async def log_requests(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """Insert a batch of request log rows in one pool checkout and transaction.
+
+        Applies the exact same per-row sanitization, pricing, derived metadata
+        and erasure-fence semantics as :meth:`log_request`, amortizing pool
+        acquisition, advisory shared locks and WAL commit across the batch.
+        """
+        if not rows or isolation.breach(isolation.API_LOG):
+            return
+        prepared = [shaped for row in rows if (shaped := self._prepare_log_row(**row)) is not None]
+        if not prepared:
+            return
+        if len(prepared) == 1:
+            await self._write_single_prepared(*prepared[0])
+            return
+        column_args = [list(col) for col in zip(*(item[1] for item in prepared), strict=True)]
+        row_fence_keys = [item[2] for item in prepared]
+        async with self.pool.acquire() as conn:
+            fenced_count = await insert_api_logs_rows(
+                conn,
+                columns=_LOG_COLUMNS,
+                unnest_types=_LOG_UNNEST_TYPES,
+                jsonb_columns=_LOG_JSONB_COLUMNS,
+                column_args=column_args,
+                row_fence_keys=row_fence_keys,
+            )
+        if fenced_count:
+            logger.info("log_requests suppressed %d row(s): erasure fence hit", fenced_count)
 
     # -- usage / cost queries ------------------------------------------------
 

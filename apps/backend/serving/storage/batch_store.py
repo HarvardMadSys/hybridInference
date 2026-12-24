@@ -15,8 +15,8 @@ items from here, so whatever coordinates the processes lives in SQL:
 - **Kinds and phases.** A batch has an ``api_surface`` -- how its requests
   arrived: ``openai_inline`` (a ``requests`` array) or ``openai_file`` (an
   uploaded JSONL file); ``anthropic`` only on batches the retired Message
-  Batches API stored -- a ``target`` (``chat``, ``embeddings``, ``messages``,
-  ``responses``) and a ``schema_version``. A worker only touches
+  Batches API stored -- a ``target`` (``chat``, ``completions``,
+  ``embeddings``, ``messages``, ``responses``) and a ``schema_version``. A worker only touches
   the kinds it knows (:data:`SUPPORTED_JOB_KINDS`): the claim, the list of
   models with work and the sweep all share one predicate
   (``_CLAIMABLE_JOB``), so a batch a newer worker created is never run, settled
@@ -83,11 +83,13 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
+from serving.storage.utils import like_escape
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -227,6 +229,9 @@ SURFACE_ANTHROPIC = "anthropic"
 _KEY_SHARING_SURFACES = (SURFACE_OPENAI_INLINE, SURFACE_OPENAI_FILE)
 
 TARGET_CHAT = "chat"
+#: OpenAI's text completions (``/v1/completions``): the prompt goes to the
+#: engine untemplated (``serving.protocols.text_completions``).
+TARGET_COMPLETIONS = "completions"
 TARGET_EMBEDDINGS = "embeddings"
 TARGET_MESSAGES = "messages"
 
@@ -247,16 +252,19 @@ SCHEMA_VERSION = 2
 
 #: The (surface, target) pairs this worker can run, at :data:`SCHEMA_VERSION`
 #: or below. Claims, the list of models with work and every sweep step are
-#: restricted to them. Messages through ``/v1/batches`` (inline or from a file)
-#: are pairs a worker of an earlier version does not list, so during a rolling
-#: upgrade only this version runs, validates, seals or expires them.
+#: restricted to them. Messages and text completions through ``/v1/batches``
+#: (inline or from a file) are pairs a worker of an earlier version does not
+#: list, so during a rolling upgrade only this version runs, validates, seals or
+#: expires them.
 SUPPORTED_JOB_KINDS: frozenset[tuple[str, str]] = frozenset(
     {
         (SURFACE_OPENAI_INLINE, TARGET_CHAT),
+        (SURFACE_OPENAI_INLINE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_INLINE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_INLINE, TARGET_RESPONSES),
         (SURFACE_OPENAI_INLINE, TARGET_MESSAGES),
         (SURFACE_OPENAI_FILE, TARGET_CHAT),
+        (SURFACE_OPENAI_FILE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_FILE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_FILE, TARGET_RESPONSES),
         (SURFACE_OPENAI_FILE, TARGET_MESSAGES),
@@ -597,7 +605,8 @@ _FAILED_ITEM_COPY_COLUMNS = (
 # items, and none at a room of 0: the claimant's own count of the user's
 # running cap. Anyone else may get up to the claim's limit ($2). Items the
 # claimant names as its own running ones ($5) are never candidates, even with
-# their lease run out. Read without locks; the claim re-checks.
+# their lease run out. Batches of the targets the claimant leaves out ($6) are
+# skipped. Read without locks; the claim re-checks.
 _CLAIM_CANDIDATES_SQL = f"""
     WITH rooms AS (
         SELECT t.user_id, t.room FROM unnest($3::text[], $4::int[]) AS t(user_id, room)
@@ -611,6 +620,7 @@ _CLAIM_CANDIDATES_SQL = f"""
         WHERE {_claimable_job_sql("j")}
           AND j.model_ids ? $1
           AND COALESCE(r.room, $2) > 0
+          AND j.target <> ALL($6::text[])
     ),
     candidates AS (
         SELECT jobs.user_id, jobs.user_seq, jobs.user_room, jobs.id AS batch_id, i.id,
@@ -1109,7 +1119,8 @@ class BatchStore:
                 stays null and the batch never expires).
             api_surface: ``openai_inline`` or ``openai_file`` (``anthropic`` only
                 for a batch stored the way the retired Message Batches API stored them).
-            target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+            target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+                ``responses``.
             protocol_profile: The protocol version the batch was created under
                 (the ``anthropic-version`` of a Messages batch).
             phase: ``runnable``, or ``validating`` for a file batch whose items
@@ -1898,7 +1909,7 @@ class BatchStore:
             args.append(category)
             conditions.append(f"{display_category_sql('j')} = ${len(args)}")
         if query:
-            args.extend([query, f"%{_like_escape(query)}%"])
+            args.extend([query, f"%{like_escape(query)}%"])
             conditions.append(
                 f"(j.id = ${len(args) - 1} OR j.display_name ILIKE ${len(args)} ESCAPE '\\')"
             )
@@ -2369,6 +2380,7 @@ class BatchStore:
         lease_seconds: int,
         user_rooms: dict[str, int] | None = None,
         exclude_ids: list[int] | None = None,
+        exclude_targets: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Claim up to *limit* items of one model for *worker_id*.
 
@@ -2385,6 +2397,9 @@ class BatchStore:
         ``exclude_ids`` are items the claimant is running itself: never claimed,
         not even once their lease has run out, so a worker whose heartbeat
         lapsed never starts a second run of an item it is still running.
+
+        ``exclude_targets`` are targets whose batches give nothing: those the
+        claimant could only hand back, their routes paused.
 
         A claimed item becomes ``running`` under a lease of *lease_seconds*,
         with its attempt counted and an attempt record opened; an item taken
@@ -2425,6 +2440,7 @@ class BatchStore:
                 list(rooms),
                 [max(0, int(value)) for value in rooms.values()],
                 [int(item_id) for item_id in exclude_ids or ()],
+                list(exclude_targets or ()),
             )
             if not candidates:
                 return []
@@ -2608,7 +2624,7 @@ class BatchStore:
         item_id: int,
         worker_id: str,
         attempt: int,
-        response: dict[str, Any] | None,
+        response: dict[str, Any] | EncodedResponse | None,
         error: dict[str, Any] | None,
         status_code: int | None,
         prompt_tokens: int | None = None,
@@ -2630,6 +2646,9 @@ class BatchStore:
 
         Args:
             attempt: The item's ``attempt_seq`` at the claim (its fencing token).
+            response: The response to store, decoded or encoded already
+                (:func:`encode_response`); either way the column receives the
+                same text.
             cost_status: ``billed`` (``cost_usd`` was charged), ``not_billed``
                 or ``unknown``. Derived when None: billed with a cost, else
                 unknown for a success and not billed for an error.
@@ -2666,11 +2685,13 @@ class BatchStore:
                 cost_status = "unknown" if error is None else "not_billed"
         if cost_status == "unknown":
             cost_usd = None
-        stored_response = _dump_json(response)
+        stored_response = (
+            response.text if isinstance(response, EncodedResponse) else _dump_json(response)
+        )
         if (
             max_result_bytes is not None
             and stored_response is not None
-            and len(stored_response.encode("utf-8")) > max_result_bytes
+            and _utf8_size(stored_response) > max_result_bytes
         ):
             stored_response = None
             response = None
@@ -4409,11 +4430,6 @@ def load_request(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _like_escape(text: str) -> str:
-    """*text* with the ``LIKE`` wildcards and the escape character taken literally."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _rowcount(result: Any) -> int:
     """The row count of an asyncpg command tag such as ``UPDATE 3``."""
     try:
@@ -4454,6 +4470,35 @@ async def _check_creates_per_hour(conn: Any, user_id: str, max_per_hour: int) ->
             current=int(row["created"]),
             retry_after=float(row["wait"]),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class EncodedResponse:
+    """An item's response as :meth:`BatchStore.complete_item` stores it, encoded already.
+
+    The batch worker encodes an answer as soon as it has it
+    (:func:`encode_response`) and keeps only this text until the item's write
+    commits. The decoded answer it came from is several times larger -- tens of
+    megabytes for a long completion with ``top_logprobs`` -- and a burst of
+    finished items waiting for the database held as many of those at once.
+    """
+
+    #: The JSON text the ``response`` column receives (:func:`_dump_json`).
+    text: str
+
+
+def encode_response(value: dict[str, Any]) -> EncodedResponse:
+    """Encode *value*, a response, as :meth:`BatchStore.complete_item` stores one."""
+    return EncodedResponse(cast("str", _dump_json(value)))
+
+
+def _utf8_size(text: str) -> int:
+    """The size of *text* in UTF-8, without encoding it when it is ASCII.
+
+    :func:`_dump_json` writes ASCII (``json.dumps`` escapes every other
+    character), and ``str.isascii`` reads a flag rather than the text.
+    """
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 def _dump_json(value: Any) -> str | None:
@@ -4647,7 +4692,9 @@ __all__ = [
     "BatchLimitExceeded",
     "BatchOwnerUnavailable",
     "BatchStore",
+    "EncodedResponse",
     "IdempotencyConflict",
     "IdempotencyTombstoned",
     "display_status_sql",
+    "encode_response",
 ]

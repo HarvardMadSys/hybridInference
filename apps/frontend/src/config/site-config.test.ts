@@ -300,6 +300,19 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).branding.footerLinks).toEqual([]);
   });
 
+  it('resolves the translated data-policy notices, and none when the gateway omits them', () => {
+    const translations = { 'zh-CN': '运行时数据政策。' };
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        branding: { ...runtimeBranding, data_policy_notice_translations: translations },
+      }).branding.dataPolicyNoticeTranslations,
+    ).toEqual(translations);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).branding.dataPolicyNoticeTranslations).toEqual(
+      {},
+    );
+  });
+
   it('rejects unusable footer links', () => {
     for (const footer of [
       [{ label: 'Runtime Program', url: 'http://program.example.test/' }],

@@ -363,6 +363,9 @@ def _reset_unresolved_hosts():
     """
 
     def forget() -> None:
+        specs_module = sys.modules.get("serving.routing_runtime.specs")
+        if specs_module is not None:
+            specs_module.reset_unresolved_host_state()
         module = sys.modules.get("serving.servers.routers.admin.provider_routes")
         if module is not None:
             module.reset_unresolved_host_state()

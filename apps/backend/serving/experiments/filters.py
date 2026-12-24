@@ -120,8 +120,8 @@ def message_chars(messages: Iterable[Any]) -> int:
 def prompt_chars(surface: str, body: dict[str, Any]) -> int:
     """How many characters of text a request's prompt carries, read from its body.
 
-    ``chat`` reads the messages; ``completions`` the messages of ``/completion``
-    or the prompt of ``/v1/completions``; ``responses`` the instructions and
+    ``chat`` and ``completions`` (``/completion``) read the messages;
+    ``responses`` the instructions and
     the input, without the history a ``previous_response_id`` names, which is
     not read before the request runs; ``messages`` the system prompt and the
     messages.
@@ -143,6 +143,4 @@ def prompt_chars(surface: str, body: dict[str, Any]) -> int:
         # Anthropic keeps the system prompt beside the messages: a string, or text blocks.
         total = _text_chars(body.get("system"))
         return total + (message_chars(messages) if isinstance(messages, list) else 0)
-    if isinstance(messages, list):
-        return message_chars(messages)
-    return _text_chars(body.get("prompt"))
+    return message_chars(messages) if isinstance(messages, list) else 0

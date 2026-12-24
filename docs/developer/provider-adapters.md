@@ -42,7 +42,9 @@ and routes may not use as labels (a test catches a missing one), and to `_STREAM
 
 A different wire format (Gemini's `generateContent`, the Anthropic Messages
 API, OpenRouter's provider-pinning fields) needs an adapter and its own
-branch, like `gemini`, `claude`, `anthropic` and `openrouter`:
+branch, like `gemini`, `claude`, `anthropic` and `openrouter`. So does an
+OpenAI-style provider that needs headers of its own on each request, like
+`opencode_go`, which overrides `_request_headers`:
 
 ```python
 if kind == "your_provider":

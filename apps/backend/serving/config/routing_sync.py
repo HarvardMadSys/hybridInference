@@ -1,12 +1,13 @@
 """Synchronize committed Admin routing edits across backend processes.
 
 The database records only changed model identifiers and counters. Each changed
-model is brought to its stored rows on its own, keeping what already matches:
-unrelated models, unchanged routes and unchanged strategies keep their router
-instances, learned state and requests in flight. A model that cannot be applied
-is retried without holding back the others or the credential state, which every
-refresh publishes last. The existing instance reporter records whether this
-process applied its observed counters, and which models it could not.
+model is brought to its stored rows on its own through ``RoutingReconciler``,
+keeping what already matches: unrelated models, unchanged routes and unchanged
+strategies keep their router instances, learned state and requests in flight.
+When provider credentials or disabled-provider flags change, tightening
+(revocations, disables, stricter key tiers) is enforced immediately inside the
+short snapshot read before per-model builds start. A model that cannot be
+applied is retried without holding back the others or credential tightening.
 """
 
 from __future__ import annotations
@@ -16,25 +17,35 @@ import contextlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from serving.config import live, revisions
-from serving.routing_runtime.errors import RoutesNotResolvedError
-from serving.routing_runtime.refresh import (
-    model_router_transition_lock,
-    reload_effective_route_resolvers,
+from serving.config import live, nimbus_routes, revisions
+from serving.routing_runtime.errors import (
+    EpochChangedError,
+    RoutesNotResolvedError,
+    RoutingConflictError,
 )
-from serving.routing_runtime.snapshot import PROVIDERS_SCOPE
+from serving.routing_runtime.provider_specs import (
+    config_managed_provider_names,
+    config_route_provider_labels,
+    configured_provider_specs,
+)
+from serving.routing_runtime.refresh import reload_effective_route_resolvers
+from serving.routing_runtime.snapshot import (
+    PROVIDERS_SCOPE,
+    ROUTEWISE_DEFAULTS_SCOPE,
+    has_async_store_method,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from serving.routing_runtime.refresh import ReconcileModelFn
-    from serving.routing_runtime.snapshot import StoredModelRoutes
-
 logger = get_logger(__name__)
 GROUP = "routing.runtime"
 #: The counter that provider definitions, provider keys and env-key state share.
 PROVIDERS = PROVIDERS_SCOPE
+#: The counter that global RouteWise runtime defaults share.
+ROUTEWISE_DEFAULTS = ROUTEWISE_DEFAULTS_SCOPE
+_META_SCOPES = frozenset({PROVIDERS, ROUTEWISE_DEFAULTS})
 _REVISIONS_SQL = "SELECT model_id, revision FROM routing_config_revisions"
 _MODEL_REVISION_SQL = "SELECT revision FROM routing_config_revisions WHERE model_id = $1"
 
@@ -55,17 +66,33 @@ class RoutingSynchronizer:
     # Only local Nimbus DNS is pending. The entire cloud pool was reconciled.
     unresolved: set[str] = field(default_factory=set)
     # Providers whose definitions a refresh removed while a route here still
-    # used them: each refresh that applies a change unregisters those no route
-    # uses any more.
+    # used them: retried as adapters drain and during periodic housekeeping.
     undefined_providers: set[str] = field(default_factory=set)
+    deferred: set[str] = field(default_factory=set)
     # Failed models whose traceback is logged: until one applies, each further
     # failure is logged in one line.
     _reported: set[str] = field(default_factory=set)
-    reconcile_model: ReconcileModelFn | None = None
-    reload_resolvers: Callable[[Any], Awaitable[None]] | None = None
-    read_routes: Callable[[Any], Awaitable[dict[str, StoredModelRoutes]]] | None = None
+    reload_exclusions: Callable[[Any], Awaitable[None]] | None = None
+    late_route_removals: Callable[[], Awaitable[None]] | None = None
+    retire_catalog_models: Callable[[Any], Awaitable[None]] | None = None
+    report_weight_divergence: Callable[[Any], None] | None = None
     _task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def __post_init__(self) -> None:
+        live_table = getattr(self.services, "live_routing_table", None)
+        if live_table is not None and hasattr(live_table, "on_adapter_unregistered"):
+            previous = live_table.on_adapter_unregistered
+
+            def _on_unregistered(provider: str) -> None:
+                if callable(previous):
+                    with contextlib.suppress(Exception):
+                        previous(provider)
+                if self.undefined_providers:
+                    with contextlib.suppress(Exception):
+                        self._forget_undefined_providers(set())
+
+            live_table.on_adapter_unregistered = _on_unregistered
 
     async def start(self) -> None:
         """Check what boot restored against the store before admitting requests, then poll."""
@@ -98,6 +125,10 @@ class RoutingSynchronizer:
                 },
             )
 
+    def _known_canonical_models(self) -> set[str]:
+        reconciler = self.services.routing_reconciler
+        return set(reconciler.live_table.all_bundles()) | set(reconciler.catalog_seeds)
+
     def _scope(self, observed: dict[str, int]) -> set[str]:
         """Return what this refresh reconciles: changed counters and earlier failures."""
         scope = {
@@ -105,21 +136,29 @@ class RoutingSynchronizer:
             for key in observed.keys() | self.applied.keys()
             if observed.get(key) != self.applied.get(key)
         }
-        scope |= self.failed
+        scope |= self.failed | self.deferred
         if self.version is None:
             # Boot restored this state from the store a moment ago. Every model
-            # the store names is checked against it; what matches is kept.
-            scope |= observed.keys() | {PROVIDERS}
+            # the store names plus every seeded catalog model is checked against it.
+            scope |= observed.keys() | {PROVIDERS} | self._known_canonical_models()
+            if ROUTEWISE_DEFAULTS in observed:
+                scope.add(ROUTEWISE_DEFAULTS)
         elif self.checked is not None and self.version.epoch != self.checked.epoch:
             # A restored database may have the same counters for different
             # values. Reconcile every local model as well, so a model removed
             # by the restore is retired too.
             scope |= observed.keys() | self.applied.keys() | {PROVIDERS}
-            scope |= set(self.services.router.routes)
-        elif PROVIDERS in scope:
-            # A key or provider change can make a route that could not be
-            # built buildable (a re-enabled key), or the reverse.
-            scope |= observed.keys()
+            scope |= self._known_canonical_models()
+            routes = getattr(getattr(self.services, "router", None), "routes", None)
+            if isinstance(routes, dict):
+                scope |= set(routes)
+        else:
+            if PROVIDERS in scope:
+                # A key or provider change can make a route that could not be
+                # built buildable (a re-enabled key), or the reverse.
+                scope |= observed.keys() | self._known_canonical_models()
+            if ROUTEWISE_DEFAULTS in scope:
+                scope |= (observed.keys() - _META_SCOPES) | self._known_canonical_models()
         return scope
 
     async def refresh(self, *, model_id: str | None = None) -> bool:
@@ -130,6 +169,7 @@ class RoutingSynchronizer:
         """
         from serving.adapters import dynamic_keys
 
+        reconciler = self.services.routing_reconciler
         async with self._lock:
             # What start could not build for a fault that can pass is retried
             # like a failure, whether or not the store has a counter for it.
@@ -137,11 +177,18 @@ class RoutingSynchronizer:
             if isinstance(retry, set) and retry:
                 self.failed |= retry
                 retry.clear()
+            is_initial_pass = self.version is None
+            idle_noop = False
+            literal_meta_models: set[str] = set()
+            pre_failed: set[str] = set()
+            undefined: set[str] = set()
+            db_keys_snap: Any | None = None
             try:
                 # Taken before the snapshot's first read: a key-less route
                 # registered after it may be of a provider the snapshot does not
                 # show yet, and is judged by the next refresh instead.
                 keyless_mark = dynamic_keys.keyless_registration_mark()
+                provider_fence_mark = reconciler.security_gate.provider_fence_mark()
                 async with (
                     self.pool.acquire() as conn,
                     conn.transaction(isolation="repeatable_read"),
@@ -155,28 +202,85 @@ class RoutingSynchronizer:
                         for row in await conn.fetch(_REVISIONS_SQL)
                     }
                     scope = self._scope(observed)
-                    if not scope:
+                    if not scope and self.late_route_removals is None:
                         self.version = checked
-                        self._report("applied")
-                        return True
-                    self._report("applying")
-                    store = self.services.operational_store.on_connection(conn)
-                    failed, deferred, unresolved = await self._apply(
-                        store, observed, scope, keyless_registered_by=keyless_mark
-                    )
+                        idle_noop = True
+                    else:
+                        self._report("applying")
+                        bound_store = self.services.operational_store.on_connection(conn)
+                        pre_failed, undefined, db_keys_snap = await self._prepare_providers_in_tx(
+                            bound_store,
+                            observed,
+                            scope,
+                            epoch=checked.epoch,
+                            read_fence_mark=provider_fence_mark,
+                            keyless_registered_by=keyless_mark,
+                        )
+                        if ROUTEWISE_DEFAULTS in scope:
+                            if ROUTEWISE_DEFAULTS in self._known_canonical_models():
+                                literal_meta_models.add(ROUTEWISE_DEFAULTS)
+                            elif hasattr(bound_store, "get_setting"):
+                                with contextlib.suppress(Exception):
+                                    rw_literal_role = await bound_store.get_setting(
+                                        f"model_required_role:{ROUTEWISE_DEFAULTS}"
+                                    )
+                                    if rw_literal_role is not None:
+                                        literal_meta_models.add(ROUTEWISE_DEFAULTS)
+                        if is_initial_pass or PROVIDERS in scope:
+                            with contextlib.suppress(Exception):
+                                nimbus_row = await bound_store.get_setting(
+                                    nimbus_routes.SETTING_KEY
+                                )
+                                if nimbus_row and nimbus_row.get("value"):
+                                    nimbus_keys = set(
+                                        nimbus_routes.decode(str(nimbus_row["value"])).keys()
+                                    )
+                                    scope |= nimbus_keys
+                                    if ROUTEWISE_DEFAULTS in nimbus_keys:
+                                        literal_meta_models.add(ROUTEWISE_DEFAULTS)
+                if idle_noop:
+                    # Run periodic housekeeping strictly outside the DB transaction.
+                    await self._run_periodic_housekeeping(changed=False)
+                    self._report("applied")
+                    return True
+                failed, deferred, unresolved = await self._apply_with_reconciler(
+                    observed,
+                    scope,
+                    pre_failed=pre_failed,
+                    undefined=undefined,
+                    db_keys_snap=db_keys_snap,
+                    keyless_registered_by=keyless_mark,
+                    literal_meta_models=frozenset(literal_meta_models),
+                )
             except Exception:
+                if is_initial_pass:
+                    known = sorted(self._known_canonical_models())
+                    if known:
+                        reconciler.security_gate.install_startup_fence(tuple(known))
                 self._report("failed", error="routing_apply_failed")
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
                 return False
+            if is_initial_pass and failed:
+                fenced = (
+                    sorted(self._known_canonical_models())
+                    if PROVIDERS in failed
+                    else sorted(
+                        mid for mid in failed if mid not in _META_SCOPES and mid not in unresolved
+                    )
+                )
+                if fenced:
+                    reconciler.security_gate.install_startup_fence(tuple(fenced))
             for key in scope - failed - deferred:
                 if key in observed:
                     self.applied[key] = observed[key]
                 else:
                     self.applied.pop(key, None)
             self.failed = failed
+            self.deferred = deferred
             self.unresolved = unresolved
             self._reported &= failed
             self.version = checked
+            await self._run_periodic_housekeeping(changed=bool(scope - failed - deferred))
             if failed:
                 self._report("failed", error="routing_apply_failed")
             else:
@@ -187,51 +291,63 @@ class RoutingSynchronizer:
                 return False
             return model_id not in failed
 
-    async def _apply(
+    async def _run_periodic_housekeeping(self, *, changed: bool) -> None:
+        """Run post-refresh late route removals, catalog retirement, and divergence logging."""
+        if self.late_route_removals is not None:
+            state_res = getattr(self.services, "route_state_resolver", None)
+            try:
+                if state_res is not None and not state_res.ready:
+                    await state_res.load_all()
+                if state_res is None or state_res.ready:
+                    await self.late_route_removals()
+                    self.late_route_removals = None
+            except Exception:
+                logger.warning("Late route removal recovery failed; retrying", exc_info=True)
+
+        if self.retire_catalog_models is not None:
+            try:
+                await self.retire_catalog_models(self.services)
+            except Exception:
+                logger.warning("Catalog model retirement failed", exc_info=True)
+
+        if not changed and self.undefined_providers:
+            try:
+                self._forget_undefined_providers(set())
+            except Exception:
+                logger.warning(
+                    "Pending removed providers could not be unregistered during housekeeping",
+                    exc_info=True,
+                )
+
+        if changed and self.report_weight_divergence is not None:
+            with contextlib.suppress(Exception):
+                self.report_weight_divergence(getattr(self.services, "router", None))
+
+    async def _prepare_providers_in_tx(
         self,
-        store: Any,
+        bound_store: Any,
         observed: dict[str, int],
         scope: set[str],
         *,
+        epoch: str,
+        read_fence_mark: int = 0,
         keyless_registered_by: int | None = None,
-    ) -> tuple[set[str], set[str], set[str]]:
-        """Apply provider definitions, each model in *scope* on its own, then credentials.
-
-        Providers whose definitions went are unregistered once the models are
-        reconciled, before the credentials (:meth:`_forget_undefined_providers`).
-
-        *keyless_registered_by* is the key-less registration mark taken before
-        this snapshot (``dynamic_keys.keyless_registration_mark``).
-
-        Returns the keys that failed, to retry, the models left to the next
-        refresh because they changed after this snapshot was taken, and the
-        subset of failed models waiting only on local Nimbus DNS.
-        """
+    ) -> tuple[set[str], set[str], Any | None]:
+        """Read provider definitions, disabled providers, and tighten keys inside the snapshot tx."""
         from serving.adapters import dynamic_keys, provider_registry
-        from serving.routing_runtime import (
-            provider_specs as runtime_provider_specs,
-            snapshot as runtime_snapshot,
-        )
-
-        reconcile_fn = self.reconcile_model
-        reload_fn = self.reload_resolvers or reload_effective_route_resolvers
-        read_fn = self.read_routes or runtime_snapshot.read_stored_model_routes
 
         failed: set[str] = set()
-        deferred: set[str] = set()
-        unresolved: set[str] = set()
-        models = sorted(scope - {PROVIDERS})
         undefined: set[str] = set()
+        db_keys_snap: Any | None = None
+        reconciler = self.services.routing_reconciler
         if PROVIDERS in scope:
             defined = {row.provider for row in provider_registry.list_provider_definitions()}
             try:
-                specs = runtime_provider_specs.configured_provider_specs()
+                specs = configured_provider_specs()
                 await provider_registry.apply_provider_definitions_at_boot(
-                    store,
-                    reserved_providers=runtime_provider_specs.config_managed_provider_names(specs),
-                    config_label_providers=runtime_provider_specs.config_route_provider_labels(
-                        specs
-                    ),
+                    bound_store,
+                    reserved_providers=config_managed_provider_names(specs),
+                    config_label_providers=config_route_provider_labels(specs),
                     remove_missing=True,
                 )
             except Exception:
@@ -241,40 +357,123 @@ class RoutingSynchronizer:
                 row.provider for row in provider_registry.list_provider_definitions()
             }
             self.undefined_providers |= undefined
-        stored = None
-        if models and PROVIDERS not in failed:
+
+            provider_rev = observed.get(PROVIDERS, 0)
+            if has_async_store_method(bound_store, "list_disabled_providers"):
+                try:
+                    raw_disabled = await bound_store.list_disabled_providers()
+                    disabled_set = frozenset(
+                        str(
+                            item["provider"]
+                            if isinstance(item, dict)
+                            or (hasattr(item, "__getitem__") and not isinstance(item, str))
+                            else item
+                        )
+                        for item in raw_disabled
+                    )
+                    reconciler.security_gate.observe_disabled_providers(disabled_set)
+                    reconciler.security_gate.commit_disabled_providers(
+                        disabled_set,
+                        epoch=epoch,
+                        provider_revision=provider_rev,
+                        read_fence_mark=read_fence_mark,
+                    )
+                except Exception:
+                    failed.add(PROVIDERS)
+                    logger.warning("Disabled providers refresh failed; retrying", exc_info=True)
+
+            if has_async_store_method(bound_store, "list_provider_keys_full"):
+                try:
+                    db_keys_snap = await dynamic_keys.read_db_keys_snapshot(
+                        bound_store,
+                        keyless_registered_by=keyless_registered_by,
+                        epoch=epoch,
+                        provider_revision=provider_rev,
+                    )
+                    cache_bound = getattr(reconciler, "cache_bound_db_keys", None)
+                    if callable(cache_bound):
+                        cache_bound(epoch, provider_rev, db_keys_snap.bound_key_ids)
+                    # Enforce revocations, disables, and stricter key tiers immediately
+                    # before slow out-of-transaction model builds begin.
+                    dynamic_keys.apply_db_keys_tightening(db_keys_snap)
+                except Exception:
+                    failed.add(PROVIDERS)
+                    db_keys_snap = None
+                    logger.warning(
+                        "Provider key tightening snapshot failed; retrying", exc_info=True
+                    )
+        return failed, undefined, db_keys_snap
+
+    async def _apply_with_reconciler(
+        self,
+        observed: dict[str, int],
+        scope: set[str],
+        *,
+        pre_failed: set[str],
+        undefined: set[str],
+        db_keys_snap: Any | None = None,
+        keyless_registered_by: int | None = None,
+        literal_meta_models: frozenset[str] = frozenset(),
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Reconcile models outside any DB transaction using ``RoutingReconciler``."""
+        from serving.adapters import dynamic_keys
+
+        reconciler = self.services.routing_reconciler
+        op_store = self.services.operational_store
+        failed = set(pre_failed)
+        deferred: set[str] = set()
+        unresolved: set[str] = set()
+
+        if self.retire_catalog_models is not None:
             try:
-                # A new strategy must not overtake the exclusions that
-                # allowed it. Failure defers the models but not key revocation.
-                await reload_fn(self.services)
-                stored = await read_fn(store)
+                await self.retire_catalog_models(self.services)
             except Exception:
-                logger.warning("Routing rows could not be read; retrying", exc_info=True)
-        if stored is None:
-            # Without the providers or the rows, a route could look unbuildable
-            # and be dropped; every model waits for the next refresh instead.
+                logger.warning("Catalog model retirement failed", exc_info=True)
+
+        raw_models = sorted((scope - _META_SCOPES) | (scope & set(literal_meta_models)))
+        seen_canonical: set[str] = set()
+        models: list[str] = []
+        aliased_raw: list[str] = []
+        for mid in raw_models:
+            canonical = reconciler.canonical_model_id(mid)
+            if canonical != mid:
+                aliased_raw.append(mid)
+            if canonical not in seen_canonical:
+                seen_canonical.add(canonical)
+                models.append(canonical)
+
+        if PROVIDERS in failed:
             failed.update(models)
             models = []
-        if models and reconcile_fn is None:
-            # Mark models failed without aborting before dynamic_keys.reconcile_db_keys,
-            # preserving the invariant that model failures never delay key revocation.
-            failed.update(models)
-            logger.error(
-                "RoutingSynchronizer requires an explicit reconcile_model callback; "
-                "marking models failed while still reconciling credentials: %s",
-                models,
-            )
-            models = []
-        for model_id in models:
+
+        if models:
+            reload_fn = self.reload_exclusions or reload_effective_route_resolvers
             try:
-                async with model_router_transition_lock(self.services, model_id):
-                    if await self._changed_since(model_id, observed):
-                        deferred.add(model_id)
-                        continue
-                    await reconcile_fn(self.services, store, model_id, stored.get(model_id))
+                await reload_fn(self.services)
+            except Exception:
+                logger.warning("Effective route exclusions reload failed; retrying", exc_info=True)
+                failed.update(models)
+                models = []
+
+        epoch_aborted = False
+        idx = 0
+        while idx < len(models):
+            model_id = models[idx]
+            idx += 1
+            try:
+                if model_id in observed and await self._changed_since(model_id, observed):
+                    deferred.add(model_id)
+                    continue
+                await reconciler.reconcile_model(model_id, op_store=op_store)
+            except EpochChangedError:
+                deferred.update(models[idx - 1 :])
+                epoch_aborted = True
+                break
+            except RoutingConflictError:
+                deferred.add(model_id)
             except Exception as exc:
                 failed.add(model_id)
-                if isinstance(exc, RoutesNotResolvedError) and exc.nimbus_only:
+                if isinstance(exc, RoutesNotResolvedError) and getattr(exc, "nimbus_only", False):
                     unresolved.add(model_id)
                 if model_id in self._reported:
                     logger.warning(
@@ -290,40 +489,46 @@ class RoutingSynchronizer:
                         model_id,
                         exc_info=True,
                     )
+            if not epoch_aborted and aliased_raw:
+                remaining_aliases: list[str] = []
+                for alias_id in aliased_raw:
+                    if (
+                        reconciler.canonical_model_id(alias_id) == alias_id
+                        and alias_id not in seen_canonical
+                    ):
+                        seen_canonical.add(alias_id)
+                        models.append(alias_id)
+                    else:
+                        remaining_aliases.append(alias_id)
+                aliased_raw = remaining_aliases
+
         try:
             self._forget_undefined_providers(undefined)
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Removed providers could not be unregistered; retrying", exc_info=True)
-        # Credential state last, and whatever failed above: a route rebuilt from
-        # this snapshot cannot outlive a revocation in it, and no model that
-        # cannot be applied holds a revocation back.
+
+        # Commit additive keys and tier relaxations after model builds complete;
+        # revocations were already enforced before builds began.
         try:
-            await dynamic_keys.reconcile_db_keys(store, keyless_registered_by=keyless_registered_by)
+            if db_keys_snap is not None:
+                dynamic_keys.commit_db_keys_snapshot(db_keys_snap)
+                missing_provs = dynamic_keys.get_known_providers() - set(db_keys_snap.snapshots)
+                if missing_provs:
+                    await dynamic_keys.reconcile_db_keys(
+                        op_store, keyless_registered_by=keyless_registered_by
+                    )
+            elif PROVIDERS not in failed:
+                await dynamic_keys.reconcile_db_keys(
+                    op_store, keyless_registered_by=keyless_registered_by
+                )
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Provider key refresh failed; retrying", exc_info=True)
         return failed, deferred, unresolved
 
     def _forget_undefined_providers(self, undefined: set[str]) -> None:
-        """Unregister the providers whose definitions went, once no route here uses them.
-
-        Removing a definition unregisters its provider unless an adapter still
-        pools keys under it (``dynamic_keys.unregister_known_provider``): a
-        route to the provider, or a catalog route whose
-        ``route_metadata.key_provider`` names it. When another process deletes
-        a provider's last route and then the provider, this process sees both
-        in one snapshot, and the route goes only with the models reconciled
-        after the definitions. A provider left known would keep its name from a
-        new provider here, and its place on the Keys tab, until a restart. So
-        each is tried again by the same rule once the models are reconciled,
-        and by each later refresh that applies a change while a route still
-        uses it: a model that could not be applied now may be later. One
-        defined again meanwhile is known for that definition, and stays.
-
-        *undefined* names the providers whose definitions this refresh removed;
-        one a route still uses is logged.
-        """
+        """Unregister providers whose definitions went, once no route here uses them."""
         from serving.adapters import dynamic_keys, provider_registry
 
         for provider in sorted(self.undefined_providers):
@@ -341,13 +546,7 @@ class RoutingSynchronizer:
                 )
 
     async def _changed_since(self, model_id: str, observed: dict[str, int]) -> bool:
-        """Whether *model_id* changed after this refresh's snapshot was taken.
-
-        Read outside the snapshot, under the model's transition lock. An edit
-        made through this process has by then installed what it committed, and
-        applying the older rows would undo it until the next refresh, which
-        applies the newer ones instead.
-        """
+        """Whether *model_id* changed after this refresh's snapshot was taken."""
         async with self.pool.acquire() as conn:
             revision = await conn.fetchval(_MODEL_REVISION_SQL, model_id)
         return revision is not None and int(revision) != observed.get(model_id)

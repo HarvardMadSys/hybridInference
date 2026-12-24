@@ -1,11 +1,13 @@
 """Provider quota reporting for the admin dashboard's Routing → Providers page.
 
 The gateway ships the framework — key discovery, per-key result shaping, the
-disabled-key cards and ``gather_all`` — and no fetchers. Which vendors' account
-or usage endpoints get read is a property of a deployment, so a backend
-extension registers one fetcher per provider through ``register_quota_fetcher``
-at startup (see the developer docs on backend extensions). RouteWise quota
-sources resolve through the same registry.
+disabled-key cards and ``gather_all`` — and one fetcher, for OpenCode Go
+(``serving.admin.opencode_go_quota``), whose usage endpoint is documented and
+takes the inference key. Which other vendors' account or usage endpoints get
+read is a property of a deployment, so a backend extension registers one fetcher
+per provider through ``register_quota_fetcher`` at startup (see the developer
+docs on backend extensions); one it registers for OpenCode Go replaces the
+built-in one. RouteWise quota sources resolve through the same registry.
 
 A fetcher is awaited as ``fetch(operational_store, services)`` and returns a
 ``list[ProviderQuotaResult]`` — one entry per configured API key. When a
@@ -352,6 +354,20 @@ class QuotaFetcherSpec:
 _FETCHERS: dict[str, QuotaFetcherSpec] = {}
 
 
+async def _fetch_opencode_go(operational_store: Any, services: Any) -> list[ProviderQuotaResult]:
+    # Imported here: the module builds on this one's helpers.
+    from serving.admin.opencode_go_quota import fetch
+
+    return await fetch(operational_store, services)
+
+
+#: The gateway's own fetchers. One an extension registers for the same provider
+#: is used instead, with no ``override`` needed.
+_BUILT_IN_FETCHERS: dict[str, QuotaFetcherSpec] = {
+    "opencode_go": QuotaFetcherSpec("opencode_go", "OpenCode Go", _fetch_opencode_go),
+}
+
+
 def register_quota_fetcher(
     provider: str,
     display_name: str,
@@ -380,17 +396,23 @@ def register_quota_fetcher(
 
 
 def registered_quota_fetchers() -> list[QuotaFetcherSpec]:
-    """Return the registered fetchers in registration order."""
+    """Return the fetchers extensions registered, in registration order."""
     return list(_FETCHERS.values())
 
 
+def _all_quota_fetchers() -> list[QuotaFetcherSpec]:
+    """Return the registered fetchers, then the built-in ones none of them replaces."""
+    built_in = [spec for name, spec in _BUILT_IN_FETCHERS.items() if name not in _FETCHERS]
+    return [*_FETCHERS.values(), *built_in]
+
+
 def quota_fetcher(provider: str) -> QuotaFetcherSpec | None:
-    """Return the fetcher registered for *provider*, if any."""
-    return _FETCHERS.get(provider)
+    """Return *provider*'s fetcher, an extension's before a built-in one, if any."""
+    return _FETCHERS.get(provider) or _BUILT_IN_FETCHERS.get(provider)
 
 
 def reset_quota_fetchers() -> None:
-    """Forget every registered fetcher. Test helper — not used in production paths."""
+    """Forget the fetchers extensions registered. Test helper — not used in production paths."""
     _FETCHERS.clear()
 
 
@@ -472,21 +494,21 @@ async def gather_all(
     operational_store: Any | None = None,
     services: Any | None = None,
 ) -> list[ProviderQuotaResult]:
-    """Run every registered fetcher in parallel; never raise.
+    """Run every fetcher in parallel; never raise.
 
     Each fetcher returns a ``list[ProviderQuotaResult]`` (one per key).
     Results are flattened into a single list, followed by a card per
     admin-disabled key so the dashboard can re-enable it. If a fetcher raises,
     the exception is caught and converted to a single error result. With no
-    fetcher registered the list is empty: the tab has nothing to report on
-    until a backend extension supplies one.
+    fetcher registered and no OpenCode Go key the list is empty: the tab has
+    nothing to report on until a backend extension supplies one.
 
     One credential yields at most one card. The same raw key can be recorded in
     several places (an env var and a DB row, or several DB rows), so a disabled
     record is dropped when a live card already covers that ``key_ref`` — the
     dashboard would otherwise show two cards for one key.
     """
-    specs = registered_quota_fetchers()
+    specs = _all_quota_fetchers()
     raw = await asyncio.gather(
         *(spec.fetch(operational_store, services) for spec in specs),
         return_exceptions=True,

@@ -36,7 +36,12 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
+from serving.schemas_auth import (
+    MAX_CONCURRENT_REQUESTS_MAX,
+    SsoIdentity,
+    check_display_name,
+    normalize_login_name,
+)
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -923,7 +928,7 @@ class UpdateUserRequest(MoneyInput):
     quota_daily_cost_usd: Decimal | None = Field(None, ge=0)
     quota_monthly_cost_usd: Decimal | None = Field(None, ge=0)
     disabled_models: list[str] | None = None
-    max_concurrent_requests: int | None = Field(None, ge=1)
+    max_concurrent_requests: int | None = Field(None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
     # Free-text admin-only note. Send "" or null to clear it.
     admin_note: str | None = Field(None, max_length=2000)
     # Admin-authored message shown to the user on login while suspended.
@@ -3138,6 +3143,8 @@ class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
             raise ValueError("model_id must not be blank")
         if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
             raise ValueError("model_id must not contain control characters")
+        if cleaned in {"@providers", "@routewise_defaults"}:
+            raise ValueError(f"model_id {cleaned!r} is reserved")
         return cleaned
 
     @field_validator("pricing")

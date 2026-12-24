@@ -100,8 +100,10 @@ request on an account up to 60 seconds stale if changed outside this process.
 ## Quota reporting
 
 The **Quotas** section of **Admin → Routing → Providers** and RouteWise's
-quota-aware routing read usage from quota sources, which only extensions
-provide. Register one per provider, backed by its usage API or your metering,
+quota-aware routing read usage from quota sources. The gateway has one of its
+own, for OpenCode Go (Admin only, since it reports percentages); extensions
+provide the rest, and one registered as `opencode_go` replaces it. Register one
+per provider, backed by its usage API or your metering,
 with
 `serving.admin.provider_quotas.register_quota_fetcher(provider, display_name, fetch)`
 (re-registering a provider needs `override=True`).

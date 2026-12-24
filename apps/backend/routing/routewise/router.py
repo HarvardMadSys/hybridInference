@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
-import json
 import os
 import random
 import threading
@@ -27,7 +26,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
@@ -75,6 +74,7 @@ from routing.telemetry import (
     is_uncharged_failure,
     routing_chunk,
 )
+from serving.adapters.key_pool import KeyPoolEmpty
 from serving.exceptions import operator_safe_error
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -398,7 +398,11 @@ def _primary_failure_starts_backup(exc: BaseException) -> bool:
     other failure starts the backup at once, as before: a 404 or 413 that is
     about the route that answered, say.
     """
-    return not (_counts_as_request_refusal(exc) or exceeds_context_window(exc))
+    return not (
+        isinstance(exc, AllCircuitsOpenError)
+        or _counts_as_request_refusal(exc)
+        or exceeds_context_window(exc)
+    )
 
 
 def _attempt_failures(
@@ -555,6 +559,32 @@ def _failure_is_endpoint_evidence(obs: RoutingObservation) -> bool:
 _PROMPT_TOKENS_KEY = "prompt_tokens_estimate"
 
 
+@dataclass
+class RouteWiseRuntimeState:
+    """Per-model online learning, concurrency pools, and single-owner task state across swaps."""
+
+    predictor: BucketMeanOutputPredictor
+    envelope: CostEnvelopeEstimator
+    quota_snapshots: ProviderQuotaSnapshotStore
+    concurrency_pools: dict[str, ConcurrencyManager] = field(default_factory=dict)
+    draining_concurrency_pools: dict[str, ConcurrencyManager] = field(default_factory=dict)
+    latency_profiles: dict[str, ProviderProfile] = field(default_factory=dict)
+    latency_history_priors_ms: dict[str, float] = field(default_factory=dict)
+    probe_sample_watermark_id: int = 0
+    probe_self_sample_ids: set[int] = field(default_factory=set)
+    active_owner: Any | None = None
+    owner_generation: int = 0
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def relinquish_owner(self) -> tuple[Any | None, int]:
+        """Atomically detach the current active owner and advance ``owner_generation``."""
+        with self.lock:
+            previous = self.active_owner
+            self.active_owner = None
+            self.owner_generation += 1
+            return previous, self.owner_generation
+
+
 class RouteWiseRouter:
     """RouteWise router.
 
@@ -569,10 +599,20 @@ class RouteWiseRouter:
         config: RouteWiseConfig | None = None,
         params: Any = None,
         health_registry: EndpointHealthRegistry | None = None,
+        *,
+        dispatch_gate: Any | None = None,
+        runtime_state: RouteWiseRuntimeState | None = None,
+        stage_runtime_state: bool = False,
     ) -> None:
         self._health_registry = (
             health_registry if health_registry is not None else EndpointHealthRegistry()
         )
+        self._dispatch_gate = dispatch_gate
+        self._staged_runtime_state = bool(stage_runtime_state)
+        self._staged_concurrency_limits: dict[str, int] = {}
+        self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
+        self._bundle_lease_source: Callable[[], Any] | None = None
+        self._inflight_bundle_lease_fork: Callable[[], Any] | None = None
 
         if config is None and params is not None:
             from .config import RouteWiseConfig as _RWC
@@ -585,10 +625,11 @@ class RouteWiseRouter:
 
         self.route_table = route_table
         self.config = config
-        # Claimed here, not when this router first probes: every RouteWise
-        # router is built before any of them starts a probe loop, so the shared
-        # gate knows the whole set of limits before it grants its first slot.
-        _claim_probe_limit(self, self.config.routewise_probe_max_concurrency)
+        if not self._staged_runtime_state:
+            # Claimed here for active routers; staged offline candidate builds
+            # defer claiming until activation so discarded builds never lower
+            # the process-wide probe concurrency cap.
+            _claim_probe_limit(self, self.config.routewise_probe_max_concurrency)
         self._rng = random.Random(self.config.random_seed)
         self.reference_api_price = self._parse_reference_api_price(config.reference_api_price)
         self.route_candidates: dict[str, list[RouteProviderCandidate]] = {}
@@ -605,32 +646,60 @@ class RouteWiseRouter:
         # the one model it built the router for; see attach_route_table.
         self._model_scope: frozenset[str] | None = None
 
-        self.predictor = BucketMeanOutputPredictor(
-            default_output=self.config.output_default_tokens,
-            min_bucket_samples=self.config.output_min_bucket_samples,
-            min_model_samples=self.config.output_min_model_samples,
-            min_global_samples=self.config.output_min_global_samples,
-        )
-        self.envelope = CostEnvelopeEstimator(
-            lower_percentile=self.config.envelope_lower_percentile,
-            upper_percentile=self.config.envelope_upper_percentile,
-            window_sec=self.config.envelope_window_hours * 3600.0,
-            min_samples=self.config.envelope_min_samples,
-            max_samples=self.config.envelope_max_samples,
-            cache_ttl_sec=self.config.envelope_cache_ttl_sec,
-        )
-        self.quota_snapshots = ProviderQuotaSnapshotStore()
+        if runtime_state is None:
+            predictor = BucketMeanOutputPredictor(
+                default_output=self.config.output_default_tokens,
+                min_bucket_samples=self.config.output_min_bucket_samples,
+                min_model_samples=self.config.output_min_model_samples,
+                min_global_samples=self.config.output_min_global_samples,
+            )
+            envelope = CostEnvelopeEstimator(
+                lower_percentile=self.config.envelope_lower_percentile,
+                upper_percentile=self.config.envelope_upper_percentile,
+                window_sec=self.config.envelope_window_hours * 3600.0,
+                min_samples=self.config.envelope_min_samples,
+                max_samples=self.config.envelope_max_samples,
+                cache_ttl_sec=self.config.envelope_cache_ttl_sec,
+            )
+            runtime_state = RouteWiseRuntimeState(
+                predictor=predictor,
+                envelope=envelope,
+                quota_snapshots=ProviderQuotaSnapshotStore(),
+                active_owner=None if self._staged_runtime_state else self,
+            )
+        elif not self._staged_runtime_state:
+            with runtime_state.lock:
+                runtime_state.active_owner = self
+
+        self._runtime_state = runtime_state
+        self.predictor = runtime_state.predictor
+        self.envelope = runtime_state.envelope
+        self.quota_snapshots = runtime_state.quota_snapshots
         # One resource manager per pool id, built from route-level policies.
         self.quota_pools: dict[str, QuotaPool] = {}
-        self.concurrency_pools: dict[str, ConcurrencyManager] = {}
-        self._draining_concurrency_pools: dict[str, ConcurrencyManager] = {}
+        if self._staged_runtime_state:
+            self.concurrency_pools: dict[str, ConcurrencyManager] = dict(
+                runtime_state.concurrency_pools
+            )
+            self._draining_concurrency_pools: dict[str, ConcurrencyManager] = dict(
+                runtime_state.draining_concurrency_pools
+            )
+            self._latency_profiles: dict[str, ProviderProfile] = dict(
+                runtime_state.latency_profiles
+            )
+            self._latency_history_priors_ms: dict[str, float] = dict(
+                runtime_state.latency_history_priors_ms
+            )
+        else:
+            self.concurrency_pools = runtime_state.concurrency_pools
+            self._draining_concurrency_pools = runtime_state.draining_concurrency_pools
+            self._latency_profiles = runtime_state.latency_profiles
+            self._latency_history_priors_ms = runtime_state.latency_history_priors_ms
         self._endpoint_concurrency_pool: dict[str, str] = {}
         self._local_quota_fallback_pools: set[str] = set()
         self._local_quota_fallback_limits: dict[QuotaSource, int] = {}
         self._allow_uncalibrated_quota_only = False
 
-        self._latency_profiles: dict[str, ProviderProfile] = {}
-        self._latency_history_priors_ms: dict[str, float] = {}
         self._route_commit_lock = threading.RLock()
         self._quota_refresh_task: asyncio.Task[None] | None = None
         self._probe_task: asyncio.Task[None] | None = None
@@ -641,8 +710,8 @@ class RouteWiseRouter:
         self._operational_store: Any | None = None
         self._last_probe_results: list[RouteWiseProbeResult] = []
         self._probe_holder_id = f"{os.getpid()}:{uuid.uuid4().hex}"
-        self._probe_sample_watermark_id = 0
-        self._probe_self_sample_ids: set[int] = set()
+        self._probe_sample_watermark_id = runtime_state.probe_sample_watermark_id
+        self._probe_self_sample_ids: set[int] = runtime_state.probe_self_sample_ids
         # Last LP state retained for tests and diagnostics.
         self._last_lp_statuses: dict[str, str] = {}
         self._last_lp_weights: dict[str, dict[str, float]] = {}
@@ -655,6 +724,106 @@ class RouteWiseRouter:
             # published, but keep the same lock invariant as runtime refresh.
             with self._route_commit_lock:
                 self._rebuild_from_route_table()
+
+    @property
+    def runtime_state(self) -> RouteWiseRuntimeState:
+        """Return the per-model online learning and concurrency state container."""
+        return self._runtime_state
+
+    @property
+    def dispatch_gate(self) -> Any | None:
+        """Return the outbound security dispatch gate, if attached."""
+        return self._dispatch_gate
+
+    @dispatch_gate.setter
+    def dispatch_gate(self, value: Any | None) -> None:
+        self._dispatch_gate = value
+
+    def _current_owner_generation(self) -> int | None:
+        with self._runtime_state.lock:
+            if self._staged_runtime_state or self._runtime_state.active_owner is not self:
+                return None
+            return self._runtime_state.owner_generation
+
+    def _is_active_runtime_owner(self, expected_generation: int | None = None) -> bool:
+        with self._runtime_state.lock:
+            if self._staged_runtime_state or self._runtime_state.active_owner is not self:
+                return False
+            return (
+                expected_generation is None
+                or self._runtime_state.owner_generation == expected_generation
+            )
+
+    def _commit_concurrency_pools_locked(
+        self,
+        desired_limits: Mapping[str, int],
+    ) -> dict[str, ConcurrencyManager]:
+        """Reconcile per-model concurrency pools in place, preserving active in-flight counts."""
+        state = self._runtime_state
+        state.draining_concurrency_pools = {
+            pool_id: manager
+            for pool_id, manager in state.draining_concurrency_pools.items()
+            if manager.active > 0
+        }
+        previous_pools = state.concurrency_pools
+        new_pools: dict[str, ConcurrencyManager] = {}
+        for pool_id, desired_limit in desired_limits.items():
+            existing = previous_pools.get(pool_id) or state.draining_concurrency_pools.pop(
+                pool_id, None
+            )
+            if existing is not None:
+                if existing.limit != desired_limit:
+                    existing.update_limit(desired_limit)
+                new_pools[pool_id] = existing
+            else:
+                new_pools[pool_id] = ConcurrencyManager(desired_limit)
+        for pool_id, old_manager in previous_pools.items():
+            if pool_id not in new_pools and old_manager.active > 0:
+                state.draining_concurrency_pools[pool_id] = old_manager
+        state.concurrency_pools = new_pools
+        self._draining_concurrency_pools = state.draining_concurrency_pools
+        return new_pools
+
+    def activate_runtime_state(self) -> Any | None:
+        """Commit staged pool limits and assume single-owner maintenance responsibility."""
+        with self._runtime_state.lock, self._route_commit_lock:
+            previous_owner = self._runtime_state.active_owner
+            self._runtime_state.active_owner = self
+            self._runtime_state.owner_generation += 1
+            if self._staged_runtime_state:
+                self._staged_runtime_state = False
+                _claim_probe_limit(self, self.config.routewise_probe_max_concurrency)
+                self.quota_snapshots.configure_local_fallbacks(self._staged_local_quota_fallbacks)
+                self.concurrency_pools = self._commit_concurrency_pools_locked(
+                    self._staged_concurrency_limits
+                )
+                for endpoint_id in list(self._latency_profiles):
+                    live_prof = self._runtime_state.latency_profiles.get(endpoint_id)
+                    if live_prof is not None:
+                        self._latency_profiles[endpoint_id] = live_prof
+                    live_prior = self._runtime_state.latency_history_priors_ms.get(endpoint_id)
+                    if live_prior is not None:
+                        self._latency_history_priors_ms[endpoint_id] = live_prior
+                self._runtime_state.latency_profiles = self._latency_profiles
+                self._runtime_state.latency_history_priors_ms = self._latency_history_priors_ms
+                self._probe_sample_watermark_id = max(
+                    self._probe_sample_watermark_id,
+                    self._runtime_state.probe_sample_watermark_id,
+                )
+            return previous_owner if previous_owner is not self else None
+
+    def _resolve_concurrency_pool(self, pool_id: str | None) -> ConcurrencyManager | None:
+        """Return the authoritative per-model ``ConcurrencyManager`` for *pool_id*."""
+        if not pool_id or pool_id not in self.concurrency_pools:
+            return None
+        if self._staged_runtime_state:
+            return self.concurrency_pools.get(pool_id)
+        with self._runtime_state.lock:
+            return (
+                self._runtime_state.concurrency_pools.get(pool_id)
+                or self._runtime_state.draining_concurrency_pools.get(pool_id)
+                or self.concurrency_pools.get(pool_id)
+            )
 
     def _ensure_health(self, endpoint_id: str) -> None:
         self._health_registry.ensure(endpoint_id)
@@ -758,8 +927,17 @@ class RouteWiseRouter:
         self._allow_uncalibrated_quota_only = bool(allow)
 
     def _rebuild_from_route_table(self) -> None:
-        existing_latency_profiles = self._latency_profiles
-        existing_latency_history_priors_ms = self._latency_history_priors_ms
+        existing_latency_profiles = (
+            dict(self._runtime_state.latency_profiles)
+            if self._runtime_state.latency_profiles
+            else dict(self._latency_profiles)
+        )
+        existing_latency_history_priors_ms = (
+            dict(self._runtime_state.latency_history_priors_ms)
+            if self._runtime_state.latency_history_priors_ms
+            else dict(self._latency_history_priors_ms)
+        )
+        self.classified = {}
         self.route_candidates = {}
         self._model_routewise_pools = {}
         self._endpoint_adapter = {}
@@ -790,6 +968,9 @@ class RouteWiseRouter:
                         self._latency_history_priors_ms[endpoint_id] = (
                             existing_latency_history_priors_ms[endpoint_id]
                         )
+        if not self._staged_runtime_state:
+            self._runtime_state.latency_profiles = self._latency_profiles
+            self._runtime_state.latency_history_priors_ms = self._latency_history_priors_ms
 
     def refresh_route_table(self) -> None:
         """Rebuild under the decision lock, preserving prior valid state if validation fails."""
@@ -849,7 +1030,11 @@ class RouteWiseRouter:
         get a provider snapshot, and an unready quota pool is skipped: its
         traffic went to paid legs until a restart.
         """
-        if not self._lifecycle_started or not self._quota_sources():
+        if (
+            not self._lifecycle_started
+            or not self._is_active_runtime_owner()
+            or not self._quota_sources()
+        ):
             return
         task = self._quota_refresh_task
         if task is not None and not task.done():
@@ -887,8 +1072,9 @@ class RouteWiseRouter:
             already_started = self._lifecycle_started
             self._lifecycle_started = True
             try:
-                self._ensure_quota_refresh_task()
-                await self.refresh_probe_task()
+                if self._is_active_runtime_owner():
+                    self._ensure_quota_refresh_task()
+                    await self.refresh_probe_task()
             except BaseException:
                 if not already_started:
                     # The caller never received ownership. Drain everything this
@@ -910,8 +1096,11 @@ class RouteWiseRouter:
         """Immediately reconcile the active probe loop with its config snapshot."""
         async with self._probe_task_reconcile_lock:
             config = self.config
+            desired_enabled = (
+                bool(config.routewise_probe_enabled) and self._is_active_runtime_owner()
+            )
             desired = (
-                bool(config.routewise_probe_enabled),
+                desired_enabled,
                 float(config.routewise_probe_interval_sec),
             )
             task = self._probe_task
@@ -960,12 +1149,18 @@ class RouteWiseRouter:
 
     async def refresh_quota_snapshots_once(self) -> None:
         """Refresh provider quota snapshots for configured S_Q candidates."""
+        with self._runtime_state.lock:
+            owner = self._runtime_state.active_owner
+            if owner is not None and owner is not self:
+                return
         await self.quota_snapshots.refresh_once(self._quota_sources())
 
     async def _refresh_quota_snapshots_loop(self) -> None:
         interval = max(1.0, float(self.config.quota_snapshot_refresh_interval_sec))
         try:
             while True:
+                if not self._is_active_runtime_owner():
+                    return
                 try:
                     await self.refresh_quota_snapshots_once()
                 except asyncio.CancelledError:
@@ -982,6 +1177,8 @@ class RouteWiseRouter:
     async def _routewise_probe_loop(self) -> None:
         try:
             while True:
+                if not self._is_active_runtime_owner():
+                    return
                 try:
                     await self._run_probe_cycle()
                 except asyncio.CancelledError:
@@ -998,11 +1195,21 @@ class RouteWiseRouter:
 
     async def _run_probe_cycle(self) -> list[RouteWiseProbeResult]:
         """Run one background probe cycle with DB-backed leader election."""
-        await self.sync_probe_samples_once()
+        owner_gen = self._current_owner_generation()
+        if owner_gen is None:
+            self._last_probe_results = []
+            return []
+        await self.sync_probe_samples_once(expected_generation=owner_gen)
+        if not self._is_active_runtime_owner(owner_gen):
+            self._last_probe_results = []
+            return []
         if not await self._try_acquire_probe_lease():
             self._last_probe_results = []
             return []
-        return await self.run_probe_once(idle_only=None)
+        if not self._is_active_runtime_owner(owner_gen):
+            self._last_probe_results = []
+            return []
+        return await self.run_probe_once(idle_only=None, expected_generation=owner_gen)
 
     async def _try_acquire_probe_lease(self) -> bool:
         store = self._operational_store
@@ -1058,8 +1265,19 @@ class RouteWiseRouter:
         except OverflowError:  # an infinite window, or one longer than the calendar
             return None
 
-    async def sync_probe_samples_once(self) -> dict[str, int]:
+    async def sync_probe_samples_once(
+        self,
+        *,
+        expected_generation: int | None = None,
+    ) -> dict[str, int]:
         """Replay probe samples persisted by another worker into local memory."""
+        owner_gen = (
+            expected_generation
+            if expected_generation is not None
+            else self._current_owner_generation()
+        )
+        if owner_gen is None or not self._is_active_runtime_owner(owner_gen):
+            return {"rows": 0, "applied_rows": 0, "latency_events": 0}
         store = self._operational_store
         if store is None:
             return {"rows": 0, "applied_rows": 0, "latency_events": 0}
@@ -1076,7 +1294,7 @@ class RouteWiseRouter:
                 exc_info=True,
             )
             return {"rows": 0, "applied_rows": 0, "latency_events": 0}
-        if not rows:
+        if not rows or not self._is_active_runtime_owner(owner_gen):
             return {"rows": 0, "applied_rows": 0, "latency_events": 0}
 
         max_seen_id = self._probe_sample_watermark_id
@@ -1092,6 +1310,10 @@ class RouteWiseRouter:
 
         counts = self.bootstrap_from_probe_rows(replay_rows)
         self._probe_sample_watermark_id = max_seen_id
+        self._runtime_state.probe_sample_watermark_id = max(
+            self._runtime_state.probe_sample_watermark_id,
+            max_seen_id,
+        )
         return {
             "rows": len(rows),
             "applied_rows": len(replay_rows),
@@ -1105,6 +1327,10 @@ class RouteWiseRouter:
                 self._probe_sample_watermark_id,
                 max(int(sample_id), 0),
             )
+            self._runtime_state.probe_sample_watermark_id = max(
+                self._runtime_state.probe_sample_watermark_id,
+                self._probe_sample_watermark_id,
+            )
 
     async def run_probe_once(
         self,
@@ -1112,6 +1338,7 @@ class RouteWiseRouter:
         model_id: str | None = None,
         endpoint_id: str | None = None,
         idle_only: bool | None = None,
+        expected_generation: int | None = None,
     ) -> list[RouteWiseProbeResult]:
         """Actively probe RouteWise endpoint TTFT and update latency profiles.
 
@@ -1130,6 +1357,14 @@ class RouteWiseRouter:
         Endpoints whose catalog entry is ``on_demand: true`` are never probed,
         even when named explicitly via ``endpoint_id`` — see ``_probe_targets``.
         """
+        owner_gen = (
+            expected_generation
+            if expected_generation is not None
+            else self._current_owner_generation()
+        )
+        if owner_gen is None or not self._is_active_runtime_owner(owner_gen):
+            self._last_probe_results = []
+            return []
         endpoints = self._probe_targets(
             model_id=model_id,
             endpoint_id=endpoint_id,
@@ -1141,7 +1376,15 @@ class RouteWiseRouter:
             self._last_probe_results = []
             return []
 
-        results = await asyncio.gather(*(self._probe_endpoint(endpoint) for endpoint in endpoints))
+        results = await asyncio.gather(
+            *(
+                self._probe_endpoint(endpoint, expected_generation=owner_gen)
+                for endpoint in endpoints
+            )
+        )
+        if not self._is_active_runtime_owner(owner_gen):
+            self._last_probe_results = []
+            return []
         self._last_probe_results = [result for result in results if result is not None]
         return list(self._last_probe_results)
 
@@ -1187,27 +1430,83 @@ class RouteWiseRouter:
             targets.append(current_endpoint)
         return targets
 
-    async def _probe_endpoint(self, endpoint_id: str) -> RouteWiseProbeResult | None:
+    def bind_bundle_lease_source(
+        self,
+        source: Callable[[], Any] | None,
+        *,
+        inflight_fork_source: Callable[[], Any] | None = None,
+    ) -> None:
+        """Bind active and in-flight bundle-lease factories for probes and detached hedges."""
+        self._bundle_lease_source = source
+        self._inflight_bundle_lease_fork = inflight_fork_source or source
+
+    def _fork_inflight_bundle_lease(self) -> Any:
+        source = self._inflight_bundle_lease_fork
+        return source() if callable(source) else None
+
+    async def _probe_endpoint(
+        self,
+        endpoint_id: str,
+        *,
+        expected_generation: int | None = None,
+    ) -> RouteWiseProbeResult | None:
+        owner_gen = (
+            expected_generation
+            if expected_generation is not None
+            else self._current_owner_generation()
+        )
+        if owner_gen is None or not self._is_active_runtime_owner(owner_gen):
+            return None
         adapter = self._endpoint_adapter.get(endpoint_id)
         if adapter is None:
             return None
+        lease_source = self._bundle_lease_source
+        probe_bundle_lease = lease_source() if callable(lease_source) else None
+        if callable(lease_source) and probe_bundle_lease is None:
+            return None
         model_id = sorted(self._endpoint_models.get(endpoint_id) or {adapter.config.id})[0]
-        # The gate caps provider traffic, so it spans the provider call and
-        # nothing after it. Recording and persisting the sample outside it keeps
-        # a slow operational store -- an exhausted pool, a write waiting out its
-        # command timeout -- from queueing probes for every model in the worker
-        # while no provider call is in flight at all.
-        try:
-            async with _probe_concurrency_gate().slot():
-                # A route edit may remove or replace the endpoint while this
-                # probe waits for the shared slot. Only probe the live adapter.
-                if self._endpoint_adapter.get(endpoint_id) is not adapter:
-                    return None
-                ttft_ms = await asyncio.wait_for(
-                    self._measure_probe_ttft_ms(self._leaf_for_adapter(adapter, model_id)),
-                    timeout=max(float(self.config.routewise_probe_timeout_sec), 1.0),
+        prior_validator = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
+
+        def _validate_probe_send(send_adapter: Any, selected_api_key: Any = None) -> None:
+            if callable(prior_validator):
+                prior_validator(send_adapter, selected_api_key)
+            if (
+                not self._is_active_runtime_owner(owner_gen)
+                or self._endpoint_adapter.get(endpoint_id) is not adapter
+            ):
+                retired_exc = RuntimeError("probe_adapter_retired")
+                retired_exc.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise retired_exc
+            if self._dispatch_gate is not None:
+                self._dispatch_gate.check_attempt(
+                    model_id=model_id,
+                    endpoint_id=endpoint_id,
+                    adapter=send_adapter,
+                    selected_api_key=selected_api_key,
+                    at_send_time=True,
                 )
+
+        try:
+            try:
+                async with _probe_concurrency_gate().slot():
+                    if (
+                        not self._is_active_runtime_owner(owner_gen)
+                        or self._endpoint_adapter.get(endpoint_id) is not adapter
+                    ):
+                        return None
+                    with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: _validate_probe_send}):
+                        ttft_ms = await asyncio.wait_for(
+                            self._measure_probe_ttft_ms(self._leaf_for_adapter(adapter, model_id)),
+                            timeout=max(float(self.config.routewise_probe_timeout_sec), 1.0),
+                        )
+            finally:
+                if probe_bundle_lease is not None:
+                    probe_bundle_lease.release()
         except Exception as exc:
+            if getattr(exc, "uncharged_policy_refusal", False) or not self._is_active_runtime_owner(
+                owner_gen
+            ):
+                return None
             error = self._probe_error_summary(exc)
             result = RouteWiseProbeResult(
                 model_id=model_id,
@@ -1217,9 +1516,13 @@ class RouteWiseRouter:
                 error=error,
             )
             self._record_probe_result(result)
-            self._remember_self_probe_sample_id(await self._persist_probe_result(result))
+            saved_id = await self._persist_probe_result(result)
+            if self._is_active_runtime_owner(owner_gen):
+                self._remember_self_probe_sample_id(saved_id)
             return result
 
+        if not self._is_active_runtime_owner(owner_gen):
+            return None
         result = RouteWiseProbeResult(
             model_id=model_id,
             endpoint_id=endpoint_id,
@@ -1228,7 +1531,9 @@ class RouteWiseRouter:
             error=None,
         )
         self._record_probe_result(result)
-        self._remember_self_probe_sample_id(await self._persist_probe_result(result))
+        saved_id = await self._persist_probe_result(result)
+        if self._is_active_runtime_owner(owner_gen):
+            self._remember_self_probe_sample_id(saved_id)
         return result
 
     @staticmethod
@@ -1465,30 +1770,23 @@ class RouteWiseRouter:
         self.quota_pools = quota_pools
         self._local_quota_fallback_pools = local_quota_fallback_pools
         self._local_quota_fallback_limits = dict(local_quota_fallbacks)
-        self.quota_snapshots.configure_local_fallbacks(local_quota_fallbacks)
-
-        # Prune drained pools whose in-flight reservations have all completed.
-        self._draining_concurrency_pools = {
-            pool_id: manager
-            for pool_id, manager in self._draining_concurrency_pools.items()
-            if manager.active > 0
+        desired_concurrency_limits = {
+            pool_id: policy.limit for pool_id, (policy, _endpoint) in concurrency_specs.items()
         }
-        previous_concurrency_pools = self.concurrency_pools
-        concurrency_pools: dict[str, ConcurrencyManager] = {}
-        for pool_id, (policy, _endpoint) in concurrency_specs.items():
-            existing_c = previous_concurrency_pools.get(
-                pool_id
-            ) or self._draining_concurrency_pools.pop(pool_id, None)
-            if existing_c is not None:
-                if existing_c.limit != policy.limit:
-                    existing_c.update_limit(policy.limit)
-                concurrency_pools[pool_id] = existing_c
-            else:
-                concurrency_pools[pool_id] = ConcurrencyManager(policy.limit)
-        for pool_id, old_manager in previous_concurrency_pools.items():
-            if pool_id not in concurrency_pools and old_manager.active > 0:
-                self._draining_concurrency_pools[pool_id] = old_manager
-        self.concurrency_pools = concurrency_pools
+        if self._staged_runtime_state:
+            self._staged_local_quota_fallbacks = dict(local_quota_fallbacks)
+            self._staged_concurrency_limits = dict(desired_concurrency_limits)
+            self.concurrency_pools = {
+                pool_id: ConcurrencyManager(limit)
+                for pool_id, limit in desired_concurrency_limits.items()
+            }
+            return
+
+        with self._runtime_state.lock:
+            self.quota_snapshots.configure_local_fallbacks(local_quota_fallbacks)
+            self.concurrency_pools = self._commit_concurrency_pools_locked(
+                desired_concurrency_limits
+            )
 
     @staticmethod
     def _uses_local_quota_fallback(candidate: RouteProviderCandidate) -> bool:
@@ -1933,9 +2231,7 @@ class RouteWiseRouter:
                 reason = "quota_shadow_price"
             elif route_candidate.provider_type is ProviderType.CONCURRENCY:
                 concurrency_pool_id = route_candidate.concurrency_pool
-                concurrency_pool = (
-                    self.concurrency_pools.get(concurrency_pool_id) if concurrency_pool_id else None
-                )
+                concurrency_pool = self._resolve_concurrency_pool(concurrency_pool_id)
                 if concurrency_pool is None:
                     continue
                 if concurrency_pool.available <= 0:
@@ -2075,11 +2371,7 @@ class RouteWiseRouter:
         manager and leak the in-flight slot in the old one.
         """
         if candidate.provider_type == "concurrency":
-            pool = (
-                self.concurrency_pools.get(candidate.concurrency_pool)
-                if candidate.concurrency_pool
-                else None
-            )
+            pool = self._resolve_concurrency_pool(candidate.concurrency_pool)
             if pool is None or not pool.try_acquire():
                 return None
             return ProviderReservation(pool.release)
@@ -2132,11 +2424,7 @@ class RouteWiseRouter:
             if selected.quota_pool
             else None
         )
-        selected_concurrency_pool = (
-            self.concurrency_pools.get(selected.concurrency_pool)
-            if selected.concurrency_pool
-            else None
-        )
+        selected_concurrency_pool = self._resolve_concurrency_pool(selected.concurrency_pool)
         metadata: dict[str, Any] = {
             "request_id": request_id,
             "timestamp": time.time(),
@@ -2382,7 +2670,22 @@ class RouteWiseRouter:
         # dispatching to it, and a probe spent there would never be reported on.
         # Same ordering as the primary: bind before committing, so an unusable
         # backup costs no quota.
-        backup_leaf = self._leaf_for_adapter(backup.adapter, model_id)
+        routing_opts = context.get("routing_options") if context is not None else None
+        caller_role = routing_opts.caller_role if routing_opts is not None else None
+        model_role_exempt = routing_opts.model_role_exempt if routing_opts is not None else False
+        backup_leaf = self._leaf_for_adapter(
+            backup.adapter,
+            model_id,
+            caller_role=caller_role,
+            model_role_exempt=model_role_exempt,
+        )
+        try:
+            backup_leaf._check_dispatch(
+                list((context or {}).get("messages") or ()),
+                (context or {}).get("params") or {},
+            )
+        except (TargetUnavailableError, AllCircuitsOpenError, KeyPoolEmpty):
+            return None
         reservation = self._commit_candidate(backup)
         if reservation is None:
             return None
@@ -2756,7 +3059,28 @@ class RouteWiseRouter:
                     f"{selected.endpoint_id!r}; admission and execution would draw on "
                     f"different capacity"
                 )
-            leaf = self._leaf_for_adapter(execution, model_id)
+            routing_opts = context.get("routing_options")
+            caller_role = routing_opts.caller_role if routing_opts is not None else None
+            model_role_exempt = (
+                routing_opts.model_role_exempt if routing_opts is not None else False
+            )
+            leaf = self._leaf_for_adapter(
+                execution,
+                model_id,
+                caller_role=caller_role,
+                model_role_exempt=model_role_exempt,
+            )
+            try:
+                leaf._check_dispatch(
+                    list(context.get("messages") or ()),
+                    context.get("params") or {},
+                )
+            except (TargetUnavailableError, KeyPoolEmpty):
+                admission_refused.add(selected.endpoint_id)
+                candidates = [c for c in candidates if c.endpoint_id != selected.endpoint_id]
+                if not candidates:
+                    return None
+                continue
             reservation = self._commit_candidate(selected)
             if reservation is not None:
                 try:
@@ -2807,6 +3131,12 @@ class RouteWiseRouter:
                                 checkpoint_ts=checkpoint_ts,
                             )
 
+                        request_bundle_lease = req_ctx.get_bundle_lease()
+                        fork_bundle_lease = (
+                            request_bundle_lease.fork
+                            if callable(getattr(request_bundle_lease, "fork", None))
+                            else self._inflight_bundle_lease_fork
+                        )
                         decision.adapter = HedgedAdapter(
                             primary=leaf,
                             event_sink=self._health_registry,
@@ -2817,6 +3147,7 @@ class RouteWiseRouter:
                             # hedge then takes the release over (exactly once).
                             primary_release_handoff=reservation.hand_off,
                             backup_after_primary_failure=_primary_failure_starts_backup,
+                            fork_bundle_lease=fork_bundle_lease,
                         )
                     return decision
                 except BaseException:
@@ -2840,7 +3171,14 @@ class RouteWiseRouter:
                 return None
         return None
 
-    def _leaf_for_adapter(self, adapter: Any, model_id: str) -> LeafBackend:
+    def _leaf_for_adapter(
+        self,
+        adapter: Any,
+        model_id: str,
+        *,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+    ) -> LeafBackend:
         """Return the leaf that executes one already-chosen endpoint.
 
         Taken at the point a candidate is committed to, so the binding names the
@@ -2848,7 +3186,12 @@ class RouteWiseRouter:
         a route edit cannot redirect a request that is already in flight, and the
         reservation this router holds stays the one that gets released.
         """
-        return LeafBackend.for_binding(binding_for_adapter(adapter, model_id=model_id))
+        return LeafBackend.for_binding(
+            binding_for_adapter(adapter, model_id=model_id),
+            dispatch_gate=self._dispatch_gate,
+            caller_role=caller_role,
+            model_role_exempt=model_role_exempt,
+        )
 
     def record_observation(self, obs: RoutingObservation) -> None:
         """Update output predictor, latency profile, and L/U envelope."""
@@ -3327,6 +3670,19 @@ class RouteWiseRouter:
                     if isinstance(resp, dict) and "_routing" in resp:
                         self._attach_decision_info(resp["_routing"], decision.metadata)
                     return resp
+                except AllCircuitsOpenError as exc:
+                    prior_err = getattr(exc, "prior_upstream_error", None)
+                    if isinstance(prior_err, Exception):
+                        endpoint_id = endpoint_id_for_adapter(primary)
+                        if not getattr(primary, "reports_leg_outcomes", False):
+                            self._on_failure(
+                                endpoint_id,
+                                reason=prior_err.__class__.__name__,
+                                detail=operator_safe_error(prior_err),
+                                exc=prior_err,
+                            )
+                        trace.record_failed_attempt(failed_attempt(primary, prior_err))
+                    raise
                 except Exception as exc:
                     last_error = exc
                     endpoint_id = endpoint_id_for_adapter(primary)
@@ -3483,15 +3839,27 @@ class RouteWiseRouter:
                         routing["fallback_policy"] = "routewise_resolve"
                         routing["failed_attempts"] = trace.failed_attempts
                     self._attach_decision_info(routing, decision.metadata)
-                    decision_routing_chunk = {
+                    yield {
                         "choices": [],
                         "_routing": routing,
                     }
-                    yield f"data: {json.dumps(decision_routing_chunk)}\n\n"
 
                     if done_chunk:
                         yield done_chunk
                     return
+                except AllCircuitsOpenError as exc:
+                    prior_err = getattr(exc, "prior_upstream_error", None)
+                    if isinstance(prior_err, Exception):
+                        endpoint_id = endpoint_id_for_adapter(primary)
+                        if not getattr(primary, "reports_leg_outcomes", False):
+                            self._on_failure(
+                                endpoint_id,
+                                reason=prior_err.__class__.__name__,
+                                detail=operator_safe_error(prior_err),
+                                exc=prior_err,
+                            )
+                        trace.record_failed_attempt(failed_attempt(primary, prior_err))
+                    raise
                 except Exception as exc:
                     last_error = exc
                     endpoint_id = endpoint_id_for_adapter(primary)

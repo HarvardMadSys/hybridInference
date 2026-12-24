@@ -13,6 +13,7 @@ When a model omits ``router``, ``default_router_name`` (read from
 from __future__ import annotations
 
 import inspect
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
@@ -517,6 +518,27 @@ class ModelRouterRegistry:
             params = cfg.get("router_params")
             return isinstance(params, dict) and params.get("routewise") is not None
         return bool(getattr(self._cache.get(canonical_model_id), "uses_cloud_routewise", False))
+
+    def get_catalog_routewise_params(self, model_id: str) -> dict[str, Any]:
+        """Return validated RouteWise defaults from the immutable catalog config only."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        cfg = self._configs.get(canonical_model_id, self._configs.get(model_id))
+        if not isinstance(cfg, Mapping):
+            return {}
+        configured_strategy = str(cfg.get("router") or self._default)
+        params = cfg.get("router_params") or {}
+        if configured_strategy == "nimbus":
+            params = params.get("routewise") if isinstance(params, Mapping) else None
+        elif configured_strategy != "routewise":
+            return {}
+        if params is None:
+            return {}
+        validated = validate_router_config(
+            "routewise",
+            params,
+            dependencies=self._dependencies,
+        )
+        return dict(validated.model_dump(exclude_unset=True))
 
     def get_configured_routewise_params(self, model_id: str) -> dict[str, Any]:
         """Return the model's active Nimbus cloud or catalog RouteWise defaults."""

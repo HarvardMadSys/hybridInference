@@ -126,6 +126,7 @@ apps/
                   circuit breaker
     migrations/   versioned schema migrations (`python -m migrations`)
   frontend/       Next.js web and admin console
+benchmark/        local gateway performance benchmarks and shared tooling
 config/
   examples/       example JSON documents (model catalog, routing policy, site
                   configuration, branding) to copy or import; never loaded
@@ -185,7 +186,7 @@ A test's marker decides its tier; the directories are only a convention.
 
 `tests/unit/` and `tests/integration/` mirror `apps/backend`: `serving/storage/`
 is tested in `tests/unit/serving/storage/`, and an HTTP-route test goes with
-its router under `tests/unit/serving/servers/routers/`. `deploy/`, `ops/` and
+its router under `tests/unit/serving/servers/routers/`. `benchmark/`, `deploy/`, `ops/` and
 `repo/` (documentation, repository-wide scans, the suite's helpers) cover the
 rest. Shared fixtures live in `tests/fixtures/`; `server_app.py` there has the
 app and client fixtures for the `serving/servers/` tests in both tiers.

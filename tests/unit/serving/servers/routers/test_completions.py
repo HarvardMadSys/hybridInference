@@ -63,7 +63,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         thinking_chunk = {
             "id": "chatcmpl-thinking",
             "object": "chat.completion.chunk",
@@ -77,7 +77,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(thinking_chunk)}\n\n"
+        yield thinking_chunk
         yield self.format_stream_chunk(model=self.config.id, content="answer")
         yield make_final_usage_chunk(
             model=self.config.id,
@@ -93,21 +93,49 @@ class SplitToolCallNameAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"id":"call_1","type":"function","function":{"name":"get_",'
-            '"arguments":"{\\"city"}}]},"finish_reason":null}]}\n\n'
-        )
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"function":{"name":"weather","arguments":"\\":\\"Boston\\"}"}}]},'
-            '"finish_reason":"tool_calls"}]}\n\n'
-        )
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_", "arguments": '{"city'},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"name": "weather", "arguments": '":"Boston"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -138,15 +166,21 @@ class AdapterWithReasoningContent(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         # Emit a chunk with reasoning_content (non-standard field)
-        chunk_with_reasoning = (
-            'data: {"id": "test-123", "object": "chat.completion.chunk", '
-            '"created": 1234567890, "model": "' + self.config.id + '", '
-            '"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", '
-            '"reasoning_content": "\\n"}, "finish_reason": null}]}\n\n'
-        )
-        yield chunk_with_reasoning
+        yield {
+            "id": "test-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": self.config.id,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "", "reasoning_content": "\n"},
+                    "finish_reason": None,
+                }
+            ],
+        }
 
         # Emit normal content chunks
         yield self.format_stream_chunk(model=self.config.id, content="Test ")
@@ -1008,7 +1042,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-tool-reasoning",
             "object": "chat.completion.chunk",
@@ -1022,7 +1056,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield self.format_tool_chunk(
             tool_calls=[
                 {
@@ -1054,7 +1088,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-empty-terminal",
             "object": "chat.completion.chunk",
@@ -1068,7 +1102,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -1130,16 +1164,10 @@ async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_l
         monkeypatch,
     )
 
-    real_wait_for = asyncio.wait_for
-
-    async def fast_wait_for(awaitable, timeout=None):
-        shortened = 0.01 if timeout is not None and timeout > 0.01 else timeout
-        return await real_wait_for(awaitable, timeout=shortened)
-
-    # Keepalive lives in StreamSession (completions_stream); patch its asyncio.
+    # Keepalive lives in StreamSession (completions_stream).
     from serving.servers.routers import completions_stream
 
-    monkeypatch.setattr(completions_stream.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setattr(completions_stream, "_KEEPALIVE_INTERVAL", 0.01)
 
     transport = ASGITransport(app=app)
     async with (
@@ -1298,6 +1326,38 @@ async def test_a_buffered_reply_is_logged_with_the_reasoning_its_client_declined
     assert "reasoning_content" not in db_kwargs["response"]["choices"][0]["message"]
     unfiltered = db_kwargs["unfiltered_response"]["choices"][0]["message"]
     assert unfiltered["reasoning_content"] == "Let me see."
+
+
+@pytest.mark.asyncio
+async def test_an_online_reply_is_logged_with_its_logprobs(mock_log_store):
+    """Only a batch item's row leaves them out: its batch item stores them (bounded_log)."""
+    logprobs = {"content": [{"token": "Hi", "logprob": -0.5, "bytes": [72, 105]}]}
+
+    class LogprobsAdapter(DummyAdapter):
+        async def chat_completion(self, messages, **params):
+            reply = await super().chat_completion(messages, **params)
+            reply["choices"][0]["logprobs"] = logprobs
+            return reply
+
+    router = FixedRouter()
+    router.register_route("m", [(LogprobsAdapter(_mk_cfg("m")), 1.0)])
+    app = FastAPI(title="Online Logprobs App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        reply = await client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "Hi"}], "logprobs": True},
+        )
+
+    assert reply.json()["choices"][0]["logprobs"] == logprobs
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert db_kwargs["response"]["choices"][0]["logprobs"] == logprobs
+    assert db_kwargs["unfiltered_response"]["choices"][0]["logprobs"] == logprobs
 
 
 @pytest.mark.asyncio

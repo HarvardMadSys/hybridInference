@@ -99,6 +99,17 @@ msgstr ""
 " embedding 模型按顺序尝试路由，并忽略 `X-Route-Pin`。"
 
 #: ../operator/adding-models.md:39
+msgid ""
+"For a `model_type: completion` model, skip the reasoning items and the "
+"tool, image and structured-output tests. Run the other checks through "
+"`/v1/completions` with prompts to continue, such as `The capital of "
+"France is`, and check that `/v1/chat/completions` answers `400`."
+msgstr ""
+"对于 `model_type: completion` 的模型，跳过推理各项，以及工具、图片和结构化输出的测试。其余检查改用 "
+"`/v1/completions`，发送让模型续写的提示词，例如 `The capital of France is`，并检查 "
+"`/v1/chat/completions` 返回 `400`。"
+
+#: ../operator/adding-models.md:39
 msgid "Before you test"
 msgstr "测试之前"
 
@@ -457,9 +468,10 @@ msgid ""
 "`max_completion_tokens`, OpenAI's newer name for `max_tokens`, and "
 "forwards the smaller of the two as `max_tokens`. On OpenAI-compatible "
 "routes, `seed`, `top_k`, `min_p`, the penalties, `logprobs` with "
-"`top_logprobs` or vLLM's `logprob_token_ids`, `reasoning_effort` and "
-"`thinking` are forwarded only when `supported_params` lists them, except "
-"that a route with a [map](#mapping-reasoning-effort-levels-on-a-route) "
+"`top_logprobs` or vLLM's `logprob_token_ids`, `reasoning_effort`, "
+"`thinking` and `parallel_tool_calls` (with `tools`) are forwarded only "
+"when `supported_params` lists them, except that a route with a "
+"[map](#mapping-reasoning-effort-levels-on-a-route) "
 "always forwards `reasoning_effort`. Unlike the others, "
 "`logprob_token_ids` is never dropped. A Chat Completions request that "
 "carries it gets a 400 unless the model lists it and every route that may "
@@ -475,7 +487,7 @@ msgstr ""
 "总会被转发。Chat Completions 还接受 `max_completion_tokens`，即 OpenAI 对 "
 "`max_tokens` 的新名称，并把两者中较小的一个作为 `max_tokens` 转发。在 OpenAI "
 "兼容的路由上，`seed`、`top_k`、`min_p`、各种惩罚参数、`logprobs` 及 `top_logprobs` 或 vLLM 的"
-" `logprob_token_ids`、`reasoning_effort` 和 `thinking` 只有在 "
+" `logprob_token_ids`、`reasoning_effort`、`thinking` 和 `parallel_tool_calls`（随 `tools` 一起发送时）只有在 "
 "`supported_params` 列出时才会转发，但带[映射](#mapping-reasoning-effort-levels-"
 "on-a-route)的路由总会转发 `reasoning_effort`。与其他参数不同，`logprob_token_ids` "
 "从不被丢弃。去掉这些 id 的回复仍然带有 logprobs，客户端会把它们当成自己请求的那些，所以携带它的 Chat Completions "
@@ -763,12 +775,19 @@ msgstr "`chat`"
 
 #: ../operator/adding-models.md
 msgid ""
-"`chat` or `embedding` (alias `type`). Embedding models skip the weighted "
+"`chat`, `completion` or `embedding` (alias `type`). A `completion` model,"
+" such as a base model, has no chat template. It's served on "
+"`/v1/completions` only, which needs a `vllm` or `sglang` route without "
+"`admission`. Chat Completions, Responses and Messages requests for it are"
+" refused with `400`, batched or not. Embedding models skip the weighted "
 "router and try their routes in order, until one serves the request or "
 "rejects its input (`400` or `422`)"
 msgstr ""
-"`chat` 或 `embedding`（别名 `type`）。embedding 模型不经过加权 "
-"router，而是按顺序尝试各条路由，直到某条路由处理了请求或拒绝了它的输入（`400` 或 `422`）"
+"`chat`、`completion` 或 `embedding`（别名 `type`）。`completion` "
+"模型（例如基座模型）没有聊天模板，只通过 `/v1/completions` 提供服务，这需要一条不带 `admission` 的 `vllm` "
+"或 `sglang` 路由。对它的 Chat Completions、Responses 和 Messages 请求，无论是否在批次中，都会以 "
+"`400` 被拒绝。embedding 模型不经过加权 router，而是按顺序尝试各条路由，直到某条路由处理了请求或拒绝了它的输入（`400` "
+"或 `422`）"
 
 #: ../operator/adding-models.md
 msgid "`aliases`"
@@ -1649,6 +1668,14 @@ msgid "MiniMax API (MiniMax usage profile)"
 msgstr "MiniMax API（MiniMax 用量 profile）"
 
 #: ../operator/adding-models.md
+msgid "`opencode_go`"
+msgstr "`opencode_go`"
+
+#: ../operator/adding-models.md
+msgid "OpenCode Go, OpenCode's subscription, for your own use only. See [OpenCode Go routes](#opencode-go-routes)"
+msgstr "OpenCode Go，即 OpenCode 的订阅，仅供自己使用。见 [OpenCode Go 路由](#opencode-go-routes)"
+
+#: ../operator/adding-models.md
 msgid "`openrouter`"
 msgstr "`openrouter`"
 
@@ -1791,6 +1818,46 @@ msgstr "402 和 403 本身不计入熔断，但在 `api_keys:` 池中会轮换�
 #: ../operator/adding-models.md:649
 msgid "403 doesn't page, because providers also use it to refuse single requests."
 msgstr "403 不触发告警，因为 provider 也会用它拒绝单个请求。"
+
+#: ../operator/adding-models.md
+msgid "OpenCode Go routes"
+msgstr "OpenCode Go 路由"
+
+#: ../operator/adding-models.md
+msgid "[OpenCode Go](https://opencode.ai/docs/go/) is a subscription you call with an API key. Its [terms](https://opencode.ai/legal/terms-of-service) allow only your own internal use, not use for a third party or resale. Use it on a gateway you run for yourself, never on one that serves other people. `required_role: admin` keeps its models to administrators."
+msgstr "[OpenCode Go](https://opencode.ai/docs/go/) 是一种用 API key 调用的订阅。它的[条款](https://opencode.ai/legal/terms-of-service)只允许你自己内部使用，不允许供第三方使用或转售。只在为自己运行的网关上使用它，不要用在为他人服务的网关上。`required_role: admin` 会让它的模型只对管理员开放。"
+
+#: ../operator/adding-models.md
+msgid "Add the key as `OPENCODE_GO_API_KEY` in **Admin → Settings** and run `make restart s=backend`. **OpenCode Go** then appears as a provider in **Admin → Routing**."
+msgstr "在 **Admin → Settings** 中把 key 添加为 `OPENCODE_GO_API_KEY`，然后运行 `make restart s=backend`。之后 **OpenCode Go** 会作为 provider 出现在 **Admin → Routing** 中。"
+
+#: ../operator/adding-models.md
+msgid "In **Create model**, choose it, keep the base URL and set the provider model id to one that `https://opencode.ai/inference/go/v1/models` lists."
+msgstr "在 **Create model** 中选择它，保留 base URL，并把上游模型 id 设为 `https://opencode.ai/inference/go/v1/models` 列出的一个。"
+
+#: ../operator/adding-models.md
+msgid "In `MODEL_CATALOG`, the same route is:"
+msgstr "在 `MODEL_CATALOG` 中，同一条路由写作："
+
+#: ../operator/adding-models.md
+msgid "The gateway also sends:"
+msgstr "网关还会发送："
+
+#: ../operator/adding-models.md
+msgid "`x-opencode-session`, which Go requires. It stays the same for a whole conversation: a digest of the caller and the session the client declared or, without one, of the conversation's opening. The client's own session id isn't sent."
+msgstr "`x-opencode-session`，Go 要求提供它。它在整个对话中保持不变：由调用方和客户端声明的会话算出的摘要；客户端没有声明会话时，改用对话的开头。客户端自己的会话 id 不会被发送。"
+
+#: ../operator/adding-models.md
+msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves. A `User-Agent` in the route's `extra_headers` replaces it."
+msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。路由的 `extra_headers` 中的 `User-Agent` 会替换它。"
+
+#: ../operator/adding-models.md
+msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that."
+msgstr "Go 按 5 小时、每周和每月限制用量。达到上限时它会拒绝请求：请求回退到该模型的其他路由，熔断告警会把它视为套餐用尽。如果你的 OpenCode 账户开启了 **Use balance**，Go 会改为从余额扣费，而网关看不到这一点。"
+
+#: ../operator/adding-models.md
+msgid "**Admin → Routing → Providers → Quotas** shows how much of each limit a key has used and when it resets, read from OpenCode when you open or refresh the page. These are percentages, so RouteWise can't use them as a quota source."
+msgstr "**Admin → Routing → Providers → Quotas** 显示每个 key 已用掉各项限额的多少，以及何时重置；这些数据在打开或刷新页面时从 OpenCode 读取。它们是百分比，因此 RouteWise 不能把它们用作配额来源。"
 
 #: ../operator/adding-models.md:651
 msgid "Troubleshooting"

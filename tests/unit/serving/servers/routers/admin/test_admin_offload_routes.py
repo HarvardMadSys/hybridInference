@@ -91,11 +91,32 @@ def limiter():
 
 @pytest.fixture
 async def offload_client(monkeypatch, limiter):
+    settings_rows: dict[str, dict[str, Any]] = {}
+
+    async def _list_settings():
+        return list(settings_rows.values())
+
+    async def _get_setting(key: str):
+        return settings_rows.get(key)
+
+    async def _set_setting(key: str, value: str, value_type: str, updated_by: str | None):
+        settings_rows[key] = {
+            "key": key,
+            "value": value,
+            "value_type": value_type,
+            "updated_by": updated_by,
+        }
+
+    async def _delete_setting(key: str) -> bool:
+        return settings_rows.pop(key, None) is not None
+
     op_store = MagicMock()
-    op_store.list_settings = AsyncMock(return_value=[])
-    op_store.get_setting = AsyncMock(return_value=None)
-    op_store.set_setting = AsyncMock()
-    op_store.delete_setting = AsyncMock(return_value=True)
+    op_store.list_settings = AsyncMock(side_effect=_list_settings)
+    op_store.get_setting = AsyncMock(side_effect=_get_setting)
+    op_store.set_setting = AsyncMock(side_effect=_set_setting)
+    op_store.delete_setting = AsyncMock(side_effect=_delete_setting)
+    op_store.list_provider_route_configs_for_model = AsyncMock(return_value=[])
+    op_store.list_provider_route_candidates_for_model = AsyncMock(return_value=[])
     op_store.get_user_by_id = AsyncMock(return_value=None)
 
     router = FixedRouter()

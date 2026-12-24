@@ -11,6 +11,9 @@ import { useT } from '@/components/providers/useT';
 import { drawInterval } from '@/lib/utils/drawInterval';
 import { fill } from '@/lib/utils/interpolate';
 
+/** How close to the bottom (px) still counts as following the answer. */
+const FOLLOW_THRESHOLD = 48;
+
 interface UiMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -74,10 +77,23 @@ function ChatView() {
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const followRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
 
   useEffect(() => {
+    if (!followRef.current) return;
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
   }, [messages]);
+
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_THRESHOLD;
+    // Only an upward move detaches: growing content and smooth scrolls never do.
+    if (atBottom) followRef.current = true;
+    else if (el.scrollTop < lastScrollTopRef.current) followRef.current = false;
+    lastScrollTopRef.current = el.scrollTop;
+  }, []);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -92,6 +108,8 @@ function ChatView() {
         .filter((m) => !m.streaming)
         .map((m) => ({ role: m.role, content: m.content }));
 
+      // A new question is shown even to a reader who had scrolled up.
+      followRef.current = true;
       setMessages((prev) => [
         ...prev,
         { role: 'user', content: question },
@@ -184,6 +202,7 @@ function ChatView() {
 
       <div
         ref={scrollRef}
+        onScroll={onScroll}
         className="flex-1 space-y-4 overflow-y-auto rounded-xl border border-gray-200 bg-gray-50/50 p-4"
       >
         {isEmpty ? (
@@ -249,6 +268,9 @@ function ChatView() {
           maxLength={MAX_TURN_CHARS}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
+            // Enter that accepts an input method's candidate. Safari ends the
+            // composition first and marks the key with 229 instead.
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               send(input);

@@ -381,6 +381,7 @@ _PROVIDER_NAME_TOKENS: tuple[str, ...] = (
     "anthropic",
     "openai",
     "openrouter",
+    "opencode",
     "deepseek",
     "minimax",
     "sglang",

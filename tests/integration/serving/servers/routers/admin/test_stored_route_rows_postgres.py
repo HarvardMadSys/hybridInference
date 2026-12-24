@@ -21,7 +21,7 @@ from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, pro
 from serving.config import live
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.routing_runtime import provider_specs as runtime_provider_specs
-from serving.servers.deps import AppServices, model_router_transition_lock
+from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_routes
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
@@ -168,13 +168,15 @@ def _served_url(services, model_id: str) -> str:
 
 async def _refresh(services, model_id: str) -> None:
     """Rebuild the model from its stored rows, as the routing refresh of a process does."""
-    store = services.operational_store
-    stored = (await provider_routes.read_stored_model_routes(store)).get(model_id)
-    async with model_router_transition_lock(services, model_id):
-        await provider_routes.reconcile_model_from_store(services, store, model_id, stored)
+    await services.routing_reconciler.reconcile_model(
+        model_id,
+        op_store=services.operational_store,
+    )
 
 
 async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypatch):
+    from serving.routing_runtime import specs as runtime_specs
+
     lab_url = f"http://{LAB_HOST}:8000/v1"
     await gateway.save_edit(lab_url)
     saved_revision = await gateway.revision()
@@ -182,8 +184,9 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver(LAB_HOST))
     services = gateway.process()
 
-    await provider_routes.apply_persisted_provider_route_configs(
-        services, services.operational_store
+    await services.routing_reconciler.reconcile_all(
+        op_store=services.operational_store,
+        is_cold_start=True,
     )
 
     # Left out and kept: no other process sees a change, and none reverts the route.
@@ -196,7 +199,7 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
     assert _served_url(services, gateway.model_id) == CATALOG_URL
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
     await _refresh(services, gateway.model_id)
 
@@ -208,6 +211,8 @@ async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
     gateway, monkeypatch
 ):
     """Nothing moves a counter for rows saved before the counters existed."""
+    from serving.routing_runtime import specs as runtime_specs
+
     lab_url = f"http://{LAB_HOST}:8000/v1"
     await gateway.save_edit(lab_url)
     await gateway.drop_revision()
@@ -217,14 +222,11 @@ async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
     monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", AsyncMock())
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     services = gateway.process()
-    await provider_routes.apply_persisted_provider_route_configs(
-        services, services.operational_store
+    await services.routing_reconciler.reconcile_all(
+        op_store=services.operational_store,
+        is_cold_start=True,
     )
-    sync = RoutingSynchronizer(
-        services,
-        gateway.pool,
-        reconcile_model=provider_routes.reconcile_model_from_store,
-    )
+    sync = RoutingSynchronizer(services, gateway.pool)
 
     await sync.refresh()
 
@@ -232,7 +234,7 @@ async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
     assert gateway.model_id in sync.failed
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
     await sync.refresh()
 
@@ -251,7 +253,10 @@ async def test_a_private_edit_saved_before_the_switch_went_off_loads_and_is_kept
     monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
     started = gateway.process()
 
-    await provider_routes.apply_persisted_provider_route_configs(started, started.operational_store)
+    await started.routing_reconciler.reconcile_all(
+        op_store=started.operational_store,
+        is_cold_start=True,
+    )
 
     assert _served_url(started, gateway.model_id) == private_url
     assert await gateway.stored_urls() == [private_url]
@@ -270,8 +275,9 @@ async def test_a_metadata_edit_is_never_served_and_its_row_is_kept(gateway, monk
     saved_revision = await gateway.revision()
     services = gateway.process()
 
-    await provider_routes.apply_persisted_provider_route_configs(
-        services, services.operational_store
+    await services.routing_reconciler.reconcile_all(
+        op_store=services.operational_store,
+        is_cold_start=True,
     )
     await _refresh(services, gateway.model_id)
 

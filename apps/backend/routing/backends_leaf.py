@@ -22,14 +22,56 @@ from routing.dispatch import (
     ExecuteEndpoint,
 )
 from routing.endpoints import endpoint_id_for_adapter
+from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
     from routing.decisions import RoutingTarget
+    from routing.protocols import OutboundDispatchGate
     from routing.routers import RoutingObservation
 
 __all__ = ["LeafBackend"]
+
+_UNSET_API_KEY = object()
+
+
+class _GuardedStreamIterator:
+    """Thin async-iterator wrapper enforcing ``dispatch_gate`` on first pull without an extra generator frame."""
+
+    __slots__ = ("_inner", "_leaf", "_messages", "_params", "_started", "_validator")
+
+    def __init__(
+        self,
+        leaf: LeafBackend,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> None:
+        self._leaf = leaf
+        self._messages = messages
+        self._params = params
+        self._inner: Any = None
+        self._started = False
+        self._validator = leaf._make_send_validator(messages, params)
+
+    def __aiter__(self) -> _GuardedStreamIterator:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._started:
+            self._leaf._check_dispatch(self._messages, self._params)
+            self._started = True
+            self._inner = self._leaf._adapter.stream_chat_completion(
+                self._messages, **self._params
+            ).__aiter__()
+        with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: self._validator}):
+            return await self._inner.__anext__()
+
+    async def aclose(self) -> None:
+        if self._inner is not None:
+            close = getattr(self._inner, "aclose", None)
+            if callable(close):
+                await close()
 
 
 class LeafBackend:
@@ -68,9 +110,12 @@ class LeafBackend:
 
     __slots__ = (
         "_adapter",
+        "_caller_role",
+        "_dispatch_gate",
         "_endpoint_id",
         "_generation",
         "_model_id",
+        "_model_role_exempt",
         "_name",
         "_pool_id",
     )
@@ -84,6 +129,9 @@ class LeafBackend:
         pool_id: str | None = None,
         generation: int | None = None,
         name: str = "leaf",
+        dispatch_gate: OutboundDispatchGate | None = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
     ) -> None:
         if not endpoint_id:
             raise ValueError("LeafBackend requires a non-empty endpoint_id")
@@ -111,9 +159,20 @@ class LeafBackend:
         self._pool_id = pool_id
         self._generation = generation
         self._name = name
+        self._dispatch_gate = dispatch_gate
+        self._caller_role = caller_role
+        self._model_role_exempt = bool(model_role_exempt)
 
     @classmethod
-    def for_binding(cls, binding: EndpointBinding, *, name: str = "leaf") -> LeafBackend:
+    def for_binding(
+        cls,
+        binding: EndpointBinding,
+        *,
+        name: str = "leaf",
+        dispatch_gate: OutboundDispatchGate | None = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+    ) -> LeafBackend:
         """Return the leaf that executes ``binding``."""
         return cls(
             binding.adapter,
@@ -122,6 +181,9 @@ class LeafBackend:
             pool_id=binding.pool_id,
             generation=binding.generation,
             name=name,
+            dispatch_gate=dispatch_gate,
+            caller_role=caller_role,
+            model_role_exempt=model_role_exempt,
         )
 
     @property
@@ -159,26 +221,79 @@ class LeafBackend:
         """Return this leaf's identity in diagnostics."""
         return self._name
 
+    def _check_dispatch(
+        self,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+        *,
+        adapter: Any | None = None,
+        selected_api_key: Any = _UNSET_API_KEY,
+        at_send_time: bool = False,
+    ) -> None:
+        if self._dispatch_gate is not None:
+            kwargs: dict[str, Any] = {
+                "model_id": self._model_id,
+                "endpoint_id": self._endpoint_id,
+                "adapter": self._adapter if adapter is None else adapter,
+                "messages": messages,
+                "params": params,
+                "caller_role": self._caller_role,
+                "model_role_exempt": self._model_role_exempt,
+                "at_send_time": at_send_time,
+            }
+            if selected_api_key is not _UNSET_API_KEY:
+                kwargs["selected_api_key"] = selected_api_key
+            self._dispatch_gate.check_attempt(**kwargs)
+
+    def _make_send_validator(
+        self,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+    ) -> Any:
+        outer_validator = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
+
+        def _validate(adapter: Any, selected_api_key: str | None = None) -> None:
+            if callable(outer_validator):
+                outer_validator(adapter, selected_api_key)
+            self._check_dispatch(
+                messages,
+                params,
+                adapter=adapter,
+                selected_api_key=selected_api_key,
+                at_send_time=True,
+            )
+
+        return _validate
+
     async def chat_completion(
         self,
         messages: list[dict[str, Any]],
         **params: Any,
     ) -> dict[str, Any]:
         """Run the bound adapter and return its response unchanged."""
-        return await self._adapter.chat_completion(messages, **params)
+        self._check_dispatch(messages, params)
+        if self._dispatch_gate is None:
+            return await self._adapter.chat_completion(messages, **params)
+        with req_ctx.push(
+            **{req_ctx.UPSTREAM_SEND_VALIDATOR: self._make_send_validator(messages, params)}
+        ):
+            return await self._adapter.chat_completion(messages, **params)
 
     def stream_chat_completion(
         self,
         messages: list[dict[str, Any]],
         **params: Any,
     ) -> AsyncIterator[Any]:
-        """Return the bound adapter's own iterator.
+        """Return the bound adapter's own iterator (guarded on first pull when gated).
 
         A plain ``def`` on purpose: wrapping it in another generator would insert
         a frame between the caller and the upstream stream, which changes when the
         connection is opened and closed and can swallow a cancellation.
         """
-        return self._adapter.stream_chat_completion(messages, **params)
+        if self._dispatch_gate is None:
+            return self._adapter.stream_chat_completion(messages, **params)
+        self._check_dispatch(messages, params)
+        return _GuardedStreamIterator(self, messages, params)
 
     def owns_observation(self, obs: RoutingObservation) -> bool:
         """Return whether ``obs`` names the endpoint this leaf executed."""

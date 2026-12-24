@@ -12,6 +12,7 @@ import {
   type BatchSourceFileList,
 } from '@/lib/api/batches';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 import { formatBytes, formatTime } from './batchText';
@@ -33,6 +34,7 @@ export function SourceFilesPanel({
   refreshKey?: number;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   const toast = useAccountToast();
   const [list, setList] = useState<BatchSourceFileList | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -123,8 +125,8 @@ export function SourceFilesPanel({
                     {
                       size: formatBytes(file.bytes),
                       lines: String(file.line_count ?? '—'),
-                      created: formatTime(file.created_at),
-                      expires: formatTime(file.expires_at),
+                      created: formatTime(file.created_at, fmt),
+                      expires: formatTime(file.expires_at, fmt),
                     },
                   )}
                 </p>

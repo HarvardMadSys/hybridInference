@@ -8,6 +8,7 @@ import clsx from 'clsx';
 import { useUsageStats } from '@/lib/hooks';
 import { useConsentCopy } from '@/site-ui/terms-sections';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useDataPolicyNotice } from '@/components/providers/useDataPolicyNotice';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -165,6 +166,7 @@ export function UsageStats(): JSX.Element {
   const money = useMoney();
   const branding = useBranding();
   const copy = useConsentCopy();
+  const dataPolicyNotice = useDataPolicyNotice() || copy?.notice;
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
@@ -479,11 +481,7 @@ export function UsageStats(): JSX.Element {
               and that states no notice of its own gets the reminder that
               matches the terms they accepted. */}
           <p className="text-xs leading-relaxed text-gray-500">
-            {branding.dataPolicyNotice
-              ? `${branding.dataPolicyNotice} `
-              : copy
-                ? `${copy.notice} `
-                : null}
+            {dataPolicyNotice ? `${dataPolicyNotice} ` : null}
             {t(
               'dashboard.usage.footnote',
               'Amounts are estimates attributed from logged usage, not invoices.',

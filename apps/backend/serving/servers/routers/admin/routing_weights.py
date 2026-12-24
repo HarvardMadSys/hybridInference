@@ -30,9 +30,6 @@ from serving.servers.routers.admin._common import (
     raw_route_entries,
 )
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
-from serving.servers.routewise_rebuild import (
-    rebuild_routewise_routers as _rebuild_routewise_routers,
-)
 
 router = APIRouter(prefix="/admin")
 
@@ -303,7 +300,8 @@ async def _change_route_weight(
             overrides = snapshot.weights.get_snapshot_for_model(model_id)
         adapter, yaml_weight, endpoint_id = _entry_for_endpoint(route, endpoint_id)
         old_override = overrides.get(endpoint_id)
-        if (weight if weight is not None else yaml_weight) == 0:
+        effective_weight = weight if weight is not None else yaml_weight
+        if effective_weight == 0:
             refusal = _zeroing_refusal(view.router, model_id, endpoint_id, overrides, strategy)
             if refusal:
                 raise HTTPException(status_code=400, detail=refusal)
@@ -314,6 +312,7 @@ async def _change_route_weight(
             else:
                 await bound.upsert_weight_override(model_id, endpoint_id, weight, admin_id)
 
+        reconciler = services.routing_reconciler
         try:
             if snapshot is None:
                 await write(op_store)
@@ -326,7 +325,14 @@ async def _change_route_weight(
             raise
         except BaseException:
             # The write may have committed before the transport failed. Drop
-            # the whole synchronous snapshot instead of routing on stale data.
+            # the whole synchronous snapshot instead of routing on stale data,
+            # fail-close any potentially committed zero-weight restriction, and
+            # queue the model for background retry so the fence clears cleanly.
+            if effective_weight == 0:
+                reconciler.security_gate.observe_local_zero_weight_endpoint(model_id, endpoint_id)
+                pending = getattr(services, "routing_retry_models", None)
+                if isinstance(pending, set):
+                    pending.add(reconciler.canonical_model_id(model_id))
             _clear_weight_override_model_snapshot(services, model_id)
             raise
 
@@ -335,12 +341,18 @@ async def _change_route_weight(
             "endpoint_id": endpoint_id,
             "old_override_weight": old_override,
         }
+        if effective_weight == 0:
+            reconciler.security_gate.observe_local_zero_weight_endpoint(model_id, endpoint_id)
         if weight is None:
             _clear_weight_override_snapshot(services, model_id, endpoint_id)
         else:
             _set_weight_override_snapshot(services, model_id, endpoint_id, weight)
             details["new_override_weight"] = weight
-        _rebuild_routewise_routers(services)
+        await reconciler.reconcile_after_committed_write(
+            model_id,
+            op_store=op_store,
+            already_locked=True,
+        )
         await log_admin_action(
             op_store,
             action="routing.weights.clear" if weight is None else "routing.weights.update",

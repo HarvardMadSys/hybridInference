@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DeveloperHome } from '@/components/landing';
+import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import HomePage from './page';
 
 type AuthUser = {
@@ -25,6 +26,7 @@ let authState = {
 const NOTICE = 'Requests are logged by this deployment for research purposes.';
 
 let dataPolicyNotice = NOTICE;
+let dataPolicyNoticeTranslations: Record<string, string> = {};
 let distributionId = 'example';
 let publicSignup = true;
 let exampleModel = 'example-chat';
@@ -52,6 +54,9 @@ const branding = {
   },
   get dataPolicyNotice() {
     return dataPolicyNotice;
+  },
+  get dataPolicyNoticeTranslations() {
+    return dataPolicyNoticeTranslations;
   },
 };
 
@@ -175,6 +180,7 @@ describe('HomePage', () => {
   beforeEach(() => {
     authState = { loading: false, isAuthenticated: false, user: null };
     dataPolicyNotice = NOTICE;
+    dataPolicyNoticeTranslations = {};
     distributionId = 'example';
     publicSignup = true;
     exampleModel = 'example-chat';
@@ -229,6 +235,9 @@ describe('HomePage', () => {
         name: 'FreeInference for open-source, research and education',
       }),
     ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
+    expect(screen.queryByRole('link', { name: 'Sign up free' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
     expect(screen.queryByText('Your models')).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
   });
@@ -444,8 +453,28 @@ describe('HomePage', () => {
     expect(screen.getByText('Not published')).toBeInTheDocument();
   });
 
+  it('leaves embedding and completion models out of the quickstart', async () => {
+    exampleModel = 'not-served';
+    stubGateway({ status: 'healthy' }, [
+      { id: 'a-base', supported_features: ['completions'] },
+      { id: 'b-embed', supported_features: ['embeddings'] },
+      { id: 'c-chat', supported_features: ['tools'] },
+    ]);
+
+    render(<HomePage />);
+
+    const list = await screen.findByRole('list', { name: 'Public models' });
+    // Every model is listed, but only a chat model is sent to /v1/chat/completions.
+    expect(within(list).getByText('a-base')).toBeInTheDocument();
+    expect(within(list).getByText('b-embed')).toBeInTheDocument();
+    expect(curlCommand()).toHaveTextContent('"model": "c-chat"');
+  });
+
   it('tells anonymous visitors to sign in when no chat model is public', async () => {
-    stubGateway({ status: 'healthy' }, [{ id: 'embed-local', supported_features: ['embeddings'] }]);
+    stubGateway({ status: 'healthy' }, [
+      { id: 'base-local', supported_features: ['completions'] },
+      { id: 'embed-local', supported_features: ['embeddings'] },
+    ]);
 
     render(<HomePage />);
 
@@ -532,6 +561,23 @@ describe('HomePage', () => {
       expect(screen.getByText('Unreachable')).toBeInTheDocument();
       expect(screen.getByText('Unavailable')).toBeInTheDocument();
     });
+  });
+
+  it('states the data policy in the language of the reader, when it is given in it', () => {
+    dataPolicyNoticeTranslations = { 'zh-CN': '本部署会记录请求，用于研究。' };
+    const { unmount } = render(
+      <LocaleProvider locale="zh-CN" catalog={undefined} moduleLocale="">
+        <HomePage />
+      </LocaleProvider>,
+    );
+
+    expect(screen.getByText(/本部署会记录请求，用于研究。/)).toBeInTheDocument();
+    expect(screen.queryByText(new RegExp(NOTICE, 'i'))).not.toBeInTheDocument();
+    unmount();
+
+    render(<HomePage />);
+
+    expect(screen.getByText(new RegExp(NOTICE, 'i'))).toBeInTheDocument();
   });
 
   it('states no data policy when the deployment has not declared one', () => {

@@ -63,7 +63,12 @@ class _HeldStream(BaseAdapter):
 
 
 class _SlowToStart(BaseAdapter):
-    """Waits for the test before it answers, or sends a stream's first chunk."""
+    """Waits for the test before it answers, or sends a stream's first chunk.
+
+    An engine route, so it serves ``/v1/completions`` too.
+    """
+
+    serves_text_completions = True
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__(cfg)

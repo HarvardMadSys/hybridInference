@@ -35,6 +35,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
 logger = get_logger(__name__)
 
@@ -113,6 +114,21 @@ def parse_idle_timeout_seconds(raw: object) -> float:
 class IdleWatch:
     """One timer for one accepted connection."""
 
+    __slots__ = (
+        "_armed_for",
+        "_busy",
+        "_closed",
+        "_handle",
+        "_handle_when",
+        "_loop",
+        "_path",
+        "_peer",
+        "_short",
+        "_timeout_s",
+        "_touched_at",
+        "_transport",
+    )
+
     def __init__(
         self,
         transport: object,
@@ -127,7 +143,8 @@ class IdleWatch:
         self._busy = busy or (lambda: False)
         self._path = path or (lambda: None)
         self._loop = asyncio.get_running_loop()
-        self._handle: asyncio.TimerHandle | None = None
+        self._handle: asyncio.Handle | None = None
+        self._handle_when = 0.0
         self._closed = False
         self._armed_for = 0.0
         #: Whether the timer armed now is the drain's short limit for an idle
@@ -139,8 +156,29 @@ class IdleWatch:
         """Push the deadline out because a byte just moved."""
         if self._closed:
             return
-        self._touched_at = self._loop.time()
-        self.rearm()
+        now = self._loop.time()
+        self._touched_at = now
+        timeout_s = self._timeout_s()
+        short = _draining and not self._busy()
+        if short:
+            timeout_s = min(timeout_s, DRAIN_IDLE_SECONDS) if timeout_s > 0 else DRAIN_IDLE_SECONDS
+        if timeout_s <= 0:
+            self._short = False
+            self._armed_for = 0.0
+            self._handle_when = 0.0
+            self._cancel_handle()
+            return
+        # Leave the existing TimerHandle in place when the deadline only moves
+        # forward; _fire() checks ``_touched_at + _armed_for`` and reschedules
+        # once for the remaining budget. Only re-arm eagerly when unarmed,
+        # switching drain mode, or shortening the deadline.
+        deadline = now + timeout_s
+        if self._handle is None or short != self._short or deadline < self._handle_when:
+            self._short = short
+            self._cancel_handle()
+            self._arm(timeout_s, now=now)
+        else:
+            self._armed_for = timeout_s
 
     def rearm(self) -> None:
         """Arm the limit that applies now, counted from the last byte."""
@@ -153,13 +191,20 @@ class IdleWatch:
             timeout_s = min(timeout_s, DRAIN_IDLE_SECONDS) if timeout_s > 0 else DRAIN_IDLE_SECONDS
         self._arm(timeout_s)
 
-    def _arm(self, timeout_s: float) -> None:
+    def _arm(self, timeout_s: float, *, now: float | None = None) -> None:
         if timeout_s <= 0:
             self._armed_for = 0.0
+            self._handle_when = 0.0
             return
         self._armed_for = timeout_s
-        elapsed = self._loop.time() - self._touched_at
-        self._handle = self._loop.call_later(max(timeout_s - elapsed, 0.0), self._fire)
+        cur = self._loop.time() if now is None else now
+        deadline = self._touched_at + timeout_s
+        if deadline <= cur:
+            self._handle_when = cur
+            self._handle = self._loop.call_soon(self._fire)
+        else:
+            self._handle_when = deadline
+            self._handle = self._loop.call_at(deadline, self._fire)
 
     def busy(self) -> bool:
         """Whether a request is in progress on this connection."""
@@ -201,6 +246,11 @@ class IdleWatch:
             # fires again and the connection is closed like any other.
             self._short = False
             self._arm(self._timeout_s())
+            return
+        now = self._loop.time()
+        deadline = self._touched_at + self._armed_for
+        if deadline > self._handle_when and now < deadline:
+            self._arm(self._armed_for, now=now)
             return
         logger.warning(
             "http_idle_timeout timeout_s=%s peer=%s",
@@ -296,9 +346,9 @@ def _forget_transport(transport: object | None) -> None:
 def _wrap_cycle(cycle: type) -> None:
     orig_send = cycle.send
 
-    async def send(self: object, message: object) -> None:
+    def send(self: object, message: object) -> Any:
         _touch_transport(getattr(self, "transport", None))
-        await orig_send(self, message)
+        return orig_send(self, message)
 
     cycle.send = send  # type: ignore[method-assign]
 

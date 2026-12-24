@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
-import json
 import logging
 import threading
 import time
@@ -385,7 +384,7 @@ class TestRouteWiseRouterScaffold:
         table, mine, theirs = self._two_model_table()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         mine.stream_chat_completion = stream
         theirs.stream_chat_completion = AsyncMock(side_effect=AssertionError("probed foreign"))
@@ -755,8 +754,8 @@ class TestRouteWiseLayer2:
 
         async def stream(messages, **params):
             calls.append({"messages": messages, "params": params})
-            yield 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
-            yield 'data: {"choices":[{"delta":{"reasoning":"thinking"}}]}\n\n'
+            yield {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+            yield {"choices": [{"delta": {"reasoning": "thinking"}}]}
 
         api_a.stream_chat_completion = stream
         router._endpoint_adapter = {"test-model:api-a": api_a}
@@ -802,7 +801,7 @@ class TestRouteWiseLayer2:
         router, api_a, api_b = _make_router_with_two_api()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         api_a.stream_chat_completion = stream
         api_b.config.on_demand = True
@@ -859,7 +858,7 @@ class TestRouteWiseLayer2:
         router, api_a, _api_b = _make_router_with_two_api()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         api_a.stream_chat_completion = stream
         router._endpoint_adapter = {"test-model:api-a": api_a}
@@ -1174,7 +1173,7 @@ def _probe_router(
             # Hand the loop to whatever else wants to probe: without a shared
             # gate this is where a sibling's probe slips in alongside this one.
             await asyncio.sleep(0)
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
     for adapter in adapters.values():
         adapter.stream_chat_completion = stream
@@ -1973,7 +1972,7 @@ class TestRouteWiseNoApiBaseline:
         async def _stream(*args, **kwargs):
             nonlocal stream_entered
             stream_entered = True
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
 
         conc.stream_chat_completion = _stream
 
@@ -1986,8 +1985,8 @@ class TestRouteWiseNoApiBaseline:
         )
         first = await stream.__anext__()
 
-        assert isinstance(first, str)
-        assert '"_routing"' in first
+        assert isinstance(first, dict)
+        assert "_routing" in first
         assert stream_entered is False
         assert _conc_pool(router).active == 1
 
@@ -2010,7 +2009,7 @@ class TestRouteWiseNoApiBaseline:
 
         async def _stream(*args, **kwargs):
             try:
-                yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                yield {"choices": [{"delta": {"content": "hi"}}]}
                 await asyncio.Event().wait()
             finally:
                 inner_finalized.set()
@@ -2027,8 +2026,8 @@ class TestRouteWiseNoApiBaseline:
         )
         routing = await stream.__anext__()
         payload = await stream.__anext__()
-        assert '"_routing"' in routing
-        assert '"content":"hi"' in payload
+        assert isinstance(routing, dict) and "_routing" in routing
+        assert isinstance(payload, dict) and payload["choices"][0]["delta"]["content"] == "hi"
         assert pool.active == 2
 
         await stream.aclose()
@@ -2296,7 +2295,7 @@ class TestRouteWiseDecisionMetadata:
         router, quota, api = _make_router_with_quota_and_api()
 
         async def _fake_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
             yield "data: [DONE]\n\n"
 
         quota.stream_chat_completion = _fake_stream
@@ -2316,11 +2315,12 @@ class TestRouteWiseDecisionMetadata:
         # Find the routewise metadata chunk
         routewise_found = False
         for c in chunks:
-            if isinstance(c, str) and c.startswith("data: ") and "routewise" in c:
-                parsed = json.loads(c[6:])
-                assert "_routing" in parsed
-                assert "routewise" in parsed["_routing"]
-                assert parsed["_routing"]["routewise"]["selected_provider_type"] in (
+            if (
+                isinstance(c, dict)
+                and isinstance(c.get("_routing"), dict)
+                and "routewise" in c["_routing"]
+            ):
+                assert c["_routing"]["routewise"]["selected_provider_type"] in (
                     "quota",
                     "on_demand",
                 )
@@ -2351,11 +2351,11 @@ class TestRouteWiseDecisionMetadata:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
 
         async def _primary_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "partial"}}]}
             raise RuntimeError("primary stream failed mid-flight")
 
         async def _backup_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "backup"}}]}
             yield "data: [DONE]\n\n"
 
         primary.stream_chat_completion = _primary_stream
@@ -2366,7 +2366,7 @@ class TestRouteWiseDecisionMetadata:
 
         router._sample_solution = _choose_primary  # type: ignore[method-assign]
 
-        chunks: list[str] = []
+        chunks: list[Any] = []
         with pytest.raises(RuntimeError, match="primary stream failed mid-flight"):
             async for chunk in router.stream_chat_completion(
                 "test-model",
@@ -2375,8 +2375,14 @@ class TestRouteWiseDecisionMetadata:
             ):
                 chunks.append(chunk)
 
-        assert any("partial" in chunk for chunk in chunks)
-        assert not any("backup" in chunk for chunk in chunks)
+        contents = [
+            (choice.get("delta") or {}).get("content") or ""
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for choice in chunk.get("choices") or []
+        ]
+        assert any("partial" in text for text in contents)
+        assert not any("backup" in text for text in contents)
 
     @pytest.mark.asyncio
     async def test_stream_does_not_resolve_after_nonretryable_error(self):
@@ -2400,7 +2406,7 @@ class TestRouteWiseDecisionMetadata:
             yield
 
         async def _backup_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "backup"}}]}
             yield "data: [DONE]\n\n"
 
         def _choose(candidates, _solution):
@@ -2553,7 +2559,7 @@ class TestUpstreamPriorityIsNotPublished:
 
         async def _stream(messages, **params):
             seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
-            yield json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+            yield {"choices": [{"delta": {"content": "ok"}}]}
 
         adapter.chat_completion = _chat
         adapter.stream_chat_completion = _stream
@@ -2946,8 +2952,6 @@ class TestRetiredPrefixCacheCostAdjustment:
 
     @pytest.mark.asyncio
     async def test_stream_cancellation_and_fallback_work_without_prefix_cache_state(self):
-        import json
-
         import aiohttp
 
         primary = _make_adapter(
@@ -2969,8 +2973,8 @@ class TestRetiredPrefixCacheCostAdjustment:
         async def _ok_stream(messages, **params):
             nonlocal backup_calls
             backup_calls += 1
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-            yield 'data: {"choices":[{"delta":{"content":" there"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
+            yield {"choices": [{"delta": {"content": " there"}}]}
             yield "data: [DONE]\n\n"
 
         primary.stream_chat_completion = _fail_stream
@@ -2995,12 +2999,16 @@ class TestRetiredPrefixCacheCostAdjustment:
             )
         ]
         assert (primary_calls, backup_calls) == (1, 1)
-        assert any('"content":"hi"' in chunk for chunk in chunks)
-        assert any('"content":" there"' in chunk for chunk in chunks)
-        routing_frames = [
-            json.loads(chunk.removeprefix("data: "))["_routing"]
+        contents = [
+            (choice.get("delta") or {}).get("content") or ""
             for chunk in chunks
-            if chunk.startswith("data: {") and '"_routing"' in chunk
+            if isinstance(chunk, dict)
+            for choice in chunk.get("choices") or []
+        ]
+        assert "hi" in contents
+        assert " there" in contents
+        routing_frames = [
+            chunk["_routing"] for chunk in chunks if isinstance(chunk, dict) and "_routing" in chunk
         ]
         assert routing_frames[-1]["fallback"] is True
         assert routing_frames[-1]["failed_attempts"][0]["endpoint_id"] == "test-model:p1"
@@ -3012,7 +3020,7 @@ class TestRetiredPrefixCacheCostAdjustment:
         async def _slow_stream(messages, **params):
             upstream_started.set()
             try:
-                yield 'data: {"choices":[{"delta":{"content":"first-token"}}]}\n\n'
+                yield {"choices": [{"delta": {"content": "first-token"}}]}
                 await asyncio.Event().wait()
             finally:
                 upstream_closed.set()
@@ -3022,9 +3030,12 @@ class TestRetiredPrefixCacheCostAdjustment:
             "test-model", [{"role": "user", "content": "cancel me"}], session_id="s1"
         )
         lead_chunk = await gen.__anext__()
-        assert '"_routing"' in lead_chunk
+        assert isinstance(lead_chunk, dict) and "_routing" in lead_chunk
         payload_chunk = await gen.__anext__()
-        assert '"content":"first-token"' in payload_chunk
+        assert (
+            isinstance(payload_chunk, dict)
+            and payload_chunk["choices"][0]["delta"]["content"] == "first-token"
+        )
         assert upstream_started.is_set()
         await gen.aclose()
         await asyncio.wait_for(upstream_closed.wait(), timeout=1.0)

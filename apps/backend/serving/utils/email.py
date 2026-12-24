@@ -6,6 +6,7 @@ import socket
 import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr
 from typing import Literal
 from urllib.parse import quote
 
@@ -240,6 +241,15 @@ _SMTP_STAGES = {
 }
 
 
+def _from_header(name: str, address: str) -> str:
+    """Return the ``From`` value: *name* encoded or quoted as it needs, *address* literal."""
+    if not address.isascii():
+        # formataddr refuses such an address. smtplib does too unless the server
+        # takes it, with an error that names the sender (see _smtp_failure).
+        return f"{name} <{address}>"
+    return formataddr((name, address))
+
+
 def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
     """Send *message* over SMTP with TLS that checks the server, and say what happened."""
     config = get_smtp_config()
@@ -250,7 +260,7 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
 
     try:
         msg = MIMEMultipart("alternative")
-        msg["From"] = f"{config['from_name']} <{config['from_email']}>"
+        msg["From"] = _from_header(str(config["from_name"]), str(config["from_email"]))
         msg["To"] = to_email
         msg["Subject"] = message.subject
 

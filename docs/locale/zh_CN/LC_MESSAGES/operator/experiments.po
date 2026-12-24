@@ -44,14 +44,17 @@ msgstr ""
 #, python-brace-format
 msgid ""
 "The gateway runs shadows of requests to `/v1/chat/completions`, "
-"`/v1/completions`, `/completion`, `/v1/responses` and `/v1/messages`, and"
-" of chat and Responses batch items. The {download}`design record "
+"`/completion`, `/v1/responses` and `/v1/messages`, and of chat and "
+"Responses batch items. Neither `/v1/completions` nor its batch items are "
+"shadowed: their prompt reaches the engine untemplated, which no chat "
+"shadow reproduces. The {download}`design record "
 "<../agents/specs/2026-12-06-experiments-design.md>` explains why, and "
 "what may follow."
 msgstr ""
-"网关会为发往 "
-"`/v1/chat/completions`、`/v1/completions`、`/completion`、`/v1/responses` 和 "
-"`/v1/messages` 的请求，以及 chat 和 Responses 批处理条目运行影子请求。{download}`design "
+"网关会为发往 `/v1/chat/completions`、`/completion`、`/v1/responses` 和 "
+"`/v1/messages` 的请求，以及 chat 和 Responses 批处理条目运行影子请求。"
+"`/v1/completions` 及其批处理条目都不运行影子请求：它们的提示词不套用聊天模板就送到引擎，"
+"chat 影子请求无法复现这一点。{download}`design "
 "record <../agents/specs/2026-12-06-experiments-design.md>` "
 "说明了这样安排的原因，以及后续可能加入的内容。"
 
@@ -235,18 +238,6 @@ msgstr ""
 #: ../operator/experiments.md:12
 msgid "The last `user` message"
 msgstr "最后一条 `user` 消息"
-
-#: ../operator/experiments.md:12
-msgid "`/v1/completions`"
-msgstr ""
-
-#: ../operator/experiments.md:12
-msgid "As chat, once its prompt is served as one user message"
-msgstr "同 chat，其提示词先作为一条用户消息提供"
-
-#: ../operator/experiments.md:12
-msgid "That message"
-msgstr "这条消息"
 
 #: ../operator/experiments.md:12
 msgid "`responses`"
@@ -445,16 +436,15 @@ msgstr "其变体所服务的所有 API、所有角色，仅 `interactive`"
 #: ../operator/experiments.md:12
 msgid ""
 "`surfaces`, the APIs whose requests are sampled: `chat` "
-"(`/v1/chat/completions`), `completions` (`/v1/completions` and "
-"`/completion`), `messages` (`/v1/messages`, for a route target) and "
-"`responses` (`/v1/responses`), at least one. Then `include_roles`, "
-"`exclude_roles`, `exclude_users`, `exclude_projects`, "
-"`exclude_organizations`, `research_consent_only`, `stream` (`any`, "
-"`stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and "
-"`max_prompt_chars`"
+"(`/v1/chat/completions`), `completions` (`/completion`), `messages` "
+"(`/v1/messages`, for a route target) and `responses` (`/v1/responses`), "
+"at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, "
+"`exclude_projects`, `exclude_organizations`, `research_consent_only`, "
+"`stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, "
+"`batch`, `any`) and `max_prompt_chars`"
 msgstr ""
 "`surfaces`：被抽样的 API，包括 "
-"`chat`（`/v1/chat/completions`）、`completions`（`/v1/completions` 和 "
+"`chat`（`/v1/chat/completions`）、`completions`（"
 "`/completion`）、`messages`（`/v1/messages`，仅限路由目标）和 "
 "`responses`（`/v1/responses`），至少一个。其余为 "
 "`include_roles`、`exclude_roles`、`exclude_users`、`exclude_projects`、`exclude_organizations`、`research_consent_only`、`stream`（`any`、`stream`、`non_stream`）、`source`（`interactive`、`batch`、`any`）和"
@@ -628,6 +618,12 @@ msgid ""
 "the source or target model, or the named route, doesn't exist, or several"
 " of the model's routes share the `route_id`;"
 msgstr "源模型、目标模型或指定的路由不存在，或者该模型有多条路由使用同一个 `route_id`；"
+
+#: ../operator/experiments.md:159
+msgid ""
+"the target model is a `model_type: completion` model, which takes no chat"
+" request;"
+msgstr "目标模型是 `model_type: completion` 的模型，它不接受 chat 请求；"
 
 #: ../operator/experiments.md:155
 msgid "an administrator disabled the route or its provider;"

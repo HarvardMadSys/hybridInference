@@ -3,7 +3,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
@@ -21,9 +21,11 @@ from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.routing_runtime import (
+    compiler as runtime_compiler,
     provider_specs as runtime_provider_specs,
-    snapshot as runtime_snapshot,
+    specs as runtime_specs,
 )
+from serving.routing_runtime.errors import BaseUrlNotResolvedError
 from serving.servers import bootstrap
 from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
@@ -92,16 +94,11 @@ async def _worker(pool, store, *, expect_applied: bool = True):
         operational_store=store,
         weight_override_resolver=weight_resolver,
     )
-    await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
-    await provider_routes.apply_persisted_provider_route_candidates(services, store)
+    await services.routing_reconciler.reconcile_all(op_store=store, is_cold_start=True)
     disabled = DisabledProviderResolver(store)
     await disabled.load_all()
     services.disabled_provider_resolver = router.disabled_provider_resolver = disabled
-    services.routing_sync = RoutingSynchronizer(
-        services,
-        pool,
-        reconcile_model=provider_routes.reconcile_model_from_store,
-    )
+    services.routing_sync = RoutingSynchronizer(services, pool)
     await services.routing_sync.refresh()
     if expect_applied:
         assert services.routing_sync.state == "applied"
@@ -380,18 +377,14 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
             },
         )
         assert failed_save.status_code == 422
-        await _reload_effective_route_state(
-            worker_a.weight_override_resolver, worker_a.model_router_registry
-        )
+        assert await worker_a.routing_sync.refresh()
         rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
         assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({primary_ep})
 
         # 1b. Restore peer_route=1.0, then zero primary_ep on Worker B and run a SUCCEEDING
         # Nimbus edit on Worker A; primary_ep must likewise be excluded from RouteWise.
         await store.delete_weight_override(MODEL, peer_route)
-        await _reload_effective_route_state(
-            worker_a.weight_override_resolver, worker_a.model_router_registry
-        )
+        assert await worker_a.routing_sync.refresh()
         await store.upsert_weight_override(MODEL, primary_ep, 0.0, None)
         snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
         ok_save = await client.put(
@@ -408,21 +401,18 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
             },
         )
         assert ok_save.status_code == 200, ok_save.text
-        await _reload_effective_route_state(
-            worker_a.weight_override_resolver, worker_a.model_router_registry
-        )
+        assert await worker_a.routing_sync.refresh()
         rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
         assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({peer_route})
         await store.delete_weight_override(MODEL, primary_ep)
-        await _reload_effective_route_state(
-            worker_a.weight_override_resolver, worker_a.model_router_registry
-        )
+        assert await worker_a.routing_sync.refresh()
 
         # 2. Save an active Nimbus model whose local host later breaks DNS; an uncached
         # worker must still allow Nimbus -> Fixed (200) and Nimbus -> RouteWise (200 when
         # equal weights, 422 when 99:1 canary weights).
         dead_url = "http://dead-gpu.internal:30000/v1"
         real_validate = provider_routes._validate_base_url
+        real_runtime_validate = runtime_compiler.validate_base_url
         dns_broken = False
 
         async def fake_validate(url: str, **kwargs) -> str:
@@ -434,8 +424,16 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
                 return url.rstrip("/")
             return await real_validate(url, **kwargs)
 
+        async def fake_runtime_validate(url: str, **kwargs) -> str:
+            if "dead-gpu.internal" in url:
+                if dns_broken:
+                    raise BaseUrlNotResolvedError("base_url host could not be resolved")
+                return url.rstrip("/")
+            return await real_runtime_validate(url, **kwargs)
+
         monkeypatch.setattr(provider_routes, "_validate_base_url", fake_validate)
         monkeypatch.setattr(nimbus, "_validate_base_url", fake_validate)
+        monkeypatch.setattr(runtime_compiler, "validate_base_url", fake_runtime_validate)
 
         snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
         enter = await client.put(
@@ -556,7 +554,13 @@ def missing_hosts(monkeypatch):
             raise provider_routes._BaseUrlNotResolved(422, "DNS unavailable")
         return ["127.0.0.1"]
 
+    async def resolve_runtime(host, port, *, rebuilt, **_kwargs):
+        if host in missing:
+            raise BaseUrlNotResolvedError("base_url host could not be resolved")
+        return ["127.0.0.1"]
+
     monkeypatch.setattr(provider_routes, "_resolve_base_url_host", resolve)
+    monkeypatch.setattr(runtime_specs, "resolve_base_url_host", resolve_runtime)
     return missing
 
 
@@ -645,6 +649,7 @@ async def _assert_cloud_cap(worker, monkeypatch, *, blocked=False):
             await owner.chat_completion(
                 MODEL,
                 [{"role": "user", "content": "Long input. " * 100}],
+                tools=[{"type": "function", "function": {"name": "f"}}],
                 parallel_tool_calls=False,
             )
     completion.assert_not_awaited()
@@ -683,15 +688,15 @@ async def test_backup_restore_never_publishes_intermediate_cloud_router(workers,
         assert (await _save(client, cap=1)).status_code == 200
     if not sync:
         worker.routing_sync = None
-    read = runtime_snapshot.read_stored_model_routes
+    read = worker.routing_reconciler.read_snapshot
     started, resume = asyncio.Event(), asyncio.Event()
 
-    async def pause(store):
+    async def pause(*args, **kwargs):
         started.set()
         await resume.wait()
-        return await read(store)
+        return await read(*args, **kwargs)
 
-    monkeypatch.setattr(runtime_snapshot, "read_stored_model_routes", pause)
+    monkeypatch.setattr(worker.routing_reconciler, "read_snapshot", pause)
     task = asyncio.create_task(provider_routes.reconcile_live_routes_from_store(worker, store))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -715,7 +720,9 @@ async def test_failed_nimbus_build_blocks_stale_cloud_dispatch_until_retry(
         assert (await _save(client, cap=1)).status_code == 200
     with monkeypatch.context() as patch:
         patch.setattr(
-            provider_routes, "_append_nimbus_engines", AsyncMock(side_effect=RuntimeError)
+            runtime_compiler,
+            "_build_strategy_router_offline",
+            MagicMock(side_effect=RuntimeError("nimbus build failed")),
         )
         assert not await reader.routing_sync.refresh()
         assert MODEL in reader.routing_sync.failed
@@ -796,7 +803,7 @@ def _assert_only_primary(worker):
 @pytest.mark.parametrize("target", ["fixed", "routewise"])
 async def test_exit_with_dead_engine_before_worker_installs_model(workers, missing_hosts, target):
     (reader, writer), store, _ = workers
-    await provider_routes._retire_runtime_model(reader, MODEL, reader.router.routes[MODEL])
+    reader.routing_reconciler.tombstone_model_fail_closed(MODEL)
     async with _client(reader) as a, _client(writer) as b:
         assert (await _save(b, host="gpu.example")).status_code == 200
         missing_hosts.add("gpu.example")
@@ -898,7 +905,6 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
         assert (await a.delete(path)).status_code == 200
         assert (await _switch_to_routewise(b, "routewise")).status_code == 200
     assert resolver.get_offload_policy(MODEL) is not None
-    before = observer.routing_sync.applied[MODEL]
     original = store.list_settings
     started, done = asyncio.Event(), asyncio.Event()
     poll = None
@@ -932,13 +938,12 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
         if poll is not None:
             await poll
     assert started.is_set()
-    if overlap == "poll":
-        assert applied
-        assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
-    else:
-        assert not applied
-        assert observer.routing_sync.applied[MODEL] == before
-        assert observer.routing_sync.state == "failed"
+    # Unified per-model snapshot publication reads MODEL's offload policy inside the
+    # REPEATABLE READ snapshot transaction, so neither an overlapping periodic poll nor an
+    # unrelated local write on another model stalls applying the committed strategy switch.
+    assert applied
+    assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert resolver.get_offload_policy(MODEL) is None
     assert await observer.routing_sync.refresh()
     assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
     assert resolver.get_offload_policy(MODEL) is None
@@ -1141,7 +1146,7 @@ async def test_pending_local_dns_keeps_nimbus_policy_until_recovery(
     async with _client(writer) as b:
         if cold:
             # This worker has not yet seen the runtime model at all.
-            await provider_routes._retire_runtime_model(reader, MODEL, reader.router.routes[MODEL])
+            reader.routing_reconciler.tombstone_model_fail_closed(MODEL)
         else:
             assert (await _save(b, remote=remote, cap=64)).status_code == 200
             assert await reader.routing_sync.refresh()
@@ -1166,8 +1171,10 @@ async def test_pending_local_dns_keeps_nimbus_policy_until_recovery(
 
     missing_hosts.clear()
     assert await reader.routing_sync.refresh(model_id=MODEL)
-    assert registry.get_router(MODEL) is owner
-    assert owner.surface_plan(MODEL, 16).local
+    recovered = registry.get_router(MODEL)
+    assert type(recovered) is type(owner)
+    assert recovered.uses_cloud_routewise == (remote == "routewise")
+    assert recovered.surface_plan(MODEL, 16).local
     assert not reader.router.routes[MODEL].nimbus_local_pending
 
 

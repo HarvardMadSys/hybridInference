@@ -761,6 +761,15 @@ _VALID_BODIES: dict[str, dict[str, Any]] = {
         "max_tokens": 5,
         "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
     },
+    "completions": {
+        "model": "m",
+        "prompt": "Once upon",
+        "max_tokens": 5,
+        "logprobs": 2,
+        "echo": True,
+        "stop": ["\n"],
+        "logit_bias": {"1": -1.0},
+    },
     "embeddings": {"model": "e", "input": ["a", "b"]},
     "messages": {
         "model": "m",
@@ -840,6 +849,8 @@ def _admission_context(profile: Any) -> targets.AdmissionContext:
 async def test_every_malformed_value_anywhere_is_refused_not_raised(monkeypatch, target):
     """Replace each value of a valid body by each wrong JSON type: ItemRejected or success only."""
     openai = _openai_adapter(supported_params=["reasoning_effort"], reasoning_efforts=["low"])
+    # An engine route, so a text completion has a route that serves it.
+    openai.serves_text_completions = True
     route = SimpleNamespace(adapters=[(openai, 1.0), (_NATIVE, 1.0)])
 
     async def admitted_model(model: Any, ctx: Any, target: str, resolver: Any = None) -> Any:
@@ -917,9 +928,10 @@ async def test_a_messages_request_without_the_batchs_version_is_refused(monkeypa
         )
 
 
-def test_messages_is_a_target_of_v1_batches():
+def test_messages_and_text_completions_are_targets_of_v1_batches():
     assert targets.TARGET_URLS == {
         "/v1/chat/completions": "chat",
+        "/v1/completions": "completions",
         "/v1/embeddings": "embeddings",
         "/v1/messages": "messages",
         "/v1/responses": "responses",

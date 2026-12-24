@@ -110,6 +110,27 @@ describe('parseStreamEvent', () => {
     ).toEqual({ tokens: 9, finishReason: 'end_turn' });
   });
 
+  it.each([
+    ['max_output_tokens', 'length'],
+    ['content_filter', 'content_filter'],
+  ])('names a Responses reply stopped by %s as Chat Completions does', (reason, finishReason) => {
+    expect(
+      parseStreamEvent('responses', {
+        type: 'response.incomplete',
+        response: { status: 'incomplete', incomplete_details: { reason } },
+      }),
+    ).toEqual({ finishReason });
+  });
+
+  it.each([
+    ['max_tokens', 'length'],
+    ['refusal', 'content_filter'],
+  ])('names an Anthropic reply stopped by %s as Chat Completions does', (reason, finishReason) => {
+    expect(
+      parseStreamEvent('messages', { type: 'message_delta', delta: { stop_reason: reason } }),
+    ).toEqual({ finishReason });
+  });
+
   it('surfaces an error in every format', () => {
     expect(parseStreamEvent('chat', { error: { message: 'chat failed' } })?.error).toBe(
       'chat failed',

@@ -234,6 +234,7 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   MINIMAX: 'MiniMax',
   MOONSHOT: 'Moonshot (Kimi)',
   OLLAMA: 'Ollama',
+  OPENCODE_GO: 'OpenCode Go',
   OPENROUTER: 'OpenRouter',
   STAGING: 'Staging',
   ZAI: 'Z.ai',

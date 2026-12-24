@@ -223,7 +223,7 @@ are write-only.
 | Section | What it does |
 |---|---|
 | **Keys** | Adds, verifies, disables and removes keys, reserves one for a user tier, and shows upstream concurrency per key |
-| **Quotas** | Each key's use of its plan's limits, where a quota extension reports them |
+| **Quotas** | Each key's use of its plan's limits, read when you open or refresh the page. OpenCode Go works out of the box; other providers need a quota extension |
 | **Availability** | Takes a provider out of routing for every model, and back |
 
 Custom providers can't use reserved names (built-in adapter kinds,

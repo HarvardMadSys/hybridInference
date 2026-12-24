@@ -10,15 +10,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from unittest.mock import AsyncMock, MagicMock
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from serving.observability.alert_config import TrackedTaskFailureRateConfig
+from serving.observability.alert_rules import TrackedTaskFailureRateRule
+from serving.observability.log_handler import (
+    AlertingLogHandler,
+    install_alert_log_handler,
+    uninstall_alert_log_handler,
+)
+from serving.servers import handoff
 from serving.servers.routers.completions_logging import (
+    _LOG_BATCH_MAX_SIZE,
     _LOG_QUEUE_MAXSIZE,
     _LOG_WORKERS,
     CompletionsLogger,
 )
+from serving.utils import context as req_ctx
 
 
 def _store(hang: asyncio.Event | None = None) -> MagicMock:
@@ -499,3 +511,218 @@ async def test_a_row_whose_write_failed_is_counted_for_the_handoff():
     await cl.stop()
 
     assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+
+
+def _batch_store(
+    *,
+    log_requests: AsyncMock | None = None,
+    log_request: AsyncMock | None = None,
+) -> MagicMock:
+    store = MagicMock()
+    store.batch_log_requests = True
+    store.log_requests = log_requests or AsyncMock(return_value=None)
+    store.log_request = log_request or AsyncMock(return_value=None)
+    return store
+
+
+@pytest.mark.asyncio
+async def test_batching_store_coalesces_burst_preserves_reservation_and_drains_fast_on_stop():
+    """Bursts coalesce into multi-row writes while preserving per-row context and fast stop()."""
+    written: list[dict[str, object]] = []
+
+    async def _write_batch(rows: list[dict[str, object]]) -> None:
+        written.extend(rows)
+
+    async def _write_single(**kwargs: object) -> None:
+        written.append(dict(kwargs))
+
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=_write_batch),
+        log_request=AsyncMock(side_effect=_write_single),
+    )
+    cl = CompletionsLogger(log_store=store)
+    count = 20
+    for i in range(count):
+        cost = Decimal(f"0.0000{i:02d}")
+        reservation = SimpleNamespace(
+            reservation_id=f"res-{i}",
+            cost=lambda amount=cost: amount,
+            charged_by_day=lambda amount=cost: [("2026-12-24", amount, 1)],
+        )
+        with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
+            cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}", "metadata": {"seq": i}})
+
+    started = asyncio.get_running_loop().time()
+    await cl.stop()
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 0.2, elapsed
+    assert 1 <= store.log_requests.await_count < 5
+    assert len(written) == count
+    by_id = {row["request_id"]: row for row in written}
+    assert set(by_id) == {f"req-{i}" for i in range(count)}
+    for i in range(count):
+        assert by_id[f"req-{i}"]["metadata"]["spend_reservation"] == f"res-{i}"
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 0, "finished": True}
+
+
+@pytest.mark.asyncio
+async def test_batch_data_error_falls_back_per_row_and_keeps_valid_siblings():
+    """One malformed row must not discard valid siblings in the same batch."""
+    persisted: list[str] = []
+
+    async def _write_one(**kwargs: object) -> None:
+        rid = str(kwargs["request_id"])
+        if rid == "req-2":
+            raise ValueError("bad row")
+        persisted.append(rid)
+
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=ValueError("invalid jsonb")),
+        log_request=AsyncMock(side_effect=_write_one),
+    )
+    cl = CompletionsLogger(log_store=store)
+    for i in range(4):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await cl.stop()
+
+    assert store.log_requests.await_count >= 1
+    assert sorted(persisted) == ["req-0", "req-1", "req-3"]
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+
+
+@pytest.mark.asyncio
+async def test_batch_unavailable_error_fast_fails_without_per_row_replay(caplog):
+    """Database/pool unavailability fails the whole batch once instead of replaying every row."""
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=OSError("connection lost")),
+        log_request=AsyncMock(return_value=None),
+    )
+    cl = CompletionsLogger(log_store=store)
+    with caplog.at_level(logging.WARNING, logger="serving.observability.tracked_tasks"):
+        for i in range(4):
+            cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+        await cl.stop()
+
+    assert store.log_requests.await_count >= 1
+    assert store.log_request.await_count == 0
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 4, "finished": True}
+    failed_events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "tracked_task_completed"
+        and getattr(record, "task_name", None) == "request_log"
+        and getattr(record, "success", None) is False
+    ]
+    assert len(failed_events) == 4
+
+
+@pytest.mark.asyncio
+async def test_batch_reservation_metadata_error_counts_failure_and_keeps_valid_siblings():
+    """A reservation error on one row must not drop siblings or hide the failure from handoff."""
+    written: list[dict[str, object]] = []
+
+    async def _write_batch(rows: list[dict[str, object]]) -> None:
+        written.extend(rows)
+
+    store = _batch_store(log_requests=AsyncMock(side_effect=_write_batch))
+    cl = CompletionsLogger(log_store=store)
+
+    def _broken_cost() -> Decimal:
+        raise RuntimeError("corrupt reservation")
+
+    valid_0 = SimpleNamespace(
+        reservation_id="res-0",
+        cost=lambda: Decimal("0.000010"),
+        charged_by_day=lambda: [("2026-12-24", Decimal("0.000010"), 1)],
+    )
+    broken_1 = SimpleNamespace(
+        reservation_id="res-1",
+        cost=_broken_cost,
+        charged_by_day=lambda: [],
+    )
+    valid_2 = SimpleNamespace(
+        reservation_id="res-2",
+        cost=lambda: Decimal("0.000020"),
+        charged_by_day=lambda: [("2026-12-24", Decimal("0.000020"), 1)],
+    )
+
+    for idx, res in enumerate((valid_0, broken_1, valid_2)):
+        with req_ctx.push(**{req_ctx.SPEND_RESERVATION: res}):
+            cl.schedule_log(f"req-{idx}", {"request_id": f"req-{idx}", "metadata": {"seq": idx}})
+
+    await cl.stop()
+
+    assert [row["request_id"] for row in written] == ["req-0", "req-2"]
+    assert [row["metadata"]["spend_reservation"] for row in written] == ["res-0", "res-2"]
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+    assert "request_log_lost" in handoff.blockers(SimpleNamespace(completions_logger=cl))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_mode", ["reservation_error", "db_row_error"])
+async def test_batch_partial_failure_keeps_per_row_failure_rate_denominator(caplog, failure_mode):
+    """One failing row in a 64-row batch must register as 1/64 (1.56%), not 1/1 (100%)."""
+    persisted: list[str] = []
+
+    async def _write_batch(rows: list[dict[str, object]]) -> None:
+        if failure_mode == "db_row_error":
+            raise ValueError("invalid row in batch")
+        persisted.extend(str(row["request_id"]) for row in rows)
+
+    async def _write_single(**kwargs: object) -> None:
+        rid = str(kwargs["request_id"])
+        if failure_mode == "db_row_error" and rid == "req-7":
+            raise ValueError("bad row")
+        persisted.append(rid)
+
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=_write_batch),
+        log_request=AsyncMock(side_effect=_write_single),
+    )
+    cl = CompletionsLogger(log_store=store)
+    handler = AlertingLogHandler(maxsize=1_000)
+    install_alert_log_handler(handler)
+    try:
+        with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+            for idx in range(_LOG_BATCH_MAX_SIZE):
+                if failure_mode == "reservation_error" and idx == 7:
+                    broken = SimpleNamespace(
+                        reservation_id="res-bad",
+                        cost=MagicMock(side_effect=RuntimeError("corrupt reservation")),
+                        charged_by_day=lambda: [],
+                    )
+                    with req_ctx.push(**{req_ctx.SPEND_RESERVATION: broken}):
+                        cl.schedule_log(f"req-{idx}", {"request_id": f"req-{idx}"})
+                else:
+                    cl.schedule_log(f"req-{idx}", {"request_id": f"req-{idx}"})
+            await cl.stop()
+
+        records: list[logging.LogRecord] = []
+        while not handler.queue.empty():
+            rec = handler.queue.get_nowait()
+            if (
+                getattr(rec, "event", None) == "tracked_task_completed"
+                and getattr(rec, "task_name", None) == "request_log"
+            ):
+                records.append(rec)
+    finally:
+        uninstall_alert_log_handler(handler)
+
+    assert store.log_requests.await_count == 1
+    assert len(persisted) == _LOG_BATCH_MAX_SIZE - 1
+    assert "req-7" not in persisted
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+    assert len(records) == _LOG_BATCH_MAX_SIZE
+    assert [r.success for r in records].count(True) == _LOG_BATCH_MAX_SIZE - 1
+    assert [r.success for r in records].count(False) == 1
+
+    rule = TrackedTaskFailureRateRule(
+        TrackedTaskFailureRateConfig(
+            window_sec=300, threshold_pct=5.0, min_samples=25, cooldown_sec=0
+        )
+    )
+    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
+        for record in records:
+            await rule.on_record(record)
+    mock_alert.assert_not_awaited()

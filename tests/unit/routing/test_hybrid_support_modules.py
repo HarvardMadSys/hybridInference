@@ -10,8 +10,6 @@ and the request log read.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from routing.decisions import RoutingTarget
@@ -20,13 +18,6 @@ from routing.hybrid_attempt_history import (
     attempt_history_chunk,
     merge_attempt_history,
 )
-
-
-def _decode(frame: str) -> dict:
-    assert frame.startswith("data: ")
-    assert frame.endswith("\n\n")
-    return json.loads(frame[len("data: ") :].strip())
-
 
 # ---------------------------------------------------------------------------
 # attempt_record
@@ -138,10 +129,10 @@ def test_attempt_history_chunk_explains_the_preference() -> None:
     attempts = [{"endpoint_id": "combo:local"}]
     target = RoutingTarget(endpoint_id="combo:zai-api")
 
-    payload = _decode(
-        attempt_history_chunk(attempts, target=target, resolved_endpoint="combo:zai-api")
-    )
+    payload = attempt_history_chunk(attempts, target=target, resolved_endpoint="combo:zai-api")
 
+    assert isinstance(payload, dict)
+    assert payload["choices"] == []
     assert payload["_routing"] == {
         "fallback": True,
         "failed_attempts": attempts,

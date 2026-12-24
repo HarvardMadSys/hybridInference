@@ -16,7 +16,6 @@ wants.
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -89,7 +88,7 @@ class _Engine(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.holds.append(req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD))
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             answered = asyncio.Event()
@@ -138,7 +137,7 @@ class _OffloadRoute(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls += 1
         self.holds.append(req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD))
         if self.fail_with is not None:
@@ -147,12 +146,11 @@ class _OffloadRoute(BaseAdapter):
         yield _chunk({}, finish_reason="stop")
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 class _Policies:
@@ -198,7 +196,7 @@ def _first_draw_wins(monkeypatch):
     monkeypatch.setattr("random.random", lambda: 0.0)
 
 
-async def _collect(stream) -> list[str]:
+async def _collect(stream) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
@@ -207,10 +205,10 @@ def _stream(
     role: str,
     options: RoutingRequestOptions | None = None,
     messages: list[dict[str, str]] = MESSAGES,
-) -> asyncio.Task[list[str]]:
+) -> asyncio.Task[list[Any]]:
     """Start one caller's stream in a task of its own, as the serving layer runs one."""
 
-    async def run() -> list[str]:
+    async def run() -> list[Any]:
         with req_ctx.push(**{req_ctx.USER_ROLE: role}):
             return await _collect(
                 router.stream_chat_completion(MODEL, messages, routing_options=options)
@@ -219,11 +217,11 @@ def _stream(
     return asyncio.create_task(run())
 
 
-def _payloads(chunks: list[str]) -> list[dict[str, Any]]:
-    return [json.loads(chunk.removeprefix("data: ").strip()) for chunk in chunks]
+def _payloads(chunks: list[Any]) -> list[dict[str, Any]]:
+    return [chunk for chunk in chunks if isinstance(chunk, dict)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     return "".join(
         (choice.get("delta") or {}).get("content") or ""
         for payload in _payloads(chunks)
@@ -231,7 +229,7 @@ def _content(chunks: list[str]) -> str:
     )
 
 
-def _routing(chunks: list[str]) -> list[dict[str, Any]]:
+def _routing(chunks: list[Any]) -> list[dict[str, Any]]:
     return [payload["_routing"] for payload in _payloads(chunks) if "_routing" in payload]
 
 

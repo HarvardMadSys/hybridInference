@@ -37,7 +37,7 @@ class _ComboAdapter(BaseAdapter):
         config: ModelConfig,
         *,
         chat_error: BaseException | None = None,
-        stream_chunks: tuple[str, ...] = (),
+        stream_chunks: tuple[dict[str, Any] | str, ...] = (),
         stream_error: BaseException | None = None,
     ) -> None:
         super().__init__(config)
@@ -64,7 +64,7 @@ class _ComboAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.stream_calls += 1
         try:
             for chunk in self.stream_chunks:
@@ -81,7 +81,7 @@ def _adapter(
     provider: str | None = None,
     price: str = "1",
     chat_error: BaseException | None = None,
-    stream_chunks: tuple[str, ...] = (),
+    stream_chunks: tuple[dict[str, Any] | str, ...] = (),
     stream_error: BaseException | None = None,
 ) -> _ComboAdapter:
     config = ModelConfig(
@@ -218,7 +218,7 @@ async def test_streaming_does_not_run_the_backend_before_the_first_read() -> Non
     local = _adapter(
         _LOCAL_ENDPOINT,
         provider="local",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"one"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "one"}}]},),
     )
     router = _hybrid(
         policy=_ForceBackend("local"),
@@ -229,9 +229,11 @@ async def test_streaming_does_not_run_the_backend_before_the_first_read() -> Non
     stream = router.stream_chat_completion(_MODEL_ID, _MESSAGES, request_id="stream-lazy")
 
     assert local.stream_calls == 0
-    assert '"provider": "local"' in await anext(stream)
+    first = await anext(stream)
+    assert isinstance(first, dict) and first["_routing"]["provider"] == "local"
     assert local.stream_calls == 0
-    assert '"content":"one"' in await anext(stream)
+    second = await anext(stream)
+    assert isinstance(second, dict) and second["choices"][0]["delta"]["content"] == "one"
     assert local.stream_calls == 1
     await stream.aclose()  # type: ignore[attr-defined]
 
@@ -343,7 +345,7 @@ async def test_stream_exceptions_propagate_unchanged() -> None:
     local = _adapter(
         _LOCAL_ENDPOINT,
         provider="local",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"one"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "one"}}]},),
         stream_error=RuntimeError("stream broke"),
     )
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")

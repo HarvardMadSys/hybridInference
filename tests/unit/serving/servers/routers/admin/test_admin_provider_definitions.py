@@ -1920,13 +1920,16 @@ async def registry_api(monkeypatch):
     monkeypatch.setattr(
         provider_definitions.dynamic_keys, "add_key_to_provider", lambda _provider, _key: None
     )
+    from routing.routers import FixedRouter
+    from serving.servers.deps import AppServices
+
     store = _KeyStore()
     store.settings[_KIMI_NAME_KEY] = "Kimi Coding"
     disabled_live: list[str] = []
     app = FastAPI()
-    app.state.services = SimpleNamespace(
+    app.state.services = AppServices(
         operational_store=store,
-        router=SimpleNamespace(routes={}),
+        router=FixedRouter(),
         model_router_registry=None,
         disabled_provider_resolver=SimpleNamespace(
             set_disabled=disabled_live.append, clear_disabled=lambda _provider: None

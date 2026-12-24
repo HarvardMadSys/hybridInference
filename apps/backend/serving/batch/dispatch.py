@@ -8,6 +8,7 @@ circuit breaking), cost accounting and request logging apply to it unchanged:
 target             execution
 =================  ==========================================================
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
+``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
 ``messages``       ``anthropic_messages.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
@@ -30,6 +31,11 @@ provides around a route is provided here instead:
   constraints it was admitted under (served as written, on its model, under its
   stored ``anthropic-version``);
 * the serialization the route applies to the execution's answer.
+
+The answer leaves here as the JSON text its batch item stores
+(:class:`~serving.storage.batch_store.EncodedResponse`), so the decoded answer
+and its serialized copy, several times larger, are gone before the worker
+waits for the database to record it.
 
 The execution's own billing point reports what it charged
 (:mod:`serving.batch.attempts`); nothing here charges anything.
@@ -74,9 +80,12 @@ from serving.servers.auth import publish_caller_role
 from serving.servers.deps import get_completions_logger, get_cost_tracker, get_pricing_lookup
 from serving.storage.batch_store import (
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
+    EncodedResponse,
+    encode_response,
 )
 from serving.storage.utils import json_safe
 from serving.surfaces.context import (
@@ -154,7 +163,8 @@ _BATCH_CLIENT = ClientIpInfo(
 class DispatchResult:
     """How one attempt at a batch item went.
 
-    ``response`` is the target's response body on success. On failure,
+    ``response`` is the target's response body on success, encoded as the
+    item stores it (``usage`` holds the part of it the worker reads). On failure,
     ``error`` is ``{"code", "message", "status"}`` (plus ``"anthropic"``, the
     Anthropic error object, for a Messages item) and ``retryable`` says whether
     the same request may succeed if sent again. ``request_id`` is the
@@ -175,7 +185,7 @@ class DispatchResult:
     """
 
     status_code: int
-    response: dict[str, Any] | None = None
+    response: EncodedResponse | None = None
     error: dict[str, Any] | None = None
     retryable: bool = False
     prompt_tokens: int | None = None
@@ -215,7 +225,8 @@ async def dispatch_item(
             :func:`serving.servers.auth.authenticate_stored_key` returned it.
         body: The item's request body for *target*.
         batch_id: The item's batch, recorded in ``api_logs.batch_job_id``.
-        target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+        target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+            ``responses``.
         item_id: The item, recorded in the log row's metadata.
         attempt: The attempt number, recorded likewise.
         protocol_profile: The ``anthropic-version`` of a Messages item.
@@ -438,6 +449,33 @@ async def _run_chat(
     return outcome
 
 
+async def _run_completions(
+    services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
+) -> Any:
+    """Serve a text completion as ``/v1/completions`` serves one, with no runtime settings.
+
+    Its prompt reaches the engine untemplated, on the batch routes that serve a
+    text completion; the answer is a ``text_completion``.
+    """
+    from fastapi import HTTPException
+
+    from serving.protocols.text_completions import TextCompletionRequestError, chat_request
+    from serving.servers.routers.completions import ChatOptions, ChatStream, execute_chat
+
+    try:
+        chat_body, text = chat_request(body)
+    except TextCompletionRequestError as exc:
+        # Admitted when the batch was created; refused as the route refuses it.
+        raise HTTPException(400, exc.message) from None
+    outcome = await execute_chat(
+        chat_body, ctx, await _chat_services(services, app), ChatOptions.text(None, text)
+    )
+    if isinstance(outcome, ChatStream):
+        # Never expected (stream is forced off); closed here, answered as a 502.
+        await outcome.aclose()
+    return outcome
+
+
 async def _chat_services(services: Any, app: Any) -> Any:
     """The services the chat route would serve with, from the application's own."""
     from serving.servers.routers.completions import ChatServices
@@ -478,6 +516,7 @@ async def _run_embeddings(
             completions_logger=await get_completions_logger(services),
             op_store=getattr(services, "operational_store", None),
             runtime_settings=None,
+            app_services=getattr(getattr(app, "state", None), "services", None) or services,
         ),
     )
 
@@ -543,6 +582,7 @@ async def _run_responses(
 #: Each target's executor: its protocol's execution function, with no request.
 _EXECUTORS = {
     TARGET_CHAT: _run_chat,
+    TARGET_COMPLETIONS: _run_completions,
     TARGET_EMBEDDINGS: _run_embeddings,
     TARGET_MESSAGES: _run_messages,
     TARGET_RESPONSES: _run_responses,
@@ -801,7 +841,7 @@ def _completed(target: str, result: Any) -> DispatchResult:
         result = _responses_completed(result)
         if isinstance(result, DispatchResult):
             return result
-    if target == TARGET_CHAT:
+    if target in (TARGET_CHAT, TARGET_COMPLETIONS):
         result = _chat_completed(result)
         if isinstance(result, DispatchResult):
             return result
@@ -817,6 +857,8 @@ def _completed(target: str, result: Any) -> DispatchResult:
         return _failure(502, "The upstream response had an unexpected shape.")
     if target == TARGET_MESSAGES and result.get("type") == "error":
         return _error_from_body(target, 502, result)
+    # A text completion is stored as the route answers it: the route has no
+    # response model to apply (``serving.protocols.text_completions``).
     response = _client_body(result) if target == TARGET_CHAT else json_safe(result)
     # Messages already passed its HTTP JSON/UTF-8 encoding above. The other
     # targets need the same Unicode guarantee before PostgreSQL or a JSONL
@@ -824,9 +866,13 @@ def _completed(target: str, result: Any) -> DispatchResult:
     if target != TARGET_MESSAGES and has_invalid_unicode(response):
         raise ValueError("The response contains invalid Unicode")
     usage = response.get("usage") if isinstance(response, dict) else None
+    # Encoded here, once, as the item stores it: the decoded answer and the
+    # copy serialized above are several times the size of the text (a long
+    # completion with top_logprobs decodes to tens of megabytes), and nothing
+    # past this point reads them, so neither waits for the item's write.
     return DispatchResult(
         status_code=200,
-        response=response,
+        response=encode_response(response),
         usage=usage if isinstance(usage, dict) else None,
     )
 

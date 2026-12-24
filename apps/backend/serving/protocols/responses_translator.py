@@ -37,6 +37,8 @@ from serving.utils.token_utils import BILLING_USAGE_FIELDS, normalize_usage
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from serving.stream import StreamChunk
+
 __all__ = [
     "ResponsesStreamTranslator",
     "SharedText",
@@ -352,9 +354,6 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
 
     if body.get("max_output_tokens") is not None:
         params["max_tokens"] = body["max_output_tokens"]
-    # ``parallel_tool_calls`` is intentionally NOT forwarded: the chat-completions
-    # request schema does not model it, so it would be silently dropped before
-    # reaching any provider. It is still echoed in the Responses object.
     for key in (
         "temperature",
         "top_p",
@@ -362,6 +361,7 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
         "seed",
         "frequency_penalty",
         "presence_penalty",
+        "parallel_tool_calls",
         "stream",
     ):
         if body.get(key) is not None:
@@ -661,13 +661,18 @@ def assistant_message_from_chat(chat: dict[str, Any]) -> dict[str, Any]:
     Used to append the model's turn onto the persisted conversation so a
     follow-up request via ``previous_response_id`` can replay it. ``reasoning_content``
     is preserved because some providers (e.g. DeepSeek) require the assistant's
-    reasoning history to be echoed back in thinking-mode tool flows.
+    reasoning history to be echoed back in thinking-mode tool flows. A turn with
+    neither text nor tool calls, such as one cut off while reasoning, has empty
+    content rather than null: the adapter drops null fields, and upstreams refuse
+    an assistant message with neither ``content`` nor ``tool_calls``.
     """
     choices = chat.get("choices") or []
     message = (choices[0].get("message") if choices else None) or {}
     out: dict[str, Any] = {"role": "assistant", "content": message.get("content")}
     if message.get("tool_calls"):
         out["tool_calls"] = message["tool_calls"]
+    elif out["content"] is None:
+        out["content"] = ""
     if message.get("reasoning_content"):
         out["reasoning_content"] = message["reasoning_content"]
     return out
@@ -1035,28 +1040,16 @@ class ResponsesStreamTranslator:
 
     # -- feed / finalize -----------------------------------------------------
 
-    def feed(self, chunk: str) -> Iterator[str]:
-        """Process one upstream SSE chunk; yield Responses SSE events."""
-        for line in chunk.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(":"):
-                # Forward the delegate's keepalive comments so idle Responses
-                # streams aren't dropped by proxies/clients, matching the chat
-                # surface's behavior.
-                yield ": keepalive\n\n"
-                continue
-            if not line.startswith("data:"):
-                continue
-            data = line[len("data:") :].strip()
-            if not data or data == "[DONE]":
-                continue
-            try:
-                obj = json.loads(data)
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                continue
-            yield from self._process_obj(obj)
+    def feed(self, chunk: StreamChunk) -> Iterator[str]:
+        """Process one chat stream chunk; yield Responses SSE events."""
+        if isinstance(chunk, dict):
+            yield from self._process_obj(chunk)
+            return
+        if isinstance(chunk, str) and chunk.lstrip().startswith(":"):
+            # Forward the delegate's keepalive comments so idle Responses
+            # streams aren't dropped by proxies/clients, matching the chat
+            # surface's behavior.
+            yield ": keepalive\n\n"
 
     def _process_obj(self, obj: dict[str, Any]) -> Iterator[str]:
         if not isinstance(obj, dict):
@@ -1328,7 +1321,8 @@ class ResponsesStreamTranslator:
         full_text = "".join(seg["text"] for seg in self._text_segments)
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
-            "content": full_text or None,
+            # Not null without tool calls: see :func:`assistant_message_from_chat`.
+            "content": full_text or (None if tool_calls_for_msg else ""),
         }
         if tool_calls_for_msg:
             assistant_msg["tool_calls"] = tool_calls_for_msg

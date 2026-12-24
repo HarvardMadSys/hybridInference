@@ -11,8 +11,9 @@ shadow costs them only the work of handling it in the same process
 
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
-`/v1/completions`, `/completion`, `/v1/responses` and `/v1/messages`, and of
-chat and Responses batch items. The
+`/completion`, `/v1/responses` and `/v1/messages`, and of chat and Responses
+batch items. Neither `/v1/completions` nor its batch items are shadowed: their
+prompt reaches the engine untemplated, which no chat shadow reproduces. The
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 explains why, and what may follow.
 ```
@@ -75,7 +76,6 @@ with 1 to 2,000 characters, not only whitespace, added exactly as written:
 | API | `system` adds to | `user` adds to |
 |---|---|---|
 | `chat`, `/completion` | The leading `system` or `developer` messages: `start` the first, `end` the last; a new first `system` message when there is none | The last `user` message |
-| `/v1/completions` | As chat, once its prompt is served as one user message | That message |
 | `responses` | `instructions`, set when there are none | `input` when it is text, else its last `user` message item |
 | `messages` | `system`, set when there is none | The last `user` turn not made only of `tool_result` blocks; text at its `start` goes after those blocks, which must lead the turn |
 
@@ -121,7 +121,7 @@ can delete it.
 | `variant` | | What the shadow changes, as above |
 | `rate` | | The share of the source's requests sampled, above `0` and at most `1` |
 | `sample_by`, `salt` | `conversation`, a new salt | What a sample is: a whole `conversation`, every request of a `caller`, or each `request`. Lowering the rate keeps a subset of the samples, and experiments sharing a salt sample the same requests |
-| `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/v1/completions` and `/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
+| `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
 | `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
 | `priority` | `lowest` | `lowest` sends shadows at the lowest upstream priority, `faithful` at the user's |
 | `store_text` | `false` | Keep the prompt and both answers; see [Results](#results) |
@@ -156,6 +156,8 @@ otherwise the save returns `422` with the reason:
 
 - the source or target model, or the named route, doesn't exist, or several of
   the model's routes share the `route_id`;
+- the target model is a `model_type: completion` model, which takes no chat
+  request;
 - an administrator disabled the route or its provider;
 - the route sends each request to several endpoints (a hedged route): name one
   of them instead;

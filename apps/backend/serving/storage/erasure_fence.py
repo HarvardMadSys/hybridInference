@@ -290,6 +290,53 @@ VALUES ({values})
 ON CONFLICT (request_id) DO NOTHING
 """
 
+#: Maximum distinct accounts locked in one batch write. Standard log batches
+#: are at most 64 rows (<= 128 distinct accounts), well below this ceiling.
+_BATCH_FENCE_LOCKS_MAX = 1024
+
+_PLAIN_BATCH_INSERT_SQL = """
+INSERT INTO api_logs ({columns})
+SELECT {select_from_b}
+FROM unnest({unnest_params}) AS b({columns})
+ON CONFLICT (request_id) DO NOTHING
+"""
+
+# Batched api_logs INSERT under the erasure fence: one transaction takes
+# sorted shared advisory locks for every distinct account in the batch, then
+# this statement reads erasure_fence once for those keys and inserts only rows
+# whose user_id and credential_owner_id have no tombstone.
+_FENCED_BATCH_INSERT_SQL = """
+WITH batch AS (
+    SELECT *
+    FROM unnest({unnest_params}, ${k1}::text[], ${k2}::text[])
+        AS b({columns}, _fence_k1, _fence_k2)
+),
+tombstones AS (
+    SELECT account_digest
+    FROM {table}
+    WHERE account_digest = ANY(${all_keys}::text[])
+),
+eligible AS (
+    SELECT *
+    FROM batch AS b
+    WHERE (
+        b._fence_k1 IS NULL
+        OR NOT EXISTS (SELECT 1 FROM tombstones AS t WHERE t.account_digest = b._fence_k1)
+    )
+    AND (
+        b._fence_k2 IS NULL
+        OR NOT EXISTS (SELECT 1 FROM tombstones AS t WHERE t.account_digest = b._fence_k2)
+    )
+),
+inserted AS (
+    INSERT INTO api_logs ({columns})
+    SELECT {select_from_e}
+    FROM eligible AS e
+    ON CONFLICT (request_id) DO NOTHING
+)
+SELECT (SELECT count(*) FROM batch) - (SELECT count(*) FROM eligible)
+"""
+
 
 @functools.cache
 def _api_logs_insert_sql(columns: str, values: str, arg_count: int) -> tuple[str, str]:
@@ -297,6 +344,46 @@ def _api_logs_insert_sql(columns: str, values: str, arg_count: int) -> tuple[str
     plain = _PLAIN_INSERT_SQL.format(columns=columns, values=values)
     fenced = _FENCED_INSERT_SQL.format(
         table=ERASURE_FENCE_TABLE, keys=arg_count + 1, columns=columns, values=values
+    )
+    return plain, fenced
+
+
+@functools.cache
+def _api_logs_batch_insert_sql(
+    columns: str,
+    unnest_types: tuple[str, ...],
+    jsonb_columns: frozenset[str],
+) -> tuple[str, str]:
+    """The plain and the fenced batch statements for one writer's column list."""
+    col_names = [col.strip() for col in columns.split(",") if col.strip()]
+    if len(col_names) != len(unnest_types):
+        raise ValueError(
+            f"column count ({len(col_names)}) does not match unnest types ({len(unnest_types)})"
+        )
+    col_list = ", ".join(col_names)
+    unnest_params = ", ".join(
+        f"${idx + 1}::{pg_type}[]" for idx, pg_type in enumerate(unnest_types)
+    )
+    select_from_b = ", ".join(
+        f"b.{col}::jsonb" if col in jsonb_columns else f"b.{col}" for col in col_names
+    )
+    select_from_e = ", ".join(
+        f"e.{col}::jsonb" if col in jsonb_columns else f"e.{col}" for col in col_names
+    )
+    n = len(col_names)
+    plain = _PLAIN_BATCH_INSERT_SQL.format(
+        columns=col_list,
+        select_from_b=select_from_b,
+        unnest_params=unnest_params,
+    )
+    fenced = _FENCED_BATCH_INSERT_SQL.format(
+        table=ERASURE_FENCE_TABLE,
+        columns=col_list,
+        select_from_e=select_from_e,
+        unnest_params=unnest_params,
+        k1=n + 1,
+        k2=n + 2,
+        all_keys=n + 3,
     )
     return plain, fenced
 
@@ -335,6 +422,66 @@ async def insert_api_logs_row(
     async with conn.transaction():
         await lock_fence_keys_shared(conn, list(fence_keys))
         return bool(await conn.fetchval(fenced, *args, list(fence_keys)))
+
+
+async def insert_api_logs_rows(
+    conn: asyncpg.Connection,
+    *,
+    columns: str,
+    unnest_types: Sequence[str],
+    jsonb_columns: frozenset[str],
+    column_args: Sequence[Sequence[Any]],
+    row_fence_keys: Sequence[Sequence[str]],
+) -> int:
+    """Insert a batch of ``api_logs`` rows under one erasure-fence transaction.
+
+    Takes sorted shared advisory locks for every distinct account named by the
+    batch in one statement, then checks ``erasure_fence`` once and inserts only
+    the rows whose accounts have no tombstone. When no row names an account, a
+    single plain batch INSERT runs outside a transaction.
+
+    Args:
+        conn: an asyncpg connection.
+        columns: comma-separated ``api_logs`` columns written.
+        unnest_types: PostgreSQL element type for each column's array parameter.
+        jsonb_columns: column names cast from ``text`` to ``jsonb`` on insert.
+        column_args: column-oriented parameter lists, one sequence per column.
+        row_fence_keys: per-row fence key sequences from :func:`api_logs_fence_keys`
+            (at most two distinct digests per row).
+
+    Returns:
+        Number of rows suppressed by an active erasure tombstone.
+    """
+    if not row_fence_keys:
+        return 0
+    if any(len(col) != len(row_fence_keys) for col in column_args):
+        raise ValueError("every column_args sequence must match row_fence_keys length")
+    if any(len(keys) > 2 for keys in row_fence_keys):
+        raise ValueError("each api_logs row can carry at most two erasure-fence keys")
+    plain, fenced = _api_logs_batch_insert_sql(columns, tuple(unnest_types), jsonb_columns)
+    all_keys = sorted({key for keys in row_fence_keys for key in keys})
+    if not all_keys:
+        await conn.execute(plain, *column_args)
+        return 0
+    if len(all_keys) > _BATCH_FENCE_LOCKS_MAX:
+        chunk_rows = max(1, _BATCH_FENCE_LOCKS_MAX // 2)
+        suppressed = 0
+        for start in range(0, len(row_fence_keys), chunk_rows):
+            end = start + chunk_rows
+            suppressed += await insert_api_logs_rows(
+                conn,
+                columns=columns,
+                unnest_types=unnest_types,
+                jsonb_columns=jsonb_columns,
+                column_args=[col[start:end] for col in column_args],
+                row_fence_keys=row_fence_keys[start:end],
+            )
+        return suppressed
+    fence_k1 = [keys[0] if len(keys) >= 1 else None for keys in row_fence_keys]
+    fence_k2 = [keys[1] if len(keys) >= 2 else None for keys in row_fence_keys]
+    async with conn.transaction():
+        await lock_fence_keys_shared(conn, all_keys)
+        return int(await conn.fetchval(fenced, *column_args, fence_k1, fence_k2, all_keys) or 0)
 
 
 class ErasureFenceUnavailable(RuntimeError):

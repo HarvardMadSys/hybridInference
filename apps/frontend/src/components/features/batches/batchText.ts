@@ -1,5 +1,6 @@
 import type { Translate } from '@/components/providers/useT';
 import type { BatchCategory, BatchStatus, ConsoleBatch, ConsoleTarget } from '@/lib/api/batches';
+import type { Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 /** What a batch runs, as the console names it: the task type, whatever API shape it uses. */
@@ -10,6 +11,8 @@ export function targetLabel(
   switch (batch.target) {
     case 'chat':
       return t('batches.target.chat', 'Chat completions');
+    case 'completions':
+      return t('batches.target.completions', 'Text completions');
     case 'embeddings':
       return t('batches.target.embeddings', 'Embeddings');
     case 'messages':
@@ -81,9 +84,9 @@ export function outcomeCounts(batch: ConsoleBatch): {
 }
 
 /** Why a batch is paused, or null when it is not. */
-export function pauseText(batch: ConsoleBatch, t: Translate): string | null {
+export function pauseText(batch: ConsoleBatch, t: Translate, fmt: Formatter): string | null {
   if (!batch.paused_until) return null;
-  const until = new Date(batch.paused_until * 1000).toLocaleString();
+  const until = formatTime(batch.paused_until, fmt);
   if (batch.paused_reason === 'quota') {
     return fill(
       t(
@@ -150,9 +153,9 @@ export function pauseText(batch: ConsoleBatch, t: Translate): string | null {
   return fill(t('batches.paused.other', 'Paused until {until}.'), { until });
 }
 
-export function formatTime(epoch: number | null | undefined): string {
+export function formatTime(epoch: number | null | undefined, fmt: Formatter): string {
   if (!epoch) return '—';
-  return new Date(epoch * 1000).toLocaleString();
+  return fmt.dateTime(epoch * 1000);
 }
 
 export function formatBytes(bytes: number): string {

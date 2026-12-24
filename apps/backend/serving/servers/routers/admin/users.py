@@ -340,7 +340,7 @@ async def list_users(
     Query Parameters:
     - status: Filter by status (pending_approval|active|suspended|rejected|deleted)
     - search: Search by email, login name, user_name, user id prefix, or active
-      key prefix
+      key prefix. Matched literally, without surrounding whitespace
     - sort_by: Sort order
       (created|cost_today|cost_month|cost_alltime|last_login|requests|tokens).
       ``requests`` / ``tokens`` sort by the user's all-time request count and

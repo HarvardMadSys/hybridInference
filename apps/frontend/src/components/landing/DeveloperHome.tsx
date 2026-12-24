@@ -74,9 +74,9 @@ function readGatewayStatus(result: JsonResult): GatewayStatus {
   return result.ok ? 'healthy' : 'unhealthy';
 }
 
-// The catalog lists embedding models beside chat models; the backend tags
-// them with the "embeddings" feature so the quickstart never posts one to
-// /v1/chat/completions.
+// The catalog lists embedding and completion models beside chat models; the
+// backend tags them with the "embeddings" or "completions" feature so the
+// quickstart never posts one to /v1/chat/completions.
 function readCatalog(payload: unknown): CatalogModel[] {
   const data = (payload as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return [];
@@ -87,7 +87,10 @@ function readCatalog(payload: unknown): CatalogModel[] {
       supported_features?: unknown;
     };
     if (typeof id !== 'string' || !id.trim()) return [];
-    const chat = !(Array.isArray(features) && features.includes('embeddings'));
+    const chat = !(
+      Array.isArray(features) &&
+      (features.includes('embeddings') || features.includes('completions'))
+    );
     return [{ id, chat }];
   });
   return sortModelsById(models);

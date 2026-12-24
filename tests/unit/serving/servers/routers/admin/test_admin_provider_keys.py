@@ -339,6 +339,7 @@ async def client(monkeypatch, store):
         "MOONSHOT_API_KEY",
         "MINIMAX_API_KEY",
         "OLLAMA_API_KEY",
+        "OPENCODE_GO_API_KEY",
         "STAGING_API_KEY",
         "ZAI_API_KEY",
     ):

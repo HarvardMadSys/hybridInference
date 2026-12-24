@@ -65,8 +65,7 @@ async def _deployment_state(
 
 # Feature flags that are off unless a deployment turns them on, each newer than
 # some console still in use. Consoles read a missing one as off.
-# ``research_consent`` is the ``signup_research_consent`` setting: the console
-# shows the research version of its terms and sign-up confirmations.
+# Advertise consent collection only when the switch and policy are active.
 _OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra", "research_consent"})
 # Feature flags that are on unless a deployment turns them off, each newer than
 # some console still in use. Consoles read a missing one as on.

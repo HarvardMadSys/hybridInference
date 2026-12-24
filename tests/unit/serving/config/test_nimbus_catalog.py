@@ -195,12 +195,22 @@ def test_external_to_managed_preserves_admin_exclusions(state, explicit):
 
 
 async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
+    from serving.config import nimbus_instances
+    from serving.servers.deps import AppServices
+
     router = FixedRouter()
     register_from_models_document(router, _catalog())
-    services = SimpleNamespace(router=router, model_router_registry=None)
+    store = SimpleNamespace(
+        get_setting=AsyncMock(
+            side_effect=lambda key: (
+                {"value": json.dumps(_document(8002))}
+                if key == nimbus_instances.SETTING_KEY
+                else None
+            )
+        ),
+    )
+    services = AppServices(router=router, model_router_registry=None, operational_store=store)
     original = router.routes["demo"].adapters[0][0]
-    store = AsyncMock()
-    store.get_setting.return_value = {"value": json.dumps(_document(8002))}
     with pytest.raises(HTTPException) as exc:
         await provider_routes._prepare_route_update(
             services,
@@ -213,7 +223,7 @@ async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
             api_key_id=None,
         )
     assert exc.value.status_code == 422
-    await provider_routes.reconcile_model_from_store(services, store, "demo", None)
+    await services.routing_reconciler.reconcile_model("demo", op_store=store)
     assert router.routes["demo"].adapters[0][0] is original
     assert original.config.base_url == "http://127.0.0.1:8001/v1"
 

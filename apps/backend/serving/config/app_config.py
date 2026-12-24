@@ -2212,6 +2212,8 @@ async def update(
     *,
     updated_by: str,
     expected_version: revisions.SourceVersion | None = None,
+    before_commit: Callable[[AppConfigStore], Awaitable[None]] | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> list[ConfigChange]:
     """Validate and store a batch of values and secret flags, then apply it.
 
@@ -2310,9 +2312,13 @@ async def update(
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
+        if before_commit is not None:
+            await before_commit(transaction)
         return changes
 
     changes, version = await _transact(store, expected_version, body)
+    if on_commit is not None:
+        on_commit()
     await _reload(store)
     return [replace(change, version=version) for change in changes]
 

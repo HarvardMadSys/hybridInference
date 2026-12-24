@@ -20,7 +20,8 @@ a save and a restored experiment was never checked against them. Both use
   keeps health, claims and circuit alerts by endpoint id;
 - unless the experiment sets ``allow_shared_capacity``, the target must
   neither serve users' requests nor share a provider key or self-hosted engine
-  with a route that does.
+  with a route that does;
+- the target must not be a completion model: a shadow is a chat request.
 
 **Dispatch.** A shadow replays the gateway's own execution of the request,
 which asks the model router registry for the requested model's router; the
@@ -53,7 +54,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -79,6 +79,7 @@ from serving.protocols.responses_translator import (
     responses_request_to_chat_params,
 )
 from serving.protocols.structured_output import requested_format
+from serving.protocols.text_completions import is_completion_model
 from serving.reserved_models import reserved_models
 from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
@@ -401,6 +402,13 @@ def check_engine(
     routes = inventory.routes.get(target.model)
     if routes is None:
         return VariantCheck(problem=f"The target model {target.model!r} does not exist")
+    if is_completion_model(getattr(route.adapter, "config", None) for route in routes):
+        # Every shadow is a chat request, which a model with no chat template
+        # could only answer with a 400.
+        return VariantCheck(
+            problem=f"The target model {target.model!r} is a completion model, "
+            "which takes no chat request"
+        )
     reached, problem = reached_routes(target, routes, inventory)
     if problem is None and not experiment.allow_shared_capacity:
         problem = shared_capacity(reached, inventory)
@@ -470,12 +478,11 @@ class RequestNeeds:
 
 
 def request_messages(
-    surface: str, body: Mapping[str, Any], *, legacy_prompt: bool = False
+    surface: str, body: Mapping[str, Any]
 ) -> tuple[list[dict[str, Any]], Mapping[str, Any]]:
     """The chat messages and parameters a request is served with, read from its body.
 
-    Chat and ``/completion`` read their messages, ``/v1/completions`` its
-    prompt as the one user message it is served as, and Responses its
+    Chat and ``/completion`` read their messages, and Responses its
     translation to the chat request it is served as, without the history a
     ``previous_response_id`` names, which is read only when the request runs.
     May raise on a body the request's own execution would refuse.
@@ -483,7 +490,6 @@ def request_messages(
     Args:
         surface: The API the request came in through.
         body: Its decoded body; not changed.
-        legacy_prompt: Whether it came in through ``/v1/completions``.
     """
     if surface == "responses":
         messages = responses_input_to_messages(body.get("input"))
@@ -492,8 +498,6 @@ def request_messages(
             messages = [{"role": "system", "content": instructions}, *messages]
         params, _dropped = responses_request_to_chat_params(dict(body))
         return messages, params
-    if legacy_prompt:
-        return [{"role": "user", "content": body.get("prompt", "")}], body
     raw = body.get("messages")
     return ([m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []), body
 
@@ -780,7 +784,7 @@ class EngineDispatch:
         with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
             # First, as a router's stream does, so the replay's row names the
             # target and its price whatever the stream carries.
-            yield f"data: {json.dumps({'choices': [], '_routing': routing}, default=str)}\n\n"
+            yield {"choices": [], "_routing": routing}
             stream = self._leaf.stream_chat_completion(messages, **leaf_params)
             try:
                 async for chunk in stream:
