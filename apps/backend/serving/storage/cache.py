@@ -747,7 +747,7 @@ class CachedOperationalStore(OperationalStore):
 
     # Session creation checks the account against current database state.
     create_session = _forward(OperationalStore.create_session)
-    rotate_session = _forward(OperationalStore.rotate_session)
+    touch_session = _forward(OperationalStore.touch_session)
 
     async def revoke_session(self, session_id: str) -> str | None:
         """Delegate, then forget the owning account's session liveness.

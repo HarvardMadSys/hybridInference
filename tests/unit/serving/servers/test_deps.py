@@ -101,7 +101,7 @@ async def test_a_console_session_carries_its_accounts_research_consent(monkeypat
         "email_verified": True,
         "research_consent_at": consent,
     }
-    token, _ = create_access_token(user_id="u1", email="u1@example.com")
+    token = create_access_token(user_id="u1", email="u1@example.com")
 
     user = await get_current_user("Bearer " + token, op_store)
 
@@ -123,6 +123,6 @@ async def test_a_console_token_is_read_whatever_the_case_of_its_scheme(monkeypat
         "status": "active",
         "email_verified": True,
     }
-    token, _ = create_access_token(user_id="u1", email="u1@example.com")
+    token = create_access_token(user_id="u1", email="u1@example.com")
 
     assert (await get_current_user("bearer " + token, op_store))["user_id"] == "u1"

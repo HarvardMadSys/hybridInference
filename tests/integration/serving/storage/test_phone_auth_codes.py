@@ -622,8 +622,6 @@ async def _create_phone_session(store, user_id, *, phone=PHONE):
         session_id=session_id,
         user_id=user_id,
         phone=phone,
-        refresh_token_hash=f"refresh-{session_id}",
-        jti=f"jti-{session_id}",
         sid=f"sid-{session_id}",
         expires_at=datetime.now(UTC) + timedelta(days=1),
         ip=IP,

@@ -24,6 +24,13 @@ _ACCOUNT_PURPOSES = ("bind", *OWNER_PURPOSES)
 #: code never uses up another.
 _SEND_GROUPS = (("login",), ("signup", "bind"), OWNER_PURPOSES)
 
+#: Store a sign-in's session. No query reads ``refresh_token_hash``. Until a
+#: migration drops the column, which is NOT NULL and unique, it holds the row's id.
+INSERT_SESSION_SQL = (
+    "INSERT INTO auth_sessions (id, user_id, refresh_token_hash, sid, expires_at, revoked) "
+    "VALUES ($1, $2, $1, $3, $4, FALSE)"
+)
+
 #: What :meth:`PostgresPhoneAuthMixin.unbind_user_phone` did.
 PHONE_UNBOUND = "unbound"
 PHONE_NOT_FOUND = "not_found"
@@ -364,8 +371,6 @@ class PostgresPhoneAuthMixin:
         session_id: str,
         user_id: str,
         phone: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         ip: str,
@@ -384,17 +389,7 @@ class PostgresPhoneAuthMixin:
                 or not owner["phone_verified"]
             ):
                 return False
-            await conn.execute(
-                "INSERT INTO auth_sessions "
-                "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-                "VALUES ($1, $2, $3, $4, $5, $6, FALSE)",
-                session_id,
-                user_id,
-                refresh_token_hash,
-                jti,
-                sid,
-                expires_at,
-            )
+            await conn.execute(INSERT_SESSION_SQL, session_id, user_id, sid, expires_at)
             await conn.execute("UPDATE users SET last_login_at = NOW() WHERE id = $1", user_id)
             await conn.execute(
                 "INSERT INTO login_events(user_id, email, phone, outcome, failure_reason, ip, user_agent) "

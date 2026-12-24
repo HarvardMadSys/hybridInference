@@ -137,7 +137,7 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 def _admin_session() -> dict[str, str]:
-    token, _jti = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
+    token = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
     return _bearer(token)
 
 

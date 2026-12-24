@@ -97,7 +97,6 @@ from serving.utils.email import (
 from serving.utils.email_blocklist import is_email_domain_blocked
 from serving.utils.jwt import (
     create_access_token,
-    create_refresh_token,
     generate_session_id,
     generate_ulid,
     get_access_token_expire_minutes,
@@ -236,22 +235,18 @@ async def start_user_session(
     """
     session_id = generate_session_id()
     is_admin = user_role == "admin"
-    access_token, jti = create_access_token(
+    access_token = create_access_token(
         user_id=user_row["id"],
         email=user_row["email"],
         session_id=session_id,
         is_admin=is_admin,
         role=user_role,
     )
-    # The browser's cookie names its browser session, never this one, so the
-    # session's own refresh hash is a value no browser holds.
     auth_session_id = generate_ulid()
     session_expires = datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days())
     if not await op_store.create_session(
         session_id=auth_session_id,
         user_id=user_row["id"],
-        refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        jti=jti,
         sid=session_id,
         expires_at=session_expires,
         password_hash=password_hash,
