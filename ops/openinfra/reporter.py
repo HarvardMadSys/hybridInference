@@ -698,7 +698,9 @@ def _read(request: urllib.request.Request, timeout: float) -> bytes:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
     except http.client.HTTPException as exc:
-        raise OSError(f"broken HTTP answer: {exc!r}") from exc
+        # An InvalidURL quotes the address, and with it the login it may carry.
+        why = "InvalidURL" if isinstance(exc, http.client.InvalidURL) else repr(exc)
+        raise OSError(f"broken HTTP answer: {why}") from exc
 
 
 def fetch(url: str, headers: dict[str, str] | None = None) -> str:
@@ -2017,7 +2019,7 @@ def scrape(args: argparse.Namespace, targets: list[dict[str, str]]) -> dict[str,
                     pass
             sglang[target["id"] or target["url"]] = {"target": target, **parsed}
         except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
-            name = target.get("id") or target.get("url")
+            name = target.get("id") or _without_userinfo(target["url"])
             if connection_refused(exc) and on_demand_idle(target):
                 sglang[target["id"] or target["url"]] = {"target": target, "idle": True}
                 return
