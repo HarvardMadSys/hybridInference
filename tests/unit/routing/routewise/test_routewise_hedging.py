@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
 import time
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from llm_routewise.core import CheckpointBackupDispatch
@@ -78,6 +79,20 @@ class _FakeEventSink:
     ) -> None:
         self.failures.append((endpoint_id, reason))
         self.failure_excs.append(exc)
+
+
+class _ClientLeavesOnFailure(_FakeEventSink):
+    """Cancels *request* in the loop turn after the failure of *endpoint_id* is recorded."""
+
+    def __init__(self, endpoint_id: str) -> None:
+        super().__init__()
+        self.endpoint_id = endpoint_id
+        self.request: asyncio.Task[Any] | None = None
+
+    def record_failure(self, endpoint_id: str, **details: Any) -> None:
+        super().record_failure(endpoint_id, **details)
+        if endpoint_id == self.endpoint_id:
+            asyncio.get_running_loop().call_soon(self.request.cancel, "client left")
 
 
 @pytest.mark.unit
@@ -357,6 +372,28 @@ class TestHedgedAdapterNonStreaming:
             "error": "backup boom",
         } in hedged.failed_attempts
         assert len(hedged.failed_attempts) == 2
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_while_the_sleeping_backup_is_stopped_ends_the_request(self):
+        """The cancellation comes through as it was sent, and no backup is asked."""
+        sink = _ClientLeavesOnFailure("test:primary")
+        backup = _make_fake_adapter(provider="backup")
+        backup.chat_completion = AsyncMock(return_value={"source": "backup"})
+        hedged = HedgedAdapter(
+            primary=_make_fake_adapter(provider="primary", chat_error=RuntimeError("down")),
+            backup=backup,
+            hedge_threshold_sec=3600.0,
+            event_sink=sink,
+        )
+
+        sink.request = asyncio.create_task(
+            hedged.chat_completion([{"role": "user", "content": "hi"}])
+        )
+        # anyio knows the cancellation of its scope by the message.
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            await sink.request
+
+        backup.chat_completion.assert_not_called()
 
 
 # ===========================================================================
@@ -1116,6 +1153,101 @@ class TestHedgedAdapterStreaming:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert sink.failures == []
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_as_the_primary_fails_leaves_no_unread_error(self):
+        """The race never sees that failure; asyncio must not report it as never retrieved."""
+        reports: list[str] = []
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: reports.append(context["message"])
+        )
+
+        async def _leave_as_the_primary_fails() -> None:
+            async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+                request.cancel("client left")
+                raise ConnectionError("down")
+                yield "unreachable"
+
+            primary = _make_fake_adapter(provider="primary")
+            primary.stream_chat_completion = _stream
+            hedged = HedgedAdapter(
+                primary=primary,
+                backup=_make_fake_adapter(provider="backup"),
+                hedge_threshold_sec=3600.0,
+                event_sink=_FakeEventSink(),
+            )
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            request = asyncio.create_task(anext(stream))
+            with pytest.raises(asyncio.CancelledError, match="client left"):
+                await request
+
+        await _leave_as_the_primary_fails()
+        await asyncio.sleep(0)  # Until then the loop holds the request that woke this task.
+        gc.collect()
+
+        assert reports == []
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_after_both_legs_failed_ends_the_request(self):
+        """The race still stops its timer then; the primary's error must not take over."""
+        sink = _ClientLeavesOnFailure("test:backup")
+        hedged = HedgedAdapter(
+            primary=_make_fake_adapter(provider="primary", stream_error=ConnectionError("down")),
+            backup=_make_fake_adapter(provider="backup", stream_error=ConnectionError("down")),
+            hedge_threshold_sec=3600.0,
+            event_sink=sink,
+        )
+
+        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        sink.request = asyncio.create_task(anext(stream))
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            await sink.request
+
+        assert [endpoint_id for endpoint_id, _ in sink.failures] == ["test:primary", "test:backup"]
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_while_the_deadline_stops_both_legs_ends_the_request(self):
+        """It cuts a closing leg short, and is raised once both have stopped and are released."""
+        events: list[str] = []
+
+        def _silent(name: str, closing: Callable[[], Any]) -> Any:
+            async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    request.cancel("client left")
+                    try:
+                        await closing()
+                    finally:
+                        events.append(f"{name} stopped")
+                yield "unreachable"
+
+            return _stream
+
+        primary = _make_fake_adapter(provider="primary")
+        primary.stream_chat_completion = _silent("primary", closing=asyncio.Event().wait)
+        backup = _make_fake_adapter(provider="backup")
+        backup.stream_chat_completion = _silent("backup", closing=lambda: asyncio.sleep(0))
+        dispatch = CheckpointBackupDispatch(
+            backup=backup,
+            elapsed_sec=0.0,
+            release=lambda: events.append("backup released"),
+        )
+        hedged = HedgedAdapter(
+            primary=primary,
+            event_sink=_FakeEventSink(),
+            hedge_checkpoints_sec=(0.0,),
+            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
+            stream_race_deadline_sec=0.01,
+        )
+
+        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        request = asyncio.create_task(anext(stream))
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            async with asyncio.timeout(5):
+                await request
+
+        assert events == ["backup stopped", "primary stopped", "backup released"]
 
 
 # ===========================================================================

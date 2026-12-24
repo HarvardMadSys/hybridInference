@@ -459,8 +459,7 @@ class HedgedAdapter(BaseAdapter):
                             # real request, let it continue.
                             if not backup_past_sleep:
                                 if backup_task in pending:
-                                    backup_task.cancel()
-                                    await _safe_await_task(backup_task)
+                                    await _stop_tasks(backup_task)
                                     pending.discard(backup_task)
                                 if self._backs_up_failure(exc):
                                     backup_task = asyncio.ensure_future(_run_backup_immediate())
@@ -927,22 +926,18 @@ class HedgedAdapter(BaseAdapter):
                 # client left while they ran, and what they did is billed.
                 dispatch_watch.report_attempt_ended(primary_leg)
                 dispatch_watch.report_attempt_ended(backup_leg)
-            _cancel_task(primary_next_task)
-            _cancel_task(backup_next_task)
-            _cancel_task(hedge_timer_task)
-            _cancel_task(race_deadline_task)
-            for task in (
-                primary_next_task,
-                backup_next_task,
-                hedge_timer_task,
-                race_deadline_task,
-            ):
-                if task is not None:
-                    await _safe_await_task(task)
-            await self._finish_stream_backup(
-                next_task=backup_next_task,
-                close_generator=True,
-            )
+            try:
+                await _stop_tasks(
+                    primary_next_task,
+                    backup_next_task,
+                    hedge_timer_task,
+                    race_deadline_task,
+                )
+            finally:
+                await self._finish_stream_backup(
+                    next_task=backup_next_task,
+                    close_generator=True,
+                )
             raise
         finally:
             # As in chat_completion: a leg's error holds this frame.
@@ -1026,6 +1021,32 @@ def _cancel_task(task: asyncio.Task[Any] | None) -> None:
     """Cancel a task if it exists and is not done."""
     if task is not None and not task.done():
         task.cancel()
+
+
+async def _stop_tasks(*tasks: asyncio.Task[Any] | None) -> None:
+    """Cancel the tasks and wait until they have stopped, whatever they end with.
+
+    As in ``_safe_aclose``, a cancellation delivered to this task remains
+    observable to the caller: it is raised once the tasks have stopped.
+    Awaiting a cancelled task would hide it, since both end that wait alike.
+    """
+    for task in tasks:
+        _cancel_task(task)
+    try:
+        if running := [task for task in tasks if task is not None and not task.done()]:
+            # Raises this task's own cancellation, and nothing the tasks end with.
+            await asyncio.wait(running)
+    except asyncio.CancelledError:
+        # Passed on to a task that is still closing, as in ``_safe_aclose``.
+        for task in running:
+            _cancel_task(task)
+        raise
+    finally:
+        for task in tasks:
+            if task is not None:
+                # Also reads the error of a task that had already failed, which
+                # asyncio would otherwise log as never retrieved.
+                await _safe_await_task(task)
 
 
 def _normalize_checkpoints(checkpoints: Sequence[float]) -> tuple[float, ...]:
