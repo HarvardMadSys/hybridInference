@@ -1012,12 +1012,15 @@ async def _clear_env_tombstone_for_key(
 
     Unlike :func:`_clear_env_tombstone` this is a no-op — no store write, no
     audit entry — when the key was never disabled, so it is safe to call on
-    every add. A store failure is logged and treated as "no tombstone": the add
-    itself must not fail because the tombstone table was unreadable.
+    every add. An env copy that was removed stays removed: the added row serves
+    the value on its own, and nothing serves it once that row is gone. A store
+    failure is logged and treated as "no tombstone": the add itself must not
+    fail because the tombstone table was unreadable.
     """
     key_hash = dynamic_keys.env_key_hash(raw_key)
     try:
         tombstones = await op_store.list_disabled_provider_env_keys(provider)
+        removed = await _is_removed_env_key(op_store, provider, key_hash)
     except Exception as exc:
         logger.warning(
             "failed to check disabled env keys for provider=%r while adding a key: %s",
@@ -1027,7 +1030,7 @@ async def _clear_env_tombstone_for_key(
         return False
 
     tombstoned = any(key_hash == existing for existing, _prefix in tombstones)
-    if not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash):
+    if removed or (not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash)):
         return False
 
     await _clear_env_tombstone(op_store, provider, key_hash, actor)

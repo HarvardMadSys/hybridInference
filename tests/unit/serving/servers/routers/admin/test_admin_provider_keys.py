@@ -1450,6 +1450,61 @@ async def test_boot_enforces_tombstone_on_single_key_adapter(store):
 
 
 @pytest.mark.asyncio
+async def test_a_database_key_serves_beside_its_disabled_env_copy(store):
+    """A tombstone holds back the env copy only, also when another key joins the pool."""
+    shared, other = "shared-zai-boot-iiiiiiiiiiii", "sk-zai-boot-jjjjjjjjjjjj"
+    adapter = _env_adapter("zai", [shared])
+    await store.disable_provider_env_key(
+        provider="zai",
+        key_hash=dynamic_keys.env_key_hash(shared),
+        key_prefix="shared-z...iiii",
+        disabled_by=None,
+    )
+    for raw in (shared, other):
+        await store.add_provider_key(provider="zai", api_key=raw, label=None, created_by="admin")
+
+    await dynamic_keys.apply_db_keys_at_boot(store)
+
+    assert set(adapter._key_pool.snapshot_keys()) == {shared, other}
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_database_key_is_not_kept_by_the_next_added_key(client):
+    """A route with a single ``api_key`` gets its pool, with that key in it, from the next one."""
+    http, store = client
+    raw, other = "shared-zai-ended-mmmmmmmmmmmm", "sk-zai-ended-nnnnnnnnnnnn"
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="single-key-model",
+            name="single-key-model",
+            provider="zai",
+            base_url="https://api.example.com",
+            api_key=raw,
+        )
+    )
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    await store.disable_provider_env_key(
+        provider="zai",
+        key_hash=dynamic_keys.env_key_hash(raw),
+        key_prefix="shared-z...mmmm",
+        disabled_by=None,
+    )
+    key_id = await store.add_provider_key(
+        provider="zai", api_key=raw, label=None, created_by="admin"
+    )
+    await dynamic_keys.reconcile_db_keys(store)
+    assert adapter._key_pool is None
+
+    disabled = await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    added = await http.post(
+        "/admin/provider-keys", json={"provider": "zai", "api_key": other}, headers=AUTH
+    )
+
+    assert (disabled.status_code, added.status_code) == (200, 201)
+    assert adapter._key_pool.snapshot_keys() == [other]
+
+
+@pytest.mark.asyncio
 async def test_add_reports_zero_pools_when_no_capable_adapter(client):
     """A provider with no pool-capable adapter reports pools_updated == 0.
 
@@ -1559,6 +1614,69 @@ async def test_adding_a_tombstoned_key_clears_its_env_tombstone(client, monkeypa
     entries = [k for k in listing.json()["keys"] if k["key_prefix"] == f"{raw[:8]}...{raw[-4:]}"]
     assert len(entries) == 1, entries
     assert entries[0]["status"] == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["disable", "delete"])
+async def test_adding_a_removed_env_key_leaves_its_env_copy_removed(client, monkeypatch, ending):
+    """The database key serves on its own, and nothing serves the value after it.
+
+    The env copy's reservation went with its removal: back in the pools, it
+    would serve every tier.
+    """
+    http, store = client
+    raw = "env-zai-moved-to-db-hhhhhhhh"
+    monkeypatch.setenv("ZAI_API_KEY", raw)
+    monkeypatch.setattr(app_config, "update", _blank_saved_settings)
+    adapter = _env_adapter("zai", [raw])
+    key_hash = dynamic_keys.env_key_hash(raw)
+    removed = await http.post(
+        "/admin/provider-keys/remove-env",
+        json={"provider": "zai", "env_key_id": f"env:{key_hash[:32]}"},
+        headers=AUTH,
+    )
+    assert removed.status_code == 200, removed.text
+
+    added = await http.post(
+        "/admin/provider-keys",
+        json={"provider": "zai", "api_key": raw, "min_role": "pro"},
+        headers=AUTH,
+    )
+
+    assert added.status_code == 201, added.text
+    assert added.json()["pools_updated"] == 1
+    assert adapter._key_pool.snapshot_min_roles() == {raw: "pro"}
+    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
+    assert [(key["source"], key["status"]) for key in listing.json()["keys"]] == [("db", "active")]
+
+    row = f"/admin/provider-keys/{added.json()['key']['id']}"
+    ended = await (
+        http.delete(row, headers=AUTH)
+        if ending == "delete"
+        else http.post(f"{row}/disable", headers=AUTH)
+    )
+    assert ended.status_code == 200, ended.text
+    assert adapter._key_pool.snapshot_keys() == []
+    assert store.removed == {("zai", key_hash)}
+
+
+@pytest.mark.asyncio
+async def test_a_key_is_added_when_the_removed_keys_cannot_be_read(client, monkeypatch):
+    http, store = client
+    raw = "sk-zai-unread-kkkkkkkk"
+    adapter = _env_adapter("zai", ["env-zai-unread-llllllll"])
+    monkeypatch.setattr(
+        store.services.operational_store,
+        "list_removed_provider_env_key_hashes",
+        AsyncMock(side_effect=RuntimeError("unreadable")),
+    )
+
+    added = await http.post(
+        "/admin/provider-keys", json={"provider": "zai", "api_key": raw}, headers=AUTH
+    )
+
+    assert added.status_code == 201, added.text
+    assert raw in adapter._key_pool.snapshot_keys()
 
 
 @pytest.mark.asyncio

@@ -687,6 +687,9 @@ adapters ignore them, so gate those models with `required_role`.
 environment key for good: it blanks the settings that contain it and blocks
 re-enabling until it's configured again.
 
+- Adding the same key in the Keys tab creates a database key with its own
+  `min_role`. The environment key stays removed, so no request uses the
+  credential once that database key is disabled or deleted.
 - Catalog routes that referenced it (`api_key: ${DEEPSEEK_API_KEY}` or an
   `api_keys` entry) keep serving after a restart on the provider's other key
   settings and Keys-tab keys. With neither, the route isn't registered and a

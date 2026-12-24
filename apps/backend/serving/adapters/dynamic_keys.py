@@ -1078,6 +1078,8 @@ def remove_key_from_pools(provider: str, key: str) -> int:
     global _credential_mutation_seq
     with _lock:
         _credential_mutation_seq += 1
+        # Or the next added key would keep its disabled env copy (``add_key_to_provider``).
+        _db_injected_keys.get(provider, set()).discard(key)
         pools = _pools_for_provider_locked(provider)
         return sum(1 for pool in pools if pool.remove_key(key))
 
@@ -1234,7 +1236,11 @@ def add_key_to_provider(provider: str, key: str, min_role: str | None = None) ->
         # except the key that route is bound to, which ``reconcile_db_keys``
         # would also put back (``sources.bound_db & active``).
         disabled_ids = _db_injection_disabled_adapter_ids.get(provider, set())
-        disabled = _disabled_env_key_hashes.get(provider, set())
+        # An env key is disabled by the hash of its value, which a DB key can
+        # share: attaching another key leaves that DB key in the pools.
+        disabled = _disabled_env_key_hashes.get(provider, set()) - {
+            env_key_hash(injected) for injected in _db_injected_keys.get(provider, ())
+        }
         sources = _adapter_key_sources.get(provider, {})
 
         def receives(adapter: object) -> bool:
