@@ -189,6 +189,17 @@ async def test_a_request_not_sampled_or_filtered_out_leaves_no_trace():
         assert not gw.runner.counts
 
 
+async def test_no_research_replay_after_the_site_removes_its_platform():
+    candidate = _candidate()
+    gw = await _gateway(candidate, _experiment(experiment_id="oe-historical"))
+    try:
+        assert await gw.runner.capture(_capture()) is None
+    finally:
+        await gw.close()
+    assert candidate.calls == []
+    assert gw.store.rows == []
+
+
 async def test_only_a_routed_model_an_experiment_runs_on_is_sampled():
     gw = await _gateway(
         extra_routes={"chat-b": [(Upstream(model_config("b", model="chat-b"), text="x"), 1.0)]}

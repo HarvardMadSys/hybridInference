@@ -179,90 +179,42 @@ async def pool():
         await conn.close()
 
 
-def _group(report, *user_ids):
-    for group in report["groups"]:
-        if group["user_ids"] == sorted(user_ids):
-            return group
-    raise AssertionError(
-        f"no group {sorted(user_ids)} in {[g['user_ids'] for g in report['groups']]}"
-    )
+class _Evidence:
+    def __init__(self, accounts, **rows):
+        self.candidates = {"hours-a"}
+        self.rows = rows
+        self.accounts = accounts
+
+    def add_activity(self, **rows):
+        self.rows.update({k: list(v) for k, v in rows.items()})
+
+    def report(self, **bounds):
+        return {**self.rows, **bounds}
 
 
-def _evidence(group):
-    [link] = group["links"]
-    return {item["kind"]: item for item in link["evidence"]}
-
-
-async def test_the_scan_reads_every_kind_of_evidence(pool):
+async def test_only_candidates_get_hourly_data(pool):
     async with pool.acquire() as conn:
-        report = (await gather_duplicate_scan(conn, days=14, now=NOW)).report()
-
-    assert sorted(group["user_ids"] for group in report["groups"]) == [
-        ["alias-a", "alias-b"],
-        ["browser-a", "browser-b"],
-        ["burst-a", "burst-b"],
-        ["hours-a", "hours-b"],
-    ]
+        window = await gather_duplicate_scan(conn, scan_factory=_Evidence, days=14, now=NOW)
+    report = window.report(min_score=4, limit=12)
     assert report["since"] == NOW - timedelta(days=14)
-    assert report["oversized"] == []
-
-    burst = _evidence(_group(report, "burst-a", "burst-b"))
-    assert set(burst) == {"signup_burst", "signup_ip"}
-    assert burst["signup_burst"]["detail"] == f"Registered 3 minutes apart from {HOME}"
-
-    hours = _group(report, "hours-a", "hours-b")
-    assert set(_evidence(hours)) == {"request_ip", "co_active", "same_client"}
-    assert _evidence(hours)["co_active"]["detail"] == (
-        f"Sent requests from {OFFICE} in the same clock hour, 3 times"
-    )
-    assert {member["user_id"]: member["requests"] for member in hours["members"]} == {
-        "hours-a": 6,
-        "hours-b": 6,
-    }
-
-    alias = _group(report, "alias-a", "alias-b")
-    assert _evidence(alias)["email_alias"]["detail"] == (
-        f"Their email addresses reach one mailbox, samsmith@{GMAIL}"
-    )
-    assert [member["status"] for member in alias["members"]] == ["active", "suspended"]
-
-    browser = _group(report, "browser-a", "browser-b")
-    assert set(_evidence(browser)) == {"same_browser"}
+    assert report["limit"] == 12
+    assert {row[0] for row in report["signups"]} == {"burst-a", "burst-b", "staff"}
+    assert {row[0] for row in report["logins"]} == {"hours-a"}
+    assert {row[0] for row in report["hours"]} == {"hours-a"}
+    assert sum(row[3] for row in report["hours"]) == 6
+    assert any(set(users) == {"alias-a", "alias-b"} for _, users in report["mailboxes"])
+    assert {row[1] for row in report["browsers"]} == {"browser-a", "browser-b"}
 
 
-async def test_the_scan_leaves_out_what_is_not_a_persons_own(pool):
-    async with pool.acquire() as conn:
-        report = (await gather_duplicate_scan(conn, days=14, now=NOW)).report()
-
-    linked = {user_id for group in report["groups"] for user_id in group["user_ids"]}
-    # The admin and the admin-created service account share HOME but are the
-    # operator's; batch, agent and probe traffic is the gateway's; "lone" is
-    # active only outside the window or through failed sign-ins.
-    assert linked.isdisjoint({"staff", "robot", "batchy", "lone"})
-    # Active in the window: the burst pair, the hours pair, alias-a and
-    # browser-a. Their partners alias-b and browser-b are linked through them.
-    assert report["accounts_scanned"] == 6
-
-
-async def test_a_short_window_drops_older_evidence(pool):
-    async with pool.acquire() as conn:
-        report = (await gather_duplicate_scan(conn, days=1, now=NOW)).report()
-
-    # The registrations are two days old, the shared hours but one are older
-    # than a day, and alias-a was last active 30 hours ago. The browser holds:
-    # browser-a sent a request five hours ago.
-    assert sorted(group["user_ids"] for group in report["groups"]) == [
-        ["browser-a", "browser-b"],
-    ]
-
-
-async def test_the_log_store_runs_the_scan_on_its_pool(pool):
+async def test_features_have_no_score_and_obey_account_filter(pool):
     store = PostgresLogStore(pool, fence_secret=postgres.FENCE_SECRET)
-
-    report = await store.scan_duplicate_accounts(days=14, min_score=7, limit=1)
-
-    assert report["total_groups"] == 2  # the browser (8) and the shared hours (7)
-    assert [group["user_ids"] for group in report["groups"]] == [["browser-a", "browser-b"]]
+    rows = await store.get_user_activity_features(["hours-a"], days=14)
+    assert len(rows) == 1
+    assert rows[0]["user_id"] == "hours-a"
+    assert "score" not in rows[0]
+    assert rows[0]["stats"]["n_req"] == 6
+    assert rows[0]["stats"]["user_agents"] == [("acme-farm/0.1", 6)]
+    assert await store.get_user_activity_features([], days=14) == []
 
 
 async def test_a_scan_is_one_read_only_snapshot_within_its_budget(pool, monkeypatch):
@@ -276,7 +228,7 @@ async def test_a_scan_is_one_read_only_snapshot_within_its_budget(pool, monkeypa
     async with pool.acquire() as conn:
         before = await conn.fetchval("SHOW statement_timeout")
         with pytest.raises(asyncpg.QueryCanceledError):
-            await gather_duplicate_scan(conn, days=14, now=NOW, budget_sec=0.5)
+            await gather_duplicate_scan(conn, scan_factory=_Evidence, days=14, now=NOW, budget_sec=0.5)
         # The timeout was local to the scan's transaction.
         assert await conn.fetchval("SHOW statement_timeout") == before
 
@@ -290,5 +242,5 @@ async def test_a_scan_cannot_write(pool, monkeypatch):
     )
     async with pool.acquire() as conn:
         with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
-            await gather_duplicate_scan(conn, days=14, now=NOW)
+            await gather_duplicate_scan(conn, scan_factory=_Evidence, days=14, now=NOW)
         assert await conn.fetchval("SELECT count(*) FROM users WHERE id = 'intruder'") == 0

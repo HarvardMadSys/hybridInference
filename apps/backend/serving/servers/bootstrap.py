@@ -1346,14 +1346,9 @@ async def initialize() -> AppServices:
 
                             register_report_job(sched, pool)
 
-                            # The daily user portraits: an hourly check that
-                            # scans yesterday once its hour has come (off
-                            # until an administrator turns it on).
-                            from serving.admin.user_portraits import (
-                                register_portraits_job,
-                            )
+                            from serving.site_reports import schedule_reports
 
-                            register_portraits_job(sched, pool)
+                            schedule_reports(sched, pool)
 
                             # The OpenInfra rollups, weekly archives and
                             # retention, every five minutes.

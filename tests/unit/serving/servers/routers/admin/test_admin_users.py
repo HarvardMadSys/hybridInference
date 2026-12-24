@@ -1584,58 +1584,14 @@ async def test_hard_delete_reports_the_first_failure_when_the_release_also_fails
 
 
 # ========================================================================
-# Automation scores and turn averages
+# Turn averages
 # ========================================================================
-
-
-def _score_record(uid: str = "u1", *, days: int = 30, score: float = 0.9) -> dict[str, Any]:
-    return {
-        "user_id": uid,
-        "days": days,
-        "score": score,
-        "confidence": 0.8,
-        "band": "likely_automated",
-        "insufficient_data": False,
-        "n_req": 120,
-        "agent_share": 0.1,
-        "signals": {
-            "hour_spread": {"sub": 0.95, "weight": 0.4, "available": True},
-            "ua": {"sub": None, "weight": 0.2, "available": False},
-        },
-        "detail": {"hours_active": 24},
-    }
-
-
-@pytest.mark.asyncio
-async def test_bulk_automation_scores_are_returned_per_user(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.get_bulk_user_automation_scores = AsyncMock(
-        return_value={"u1": _score_record("u1", days=7), "u2": _score_record("u2", days=7)}
-    )
-
-    resp = await client.get(
-        "/admin/users/automation-scores?user_ids= u1 ,u2,,&days=7", headers=AUTH
-    )
-
-    assert resp.status_code == 200
-    log_store.get_bulk_user_automation_scores.assert_awaited_once_with(["u1", "u2"], days=7)
-    body = resp.json()
-    assert body["days"] == 7
-    assert set(body["scores"]) == {"u1", "u2"}
-    assert body["scores"]["u1"]["signals"]["hour_spread"] == {
-        "sub": 0.95,
-        "weight": 0.4,
-        "available": True,
-    }
-    assert body["scores"]["u1"]["signals"]["ua"]["sub"] is None
-    assert body["scores"]["u1"]["detail"] == {"hours_active": 24}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "store_method"),
     [
-        ("/admin/users/automation-scores", "get_bulk_user_automation_scores"),
         ("/admin/users/turn-averages", "get_bulk_user_turn_averages"),
     ],
 )
@@ -1660,205 +1616,6 @@ async def test_bulk_user_analytics_bound_the_id_list(admin_client, path, store_m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("days", [0, 91])
-@pytest.mark.parametrize(
-    "path",
-    ["/admin/users/automation-scores?user_ids=u1", "/admin/users/u1/automation-score?x=1"],
-)
-async def test_automation_score_window_is_one_to_ninety_days(admin_client, path, days):
-    client, _op_store, log_store, _log = admin_client
-    log_store.get_bulk_user_automation_scores = AsyncMock(return_value={})
-    log_store.get_user_automation_score = AsyncMock(return_value=None)
-
-    resp = await client.get(f"{path}&days={days}", headers=AUTH)
-
-    assert resp.status_code == 422
-    assert resp.json()["detail"] == "days must be between 1 and 90"
-    log_store.get_bulk_user_automation_scores.assert_not_awaited()
-    log_store.get_user_automation_score.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_user_with_no_traffic_gets_a_neutral_score_not_a_404(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.get_user_automation_score = AsyncMock(return_value=None)
-
-    resp = await client.get("/admin/users/u9/automation-score?days=14", headers=AUTH)
-
-    assert resp.status_code == 200
-    log_store.get_user_automation_score.assert_awaited_once_with("u9", days=14)
-    assert resp.json() == {
-        "user_id": "u9",
-        "days": 14,
-        "score": 0.5,
-        "confidence": 0.0,
-        "band": "mixed_or_uncertain",
-        "insufficient_data": True,
-        "n_req": 0,
-        "agent_share": 0.0,
-        "signals": {},
-        "detail": {},
-    }
-
-
-@pytest.mark.asyncio
-async def test_a_user_automation_score_is_returned_with_its_signals(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.get_user_automation_score = AsyncMock(return_value=_score_record("u1"))
-
-    resp = await client.get("/admin/users/u1/automation-score", headers=AUTH)
-
-    assert resp.status_code == 200
-    log_store.get_user_automation_score.assert_awaited_once_with("u1", days=30)
-    assert resp.json()["score"] == pytest.approx(0.9)
-    assert resp.json()["signals"]["ua"]["available"] is False
-
-
-def _duplicate_scan(**overrides: Any) -> dict[str, Any]:
-    report: dict[str, Any] = {
-        "days": 14,
-        "since": datetime(2026, 11, 6, 12, tzinfo=UTC),
-        "accounts_scanned": 40,
-        "shared_addresses": 2,
-        "shared_browsers": 0,
-        "total_groups": 1,
-        "groups": [
-            {
-                "score": 6,
-                "user_ids": ["u1", "u2"],
-                "signals": ["signup_burst", "signup_ip"],
-                "members": [
-                    {
-                        "user_id": "u1",
-                        "email": "a@example.org",
-                        "role": "free",
-                        "status": "active",
-                        "created_at": datetime(2026, 11, 20, 10, tzinfo=UTC),
-                        "requests": 12,
-                    },
-                    {"user_id": "u2", "email": "b@example.org", "status": "pending_approval"},
-                ],
-                "links": [
-                    {
-                        "user_ids": ["u1", "u2"],
-                        "weight": 6,
-                        "evidence": [
-                            {
-                                "kind": "signup_burst",
-                                "weight": 3,
-                                "addresses": ["198.51.100.7"],
-                                "detail": "Registered 4 minutes apart from 198.51.100.7",
-                            },
-                            {
-                                "kind": "signup_ip",
-                                "weight": 3,
-                                "addresses": ["198.51.100.7"],
-                                "detail": "Both registered from 198.51.100.7",
-                            },
-                        ],
-                    }
-                ],
-            }
-        ],
-        "oversized": [{"user_ids": [f"x{i}" for i in range(12)]}],
-    }
-    report.update(overrides)
-    return report
-
-
-@pytest.mark.asyncio
-async def test_duplicate_account_scan_returns_the_groups_with_their_evidence(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
-
-    resp = await client.get("/admin/users/duplicate-accounts", headers=AUTH)
-
-    assert resp.status_code == 200
-    log_store.scan_duplicate_accounts.assert_awaited_once_with(days=14, min_score=5, limit=100)
-    body = resp.json()
-    assert body["accounts_scanned"] == 40
-    assert body["shared_addresses"] == 2
-    [group] = body["groups"]
-    assert group["user_ids"] == ["u1", "u2"]
-    assert group["members"][1] == {
-        "user_id": "u2",
-        "email": "b@example.org",
-        "login_name": None,
-        "phone": None,
-        "user_name": None,
-        "role": "free",
-        "status": "pending_approval",
-        "created_at": None,
-        "requests": 0,
-    }
-    assert group["links"][0]["evidence"][0]["addresses"] == ["198.51.100.7"]
-    assert len(body["oversized"][0]["user_ids"]) == 12
-
-
-@pytest.mark.asyncio
-async def test_duplicate_account_scan_passes_its_bounds_to_the_store(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan(days=90))
-
-    resp = await client.get(
-        "/admin/users/duplicate-accounts?days=90&min_score=12&limit=500", headers=AUTH
-    )
-
-    assert resp.status_code == 200
-    log_store.scan_duplicate_accounts.assert_awaited_once_with(days=90, min_score=12, limit=500)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("query", "detail"),
-    [
-        ("days=0", "days must be between 1 and 90"),
-        ("days=91", "days must be between 1 and 90"),
-        ("min_score=0", "min_score must be between 1 and 100"),
-        ("min_score=101", "min_score must be between 1 and 100"),
-        ("limit=0", "limit must be between 1 and 500"),
-        ("limit=501", "limit must be between 1 and 500"),
-    ],
-)
-async def test_duplicate_account_scan_refuses_out_of_range_bounds(admin_client, query, detail):
-    client, _op_store, log_store, _log = admin_client
-    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
-
-    resp = await client.get(f"/admin/users/duplicate-accounts?{query}", headers=AUTH)
-
-    assert resp.status_code == 422
-    assert resp.json()["detail"] == detail
-    log_store.scan_duplicate_accounts.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [TimeoutError(), asyncpg.QueryCanceledError("canceled")])
-async def test_a_duplicate_account_scan_that_runs_out_of_time_says_so(admin_client, error):
-    client, _op_store, log_store, _log = admin_client
-    log_store.scan_duplicate_accounts = AsyncMock(side_effect=error)
-
-    resp = await client.get("/admin/users/duplicate-accounts?days=90", headers=AUTH)
-
-    assert resp.status_code == 504
-    assert resp.json()["detail"] == "The scan did not finish in time. Try a shorter window."
-
-
-@pytest.mark.asyncio
-async def test_duplicate_account_scan_is_admin_only(admin_client):
-    client, _op_store, log_store, _log = admin_client
-    log_store.scan_duplicate_accounts = AsyncMock(return_value=_duplicate_scan())
-
-    anonymous = await client.get("/admin/users/duplicate-accounts")
-    wrong = await client.get(
-        "/admin/users/duplicate-accounts", headers={"Authorization": "Bearer not-the-admin"}
-    )
-
-    assert anonymous.status_code == 401
-    assert wrong.status_code in (401, 403)
-    log_store.scan_duplicate_accounts.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_bulk_turn_averages_are_returned_per_user(admin_client):
     client, _op_store, log_store, _log = admin_client
     log_store.get_bulk_user_turn_averages = AsyncMock(
@@ -1879,15 +1636,11 @@ async def test_bulk_turn_averages_are_returned_per_user(admin_client):
 @pytest.mark.parametrize(
     "path",
     [
-        "/admin/users/automation-scores?user_ids=u1",
-        "/admin/users/u1/automation-score",
         "/admin/users/turn-averages?user_ids=u1",
     ],
 )
 async def test_user_analytics_are_admin_only(admin_client, path):
     client, _op_store, log_store, _log = admin_client
-    log_store.get_bulk_user_automation_scores = AsyncMock(return_value={})
-    log_store.get_user_automation_score = AsyncMock(return_value=None)
     log_store.get_bulk_user_turn_averages = AsyncMock(return_value={})
 
     anonymous = await client.get(path)
@@ -1895,8 +1648,6 @@ async def test_user_analytics_are_admin_only(admin_client, path):
 
     assert anonymous.status_code == 401
     assert wrong.status_code in (401, 403)
-    log_store.get_bulk_user_automation_scores.assert_not_awaited()
-    log_store.get_user_automation_score.assert_not_awaited()
     log_store.get_bulk_user_turn_averages.assert_not_awaited()
 
 

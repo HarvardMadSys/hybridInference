@@ -10,7 +10,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from serving.accounting import get_accounting_policy
-from serving.analytics.automation_score import score_users_from_logs
+from serving.analytics.automation_score import aggregate_user_activity
 from serving.analytics.duplicate_accounts import (
     SCAN_BUDGET_SEC,
     ScannedWindow,
@@ -57,6 +57,7 @@ from serving.utils.single_flight import SingleFlightCache
 from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
+    from serving.analytics.duplicate_accounts import AccountScan
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     import asyncpg
@@ -1018,36 +1019,17 @@ class PostgresLogStore(LogStore):
             if m["early_requests"]
         }
 
-    async def get_user_automation_score(
-        self, user_id: str, *, days: int = 30
-    ) -> dict[str, Any] | None:
-        """Return the automation score for one user, or ``None`` with no traffic.
-
-        See :mod:`serving.analytics.automation_score`: HIGH (→1) means the user's
-        ``api_logs`` over the trailing ``days`` look script/batch/cron-driven, LOW
-        (→0) interactive-human (incl. human-driven coding agents).
-        """
-        async with self.pool.acquire() as conn:
-            records = await score_users_from_logs(conn, days=days, user_ids=[user_id])
-        return records[0] if records else None
-
-    async def get_bulk_user_automation_scores(
+    async def get_user_activity_features(
         self, user_ids: list[str], *, days: int = 30
-    ) -> dict[str, dict[str, Any]]:
-        """Return ``{user_id: automation-score record}`` for many users.
-
-        One round-trip scores every requested user over the trailing ``days``
-        window. Users with no traffic in the window are omitted (the caller
-        renders a placeholder). See :mod:`serving.analytics.automation_score`.
-        """
+    ) -> list[dict[str, Any]]:
+        """Gather aggregate activity for one page of accounts in a single batch."""
         if not user_ids:
-            return {}
+            return []
         async with self.pool.acquire() as conn:
-            records = await score_users_from_logs(conn, days=days, user_ids=user_ids)
-        return {r["user_id"]: r for r in records}
+            return await aggregate_user_activity(conn, days=days, user_ids=user_ids)
 
     async def scan_duplicate_accounts(
-        self, *, days: int, min_score: int, limit: int
+        self, *, scan_factory: Callable[..., AccountScan], days: int, min_score: int, limit: int
     ) -> dict[str, Any]:
         """Return the groups of accounts that may belong to one person.
 
@@ -1065,10 +1047,10 @@ class PostgresLogStore(LogStore):
             asyncpg.QueryCanceledError: The database cancelled a statement
                 that ran past the budget.
         """
-        window = await self._duplicate_scans.get(days, lambda: self._scan_window(days))
+        window = await self._duplicate_scans.get((scan_factory, days), lambda: self._scan_window(scan_factory, days))
         return window.report(min_score=min_score, limit=limit)
 
-    async def _scan_window(self, days: int) -> ScannedWindow:
+    async def _scan_window(self, scan_factory: Callable[..., AccountScan], days: int) -> ScannedWindow:
         # The wait for another scan spends this one's budget, so a request
         # queued behind it gives up within the budget rather than start late.
         deadline = time.monotonic() + SCAN_BUDGET_SEC
@@ -1077,7 +1059,7 @@ class PostgresLogStore(LogStore):
         try:
             async with self.pool.acquire() as conn:
                 return await gather_duplicate_scan(
-                    conn, days=days, budget_sec=deadline - time.monotonic()
+                    conn, scan_factory=scan_factory, days=days, budget_sec=deadline - time.monotonic()
                 )
         finally:
             self._duplicate_scan_lock.release()

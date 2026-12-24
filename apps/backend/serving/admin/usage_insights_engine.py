@@ -1,28 +1,7 @@
-"""Which engine runs the Usage Insights analyses: this gateway's API or an external agent.
+"""HTTP transport for an explicitly configured analysis bridge.
 
-Every Usage Insights caller sends one system prompt and one user message to an
-analysis model through :func:`call`: the on-demand analysis
-(:mod:`serving.servers.routers.admin.usage_insights`), the daily user portraits
-(:mod:`serving.admin.user_portraits`) and their month summaries
-(:mod:`serving.admin.user_portrait_summaries`). An administrator picks the
-engine in Admin → Settings → Usage Insights:
-
-- ``gateway`` (the default): this gateway's own OpenAI-compatible API, with
-  the Usage Insights API key and model.
-- ``agent``: an agent CLI on the deployment's host, such as Claude Code
-  (``claude-p``), Antigravity (``agy``) or Grok, reached through the host's
-  agent bridge, which runs it headless with every tool disabled. The prompts
-  then go to that agent's provider, under the account it is signed in with.
-
-The bridge leaves its address and token for the backend in the deployment's
-data directory: ``url`` and ``token`` in :data:`DEFAULT_AGENTS_DIR`
-(``/app/var/data/agent-bridge`` in the container), which the host's
-``var/data`` is mounted on. So the backend finds an installed bridge by
-itself; :data:`ENV_AGENTS_URL` and :data:`ENV_AGENTS_TOKEN` override the
-files where a deployment has no such directory. Either way it is operator
-configuration, never request input: the analyses carry sampled user prompts,
-so where they go must not be choosable from a request (the same rule as
-``usage_insights._analysis_base_url``).
+The deployment owns model selection, prompts, settings and job scheduling.
+Only an operator can configure where sampled content may be sent.
 """
 
 from __future__ import annotations
@@ -45,37 +24,19 @@ from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator
 
 logger = get_logger(__name__)
 
-SETTING_ENGINE = "usage_insights_engine"
-SETTING_AGENT = "usage_insights_agent"
-SETTING_AGENT_MODEL = "usage_insights_agent_model"
-
-#: Where the host's agent bridge copies its ``url`` and ``token`` (relative
-#: to the backend's directory, ``/app`` in the container).
-DEFAULT_AGENTS_DIR = "var/data/agent-bridge"
 ENV_AGENTS_DIR = "USAGE_INSIGHTS_AGENTS_DIR"
 #: Overrides for the files, for a deployment without that directory.
 ENV_AGENTS_URL = "USAGE_INSIGHTS_AGENTS_URL"
 ENV_AGENTS_TOKEN = "USAGE_INSIGHTS_AGENTS_TOKEN"
 
-NO_BRIDGE = (
-    "No agent bridge found: the host's agent bridge leaves its address and token in "
-    f"{DEFAULT_AGENTS_DIR}/ (url, token) once it runs."
-)
-STALE_TOKEN = (
-    f"the agent bridge refused this gateway's token: the copy in {DEFAULT_AGENTS_DIR}/ "
-    "is out of date (the bridge refreshes it within five minutes), or the bridge process "
-    "predates this release: restart it"
-)
+NO_BRIDGE = "No agent bridge configured. Set its address and token or its directory."
+STALE_TOKEN = "the agent bridge refused this gateway's token. Check the bridge configuration."
 
-#: An administrator waits for an interactive analysis, and the edge cuts a
-#: request near 125 s; an agent starts slower than an API call does.
-AGENT_INTERACTIVE_TIMEOUT_SEC = 100
-#: Off the request path: the daily portrait sweep.
-AGENT_BACKGROUND_TIMEOUT_SEC = 600
+
 #: One connectivity test.
 AGENT_TEST_TIMEOUT_SEC = 90
 #: The bridge re-detects agents on request; that runs a few CLI commands.
@@ -110,15 +71,19 @@ class AnalysisEngine:
         return self.model
 
 
-def agents_dir() -> Path:
+def agents_dir() -> Path | None:
     """The directory the bridge copies its ``url`` and ``token`` into."""
-    return Path(os.getenv(ENV_AGENTS_DIR) or DEFAULT_AGENTS_DIR)
+    directory = (os.getenv(ENV_AGENTS_DIR) or "").strip()
+    return Path(directory) if directory else None
 
 
 def _dropin(name: str) -> str | None:
     """One small file the bridge left in :func:`agents_dir`, stripped, or None."""
+    directory = agents_dir()
+    if directory is None:
+        return None
     try:
-        with (agents_dir() / name).open("rb") as f:
+        with (directory / name).open("rb") as f:
             return f.read(4096).decode("utf-8", "replace").strip() or None
     except OSError:
         return None
@@ -138,114 +103,6 @@ def agents_token() -> str | None:
 def agents_configured() -> bool:
     """Whether this deployment has an agent bridge: both its URL and token are known."""
     return bool(agents_url() and agents_token())
-
-
-def _ui():
-    from serving.servers.routers.admin import usage_insights
-
-    return usage_insights
-
-
-def setting_keys() -> tuple[str, ...]:
-    """Every site_settings key :func:`resolve` reads."""
-    ui = _ui()
-    return (
-        SETTING_ENGINE,
-        SETTING_AGENT,
-        SETTING_AGENT_MODEL,
-        ui._SETTING_API_KEY,
-        ui._SETTING_MODEL,
-    )
-
-
-def resolve(
-    values: Mapping[str, str | None], *, model_override: str | None = None
-) -> AnalysisEngine:
-    """The engine the settings in *values* name.
-
-    *model_override* replaces the gateway model (the portraits' own model);
-    it does not apply to an agent.
-    """
-    ui = _ui()
-    kind = (values.get(SETTING_ENGINE) or "gateway").strip().lower()
-    if kind == "agent":
-        agent = (values.get(SETTING_AGENT) or "").strip() or None
-        model = (values.get(SETTING_AGENT_MODEL) or "").strip()
-        problem = None
-        if not agents_configured():
-            problem = (
-                f"Usage Insights is set to run through an external agent. {NO_BRIDGE} "
-                "Install the bridge, or switch back to this gateway's API in "
-                "Admin → Settings → Usage Insights."
-            )
-        elif not agent:
-            problem = "No agent chosen: pick one in Admin → Settings → Usage Insights."
-        return AnalysisEngine("agent", model, agent=agent, problem=problem)
-    api_key = (values.get(ui._SETTING_API_KEY) or "").strip() or None
-    model = (model_override or values.get(ui._SETTING_MODEL) or ui._DEFAULT_MODEL).strip()
-    problem = (
-        None
-        if api_key
-        else (
-            "No analysis API key configured. The analysis runs through this gateway, "
-            "so add one of its own API keys in Admin → Settings → Usage Insights."
-        )
-    )
-    return AnalysisEngine("gateway", model, api_key=api_key, problem=problem)
-
-
-async def from_conn(conn: Any, *, model_override: str | None = None) -> AnalysisEngine:
-    """The engine, read from ``site_settings`` on an asyncpg connection."""
-    rows = await conn.fetch(
-        "SELECT key, value FROM site_settings WHERE key = ANY($1::text[])", list(setting_keys())
-    )
-    return resolve({row["key"]: row["value"] for row in rows}, model_override=model_override)
-
-
-async def from_store(op_store: Any) -> AnalysisEngine:
-    """The engine, read through the operational store."""
-    ui = _ui()
-    return resolve({key: await ui._read_setting(op_store, key) for key in setting_keys()})
-
-
-async def call(
-    engine: AnalysisEngine,
-    content: str,
-    *,
-    system_prompt: str,
-    max_tokens: int,
-    timeout_sec: float,
-    interactive: bool,
-    user_agent: str,
-) -> str:
-    """Send *system_prompt* and *content* to *engine*; return the answer text.
-
-    *timeout_sec* bounds a gateway call; an agent gets
-    :data:`AGENT_INTERACTIVE_TIMEOUT_SEC` or :data:`AGENT_BACKGROUND_TIMEOUT_SEC`.
-    Every failure is an :class:`HTTPException` with an administrator-readable
-    detail.
-    """
-    if engine.problem:
-        raise HTTPException(400, engine.problem)
-    if engine.kind == "agent":
-        return await call_agent(
-            engine,
-            content,
-            system_prompt=system_prompt,
-            timeout_sec=AGENT_INTERACTIVE_TIMEOUT_SEC
-            if interactive
-            else AGENT_BACKGROUND_TIMEOUT_SEC,
-            user_agent=user_agent,
-        )
-    return await _ui()._call_analysis_model(
-        engine.api_key,
-        engine.model,
-        content,
-        system_prompt=system_prompt,
-        max_tokens=max_tokens,
-        timeout_sec=timeout_sec,
-        user_agent=user_agent,
-    )
 
 
 def _bridge_headers(user_agent: str) -> dict[str, str]:

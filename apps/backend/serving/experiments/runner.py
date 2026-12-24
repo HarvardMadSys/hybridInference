@@ -73,6 +73,8 @@ from serving.experiments.filters import (
 )
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_prompt
+from serving.experiments.research_policy import is_research_id
+from serving.site_reports import site_reports
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -371,6 +373,12 @@ class ExperimentRunner:
                     source="batch" if capture.batch is not None else "interactive",
                     prompt_chars=prompt_chars(capture.surface, dict(capture.body)),
                 )
+            # An old row may still be running when a site removes the platform.
+            # Never replay it without both a mounted platform and a consent filter.
+            if is_research_id(experiment.experiment_id) and (
+                site_reports().research_platform is None or not experiment.filters.research_consent_only
+            ):
+                continue
             if rejection(experiment.filters, features) is not None:
                 continue
             return await self._start(

@@ -15,6 +15,13 @@ import pytest_asyncio
 
 from serving.analytics import public_stats as ps
 from tests.fixtures import postgres
+from tests.fixtures.site_reports import install_stats
+
+
+@pytest.fixture(autouse=True)
+def _site(monkeypatch):
+    install_stats(monkeypatch)
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 

@@ -27,6 +27,7 @@ from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
 from serving.setup_state import refresh_setup_state
+from serving.site_reports import site_reports
 from serving.utils.sms import is_sms_enabled
 
 router = APIRouter()
@@ -119,6 +120,9 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         getattr(services, "router", None), site_invalid=site_invalid
     )
     phone_auth_enabled = is_sms_enabled()
+    panels = site_reports().panels()
+    if panels:
+        deployment_state["report_panels"] = panels
     phone_policy = (
         {"phone_auth_policy": {"default_country_code": get_settings().sms_default_country_code}}
         if phone_auth_enabled
@@ -157,6 +161,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         "features": _public_features(
             {
                 **config.features.model_dump(),
+                "public_stats": config.features.public_stats and site_reports().public_stats is not None,
                 "public_signup": public_signup,
                 "phone_auth": phone_auth_enabled,
                 "research_consent": research_consent,
