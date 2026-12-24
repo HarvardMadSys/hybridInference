@@ -24,7 +24,7 @@ from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
 logger = get_logger(__name__)
 

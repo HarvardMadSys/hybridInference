@@ -8,7 +8,6 @@ from decimal import Decimal
 from typing import Any, Literal, get_args, get_origin, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
-import asyncpg
 import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient

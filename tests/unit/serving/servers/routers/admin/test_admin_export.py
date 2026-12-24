@@ -496,12 +496,18 @@ def test_research_projection_runs_for_metadata_only_and_for_every_content_field(
         return "restricted"
 
     for content in (False, True):
-        written = "".join(export._record_pieces(
-            _make_mock_row(), include_content=content, research=ResearchExport("Example", project)
-        ))
+        written = "".join(
+            export._record_pieces(
+                _make_mock_row(),
+                include_content=content,
+                research=ResearchExport("Example", project),
+            )
+        )
         row = json.loads(written)
         assert row.pop("request_id") == "req-abc"
-        assert set(row) == ({"prompt", "response", "tools", "metadata", "request_payload"} if content else set())
+        assert set(row) == (
+            {"prompt", "response", "tools", "metadata", "request_payload"} if content else set()
+        )
         assert all(value == "restricted" for value in row.values())
 
 

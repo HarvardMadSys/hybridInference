@@ -198,10 +198,13 @@ async def test_research_replay_requires_platform_filter_and_consent(
     installed, filtered, consented, consent_policy, monkeypatch
 ):
     from fastapi import APIRouter
+
     from serving.analytics import site_reports
 
     if installed:
-        monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))
+        monkeypatch.setattr(
+            site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter())
+        )
     candidate = _candidate()
     experiment = _experiment(
         experiment_id="oe-synthetic",
@@ -218,6 +221,33 @@ async def test_research_replay_requires_platform_filter_and_consent(
     assert candidate.calls == []
     assert gw.store.rows == []
     assert not gw.runner.counts
+
+
+async def test_registered_research_experiment_can_sample_an_eligible_request(
+    consent_policy, monkeypatch
+):
+    from fastapi import APIRouter
+
+    from serving.analytics import site_reports
+
+    monkeypatch.setattr(
+        site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter())
+    )
+    candidate = _candidate()
+    experiment = _experiment(
+        experiment_id="oe-synthetic",
+        filters=ExperimentFilters(research_consent_only=True),
+    )
+    gw = await _gateway(candidate, experiment)
+    try:
+        user = {**CALLER, "research_consent_at": datetime(2000, 1, 1, tzinfo=UTC)}
+        fork = await gw.runner.capture(_capture(user_ctx=user))
+        assert fork is not None
+        gw.runner.observe_log(fork, "req_1", _row())
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    assert len(candidate.calls) == 1
 
 
 async def test_only_a_routed_model_an_experiment_runs_on_is_sampled():

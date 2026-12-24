@@ -49,7 +49,7 @@ class AccountScan(Protocol):
 
     @property
     def candidates(self) -> set[str]:
-        """IDs for which to gather hourly activity."""
+        """Return the account IDs for which to gather hourly activity."""
 
     def add_activity(
         self,
@@ -211,9 +211,7 @@ class ScannedWindow:
     since: datetime
     scan: AccountScan
 
-    def report(
-        self, *, min_score: int, limit: int
-    ) -> dict[str, Any]:
+    def report(self, *, min_score: int, limit: int) -> dict[str, Any]:
         """:meth:`AccountScan.report` for this window."""
         return self.scan.report(days=self.days, since=self.since, min_score=min_score, limit=limit)
 
@@ -241,7 +239,9 @@ async def gather_duplicate_scan(
     """
     since = (now or datetime.now(UTC)) - timedelta(days=days)
     async with conn.transaction(isolation="repeatable_read", readonly=True):
-        scan, activity = await _gather(_budgeted(conn, budget_sec), since=since, scan_factory=scan_factory)
+        scan, activity = await _gather(
+            _budgeted(conn, budget_sec), since=since, scan_factory=scan_factory
+        )
     # Hundreds of thousands of rows can take seconds, and need the database no more.
     await asyncio.to_thread(activity)
     return ScannedWindow(days=days, since=since, scan=scan)

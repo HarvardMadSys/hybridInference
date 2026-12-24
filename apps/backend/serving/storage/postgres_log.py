@@ -57,10 +57,11 @@ from serving.utils.single_flight import SingleFlightCache
 from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
-    from serving.analytics.duplicate_accounts import AccountScan
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     import asyncpg
+
+    from serving.analytics.duplicate_accounts import AccountScan
 
 logger = get_logger(__name__)
 
@@ -1047,10 +1048,14 @@ class PostgresLogStore(LogStore):
             asyncpg.QueryCanceledError: The database cancelled a statement
                 that ran past the budget.
         """
-        window = await self._duplicate_scans.get((scan_factory, days), lambda: self._scan_window(scan_factory, days))
+        window = await self._duplicate_scans.get(
+            (scan_factory, days), lambda: self._scan_window(scan_factory, days)
+        )
         return window.report(min_score=min_score, limit=limit)
 
-    async def _scan_window(self, scan_factory: Callable[..., AccountScan], days: int) -> ScannedWindow:
+    async def _scan_window(
+        self, scan_factory: Callable[..., AccountScan], days: int
+    ) -> ScannedWindow:
         # The wait for another scan spends this one's budget, so a request
         # queued behind it gives up within the budget rather than start late.
         deadline = time.monotonic() + SCAN_BUDGET_SEC
@@ -1059,7 +1064,10 @@ class PostgresLogStore(LogStore):
         try:
             async with self.pool.acquire() as conn:
                 return await gather_duplicate_scan(
-                    conn, scan_factory=scan_factory, days=days, budget_sec=deadline - time.monotonic()
+                    conn,
+                    scan_factory=scan_factory,
+                    days=days,
+                    budget_sec=deadline - time.monotonic(),
                 )
         finally:
             self._duplicate_scan_lock.release()

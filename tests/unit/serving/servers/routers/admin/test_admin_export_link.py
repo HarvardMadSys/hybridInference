@@ -314,8 +314,12 @@ def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
     assert export.ExportFilters.from_claims(older).model_exact is False
 
 
-@pytest.mark.parametrize("query", [{"include_content": "true"}, {"include_content": "false", "research_consent": "true"}])
-async def test_disabling_exports_revokes_unexpired_links_and_denies_new_ones(app, log, monkeypatch, query):
+@pytest.mark.parametrize(
+    "query", [{"include_content": "true"}, {"include_content": "false", "research_consent": "true"}]
+)
+async def test_disabling_exports_revokes_unexpired_links_and_denies_new_ones(
+    app, log, monkeypatch, query
+):
     from serving.analytics import site_reports
 
     async with _client(app) as client:

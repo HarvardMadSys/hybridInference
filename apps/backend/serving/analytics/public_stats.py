@@ -64,16 +64,17 @@ from routing.model_selection import (
 )
 from serving.analytics import agent_catalog as catalog
 from serving.analytics.language_id import detect_message, user_languages
+from serving.analytics.site_reports import site_reports
 from serving.config.settings import has_role
 from serving.model_access import default_required_role_for_model
 from serving.reserved_models import reserved_models
-from serving.analytics.site_reports import site_reports
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from serving.analytics.site_reports import StatsPolicy
     from collections.abc import Iterable, Mapping
+
+    from serving.analytics.site_reports import StatsPolicy
 
 logger = get_logger(__name__)
 
@@ -535,7 +536,9 @@ def build_countries(rows: Iterable[Mapping[str, Any]], weeks: list[date]) -> dic
     ]
     return {
         "total": len(totals),
-        "total_min_requests": sum(1 for n in totals.values() if n >= stats_policy().min_country_requests),
+        "total_min_requests": sum(
+            1 for n in totals.values() if n >= stats_policy().min_country_requests
+        ),
         "continents": len(set(continent.values())),
         "weekly": [{"any": weekly_any[w], "min_requests": weekly_min[w]} for w in weeks],
         "top": [
@@ -679,7 +682,9 @@ def build_agents(rows: Iterable[ClientRow], weeks: list[date]) -> dict[str, Any]
                 client_accounts[name].add(row.user_id)
                 client_weekly[row.week][name] += row.requests
 
-    clients = [name for name, n in client_requests.items() if n >= stats_policy().min_client_requests]
+    clients = [
+        name for name, n in client_requests.items() if n >= stats_policy().min_client_requests
+    ]
     products = [p for p, n in product_requests.items() if n >= stats_policy().min_client_requests]
     agent_products = [p for p in products if product_kind[p] in catalog.AGENT_KINDS]
     total_tokens = sum(kind_tokens.values())
@@ -688,7 +693,8 @@ def build_agents(rows: Iterable[ClientRow], weeks: list[date]) -> dict[str, Any]
         return sum(
             1
             for name, n in counter.items()
-            if n >= stats_policy().min_client_requests and (kinds is None or product_kind.get(name) in kinds)
+            if n >= stats_policy().min_client_requests
+            and (kinds is None or product_kind.get(name) in kinds)
         )
 
     return {
@@ -1628,7 +1634,6 @@ async def _main(args: argparse.Namespace) -> int:
     import asyncpg
 
     from serving.config.settings import get_settings
-
     from serving.extensions import load_backend_extensions
 
     load_backend_extensions()

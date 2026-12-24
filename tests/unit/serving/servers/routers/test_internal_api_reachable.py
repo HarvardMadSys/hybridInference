@@ -22,10 +22,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from fastapi import APIRouter, FastAPI
+
 from serving.servers.routers.agent_grants import router as grants_router
 from serving.servers.routers.internal_lookups import router as lookups_router
 from serving.servers.routers.research import platform_router
-from fastapi import APIRouter, FastAPI
 
 # The distribution chooses the resources. The gateway owns the prefix,
 # forwarding and credential for all of them.

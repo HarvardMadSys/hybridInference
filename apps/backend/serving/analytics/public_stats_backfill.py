@@ -57,10 +57,10 @@ from typing import TYPE_CHECKING, Any
 
 from serving.analytics.language_id import detect_message, user_languages
 from serving.analytics.public_stats import (
-    stats_policy,
     STATEMENT_TIMEOUT_MS,
     account_key,
     largest_continent,
+    stats_policy,
     week_start,
 )
 from serving.utils.logging import get_logger
@@ -618,11 +618,10 @@ def _parse_bound(value: str | None) -> datetime | None | str:
 async def _main(args: argparse.Namespace) -> int:
     import asyncpg
 
-    from serving.config.settings import get_settings
-    from serving.utils.geo_resolver import GeoResolver
-
-    from serving.extensions import load_backend_extensions
     from serving.analytics.site_reports import site_reports
+    from serving.config.settings import get_settings
+    from serving.extensions import load_backend_extensions
+    from serving.utils.geo_resolver import GeoResolver
 
     load_backend_extensions()
     policy = site_reports().public_stats

@@ -103,7 +103,9 @@ async def test_a_failed_scan_is_not_kept(monkeypatch):
     with pytest.raises(TimeoutError):
         await store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100)
 
-    assert await store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100) == {
+    assert await store.scan_duplicate_accounts(
+        scan_factory=_Window, days=14, min_score=5, limit=100
+    ) == {
         "days": 14,
         "min_score": 5,
         "limit": 100,
@@ -125,13 +127,17 @@ async def test_a_scan_waiting_for_another_gives_up_within_its_budget(monkeypatch
     await store._duplicate_scan_lock.acquire()  # another scan, running long
     try:
         with pytest.raises(TimeoutError):
-            await store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100)
+            await store.scan_duplicate_accounts(
+                scan_factory=_Window, days=14, min_score=5, limit=100
+            )
     finally:
         store._duplicate_scan_lock.release()
 
     assert scanned == []
     # The lock is free again, and giving up was not kept as the answer.
-    assert (await store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100))["days"] == 14
+    assert (
+        await store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100)
+    )["days"] == 14
     assert scanned == [14]
 
 
@@ -152,7 +158,9 @@ async def test_the_wait_for_another_scan_spends_the_budget(monkeypatch):
     store = PostgresLogStore(_Pool())
 
     await store._duplicate_scan_lock.acquire()  # another scan, running
-    waiting = asyncio.ensure_future(store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100))
+    waiting = asyncio.ensure_future(
+        store.scan_duplicate_accounts(scan_factory=_Window, days=14, min_score=5, limit=100)
+    )
     # The scan reads the clock for its deadline before it waits for the lock.
     await asyncio.wait_for(clock.read.wait(), timeout=5)
     clock.now += 3.0  # the other scan runs three seconds more

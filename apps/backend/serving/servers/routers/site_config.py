@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from serving.accounting import get_accounting_policy
+from serving.analytics.site_reports import site_reports
 from serving.auth.research_consent import public_terms
 from serving.auth.signup_policy import is_public_signup_enabled, research_consent_required
 from serving.config.app_config import get_config_health
@@ -28,7 +29,6 @@ from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
 from serving.setup_state import refresh_setup_state
-from serving.analytics.site_reports import site_reports
 from serving.utils.identity_tokens import public_identity_clients
 from serving.utils.sms import is_sms_enabled
 
@@ -170,7 +170,8 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         "features": _public_features(
             {
                 **config.features.model_dump(),
-                "public_stats": config.features.public_stats and site_reports().public_stats is not None,
+                "public_stats": config.features.public_stats
+                and site_reports().public_stats is not None,
                 "public_signup": public_signup,
                 "phone_auth": phone_auth_enabled,
                 "research_consent": research_consent,

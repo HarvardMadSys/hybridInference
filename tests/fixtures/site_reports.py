@@ -26,7 +26,11 @@ def install_stats(monkeypatch, policy=ExampleStats()):
 def install_exports(monkeypatch):
     def select(name, value):
         if name in {"metadata", "request_payload"}:
-            return {key: item for key, item in (value or {}).items() if key in {"surface", "temperature"}}
+            return {
+                key: item
+                for key, item in (value or {}).items()
+                if key in {"surface", "temperature"}
+            }
         return value
 
     monkeypatch.setattr(

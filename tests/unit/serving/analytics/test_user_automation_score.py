@@ -23,5 +23,3 @@ def test_user_message_stats_uses_latest_user_message() -> None:
     assert isinstance(h, int)
     # Signed 64-bit range (Postgres BIGINT).
     assert -(2**63) <= h < 2**63
-
-

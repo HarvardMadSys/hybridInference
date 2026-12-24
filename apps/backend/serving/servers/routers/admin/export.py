@@ -23,6 +23,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from serving.analytics.site_reports import site_reports
 from serving.auth import research_consent
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
@@ -41,16 +42,15 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
-from serving.analytics.site_reports import site_reports
 from serving.utils.jwt import get_jwt_secret
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
 
-    from serving.analytics.site_reports import ResearchExport
     import asyncpg
 
+    from serving.analytics.site_reports import ResearchExport
     from serving.audit import AuditActor
     from serving.storage.base import OperationalStore
 

@@ -1544,10 +1544,16 @@ async def test_a_disabled_platform_rejects_starting_a_stored_experiment(console_
     assert console_admin.stored("oe-study").state == "stopped"
 
 
-async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin, monkeypatch):
-    from serving.analytics import site_reports
+async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(
+    console_admin, monkeypatch
+):
     from fastapi import APIRouter
-    monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))
+
+    from serving.analytics import site_reports
+
+    monkeypatch.setattr(
+        site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter())
+    )
 
     change = PromptVariant(
         EngineTarget(mode="route", model=LAB, route_id="lab"),

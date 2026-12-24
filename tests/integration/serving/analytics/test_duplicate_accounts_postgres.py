@@ -228,7 +228,9 @@ async def test_a_scan_is_one_read_only_snapshot_within_its_budget(pool, monkeypa
     async with pool.acquire() as conn:
         before = await conn.fetchval("SHOW statement_timeout")
         with pytest.raises(asyncpg.QueryCanceledError):
-            await gather_duplicate_scan(conn, scan_factory=_Evidence, days=14, now=NOW, budget_sec=0.5)
+            await gather_duplicate_scan(
+                conn, scan_factory=_Evidence, days=14, now=NOW, budget_sec=0.5
+            )
         # The timeout was local to the scan's transaction.
         assert await conn.fetchval("SHOW statement_timeout") == before
 

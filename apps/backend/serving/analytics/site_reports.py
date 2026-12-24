@@ -61,6 +61,7 @@ class SiteReports:
     research_platform: APIRouter | None = None
 
     def admin_reports(self) -> dict[str, AdminReport]:
+        """Return only the installed panels that supply administrator routes."""
         return {
             name: panel
             for name, panel in (
@@ -75,7 +76,7 @@ class SiteReports:
     def panels(self) -> dict[str, str]:
         """Public, plain-text panel names for the shared console."""
         titles = {name: panel.title for name, panel in self.admin_reports().items()}
-        if self.content_export:
+        if self.content_export is not None:
             titles["content_export"] = self.content_export
         if self.research_export is not None:
             titles["research_export"] = self.research_export.title
@@ -100,8 +101,13 @@ def register_site_reports(reports: SiteReports) -> None:
         raise ValueError("A research export must select its allowed fields")
     stats = reports.public_stats
     if stats is not None and (
-        min(stats.min_client_requests, stats.min_country_requests,
-            stats.min_public_accounts, stats.top_countries) < 1
+        min(
+            stats.min_client_requests,
+            stats.min_country_requests,
+            stats.min_public_accounts,
+            stats.top_countries,
+        )
+        < 1
         or stats.language_sample_per_account < 0
         or not stats.public_model_role.strip()
     ):
