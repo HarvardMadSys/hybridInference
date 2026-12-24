@@ -114,6 +114,7 @@ Batch requests stay on batch-allowed routes through selection, retries, fallback
 - Embedding backends follow their locality, with no per-route choice.
 - A batch for a model with no batch-allowed route is refused (`batch_route_unavailable`, `400`), and queued items fail the same way. After an upgrade this can hit cloud-only models: allow one route if their queued batches should finish. The exception is a model whose only batch routes are switched-off lab routes (below).
 - A text-completions batch needs a batch-allowed route of its model with `kind` `vllm` or `sglang` and no `admission` (a Nimbus admission process admits chat streams only): without one it's refused, and its queued items fail, the same way.
+- A `model_type: completion` model takes text-completions batches only. A chat completions, Messages or Responses batch that names it is refused when it's created.
 
 ## Lab machines
 

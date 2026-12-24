@@ -661,6 +661,36 @@ def test_a_model_repeating_its_own_names_is_not_warned_about(caplog):
     assert "is claimed by both" not in caplog.text
 
 
+@pytest.mark.parametrize("type_field", ["type", "model_type"])
+def test_a_completion_model_is_a_chat_route_whose_adapters_are_typed_completion(type_field):
+    """A base model serves /v1/completions from the chat route table, and every
+    chat surface reads its type from its adapters to refuse it."""
+    router = FixedRouter()
+    embedding_adapters: dict = {}
+
+    registry.register_from_models_document(
+        router, {"models": [_chat_model("base", **{type_field: "completion"})]}, embedding_adapters
+    )
+
+    assert {adapter.config.model_type for adapter, _ in router.routes["base"].adapters} == {
+        "completion"
+    }
+    assert embedding_adapters == {}
+
+
+@pytest.mark.parametrize("type_field", ["type", "model_type"])
+def test_an_embedding_models_adapter_is_typed_embedding_whichever_field_names_it(type_field):
+    embedding_adapters: dict = {}
+
+    registry.register_from_models_document(
+        FixedRouter(),
+        {"models": [_chat_model("emb", **{type_field: "embedding"})]},
+        embedding_adapters,
+    )
+
+    assert embedding_adapters["emb"].config.model_type == "embedding"
+
+
 def test_a_chat_model_without_a_usable_route_is_reported(monkeypatch, caplog):
     """Its requests are answered 404, so the log and the administrator are told why."""
     monkeypatch.delenv("REPRO_BASE_URL", raising=False)

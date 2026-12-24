@@ -18,6 +18,11 @@ from serving.admin.failed_request_alerter import (
     count_recent_failures_and_total,
     fetch_failure_breakdown,
 )
+from serving.protocols.text_completions import (
+    NOT_A_CHAT_MODEL,
+    chat_refusal,
+    text_completion_refusal,
+)
 from serving.utils.errors import format_exception_for_db
 from tests.fixtures import postgres
 
@@ -132,3 +137,34 @@ async def test_the_gateways_own_refusals_are_no_failures(pool):
 
     assert await count_recent_failures_and_total(pool, 5) == (2, 4)
     assert (await fetch_failure_breakdown(pool, 5))["sample_error_type"] == "ClientResponseError"
+
+
+async def test_a_request_sent_to_the_wrong_completions_endpoint_is_no_failure(pool):
+    """Chat to a completion model, or a text completion to a model no engine serves.
+
+    Chat completions and Responses log the refusal's message, a Messages
+    request's rejection row its code.
+    """
+    now = datetime.now(UTC)
+    endpoints = ("v1/chat/completions", "v1/responses")
+    refusals = [
+        *(chat_refusal(endpoint) for endpoint in endpoints),
+        NOT_A_CHAT_MODEL,
+        text_completion_refusal("m"),
+    ]
+    for i, refusal in enumerate(refusals):
+        await _insert(pool, f"refused-{i}", at=now, status=400, error=refusal)
+    # An upstream's 400 still counts, even one quoting the gateway's message.
+    await _insert(
+        pool,
+        "upstream-400",
+        at=now,
+        status=400,
+        error=f"ClientResponseError: 400, message={chat_refusal()!r}",
+    )
+
+    assert await count_recent_failures(pool, 5) == 1
+    assert await count_recent_failures_and_total(pool, 5) == (1, 5)
+    breakdown = await fetch_failure_breakdown(pool, 5)
+    assert breakdown["status_codes"] == "400"
+    assert breakdown["sample_error_type"] == "ClientResponseError"

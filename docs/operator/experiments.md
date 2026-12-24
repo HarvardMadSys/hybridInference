@@ -156,6 +156,8 @@ otherwise the save returns `422` with the reason:
 
 - the source or target model, or the named route, doesn't exist, or several of
   the model's routes share the `route_id`;
+- the target model is a `model_type: completion` model, which takes no chat
+  request;
 - an administrator disabled the route or its provider;
 - the route sends each request to several endpoints (a hedged route): name one
   of them instead;

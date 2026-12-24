@@ -20,7 +20,7 @@ from fastapi import FastAPI
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.batch import targets
+from serving.batch import profiles, targets
 from serving.batch.dispatch import dispatch_item
 from serving.config.batch_routes import (
     BATCH_ROUTE_UNAVAILABLE,
@@ -29,7 +29,11 @@ from serving.config.batch_routes import (
     batch_route_available,
     batch_route_refusal,
 )
-from serving.protocols.text_completions import TEXT_COMPLETION_PARAM
+from serving.protocols.text_completions import (
+    TEXT_COMPLETION_PARAM,
+    chat_refusal,
+    text_completion_refusal,
+)
 from serving.servers.deps import AppServices
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.utils import context as req_ctx
@@ -296,13 +300,16 @@ async def test_a_failed_batch_attempt_does_not_drop_the_owners_pin():
 # -- submission ---------------------------------------------------------------------
 
 
-def _admission(router: FixedRouter, embedding_adapters: dict[str, Any] | None = None):
+def _admission(
+    router: FixedRouter, embedding_adapters: dict[str, Any] | None = None, *, profile: Any = None
+):
     return targets.AdmissionContext(
         user_ctx={"user_id": "u", "role": "internal"},
         routes=router.routes,
         services=None,
         visibility_resolver=None,
         embedding_adapters=embedding_adapters,
+        profile=profile,
         embedding_routes=router.embedding_routes,
         batch_routes=getattr(router, "batch_route_resolver", None),
     )
@@ -627,6 +634,65 @@ async def test_a_text_completion_batch_needs_a_route_that_serves_one_at_submissi
     _model, problem = await targets.check_item("completions", _TEXT_BODY, _admission(chat_only))
     assert problem is not None and problem.code == BATCH_ROUTE_UNAVAILABLE
     assert "does not support /v1/completions" in problem.message
+
+
+def _base_model() -> _TextRoute:
+    """A base model's engine route: it has no chat template (catalog ``type: completion``)."""
+    route = _text_local()
+    route.config.model_type = "completion"
+    return route
+
+
+#: Each chat-shaped target, the endpoint its refusal names, and an item it would admit.
+_CHAT_SHAPED_ITEMS = {
+    "chat": ("v1/chat/completions", _BODIES["chat"]),
+    "messages": (
+        "v1/messages",
+        {"model": MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    "responses": ("v1/responses", _BODIES["responses"]),
+}
+
+
+@pytest.mark.parametrize("target", sorted(_CHAT_SHAPED_ITEMS))
+async def test_a_completion_model_is_refused_for_chat_items_at_submission(target):
+    """Every item would reach an engine that can only answer 400, so none is accepted."""
+    endpoint, body = _CHAT_SHAPED_ITEMS[target]
+    router = _router((_base_model(), 1.0))
+    admission = _admission(router, profile=profiles.PROFILES["2023-06-01"])
+
+    model, problem = await targets.check_item(target, body, admission)
+
+    assert model is None
+    assert problem == targets.ItemProblem(
+        code="invalid_request", message=chat_refusal(endpoint), status=400, param="model"
+    )
+    # The control: the same item on a chat model is admitted.
+    chat_model = _router((_text_local(), 1.0))
+    admitted = _admission(chat_model, profile=profiles.PROFILES["2023-06-01"])
+    assert await targets.check_item(target, body, admitted) == (MODEL, None)
+
+
+async def test_a_completion_model_is_admitted_for_text_completion_items():
+    router = _router((_base_model(), 1.0))
+
+    model, problem = await targets.check_item("completions", _TEXT_BODY, _admission(router))
+
+    assert (model, problem) == (MODEL, None)
+
+
+async def test_a_completion_model_no_engine_serves_is_not_pointed_to_chat():
+    """Chat refuses it too, so the text-completion refusal gives no advice to try chat."""
+    route = _local()
+    route.config.model_type = "completion"
+
+    _model, problem = await targets.check_item(
+        "completions", _TEXT_BODY, _admission(_router((route, 1.0)))
+    )
+
+    assert problem is not None and problem.code == BATCH_ROUTE_UNAVAILABLE
+    assert problem.message == text_completion_refusal(MODEL, chat=False)
+    assert "/v1/chat/completions" not in problem.message
 
 
 @pytest.mark.parametrize(

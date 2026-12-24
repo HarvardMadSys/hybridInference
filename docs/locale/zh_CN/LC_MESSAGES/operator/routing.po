@@ -1556,6 +1556,12 @@ msgstr "**由哪个候选处理：** 第一个能处理的。出现以下情况�
 msgid "the caller may not use its model;"
 msgstr "调用方无权使用它的模型；"
 
+#: ../operator/routing.md:758
+msgid ""
+"its model is a `model_type: completion` model, which takes no chat "
+"request (boot logs a warning for it);"
+msgstr "它的模型是 `model_type: completion` 的模型，不接受 chat 请求（启动时会为此记录一条警告）；"
+
 #: ../operator/routing.md:574
 msgid "none of its endpoints is admitted;"
 msgstr "它的端点没有一个被准入；"

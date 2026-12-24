@@ -14,6 +14,11 @@ Only engines serve it (:func:`serves_text_completions`): a vLLM or SGLang route
 without an admission process. A request goes to those routes alone, and a
 model with none is refused (:func:`text_completion_refusal`).
 
+A model with no chat template, such as a base model, is typed ``completion`` in
+the catalog (:data:`COMPLETION_MODEL_TYPE`). It serves this endpoint alone:
+every chat surface refuses it before anything runs, with OpenAI's message for
+the case (:func:`chat_refusal`), which points the caller here.
+
 One completion per request: one prompt, ``n`` and ``best_of`` of 1. The chat
 stream tracks one choice, its finish and its usage, so more choices would come
 back mangled; a client asks for more with more requests.
@@ -22,11 +27,14 @@ back mangled; a client asks for more with more requests.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from serving.utils.errors import summarize_validation_error
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 #: The routing parameter that carries a :class:`TextCompletion` to the adapter.
 #: Routers pass their keyword parameters to the adapter unchanged.
@@ -233,12 +241,69 @@ def serves_text_completions(adapter: Any) -> bool:
     return serves is True
 
 
-def text_completion_refusal(model_id: str) -> str:
-    """The 400 message for a model none of whose routes serves ``/v1/completions``."""
-    return (
+def text_completion_refusal(model_id: str, *, chat: bool = True) -> str:
+    """The 400 message for a model none of whose routes serves ``/v1/completions``.
+
+    It points to chat unless the model takes no chat request (*chat* false: a
+    completion model), which would only send the caller back here.
+    """
+    message = (
         f"Model '{model_id}' does not support /v1/completions, which is served only "
-        "by self-hosted engines. Use /v1/chat/completions."
+        "by self-hosted engines."
     )
+    return f"{message} Use /v1/chat/completions." if chat else message
+
+
+#: The catalog ``model_type`` of a model with no chat template, such as a base
+#: model. It is served on ``/v1/completions`` alone: a chat request would reach
+#: an engine that can only answer 400, so every chat surface refuses it first.
+COMPLETION_MODEL_TYPE = "completion"
+
+
+def is_completion_model(configs: Iterable[Any]) -> bool:
+    """Whether the routes with these adapter configs belong to a completion model.
+
+    A model's routes come from its catalog entry, so they share its type. A model
+    with no routes is not one.
+    """
+    types = [getattr(config, "model_type", None) for config in configs]
+    return bool(types) and all(kind == COMPLETION_MODEL_TYPE for kind in types)
+
+
+def completion_model(route: Any) -> bool:
+    """Whether a routed model (a ``RouteConfig``) is a completion model."""
+    return is_completion_model(
+        getattr(adapter, "config", None) for adapter, _ in getattr(route, "adapters", None) or ()
+    )
+
+
+#: The code a chat surface's refusal of a completion model is logged under where
+#: the request log keeps a code rather than the message (``/v1/messages``).
+NOT_A_CHAT_MODEL = "not_a_chat_model"
+
+
+class NotAChatModel(Exception):
+    """The cause of an ``HTTPException`` that refuses a chat request to a completion model."""
+
+
+def chat_refusal(endpoint: str = "v1/chat/completions") -> str:
+    """Return OpenAI's message for a chat request to a completion model on the chat ``endpoint``."""
+    return (
+        f"This is not a chat model and thus not supported in the {endpoint} endpoint. "
+        "Did you mean to use v1/completions?"
+    )
+
+
+def chat_refusal_detail(endpoint: str = "v1/chat/completions") -> dict[str, Any]:
+    """:func:`chat_refusal` in OpenAI's error body, as an ``HTTPException`` detail."""
+    return {
+        "error": {
+            "message": chat_refusal(endpoint),
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": None,
+        }
+    }
 
 
 def text_completion_response(chat: Any) -> Any:

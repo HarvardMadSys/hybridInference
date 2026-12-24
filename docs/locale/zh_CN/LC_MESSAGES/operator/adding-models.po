@@ -99,6 +99,17 @@ msgstr ""
 " embedding 模型按顺序尝试路由，并忽略 `X-Route-Pin`。"
 
 #: ../operator/adding-models.md:39
+msgid ""
+"For a `model_type: completion` model, skip the reasoning items and the "
+"tool, image and structured-output tests. Run the other checks through "
+"`/v1/completions` with prompts to continue, such as `The capital of "
+"France is`, and check that `/v1/chat/completions` answers `400`."
+msgstr ""
+"对于 `model_type: completion` 的模型，跳过推理各项，以及工具、图片和结构化输出的测试。其余检查改用 "
+"`/v1/completions`，发送让模型续写的提示词，例如 `The capital of France is`，并检查 "
+"`/v1/chat/completions` 返回 `400`。"
+
+#: ../operator/adding-models.md:39
 msgid "Before you test"
 msgstr "测试之前"
 
@@ -764,12 +775,19 @@ msgstr "`chat`"
 
 #: ../operator/adding-models.md
 msgid ""
-"`chat` or `embedding` (alias `type`). Embedding models skip the weighted "
+"`chat`, `completion` or `embedding` (alias `type`). A `completion` model,"
+" such as a base model, has no chat template. It's served on "
+"`/v1/completions` only, which needs a `vllm` or `sglang` route without "
+"`admission`. Chat Completions, Responses and Messages requests for it are"
+" refused with `400`, batched or not. Embedding models skip the weighted "
 "router and try their routes in order, until one serves the request or "
 "rejects its input (`400` or `422`)"
 msgstr ""
-"`chat` 或 `embedding`（别名 `type`）。embedding 模型不经过加权 "
-"router，而是按顺序尝试各条路由，直到某条路由处理了请求或拒绝了它的输入（`400` 或 `422`）"
+"`chat`、`completion` 或 `embedding`（别名 `type`）。`completion` "
+"模型（例如基座模型）没有聊天模板，只通过 `/v1/completions` 提供服务，这需要一条不带 `admission` 的 `vllm` "
+"或 `sglang` 路由。对它的 Chat Completions、Responses 和 Messages 请求，无论是否在批次中，都会以 "
+"`400` 被拒绝。embedding 模型不经过加权 router，而是按顺序尝试各条路由，直到某条路由处理了请求或拒绝了它的输入（`400` "
+"或 `422`）"
 
 #: ../operator/adding-models.md
 msgid "`aliases`"

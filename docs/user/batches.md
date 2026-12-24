@@ -412,6 +412,7 @@ Both batch like chat, inline or from a file. A Responses request must stand alon
 A `/v1/completions` batch holds the same requests as [Complete raw text](api.md#complete-raw-text), inline or from a file:
 
 - Only models with a self-hosted engine (vLLM or SGLang) that batch work may use accept them. A request for any other model rejects the whole batch, like any invalid request; send it in a chat completions batch instead.
+- A model with `completions` in `supported_features` takes only these requests. A chat completions, Messages or Responses batch that names it is refused when it's created. A direct-request batch gets `400`. A file batch ends `failed`, with the line in `errors`, and runs nothing.
 - Each request holds one prompt, a string or one list of token ids, and returns one completion: `n` and `best_of` must be 1, and `stream` must not be `true`.
 - `max_tokens` defaults to 16, as on OpenAI, so set it for longer answers.
 
@@ -499,7 +500,7 @@ JSON values are counted on a body's bytes before it is decoded, as for any reque
 
 | Status | When |
 |---|---|
-| `400` | Invalid JSON or batch; an invalid request, unknown or auto model, or repeated `custom_id`; too many requests; a missing, unknown or disallowed `anthropic-version` on a Messages batch, or one on another batch; an `anthropic_version` field; an `anthropic-beta` header; or an `X-On-Behalf-Of` header |
+| `400` | Invalid JSON or batch; an invalid request, unknown or auto model, chat request to a model that answers only `/v1/completions`, or repeated `custom_id`; too many requests; a missing, unknown or disallowed `anthropic-version` on a Messages batch, or one on another batch; an `anthropic_version` field; an `anthropic-beta` header; or an `X-On-Behalf-Of` header |
 | `401` | The API key is invalid or expired, or the account became unavailable before the batch was stored |
 | `403` | Your role may not create batches, or the credential is an inference grant (`insufficient_scope`) |
 | `404` | Batch inference isn't available |

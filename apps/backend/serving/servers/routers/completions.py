@@ -58,6 +58,8 @@ from serving.protocols.text_completions import (
     SURFACE as TEXT_COMPLETION_SURFACE,
     TEXT_COMPLETION_PARAM,
     TextCompletion,
+    chat_refusal_detail,
+    completion_model,
     serves_text_completions,
     text_completion_chunk,
     text_completion_refusal,
@@ -672,6 +674,9 @@ class ChatOptions:
     #: completions shape (``serving.protocols.text_completions``). Never
     #: buffered: the buffered answer is assembled as a chat message.
     text_completion: TextCompletion | None = None
+    #: The chat endpoint the request came in on, as OpenAI's refusal of a
+    #: completion model names it (``chat_refusal``).
+    chat_endpoint: str = "v1/chat/completions"
 
     @classmethod
     def online(cls, runtime_settings: RuntimeSettings | None) -> ChatOptions:
@@ -686,7 +691,7 @@ class ChatOptions:
     @classmethod
     def delegated(cls) -> ChatOptions:
         """The Responses API: answered as requested, never force-streamed."""
-        return cls(runtime_settings=None)
+        return cls(runtime_settings=None, chat_endpoint="v1/responses")
 
     @classmethod
     def batch(cls) -> ChatOptions:
@@ -1397,6 +1402,34 @@ async def execute_chat(
     # so its row leaves this unset.
     served_model_id = route_model if ctx.shadow is None else None
 
+    if text is None and completion_model(route):
+        # A model with no chat template: every engine of it could only answer
+        # 400 to a chat request. Refused before anything runs, with OpenAI's
+        # answer for the case, which points to /v1/completions. Streamed or not,
+        # and for a batch item too, which then fails for good.
+        refusal = chat_refusal_detail(options.chat_endpoint)
+        if log_store and not suppress_synthetic_logging:
+            completions_logger.schedule_log(
+                request_id,
+                {
+                    "request_id": request_id,
+                    "model_id": model,
+                    "served_model_id": served_model_id,
+                    "provider": "router",
+                    "prompt": messages,
+                    "response": None,
+                    "usage": None,
+                    "latency_ms": int((time.time() - start_time) * 1000),
+                    "status_code": 400,
+                    "error": refusal["error"]["message"],
+                    "params": early_params,
+                    "metadata": metadata,
+                    "pricing": None,
+                    "request_payload": body,
+                },
+            )
+        raise HTTPException(status_code=400, detail=refusal)
+
     require_route_pricing(route)
 
     # Extract parameters
@@ -1641,7 +1674,9 @@ async def execute_chat(
                 status_code=503, detail=batch_route_paused_message(model)
             ) from BatchRoutesPaused(model)
         if not serving_routes:
-            text_refusal = text_completion_refusal(response_model or model)
+            text_refusal = text_completion_refusal(
+                response_model or model, chat=not completion_model(route)
+            )
             if log_store and not suppress_synthetic_logging:
                 completions_logger.schedule_log(
                     request_id,

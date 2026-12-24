@@ -2,7 +2,9 @@
 
 The gateway can route to any OpenAI-compatible server you run: vLLM, SGLang,
 Ollama or your own. It sends chat to `/v1/chat/completions`, and embeddings
-(`model_type: embedding`) to `/v1/embeddings`. Hosted providers are in
+(`model_type: embedding`) to `/v1/embeddings`. A base model, which has no chat
+template, takes `model_type: completion` and is served on `/v1/completions`
+only, through a `vllm` or `sglang` route. Hosted providers are in
 [Adding a New Model](adding-models.md).
 
 ## Step 1: Start the local model server

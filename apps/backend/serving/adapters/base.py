@@ -174,7 +174,8 @@ class ModelConfig:
     # individual keys represent separate scarce resources, configure them as
     # separate route entries with distinct endpoint_id values instead.
     api_keys: list[str] | None = None
-    # Model type: "chat" for LLMs, "embedding" for embedding models.
+    # Model type: "chat" for LLMs, "completion" for LLMs with no chat template
+    # (base models: /v1/completions only), "embedding" for embedding models.
     model_type: str = "chat"
     # Public aliases that should also route to this adapter configuration.
     aliases: list[str] = field(default_factory=list)

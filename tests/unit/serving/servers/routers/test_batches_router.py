@@ -1069,6 +1069,29 @@ async def test_a_model_above_the_callers_role_reads_as_unknown(client, store):
     assert store.created == []
 
 
+async def test_a_chat_request_to_a_completion_model_is_400_with_openais_message(
+    client, services, store
+):
+    """The batch is refused as the online endpoint refuses it; a text completion batch runs."""
+    base = _adapter("base-model")
+    base.config.model_type = "completion"
+    services.router.register_route("base-model", [(base, 1.0)])
+    body = {"requests": [_request("a", _chat("base-model"))]}
+
+    response = await client.post("/v1/batches", json=body, headers=_auth())
+
+    assert response.status_code == 400
+    assert _message(response) == (
+        "requests[0] (custom_id 'a'): This is not a chat model and thus not supported in the "
+        "v1/chat/completions endpoint. Did you mean to use v1/completions?"
+    )
+    assert store.created == []
+
+    text = {"model": "base-model", "prompt": "Once upon", "max_tokens": 8}
+    batch = await _create(client, body={"requests": [_request("a", text, url="/v1/completions")]})
+    assert batch["endpoint"] == "/v1/completions"
+
+
 async def test_auto_models_are_refused_with_their_own_message(client, store):
     body = {"requests": [_request("a", _chat("auto"))]}
 
