@@ -54,6 +54,7 @@ from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
     _round_or_none,
     accounts_named,
+    planned_reads,
     request_source_is_batch,
     require_audited_pool,
     require_db_pool,
@@ -1011,18 +1012,15 @@ def _lookback_reaching(days: int, start_time: datetime | None, end_time: datetim
 async def _count_recent_requests(pool: Any, count_sql: str, params: list[Any]) -> int | None:
     """Count the rows *count_sql* matches, or None once the budget runs out.
 
-    In a transaction only so ``SET LOCAL`` limits the timeout to this statement
-    and the connection returns to the pool without it.
+    ``SET LOCAL`` limits the timeout to the transaction of :func:`planned_reads`,
+    so the connection returns to the pool without it.
     """
-    async with pool.acquire() as conn:
-        try:
-            async with conn.transaction():
-                await conn.execute(
-                    f"SET LOCAL statement_timeout = {_RECENT_REQUESTS_COUNT_BUDGET_MS}"
-                )
-                row = await conn.fetchrow(count_sql, *params)
-        except asyncpg.QueryCanceledError:
-            return None
+    try:
+        async with planned_reads(pool) as conn:
+            await conn.execute(f"SET LOCAL statement_timeout = {_RECENT_REQUESTS_COUNT_BUDGET_MS}")
+            row = await conn.fetchrow(count_sql, *params)
+    except asyncpg.QueryCanceledError:
+        return None
     return int(row["total"] or 0) if row else 0
 
 
@@ -1189,9 +1187,10 @@ async def admin_list_recent_requests(
             """
 
     async def _fetch_page() -> list[Any]:
-        async with pool.acquire() as conn:
-            if not by_account:
+        if not by_account:
+            async with planned_reads(pool) as conn:
                 return await conn.fetch(page_sql, *params, limit + 1, offset)
+        async with pool.acquire() as conn:
             try:
                 async with conn.transaction(readonly=True):
                     await conn.execute(_ACCOUNT_PAGE_READ_SETTINGS)
@@ -1331,7 +1330,7 @@ async def _load_request_perf_breakdown(
     group_limit_idx = len(params) + 1
     params.append(_PERF_BREAKDOWN_MAX_GROUPS + 1)
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1600,7 +1599,7 @@ async def _load_request_offloads(
     where_sql = "WHERE " + " AND ".join(where_clauses)
     failed_sql = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1873,7 +1872,7 @@ async def _load_request_perf_trend(
     # the whole picture.
     params.append(_PERF_TREND_MAX_SERIES + 1)
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (

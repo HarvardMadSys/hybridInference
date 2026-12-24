@@ -141,6 +141,16 @@ def _rows_read(scan: dict[str, Any]) -> int:
     return scan["Actual Loops"] * (scan["Actual Rows"] + scan.get("Rows Removed by Filter", 0))
 
 
+async def _log_rows_read(pool: asyncpg.Pool) -> int:
+    """The rows of ``api_logs`` read so far, on a pool of one connection."""
+    async with pool.acquire() as conn:
+        await conn.execute("SELECT pg_stat_force_next_flush()")
+        return await conn.fetchval(
+            "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables "
+            "WHERE relname = 'api_logs'"
+        )
+
+
 async def test_an_account_lists_its_own_requests_newest_first(db):
     pool, users = db
     account = f"u-acct-{uuid.uuid4().hex[:10]}"
@@ -225,6 +235,55 @@ async def test_a_search_reads_only_the_requests_of_the_accounts_it_names(db):
     assert sum(_rows_read(scan) for scan in _log_scans(json.loads(plan)[0]["Plan"])) <= 2
 
 
+async def test_wider_searches_before_it_do_not_change_what_a_search_reads(db):
+    """After five runs on a connection, PostgreSQL may plan a statement for any
+    accounts. Where each has many requests, as here, that plan reads them all."""
+    _, users = db
+    tag = uuid.uuid4().hex[:10]
+    quiet, others = f"u-quiet-{tag}", [f"u-other-{tag}-{i}" for i in range(20)]
+    users += [quiet, *others]
+    pool = await postgres.create_pool(min_size=1, max_size=1)
+    narrowed = {"days": 7, "session_id": None, "model_id": None, "request_type": None}
+    views = {
+        "list": lambda term: _listed(pool, f"user_id={term}&refresh=true"),
+        "performance": lambda term: admin_metrics._load_request_perf_breakdown(
+            pool, user_id=term, **narrowed
+        ),
+        "trend": lambda term: admin_metrics._load_request_perf_trend(
+            pool, user_id=term, **narrowed
+        ),
+        "offloads": lambda term: admin_metrics._load_request_offloads(
+            pool, user_id=term, **narrowed
+        ),
+    }
+    read = {}
+    try:
+        for user in (quiet, *others):
+            await _account(pool, user)
+        await _requests(pool, quiet, [("only", timedelta(minutes=3), 0.1)])
+        async with pool.acquire() as conn:
+            # In the order they were made, as a log holds them.
+            await conn.execute(
+                "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp) "
+                "SELECT account || '-' || i, 'm', 'p', account, NOW() - i * interval '1 minute' "
+                "FROM unnest($1::text[]) AS account, generate_series(1, 500) AS i ORDER BY i DESC",
+                others,
+            )
+            await conn.execute("ANALYZE api_logs")
+
+        for name, view in views.items():
+            for _ in range(5):
+                await view(tag)
+            before = await _log_rows_read(pool)
+            await view(quiet)
+            read[name] = await _log_rows_read(pool) - before
+    finally:
+        await pool.close()
+
+    # Its one request, for the page and for the count, and a row the planner may look up.
+    assert max(read.values()) < 10, read
+
+
 async def test_an_export_reads_the_requests_of_a_search_once_however_many_pages(db):
     """One statement reads every page. Planned for any ids, as PostgreSQL would do
     after a few pages, it expects an account to have few requests, as most here do,
@@ -234,15 +293,6 @@ async def test_an_export_reads_the_requests_of_a_search_once_however_many_pages(
     busy, others = f"u-busy-{tag}", [f"u-other-{tag}-{i}" for i in range(2000)]
     users += [busy, *others]
     pool = await postgres.create_pool(min_size=1, max_size=1)
-
-    async def rows_read() -> int:
-        async with pool.acquire() as conn:
-            await conn.execute("SELECT pg_stat_force_next_flush()")
-            return await conn.fetchval(
-                "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables "
-                "WHERE relname = 'api_logs'"
-            )
-
     now = datetime.now(UTC)
     try:
         async with pool.acquire() as conn:
@@ -253,7 +303,7 @@ async def test_an_export_reads_the_requests_of_a_search_once_however_many_pages(
                 + [(other, i, now - timedelta(seconds=i)) for i, other in enumerate(others)],
             )
             await conn.execute("ANALYZE api_logs")
-        before = await rows_read()
+        before = await _log_rows_read(pool)
 
         response = await export._export_response(
             Request({"type": "http", "method": "GET", "path": "/admin/export/requests"}),
@@ -267,7 +317,7 @@ async def test_an_export_reads_the_requests_of_a_search_once_however_many_pages(
 
         exported = [json.loads(line)["request_id"] for line in body.splitlines()]
         assert exported == [f"{busy}-{i}" for i in range(8000)]
-        assert await rows_read() - before < 2 * len(exported)
+        assert await _log_rows_read(pool) - before < 2 * len(exported)
     finally:
         await pool.close()
 

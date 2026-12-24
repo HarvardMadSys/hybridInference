@@ -86,7 +86,7 @@ async def test_the_search_lists_every_account_it_names_under_the_planners_choice
 
     page_sql, page_args = pool.fetches[0]
     assert "l.user_id = ANY($2::text[])" in page_sql
-    assert page_args[1] == ("user-1", "user-10", "user-1")
+    assert page_args[1] == ("user-1", "user-10")
     assert "ORDER BY l.timestamp DESC" in page_sql
     assert "l.cost_usd DESC" not in page_sql
     assert not _pinned(pool)

@@ -36,6 +36,7 @@ def _db_pools(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple
 
     conn = MagicMock()
     conn.fetch = AsyncMock(side_effect=_fetch)
+    conn.execute = AsyncMock()
     acquire = MagicMock()
     acquire.__aenter__ = AsyncMock(return_value=conn)
     acquire.__aexit__ = AsyncMock(return_value=None)

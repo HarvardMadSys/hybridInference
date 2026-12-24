@@ -35,6 +35,7 @@ from serving.servers.deps import (
 from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
     accounts_named,
+    planned_reads,
     require_audited_pool,
     require_db_pool,
     resolve_request_outcome_filter,
@@ -64,11 +65,6 @@ _CHUNK_CHARS = 1024 * 1024
 #: Characters of one long text field (a prompt, a response) escaped in one go,
 #: so a single large row is serialized a slice at a time.
 _FIELD_SLICE_CHARS = 256 * 1024
-
-#: Settings for each page's read, set in its transaction. One statement reads
-#: every page, so PostgreSQL would soon plan it once for any ids and times. That
-#: plan expects few rows and reads, for each page, all requests that are left.
-_PAGE_READ_SETTINGS = "SET LOCAL plan_cache_mode = force_custom_plan"
 
 #: The text fields of a row with content, as the export writes them.
 _TEXT_FIELDS = ("prompt", "response")
@@ -482,8 +478,7 @@ async def _export_response(
                 local_params.append(cursor_id)
             limit_idx = len(local_params) + 1
             local_where = "WHERE " + " AND ".join(local_clauses)
-            async with pool.acquire() as conn, conn.transaction(readonly=True):
-                await conn.execute(_PAGE_READ_SETTINGS)
+            async with planned_reads(pool) as conn:
                 rows = await conn.fetch(
                     f"""
                     SELECT

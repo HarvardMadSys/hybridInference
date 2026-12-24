@@ -186,7 +186,7 @@ def test_export_takes_the_requests_of_every_account_a_search_names():
     assert "FROM users WHERE" in lookup.args[0]
     assert lookup.args[1] == "ada"
     assert "l.user_id = ANY($3::text[])" in page.args[0]
-    assert page.args[3] == ("u-ada", "u-adam", "ada")
+    assert page.args[3] == ("ada", "u-ada", "u-adam")
     assert store.log_admin_action.await_args.kwargs["details"]["user_id"] == "ada"
 
 
