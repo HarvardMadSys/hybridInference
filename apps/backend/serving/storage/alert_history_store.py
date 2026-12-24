@@ -499,6 +499,19 @@ class _Where:
         if scope.sources is not None:
             self.add(f"{alias}source = ANY(?::text[])", list(scope.sources))
 
+    def window(self, since: dt.datetime, until: dt.datetime) -> None:
+        """Rows that occurred in ``[since, until)``.
+
+        The first term leaves out no such row, as the ingest accepts a source's
+        clock at most five minutes ahead of the gateway's; a day leaves room for
+        the gateway's own. It lets the read start at the window in the index on
+        ``recorded_at``, not at the oldest row: history is never deleted on a
+        timer.
+        """
+        self.add("recorded_at >= ?::timestamptz - interval '1 day'", since)
+        self.add("occurred_at >= ?", since)
+        self.add("occurred_at < ?", until)
+
     def sql(self) -> str:
         return (" WHERE " + " AND ".join(self.clauses)) if self.clauses else ""
 
@@ -569,8 +582,7 @@ async def list_events(
     any later page. Only a fresh scan finds it.
     """
     where = _Where()
-    where.add("occurred_at >= ?", since)
-    where.add("occurred_at < ?", until)
+    where.window(since, until)
     where.scope(scope)
     for column, value in filters.items():
         if value is not None:
@@ -639,8 +651,7 @@ async def known_gaps(
     """``history_gap`` and ``history_conflict`` rows recorded in the window."""
     where = _Where()
     where.add("kind = ANY(?::text[])", ["history_gap", "history_conflict"])
-    where.add("occurred_at >= ?", since)
-    where.add("occurred_at < ?", until)
+    where.window(since, until)
     where.scope(scope)
     where.params.append(limit)
     sql = (
