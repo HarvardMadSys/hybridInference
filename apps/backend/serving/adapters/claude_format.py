@@ -340,12 +340,7 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             tool_use_ids = msg.get("_tool_use_ids", [])
 
             if converted and converted[-1]["role"] == "assistant":
-                existing_content = converted[-1]["content"]
-                existing_text = [b for b in existing_content if b.get("type") != "tool_use"]
-                existing_tools = [b for b in existing_content if b.get("type") == "tool_use"]
-                new_text = [b for b in content if b.get("type") != "tool_use"]
-                new_tools = [b for b in content if b.get("type") == "tool_use"]
-                converted[-1]["content"] = existing_text + new_text + existing_tools + new_tools
+                converted[-1]["content"].extend(content)
                 pending_tool_use_ids.extend(tool_use_ids)
             else:
                 if pending_tool_use_ids:
@@ -407,6 +402,12 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 converted[-1]["content"].extend(tool_result_blocks)
             else:
                 converted.append({"role": "user", "content": tool_result_blocks})
+
+    # Text before tool calls, also in an assistant message merged from several.
+    # Once, at the end: at each merge it would copy every block merged so far.
+    for msg in converted:
+        if msg["role"] == "assistant":
+            msg["content"].sort(key=lambda block: block["type"] == "tool_use")
 
     return converted
 
