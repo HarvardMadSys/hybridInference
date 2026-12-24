@@ -57,15 +57,24 @@ async def test_stored_hours_gain_zero_batch_counts_and_no_fingerprint():
 async def test_the_previous_release_still_stores_hours_and_this_one_counts_them_again():
     async with mig.migrated_database() as scratch, mig.connected(scratch) as conn:
         await conn.execute(_PREVIOUS_FILL, _HOUR)
-        # Not stored, as far as this release reads or fills.
+        # While the log is empty there is nothing to count it from: it keeps its counts.
+        assert await request_volume.fill_hours(conn, [_HOUR]) == 0
+
+        # Where the log still holds the hour, it is not stored, as far as this release
+        # reads or fills.
+        await conn.execute(
+            "INSERT INTO api_logs (request_id, model_id, provider, timestamp) "
+            "VALUES ('r-1', 'm', 'p', $1)",
+            _HOUR,
+        )
         assert await conn.fetch(request_volume._STORED_OF_SQL, [_HOUR]) == []
         assert await conn.fetch(request_volume._STORED_SQL, _HOUR, _HOUR.replace(hour=10)) == []
 
-        # Counted again, over the rows the hour holds (none here), in place.
+        # Counted again, over the one row the hour holds, in place.
         assert await request_volume.fill_hours(conn, [_HOUR]) == 1
         row = await conn.fetchrow("SELECT * FROM request_volume_hourly")
     assert row["definition"] == request_volume.DEFINITION
-    assert row["request_count"] == 0
+    assert row["request_count"] == 1
 
 
 async def test_its_statements_can_run_again():
