@@ -452,6 +452,17 @@ sign-in) and notifies the verified email. Removing it signs out other sessions,
 and isn't allowed if it's the account's only way in. Administrators can remove
 numbers in **Admin → Users**.
 
+Before you turn it on:
+
+1. Set up the captcha, a Cloudflare Turnstile widget: first its site key, as
+   `signup.turnstile_site_key` in
+   [`SITE_BRANDING`](distribution-customization.md#runtime-branding), then its
+   secret key, as `TURNSTILE_SECRET_KEY`. Every request for a code then needs a
+   solved captcha, and so does sign-up by email. With the secret key alone, the
+   console shows no captcha and the gateway refuses those requests.
+2. Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from,
+   such as `+86`.
+
 ### SMTP
 
 The backend verifies the server's certificate before sending the password.

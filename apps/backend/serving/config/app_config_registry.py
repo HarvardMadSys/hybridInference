@@ -744,7 +744,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "turnstile_secret_key",
         "signup",
-        "Cloudflare Turnstile secret for the signup captcha. Empty turns verification off.",
+        "Cloudflare Turnstile secret key. Sign-up by email and every request for an SMS code then need a captcha; set the site key in the site branding first. Empty turns the captcha off.",
         "str",
         secret=True,
         one_time=True,
