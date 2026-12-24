@@ -631,6 +631,7 @@ def test_a_body_too_small_to_reach_the_bound_is_never_refused(byte):
         "",
         0,
         12.5,
+        pytest.param(10**3999, id="a long integer"),
         True,
         None,
         [],
@@ -645,7 +646,7 @@ def test_an_option_is_counted_as_about_its_compact_json(value):
     compact = len(json.dumps(value, separators=(",", ":")))
     counted = next(limit for limit in range(10_000) if not json_chars_over(value, limit))
 
-    # A separator after each value, and four characters for any number.
+    # A separator after each value, and four characters for an ordinary number.
     assert compact <= counted <= 2 * compact + 3
 
 
