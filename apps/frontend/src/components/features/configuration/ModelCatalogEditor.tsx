@@ -333,7 +333,10 @@ function CatalogForm({
           : {}),
       };
     }
-    setSession({ ...current, draft: nextDraft, uids, errors });
+    // Kept in `current` too: a corrected field clears its error and reports its
+    // value in one event, and the second report must not bring the error back.
+    current = { ...current, draft: nextDraft, uids, errors };
+    setSession(current);
     onChange(entry.key, nextDraft);
   };
 

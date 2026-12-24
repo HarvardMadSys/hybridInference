@@ -185,6 +185,16 @@ describe('the model catalog editor', () => {
     expect(latest).toBeUndefined();
   });
 
+  it('lets a corrected number be saved', () => {
+    renderCatalog();
+    const a = card('chat-a');
+
+    fireEvent.change(firstWeight(a), { target: { value: '3x' } });
+    fireEvent.change(firstWeight(a), { target: { value: '5' } });
+    expect(draftDocument().models[0].route[0].weight).toBe(5);
+    expect(buildPatch([catalogEntry()], { MODEL_CATALOG: latest! }).errors).toEqual({});
+  });
+
   it('adds, duplicates and removes models, refusing a missing or repeated id', () => {
     renderCatalog();
 
