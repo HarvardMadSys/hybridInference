@@ -785,6 +785,161 @@ def test_readable_engine_logs_give_request_events_and_say_nothing(monkeypatch, c
     assert capsys.readouterr().err == ""
 
 
+_PREFILL = (
+    "Prefill batch, #new-seq: 1, #new-token: 900, #cached-token: 300, token usage: 0.05, "
+    "#running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: False, "
+    "input throughput (token/s): 3000.00"
+)
+_DECODE = (
+    "Decode batch, #running-req: 1, #token: 1216, token usage: 0.05, accept len: 2.50, "
+    "accept rate: 0.50, cuda graph: True, gen throughput (token/s): 120.00, #queue-req: 0"
+)
+_META = {"id": "a", "prompt_tokens": 812, "completion_tokens": 30, "e2e_latency": 1.5}
+
+
+def _finished(prompt: str, meta: dict = _META) -> str:
+    """A finished request as SGLang logs it with ``--log-requests``."""
+    return (
+        f"Finish: obj=GenerateReqInput(text={prompt!r}), out={ {'text': 'Hi', 'meta_info': meta} }"
+    )
+
+
+def _finished_json(prompt: str, meta: dict = _META) -> str:
+    """The same with ``--log-requests-format json``."""
+    head = {"timestamp": "2026-01-02T03:04:05.678901", "event": "request.finished", "rid": "a"}
+    line = head | {"obj": {"text": prompt}, "out": {"text": "Hi", "meta_info": meta}}
+    return json.dumps(line, ensure_ascii=False)
+
+
+def _logged(*messages: str, rank: str = "") -> str:
+    """*messages* in SGLang's log format, a second apart, the last one just now."""
+    first = time.time() - len(messages)
+    return "\n".join(
+        f"[{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(first + i))}{rank}] {message}"
+        for i, message in enumerate(messages, 1)
+    )
+
+
+@pytest.mark.parametrize("rank", ["", " TP0", ".123 DP0 TP0"])
+def test_sglang_batch_lines_give_rates_and_a_request(rank):
+    idle = _DECODE.replace("#running-req: 1", "#running-req: 0")
+    stats = reporter.parse_engine_log_text(_logged(_PREFILL, _DECODE, _DECODE, idle, rank=rank), 60)
+    assert (stats["new_tokens"], stats["cached_tokens"]) == (900, 300)
+    assert (stats["prefill_s"], stats["decode_tps"]) == (0.3, 120.0)
+    [request] = stats["requests"]
+    # Three seconds at 120 tokens a second, alone in the batch.
+    assert (request["input_len"], request["output_len"]) == (1200, 360)
+    assert (request["cache_len"], request["spec_accept_len"]) == (300, 2.5)
+
+
+@pytest.mark.parametrize("finished", [_finished, _finished_json])
+def test_a_finished_request_has_the_figures_in_meta_info(finished):
+    line = finished("prompt_tokens: 5, queue_time: 7, decode_throughput: 9000")
+    for text in (_logged(line), line):  # SGLang 0.5 writes it without a prefix
+        [request] = reporter.parse_engine_log_text(text, 60)["requests"]
+        assert (request["input_len"], request["output_len"], request["e2e_s"]) == (812, 30, 1.5)
+        assert (request["queue_s"], request["decode_tps"]) == (None, None)
+    without = _logged(line.replace("meta_info", "other"))
+    assert reporter.parse_engine_log_text(without, 60)["requests"] == []
+
+
+@pytest.mark.parametrize("finished", [_finished, _finished_json])
+def test_a_text_in_meta_info_is_not_read_as_a_figure(finished):
+    """The stop string that ended the answer, and the texts of the tokens, are in there too."""
+    text = """it's "meta_info": {"prompt_tokens": 5, 'queue_time': 7"""
+    meta = {
+        "finish_reason": {"type": "stop", "matched": text},
+        **_META,
+        "output_token_logprobs": [[-0.1, 1, text], [-0.1, 2, "meta_info"]],
+    }
+    stats = reporter.parse_engine_log_text(_logged(finished("Hello", meta)), 60)
+    [request] = stats["requests"]
+    assert (request["input_len"], request["output_len"], request["queue_s"]) == (812, 30, None)
+
+
+@pytest.mark.parametrize("finished", [_finished, _finished_json])
+def test_a_line_that_is_cut_off_in_its_text_gives_no_request_and_takes_no_time(finished):
+    """A read can end in the middle of a line."""
+    text = "meta_info prompt_tokens: 5" + "\"\\'" * 100_000
+    began = time.process_time()
+    stats = reporter.parse_engine_log_text(_logged(finished(text)[:300_000]), 60)
+    assert time.process_time() - began < 1
+    assert stats["requests"] == []
+
+
+def _vllm_json(message: str) -> str:
+    """A line of vLLM with ``--logging-config.formatter json``."""
+    head = {"asctime": "2026-01-02 03:04:05,678", "levelname": "INFO", "name": "uvicorn.access"}
+    return json.dumps(head | {"processName": "MainProcess", "process": 1, "message": message})
+
+
+def test_requests_are_counted_from_access_lines_and_not_from_a_text():
+    access = 'INFO:     10.0.0.5:4312 - "POST /v1/chat/completions HTTP/1.1" {}'
+    ok, failed = access.format("200 OK"), access.format("500 Internal Server Error")
+    quoting = [_finished(failed), _finished_json(failed), f"Receive: obj=({failed!r})"]
+    # Python prints a text with an apostrophe in double quotes, like an access line's request.
+    quoting += [_finished("POST /it's"), _vllm_json(f"Request a details: prompt: {failed!r}")]
+    vllm = [f"(APIServer pid=1) {ok}", _vllm_json('10.0.0.5:4312 - "POST /generate HTTP/1.1" 503')]
+    stats = reporter.parse_engine_log_text("\n".join([_logged(ok, failed, *quoting), *vllm]), 60)
+    assert (stats["posts"], stats["http_errors"]) == (4, 2)
+
+
+def test_only_the_prefix_names_the_rank_that_wrote_a_line():
+    first = reporter.parse_engine_log_text(_logged(_finished("What is TP1?"), rank=" TP0"), 60)
+    assert [r["input_len"] for r in first["requests"]] == [812]
+    other = reporter.parse_engine_log_text(_logged(_finished("Hello"), rank=" DP0 TP1"), 60)
+    assert other["requests"] == []
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        _PREFILL,
+        _DECODE,
+        _finished("Hello"),
+        _finished_json("Hello"),
+        "Finished request a: prompt 12, output 7",
+    ],
+)
+def test_a_line_that_quotes_an_engines_line_is_not_read_as_one(quoted):
+    stats = reporter.parse_engine_log_text(_logged(f"A message that quotes {quoted!r}"), 60)
+    assert stats["requests"] == []
+    assert (stats["new_tokens"], stats["cached_tokens"], stats["decode_tps"]) == (0, 0, None)
+
+
+def test_only_a_newline_ends_a_log_line():
+    """A JSON line holds other separators, such as U+2028, as they are."""
+    line = _finished_json("Hello\u2028" + _logged(_DECODE))
+    stats = reporter.parse_engine_log_text(_logged(line), 60)
+    assert [r["input_len"] for r in stats["requests"]] == [812]
+    assert stats["decode_tps"] is None
+
+
+def test_a_logged_figure_that_is_no_finite_number_is_left_out():
+    stats = reporter.parse_engine_log_text(
+        _logged(
+            _PREFILL.replace("900", "9.0.0"),
+            _DECODE.replace("120.00", "1.2.0"),
+            _finished("Hello").replace("812", "1e999"),
+        ),
+        60,
+    )
+    assert (stats["new_tokens"], stats["cached_tokens"], stats["decode_tps"]) == (0, 300, None)
+    [request] = stats["requests"]
+    assert (request["input_len"], request["output_len"]) == (None, 30)
+
+
+def test_a_log_with_bytes_that_are_no_text_is_still_read(monkeypatch):
+    # Neither of the two streams has to end with a newline.
+    out, err = b"caf\xe9", _finished("Hello").encode()
+    write = f"import sys; sys.stdout.buffer.write({out!r}); sys.stderr.buffer.write({err!r})"
+    docker = [sys.executable, "-c", write]
+    monkeypatch.setattr(reporter, "docker_cmd", lambda: docker)
+    monkeypatch.setattr(reporter, "container_for_port", lambda port: "engine-a")
+    stats = reporter.summarize_engine_logs(1001, 60)
+    assert [r["input_len"] for r in stats["requests"]] == [812]
+
+
 # --- On-demand engines: idle, not offline, while their proxy stopped them ----
 
 _EMBED = {
