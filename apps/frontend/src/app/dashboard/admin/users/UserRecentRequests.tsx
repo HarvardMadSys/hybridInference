@@ -58,10 +58,9 @@ function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
  * Recent LLM requests for a single user, shown inside the admin user detail
  * panel. Fetches `/admin/recent-requests?account_id=<id>`: the account's own
  * requests by its exact id, read through that account's rows alone. (The
- * substring search, `user_id`, reads every account's requests of the week
- * until it has a page, and for an account with few recent requests ran into
- * the gateway's minute.) The admin can expand a row to inspect the
- * prompt/response payload on demand.
+ * search, `user_id`, lists every account whose id, name or email contains the
+ * text.) The admin can expand a row to inspect the prompt/response payload on
+ * demand.
  */
 export function UserRecentRequests({ userId }: { userId: string }) {
   const money = useMoney();

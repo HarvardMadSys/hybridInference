@@ -34,6 +34,7 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
+    accounts_named,
     require_audited_pool,
     require_db_pool,
     resolve_request_outcome_filter,
@@ -63,6 +64,11 @@ _CHUNK_CHARS = 1024 * 1024
 #: Characters of one long text field (a prompt, a response) escaped in one go,
 #: so a single large row is serialized a slice at a time.
 _FIELD_SLICE_CHARS = 256 * 1024
+
+#: Settings for each page's read, set in its transaction. One statement reads
+#: every page, so PostgreSQL would soon plan it once for any ids and times. That
+#: plan expects few rows and reads, for each page, all requests that are left.
+_PAGE_READ_SETTINGS = "SET LOCAL plan_cache_mode = force_custom_plan"
 
 #: The text fields of a row with content, as the export writes them.
 _TEXT_FIELDS = ("prompt", "response")
@@ -320,8 +326,12 @@ def export_filters(
     return filters
 
 
-def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
+def _where(
+    filters: ExportFilters, user_ids: tuple[str, ...] | None = None
+) -> tuple[list[str], list[Any]]:
     """The WHERE clauses and bind parameters that select *filters*' rows.
+
+    *user_ids* is their user search, resolved by :func:`accounts_named`.
 
     Raises:
         HTTPException: 422 for a ``source`` the list view does not know.
@@ -331,19 +341,11 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
 
     # Filters mirror /admin/recent-requests so the JSONL export matches exactly
     # what the admin sees in the Requests tab (which reuses the same filter
-    # values): a substring match across user id/name/email/login name, and a
-    # substring match on model id, or an exact one under ``model_exact``. The
-    # SELECT below already joins users.
-    if filters.user_id:
-        params.append(_escape_ilike_substring_term(filters.user_id))
-        idx = len(params)
-        login_name = "u.login_name"
-        where_clauses.append(
-            f"(l.user_id ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.user_name ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.email ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR {login_name} ILIKE '%' || ${idx} || '%' ESCAPE '\\')"
-        )
+    # values): the accounts the user search names, and a substring match on
+    # model id, or an exact one under ``model_exact``.
+    if user_ids is not None:
+        params.append(user_ids)
+        where_clauses.append(f"l.user_id = ANY(${len(params)}::text[])")
 
     if filters.session_id:
         # Exact, and on the indexed column — same predicate as the list view, so
@@ -413,7 +415,7 @@ async def _export_response(
     """
     pool = require_audited_pool(pool, op_store)
 
-    where_clauses, params = _where(filters)
+    where_clauses, params = _where(filters, await accounts_named(pool, filters.user_id))
     include_content = filters.include_content
     content_cols = (
         ", l.prompt, l.response, l.tools, l.metadata, l.request_payload" if include_content else ""
@@ -480,7 +482,8 @@ async def _export_response(
                 local_params.append(cursor_id)
             limit_idx = len(local_params) + 1
             local_where = "WHERE " + " AND ".join(local_clauses)
-            async with pool.acquire() as conn:
+            async with pool.acquire() as conn, conn.transaction(readonly=True):
+                await conn.execute(_PAGE_READ_SETTINGS)
                 rows = await conn.fetch(
                     f"""
                     SELECT

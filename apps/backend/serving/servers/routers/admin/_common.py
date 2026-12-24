@@ -131,6 +131,31 @@ def _escape_ilike_substring_term(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
 
 
+# The accounts a typed search names, by any identifier the console shows (the first-run
+# administrator has a login name and no email).
+_NAMED_ACCOUNTS_SQL = "SELECT id FROM users WHERE " + " OR ".join(
+    f"{column} ILIKE '%' || $1 || '%' ESCAPE '\\'"
+    for column in ("id", "user_name", "email", "login_name")
+)
+
+
+async def accounts_named(pool: asyncpg.Pool, typed: str | None) -> tuple[str, ...] | None:
+    """The ids to look for in ``api_logs`` for a typed user search; None without one.
+
+    The accounts whose id, name, email or login name contains *typed*, and *typed*
+    itself, for the requests of an id that has no account. Looked up first, on
+    their own: as one condition over ``api_logs`` and the joined ``users`` the
+    search could use no index, so every request of the period was read and joined,
+    and a search that matched little took longest. Bind the ids as a parameter. The
+    planner cannot tell how many a subquery returns.
+    """
+    if not typed:
+        return None
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, _escape_ilike_substring_term(typed))
+    return (*sorted(row["id"] for row in rows), typed)
+
+
 def _round_or_none(value: Any, digits: int = 2) -> float | None:
     """Coerce a numeric DB value to float and round, or return None."""
     if value is None:

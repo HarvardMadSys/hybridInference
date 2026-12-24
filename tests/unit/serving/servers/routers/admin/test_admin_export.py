@@ -90,6 +90,7 @@ def _make_mock_pool(rows_per_batch: list[list[dict]]):
     pool = MagicMock()
     conn = pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(side_effect=itertools.chain(rows_per_batch, itertools.repeat([])))
+    conn.transaction = MagicMock()
     return pool
 
 
@@ -119,18 +120,6 @@ def test_export_requires_both_data_and_audit_stores(missing):
 @pytest.mark.parametrize(
     ("name", "value", "predicates"),
     [
-        # A substring match across user id, name, email and login name, as on
-        # /admin/recent-requests, so the export matches what the admin filtered
-        # in the Requests tab.
-        pytest.param(
-            "user_id",
-            "user-1",
-            [
-                f"{column} ILIKE '%' || $3 || '%' ESCAPE '\\'"
-                for column in ("l.user_id", "u.user_name", "u.email", "u.login_name")
-            ],
-            id="user-id",
-        ),
         pytest.param(
             "model_id", "gpt-4o", ["l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'"], id="model-id"
         ),
@@ -174,6 +163,31 @@ def test_export_applies_a_filter_and_audits_it(name, value, predicates):
         assert predicate in query
     store.log_admin_action.assert_awaited_once()
     assert store.log_admin_action.await_args.kwargs["details"][name] == value
+
+
+def test_export_takes_the_requests_of_every_account_a_search_names():
+    """The accounts are looked up as /admin/recent-requests looks them up, by a
+    substring of the id, name, email or login name, and their ids select the rows:
+    the export holds what the admin filtered in the Requests tab."""
+    store = AsyncMock()
+    pool = _make_mock_pool([[{"id": "u-ada"}, {"id": "u-adam"}], [_make_mock_row()]])
+    resp = _client(pool, store).get(
+        "/admin/export/requests",
+        params={
+            "start_time": "2024-01-01T00:00:00Z",
+            "end_time": "2024-12-31T23:59:59Z",
+            "user_id": "ada",
+        },
+    )
+
+    assert resp.status_code == 200
+    assert len(resp.text.strip().split("\n")) == 1
+    lookup, page = pool.acquire.return_value.__aenter__.return_value.fetch.call_args_list
+    assert "FROM users WHERE" in lookup.args[0]
+    assert lookup.args[1] == "ada"
+    assert "l.user_id = ANY($3::text[])" in page.args[0]
+    assert page.args[3] == ("u-ada", "u-adam", "ada")
+    assert store.log_admin_action.await_args.kwargs["details"]["user_id"] == "ada"
 
 
 def test_export_matches_the_model_exactly_when_asked():
@@ -353,6 +367,7 @@ def _tracking_pool(rows_per_batch: list[list[dict]]):
 
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(side_effect=lambda *a, **kw: next(fetch_results, []))
+    mock_conn.transaction = MagicMock()
 
     class _Acquire:
         async def __aenter__(self):
@@ -526,6 +541,7 @@ class _Pool:
         self.pages = pages
         conn = MagicMock()
         conn.fetch = AsyncMock(side_effect=lambda *a, **k: self.pages.pop(0) if self.pages else [])
+        conn.execute = AsyncMock()
         ctx = MagicMock()
         ctx.__aenter__ = AsyncMock(return_value=conn)
         ctx.__aexit__ = AsyncMock(return_value=None)

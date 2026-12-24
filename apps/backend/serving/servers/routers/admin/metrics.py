@@ -53,6 +53,7 @@ from serving.servers.routers.admin._common import (
     _build_histogram,
     _escape_ilike_substring_term,
     _round_or_none,
+    accounts_named,
     request_source_is_batch,
     require_audited_pool,
     require_db_pool,
@@ -878,7 +879,7 @@ TTFT_SCATTER: RefreshingResult[AdminTtftScatterResponse] = RefreshingResult(
 def _build_recent_requests_filters(
     *,
     days: int,
-    user_id: str | None = None,
+    user_ids: tuple[str, ...] | None = None,
     account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
@@ -890,14 +891,14 @@ def _build_recent_requests_filters(
     batch_id: str | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
-) -> tuple[list[str], list[Any], bool]:
+) -> tuple[list[str], list[Any]]:
     """Build the WHERE clauses + bind params shared by the Recent Requests views.
 
-    Returns ``(clauses, params, needs_user_join)``. Placeholders are numbered
-    from ``$1`` in the returned param order, so a caller can append its own
-    params (LIMIT/OFFSET, a group cap) after these. ``needs_user_join`` is True
-    when a clause references the joined ``users`` row — api_logs is high-volume,
-    so callers skip that join whenever no predicate needs it.
+    Returns ``(clauses, params)``. Placeholders are numbered from ``$1`` in the
+    returned param order, so a caller can append its own params (LIMIT/OFFSET, a
+    group cap) after these. *user_ids* is a typed user search, resolved by
+    :func:`accounts_named`: every clause is on ``api_logs`` alone, so no caller
+    joins ``users`` to filter this high-volume table.
 
     The list view and the per-route performance summary run over the same rows,
     so both build their filters here: a predicate added for one can't silently
@@ -908,7 +909,6 @@ def _build_recent_requests_filters(
     clauses: list[str] = []
     params: list[Any] = [days]
     clauses.append(f"l.timestamp >= NOW() - make_interval(days => ${len(params)}::int)")
-    needs_user_join = False
 
     # A stretch inside the lookback, half-open like a volume card's bar: the bar
     # an admin clicks lists the requests it counted.
@@ -919,28 +919,14 @@ def _build_recent_requests_filters(
         params.append(end_time)
         clauses.append(f"l.timestamp < ${len(params)}")
 
-    if user_id:
-        # Substring match across the user id and the joined user's name, email
-        # and login name (the first-run administrator has no email) so admins
-        # can search by any of the identifiers shown in the table, not just an
-        # exact user id. Matching runs server-side across the full lookback
-        # window, so it isn't limited to the current page of results.
-        params.append(_escape_ilike_substring_term(user_id))
-        idx = len(params)
-        login_name = "u.login_name"
-        clauses.append(
-            f"(l.user_id ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.user_name ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.email ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR {login_name} ILIKE '%' || ${idx} || '%' ESCAPE '\\')"
-        )
-        needs_user_join = True
+    if user_ids is not None:
+        params.append(user_ids)
+        clauses.append(f"l.user_id = ANY(${len(params)}::text[])")
 
     if account_id:
-        # Exact, unlike the substring search above: one account's requests, as
-        # Admin → Users lists them for the account it shows. A range of
-        # ``idx_api_logs_user_cost``, where the search can use no index and
-        # reads every account's rows of the lookback until it has a page.
+        # One account's requests, as Admin → Users lists them for the account it
+        # shows, not every account the typed search above names. A range of
+        # ``idx_api_logs_user_cost``.
         params.append(account_id)
         clauses.append(f"l.user_id = ${len(params)}")
 
@@ -949,8 +935,8 @@ def _build_recent_requests_filters(
         # a session id is an identifier a caller either has or does not, and the
         # column carries the ``(session_id, timestamp DESC)`` index that makes
         # "the rest of this conversation" a cheap lookup rather than a scan of
-        # the whole lookback window. Substring matching it, as the user filter
-        # does, would forfeit both.
+        # the whole lookback window. Substring matching it, as the model filter
+        # below does, would forfeit both.
         params.append(session_id)
         clauses.append(f"l.session_id = ${len(params)}")
 
@@ -999,7 +985,7 @@ def _build_recent_requests_filters(
         params.append(batch_id)
         clauses.append(f"l.batch_job_id = ${len(params)}")
 
-    return clauses, params, needs_user_join
+    return clauses, params
 
 
 def _lookback_reaching(days: int, start_time: datetime | None, end_time: datetime | None) -> int:
@@ -1112,9 +1098,9 @@ async def admin_list_recent_requests(
     offset = max(0, offset)
     days = _lookback_reaching(max(1, min(days, 90)), start_time, end_time)
 
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         account_id=account_id,
         session_id=session_id,
         model_id=model_id,
@@ -1138,17 +1124,13 @@ async def admin_list_recent_requests(
     # the order forced, a filter few of a busy account's rows match would read
     # all of its rows of the lookback to find them, and an exact session or
     # batch has a narrower index of its own.
-    account_range, _, _ = _build_recent_requests_filters(
+    account_range, _ = _build_recent_requests_filters(
         days=days, account_id=account_id, start_time=start_time, end_time=end_time
     )
     by_account = bool(account_id) and where_clauses == account_range
     order_sql = account_rows.newest_first("l") if by_account else "l.timestamp DESC"
 
-    # Only join users when a filter needs it — u.user_name/u.email are only
-    # referenced by the user predicate, and api_logs is high-volume so the join
-    # is worth avoiding otherwise.
-    count_join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
-    count_sql = f"SELECT COUNT(*) as total FROM api_logs l {count_join_sql}{where_sql}"
+    count_sql = f"SELECT COUNT(*) as total FROM api_logs l {where_sql}"
     count_key: _RecentRequestsCountKey = (id(pool), count_sql, tuple(params))
     cached = (
         None
@@ -1329,9 +1311,9 @@ async def _load_request_perf_breakdown(
     were measured on: a route whose TTFT is high because its prompts are long
     shows both.
     """
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1342,7 +1324,6 @@ async def _load_request_perf_breakdown(
     where_clauses.append("l.status_code BETWEEN 200 AND 399")
     where_clauses.append("l.stream = TRUE")
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     # Fetch one extra group so a capped result can be reported as truncated
     # rather than silently passing for the whole picture. Postgres placeholders
     # are 1-based, so the cap binds as $(len(params) + 1) — appended after the
@@ -1379,7 +1360,7 @@ async def _load_request_perf_breakdown(
                         THEN l.completion_tokens::float
                     END AS output_tokens
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             )
             SELECT
                 served_model,
@@ -1607,9 +1588,9 @@ async def _load_request_offloads(
     those, leaving client disconnects and "model queued" answers out as the
     table's outcome filter does.
     """
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1617,7 +1598,6 @@ async def _load_request_offloads(
         batch_id=batch_id,
     )
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     failed_sql = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
 
     async with pool.acquire() as conn:
@@ -1634,7 +1614,7 @@ async def _load_request_offloads(
                     NULLIF(l.metadata->>'offload', '') AS reason,
                     {failed_sql} AS failed
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             ),
             grouped AS (
                 SELECT
@@ -1861,9 +1841,9 @@ async def _load_request_perf_trend(
     # One clock for the WHERE bound and the grid, so the grid's first slot is the
     # bucket the window's oldest row floors into.
     now = datetime.now(UTC)
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1886,7 +1866,6 @@ async def _load_request_perf_trend(
             f"COALESCE(NULLIF(l.served_endpoint_id, ''), l.provider) = ${len(params)}"
         )
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     bucket_idx = len(params) + 1
     params.append(bucket_minutes * 60)
     series_idx = len(params) + 1
@@ -1911,7 +1890,7 @@ async def _load_request_perf_trend(
                     END AS ttft_ms,
                     {_DECODE_THROUGHPUT_SQL} AS throughput_tps
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             ),
             totals AS (
                 SELECT served_model, served_endpoint, COUNT(*) AS total
