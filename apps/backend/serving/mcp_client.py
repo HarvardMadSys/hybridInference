@@ -20,6 +20,7 @@ import json
 import re
 import socket
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -31,9 +32,10 @@ from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.config.settings import get_settings
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.metadata_addresses import METADATA_HOSTNAMES, is_metadata_address
+from serving.utils.secret_urls import posting_to
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 _PROTOCOL_VERSION = "2025-06-18"
 _TIMEOUT_S = 20.0
@@ -261,33 +263,30 @@ class _Session:
     def _extensions(self) -> dict[str, str]:
         return {"sni_hostname": self._target.sni_hostname} if self._target.sni_hostname else {}
 
+    @asynccontextmanager
+    async def _stream(self, method: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+        """Send one request; the log names only the host, as the address may hold a key."""
+        with posting_to(self._target.url):
+            async with self._client.stream(
+                method, self._target.url, extensions=self._extensions, **kwargs
+            ) as response:
+                yield response
+
     async def close(self) -> None:
         """End this session on the server, best effort."""
         if self._session_id is None:
             return
         try:
             async with asyncio.timeout(_CLOSE_TIMEOUT_S):
-                async with self._client.stream(
-                    "DELETE",
-                    self._target.url,
-                    headers=self._request_headers(),
-                    extensions=self._extensions,
-                ):
+                async with self._stream("DELETE", headers=self._request_headers()):
                     pass
         except (httpx.HTTPError, TimeoutError):
             pass
 
     async def _post(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         headers = {"Content-Type": "application/json", **self._request_headers()}
-        extensions = self._extensions
         try:
-            async with self._client.stream(
-                "POST",
-                self._target.url,
-                json=payload,
-                headers=headers,
-                extensions=extensions,
-            ) as response:
+            async with self._stream("POST", json=payload, headers=headers) as response:
                 if response.status_code >= 400:
                     raise McpError(
                         f"The MCP server refused the request ({response.status_code}).",
