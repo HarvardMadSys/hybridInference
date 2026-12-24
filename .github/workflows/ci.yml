@@ -528,17 +528,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, db]
+        shard: [1, 2, 3, 4, db-1, db-2]
 
     services:
       postgres:
-        # Only the database shard: a service whose image is empty is not
+        # Only the database shards: a service whose image is empty is not
         # started. The other shards select "not dbtest".
-        image: ${{ matrix.shard == 'db' && 'postgres:15' || '' }}
+        image: ${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: hybridinference_test_db
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 5432/tcp
         # The data directory on tmpfs. postgres:15 declares it a volume, and
@@ -633,7 +634,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Prepare PostgreSQL test databases
-        if: matrix.shard == 'db'
+        if: startsWith(matrix.shard, 'db-')
         env:
           TEST_DB_HOST: localhost
           TEST_DB_PORT: ${{ job.services.postgres.ports['5432'] }}
@@ -641,21 +642,56 @@ jobs:
           TEST_DB_USER: postgres
           TEST_DB_PASSWORD: postgres
         run: |
+          # Disposable tmpfs test database: disable durability barriers and
+          # autovacuum at runtime (PG15 sighup/user context), mirroring
+          # ops/dev/test-db-local.sh, before preparing the worker databases.
+          uv run python - <<'PY'
+          import asyncio
+          from tests.fixtures import postgres
+
+          async def tune() -> None:
+              conn = await postgres.connect_maintenance()
+              try:
+                  for stmt in (
+                      "ALTER SYSTEM SET fsync = off",
+                      "ALTER SYSTEM SET synchronous_commit = off",
+                      "ALTER SYSTEM SET full_page_writes = off",
+                      "ALTER SYSTEM SET checkpoint_timeout = '30min'",
+                      "ALTER SYSTEM SET max_wal_size = '2GB'",
+                      "ALTER SYSTEM SET autovacuum = off",
+                      "SELECT pg_reload_conf()",
+                  ):
+                      await conn.execute(stmt)
+              finally:
+                  await conn.close()
+
+          asyncio.run(tune())
+          PY
           # The same preparation `make test-db` runs locally: schema on the base
           # database, then one copy per xdist worker (tests/fixtures/postgres.py).
           uv run python -m tests.fixtures.postgres prepare --workers "${PYTEST_WORKERS}"
 
       - name: Prepare pytest shard
         id: pytest-shard
-        if: matrix.shard != 'db'
         env:
           PYTEST_SHARD: ${{ matrix.shard }}
-          PYTEST_SHARDS: "4"
+          PYTEST_UNIT_SHARDS: "4"
+          PYTEST_DB_SHARDS: "2"
           PYTEST_SHARD_FILE: ${{ runner.temp }}/pytest-shard-${{ matrix.shard }}.txt
         run: |
+          if [[ "${PYTEST_SHARD}" == db-* ]]; then
+            shard_tier="db"
+            shard_index="${PYTEST_SHARD#db-}"
+            shard_count="${PYTEST_DB_SHARDS}"
+          else
+            shard_tier="unit"
+            shard_index="${PYTEST_SHARD}"
+            shard_count="${PYTEST_UNIT_SHARDS}"
+          fi
           uv run python ops/ci/partition_pytest_files.py \
-            --shard-index "${PYTEST_SHARD}" \
-            --shard-count "${PYTEST_SHARDS}" \
+            --tier "${shard_tier}" \
+            --shard-index "${shard_index}" \
+            --shard-count "${shard_count}" \
             --output "${PYTEST_SHARD_FILE}"
           cat "${PYTEST_SHARD_FILE}"
           echo "file=${PYTEST_SHARD_FILE}" >> "${GITHUB_OUTPUT}"
@@ -667,7 +703,7 @@ jobs:
           fi
 
       - name: Run isolated PostgreSQL integration tests
-        if: matrix.shard == 'db'
+        if: startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true'
         env:
           TEST_DB_HOST: localhost
           TEST_DB_PORT: ${{ job.services.postgres.ports['5432'] }}
@@ -678,13 +714,23 @@ jobs:
           TEST_DB_REQUIRED: "1"
           USER_AUTH_ENABLED: "1"
           API_KEY_SECRET: integration-test-secret-for-ci-only
-        # Parallel like the other shards: every database test now gets a fully
-        # migrated database of its own worker (tests/fixtures/postgres.py), so
-        # file order no longer matters.
-        run: uv run pytest -q -rs -n "${PYTEST_WORKERS}" --dist=loadfile -m "not external and dbtest"
+          PYTEST_FILE_DURATIONS_OUTPUT: ${{ runner.temp }}/pytest-file-durations-${{ matrix.shard }}.json
+        # Parallel and sharded like the unit jobs: every database test gets a
+        # fully migrated database of its own worker (tests/fixtures/postgres.py),
+        # so file order no longer matters.
+        run: |
+          mapfile -t pytest_files < "${{ steps.pytest-shard.outputs.file }}"
+          uv run pytest \
+            -p ops.ci.pytest_file_durations \
+            -q \
+            -rs \
+            -n "${PYTEST_WORKERS}" \
+            --dist=loadfile \
+            -m "not external and dbtest" \
+            "${pytest_files[@]}"
 
       - name: Run tests (sharded)
-        if: matrix.shard != 'db' && steps.pytest-shard.outputs.has_tests == 'true'
+        if: ${{ !startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true' }}
         env:
           # No database runs beside this shard, and nothing listens on port 1:
           # a test that needs one without the dbtest marker fails here instead

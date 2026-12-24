@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient, Response
 
+from migrations import COMPAT_TABLE, VERSION_TABLE
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
@@ -45,7 +47,11 @@ from tests.fixtures import migrations as mig, postgres
 from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
 
-pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.dbtest,
+    pytest.mark.asyncio(loop_scope="module"),
+]
 MODEL = "qwen3-8b"
 CLOUD = "http://127.0.0.1:9001/v1"
 ENGINE = "http://127.0.0.1:30000/v1"
@@ -106,8 +112,56 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     return services
 
 
-@pytest.fixture
-async def workers(monkeypatch, tmp_path):
+_PRESERVED_TABLES = frozenset(
+    {
+        "alembic_version",
+        VERSION_TABLE,
+        COMPAT_TABLE,
+        "admin_view_state",
+        "spend_accounting",
+    }
+)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def _nimbus_database():
+    """Create one migrated database per module; per-test isolation uses TRUNCATE."""
+    async with mig.migrated_database() as db:
+        pool = await postgres.create_pool(database=db, min_size=1, max_size=6)
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+                )
+            tables = sorted(
+                row["tablename"] for row in rows if row["tablename"] not in _PRESERVED_TABLES
+            )
+            truncate_sql = (
+                "TRUNCATE TABLE "
+                + ", ".join(f'"{name}"' for name in tables)
+                + " RESTART IDENTITY CASCADE"
+            )
+            yield pool, truncate_sql
+        finally:
+            await pool.close()
+
+
+async def _reset_database(pool, truncate_sql: str) -> None:
+    """Restore the shared module database to the exact post-migration empty state."""
+    async with pool.acquire() as conn:
+        await conn.execute(truncate_sql)
+        # app_config's BEFORE TRUNCATE trigger bumps config_source_revisions;
+        # reset and re-seed the two baseline counter rows cleanly afterwards.
+        await conn.execute("DELETE FROM config_source_revisions")
+        await conn.execute(
+            "INSERT INTO config_source_revisions (source, epoch, revision, contracts) VALUES "
+            "('app_config', substr(md5(random()::text || clock_timestamp()::text), 1, 16), 0, '{}'::jsonb), "
+            "('routing', substr(md5(random()::text || clock_timestamp()::text), 1, 16), 0, '{}'::jsonb)"
+        )
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def workers(_nimbus_database, monkeypatch, tmp_path):
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("JWT_SECRET_KEY", "test-nimbus-worker-jwt-secret" * 2)
     monkeypatch.setenv("NIMBUS_RUNTIME_DIR", str(tmp_path))
@@ -116,24 +170,23 @@ async def workers(monkeypatch, tmp_path):
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     get_settings.cache_clear()
     dynamic_keys.reset()
-    async with mig.migrated_database() as db:
-        pool = await postgres.create_pool(database=db, min_size=1, max_size=6)
-        monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
-        store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
-        processes = []
-        try:
-            await _seed(store)
-            for _ in range(2):
-                processes.append(await _worker(pool, store))
-            yield processes, store, pool
-        finally:
-            for worker in processes:
-                for owner in list(worker.managed_routers):
-                    await owner.stop()
-            dynamic_keys.reset()
-            provider_registry.unregister_provider_definition(PROVIDER)
-            get_settings.cache_clear()
-            await pool.close()
+    pool, truncate_sql = _nimbus_database
+    await _reset_database(pool, truncate_sql)
+    monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
+    store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
+    processes = []
+    try:
+        await _seed(store)
+        for _ in range(2):
+            processes.append(await _worker(pool, store))
+        yield processes, store, pool
+    finally:
+        for worker in processes:
+            for owner in list(worker.managed_routers):
+                await owner.stop()
+        dynamic_keys.reset()
+        provider_registry.unregister_provider_definition(PROVIDER)
+        get_settings.cache_clear()
 
 
 async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_params(workers):

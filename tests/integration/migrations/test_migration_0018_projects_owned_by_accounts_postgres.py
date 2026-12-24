@@ -27,7 +27,7 @@ _WRITER_LOCK = (
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
@@ -106,7 +106,6 @@ async def _key_quotas(conn) -> dict[str, tuple]:
 
 
 async def test_the_account_quota_is_what_the_previous_release_enforced(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         # An organization budget overrides what the keys carry ...
         await _personal_account(conn, "u-budget", daily=3, monthly=30)
@@ -155,7 +154,6 @@ async def test_the_account_quota_is_what_the_previous_release_enforced(scratch):
     ],
 )
 async def test_a_setting_no_account_can_take_over_stops_the_migration(scratch, setting, reason):
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-odd", **setting)
 
@@ -169,7 +167,6 @@ async def test_a_setting_no_account_can_take_over_stops_the_migration(scratch, s
 
 async def test_the_migration_waits_for_a_quota_write_in_flight(scratch):
     """A quota the running release is writing is copied, not overwritten."""
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-edit", daily=100)
         await _key(conn, "h-edit", "u-edit", daily=100)
@@ -196,10 +193,12 @@ async def test_the_migration_waits_for_a_quota_write_in_flight(scratch):
         assert (await _org_budgets(conn))["org_p_u-edit"] == (2, None)
 
 
-async def test_backfill_gives_every_account_a_default_project(scratch):
+async def test_backfill_gives_every_account_a_default_project():
     """The adoption it once did is ``0030_legacy_orgs_unused``'s; it writes no organization."""
-    await mig.upgrade(scratch, WITH_ORGANIZATIONS)
-    async with mig.connected(scratch) as conn:
+    async with (
+        mig.migrated_database(WITH_ORGANIZATIONS) as scratch,
+        mig.connected(scratch) as conn,
+    ):
         await conn.execute(
             "INSERT INTO users (id, email, password_hash) VALUES ('u-bare', 'bare@x.test', 'h')"
         )
@@ -234,7 +233,6 @@ async def test_rows_whose_account_is_gone_are_left_as_they_are(scratch):
     """Shapes found in a long-running database: nothing owns them, nothing touches them."""
     from serving.storage.postgres_operational import reconcile_key_quota_copies
 
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         # An organization and its Default project whose account was deleted.
         await conn.execute(

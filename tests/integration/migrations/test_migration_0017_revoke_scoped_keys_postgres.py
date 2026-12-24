@@ -11,7 +11,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database("0016_agent_provisioning") as name:
         yield name
 
 
@@ -23,7 +23,6 @@ async def _keys(conn) -> dict[str, tuple[str, bool]]:
 
 
 async def test_only_active_scoped_keys_are_revoked(scratch):
-    await mig.upgrade(scratch, "0016_agent_provisioning")
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO api_keys "

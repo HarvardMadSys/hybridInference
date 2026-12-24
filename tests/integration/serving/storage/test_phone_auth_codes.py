@@ -21,7 +21,7 @@ from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 from tests.fixtures.migrations import prepare_current_schema
 
-pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
+pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio(loop_scope="module")]
 
 PHONE = "+8613800138000"
 IP = "192.0.2.10"
@@ -36,9 +36,23 @@ LIMITS = {
 }
 
 
-@pytest_asyncio.fixture
-async def phone_store():
-    """Use a disposable schema, never another test's or deployment's rows."""
+from migrations import COMPAT_TABLE, VERSION_TABLE
+
+_PRESERVED_TABLES = frozenset(
+    {
+        "alembic_version",
+        VERSION_TABLE,
+        COMPAT_TABLE,
+        "admin_view_state",
+        "spend_accounting",
+        "config_source_revisions",
+    }
+)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def _phone_schema():
+    """Create and migrate one disposable schema per module instead of per test."""
     admin = await postgres.connect(timeout=2)
     schema = f"phone_auth_test_{uuid.uuid4().hex}"
     pool = None
@@ -49,13 +63,32 @@ async def phone_store():
         )
         async with pool.acquire() as conn:
             await prepare_current_schema(conn)
-        store = PostgresOperationalStore(pool)
-        yield store
+            rows = await conn.fetch(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+            )
+        tables = sorted(
+            row["tablename"] for row in rows if row["tablename"] not in _PRESERVED_TABLES
+        )
+        truncate_sql = (
+            "TRUNCATE TABLE "
+            + ", ".join(f'"{name}"' for name in tables)
+            + " RESTART IDENTITY CASCADE"
+        )
+        yield pool, truncate_sql
     finally:
         if pool is not None:
             await pool.close()
         await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await admin.close()
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def phone_store(_phone_schema):
+    """Give each test a clean private schema via fast TRUNCATE instead of re-running Alembic."""
+    pool, truncate_sql = _phone_schema
+    async with pool.acquire() as conn:
+        await conn.execute(truncate_sql)
+    yield PostgresOperationalStore(pool)
 
 
 async def _reserve(store, *, phone=PHONE, purpose="login", user_id=None, **overrides):

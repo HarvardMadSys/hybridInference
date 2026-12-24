@@ -29,28 +29,22 @@ _PREVIOUS_FILL = (
 _HOUR = datetime(2026, 10, 1, 9, tzinfo=UTC)
 
 
-@pytest.fixture
-async def scratch():
-    async with mig.scratch_database() as name:
-        yield name
+async def test_stored_hours_gain_zero_batch_counts_and_no_fingerprint():
+    async with mig.migrated_database("0006_drop_batch_finished_index") as scratch:
+        async with mig.connected(scratch) as conn:
+            await conn.execute(_PREVIOUS_FILL, _HOUR)
 
+        await mig.upgrade(scratch)
 
-async def test_stored_hours_gain_zero_batch_counts_and_no_fingerprint(scratch):
-    await mig.upgrade(scratch, "0006_drop_batch_finished_index")
-    async with mig.connected(scratch) as conn:
-        await conn.execute(_PREVIOUS_FILL, _HOUR)
-
-    await mig.upgrade(scratch)
-
-    async with mig.connected(scratch) as conn:
-        columns = {
-            r["column_name"]: (r["data_type"], r["is_nullable"], r["column_default"])
-            for r in await conn.fetch(
-                "SELECT column_name, data_type, is_nullable, column_default "
-                "FROM information_schema.columns WHERE table_name = 'request_volume_hourly'"
-            )
-        }
-        row = await conn.fetchrow("SELECT * FROM request_volume_hourly")
+        async with mig.connected(scratch) as conn:
+            columns = {
+                r["column_name"]: (r["data_type"], r["is_nullable"], r["column_default"])
+                for r in await conn.fetch(
+                    "SELECT column_name, data_type, is_nullable, column_default "
+                    "FROM information_schema.columns WHERE table_name = 'request_volume_hourly'"
+                )
+            }
+            row = await conn.fetchrow("SELECT * FROM request_volume_hourly")
 
     for column in _BATCH_COUNTS:
         assert columns[column] == ("bigint", "NO", "0"), column
@@ -60,10 +54,8 @@ async def test_stored_hours_gain_zero_batch_counts_and_no_fingerprint(scratch):
     assert row["definition"] == ""
 
 
-async def test_the_previous_release_still_stores_hours_and_this_one_counts_them_again(scratch):
-    await mig.upgrade(scratch)
-
-    async with mig.connected(scratch) as conn:
+async def test_the_previous_release_still_stores_hours_and_this_one_counts_them_again():
+    async with mig.migrated_database() as scratch, mig.connected(scratch) as conn:
         await conn.execute(_PREVIOUS_FILL, _HOUR)
         # Not stored, as far as this release reads or fills.
         assert await conn.fetch(request_volume._STORED_OF_SQL, [_HOUR]) == []
@@ -76,10 +68,9 @@ async def test_the_previous_release_still_stores_hours_and_this_one_counts_them_
     assert row["request_count"] == 0
 
 
-async def test_its_statements_can_run_again(scratch):
+async def test_its_statements_can_run_again():
     """Going back up after a downgrade, which keeps the columns, still works."""
-    await mig.upgrade(scratch)
     revision = importlib.import_module("migrations.versions.0007_request_volume_by_source")
-    async with mig.connected(scratch) as conn:
+    async with mig.migrated_database() as scratch, mig.connected(scratch) as conn:
         for statement in revision.STATEMENTS:
             await conn.execute(statement)
