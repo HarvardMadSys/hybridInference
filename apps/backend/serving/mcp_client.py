@@ -38,6 +38,9 @@ _PROTOCOL_VERSION = "2025-06-18"
 _TIMEOUT_S = 20.0
 _DNS_TIMEOUT_S = 5.0
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+# All the answers to one playground request together: the handshake and a tool call, each at
+# its largest, or every page of a tool listing.
+_MAX_TOTAL_BYTES = 2 * _MAX_BODY_BYTES
 _MAX_TOOL_PAGES = 100
 _MAX_TOOLS = 5000
 _SESSION_TTL_S = 600.0
@@ -49,6 +52,7 @@ _FORBIDDEN_HEADERS = frozenset(
         "content-length",
         "content-type",
         "accept",
+        "accept-encoding",
         "mcp-session-id",
         "mcp-protocol-version",
         "connection",
@@ -156,7 +160,7 @@ def _clean_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return clean
 
 
-async def _read_body(response: httpx.Response) -> str:
+async def _read_body(response: httpx.Response) -> bytes:
     chunks: list[bytes] = []
     total = 0
     async for chunk in response.aiter_bytes():
@@ -164,7 +168,7 @@ async def _read_body(response: httpx.Response) -> str:
         if total > _MAX_BODY_BYTES:
             raise McpError("The MCP server response was too large.")
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    return b"".join(chunks)
 
 
 def _parse_frames(body: str, content_type: str) -> list[dict[str, Any]]:
@@ -234,6 +238,7 @@ class _Session:
         self._headers = headers
         self._session_id = session_id
         self._protocol_version = protocol_version
+        self._bytes_read = 0
 
     @property
     def session_id(self) -> str | None:
@@ -246,6 +251,7 @@ class _Session:
     def _request_headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": "identity",
             "Mcp-Protocol-Version": self._protocol_version,
             "Host": self._target.host_header,
             **self._headers,
@@ -295,8 +301,18 @@ class _Session:
                     self._session_id = session_id
                 if "id" not in payload:
                     return []
+                encoding = response.headers.get("content-encoding", "").strip().lower()
+                if encoding not in {"", "identity"}:
+                    # httpx would decompress it before its size could be counted.
+                    raise McpError(
+                        "The MCP server compressed its answer, although it was asked not to."
+                    )
                 body = await _read_body(response)
-                return _parse_frames(body, response.headers.get("content-type", ""))
+                self._bytes_read += len(body)
+                if self._bytes_read > _MAX_TOTAL_BYTES:
+                    raise McpError("The MCP server's answers were too large in total.")
+                text = body.decode("utf-8", errors="replace")
+                return _parse_frames(text, response.headers.get("content-type", ""))
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise McpError(f"Could not reach the MCP server: {exc}") from exc
 
