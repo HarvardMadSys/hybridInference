@@ -506,15 +506,22 @@ function barWindow(bucket: AdminRequestMetricsBucket, bucketMinutes: number): Re
   };
 }
 
+const REQUEST_WINDOW_DAY_FORMAT = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+});
+const REQUEST_WINDOW_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /** A stretch in the browser's time zone: "Nov 7, 16:00 – 16:05", or across days in full. */
 export function formatRequestWindow(window: RequestWindow): string {
   const start = new Date(window.start);
   const end = new Date(window.end);
-  const day = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const time = (d: Date) =>
-    d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const sameDay = start.toDateString() === end.toDateString();
-  return `${day(start)}, ${time(start)} – ${sameDay ? '' : `${day(end)}, `}${time(end)}`;
+  return `${REQUEST_WINDOW_DAY_FORMAT.format(start)}, ${REQUEST_WINDOW_TIME_FORMAT.format(start)} – ${sameDay ? '' : `${REQUEST_WINDOW_DAY_FORMAT.format(end)}, `}${REQUEST_WINDOW_TIME_FORMAT.format(end)}`;
 }
 
 /**

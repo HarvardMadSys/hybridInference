@@ -60,11 +60,16 @@ export function xTickInterval(categoryCount: number): number {
   return Math.max(0, Math.ceil(categoryCount / 6) - 1);
 }
 
+const HOUR_MINUTE_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
 export function fmtBucketLabel(iso: string, range: DecisionsRange): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   if (range === '24h') {
-    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    return HOUR_MINUTE_FORMAT.format(d);
   }
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');

@@ -1,5 +1,6 @@
 import { configDefaults, defineConfig } from 'vitest/config';
 import { readdirSync, readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -17,21 +18,25 @@ const { prepareSiteUi, vitestAlias } = require_('./src/site-ui/resolve.js') as {
 const frontendDir = __dirname;
 const siteUi = prepareSiteUi(frontendDir);
 
-// Pure mock-free `.test.ts` files under `src/` (excluding `src/site-ui/`,
-// which exercises module resolution and filesystem bridges) can safely share a
-// Node worker context (`isolate: false`). Any file that introduces mocks,
-// spies, timers, global/env mutations, or a custom environment pragma
-// automatically runs in the isolated `node` project instead.
+// Pure mock-free test files under `src/` (excluding `src/site-ui/`, which
+// exercises module resolution and filesystem bridges) can safely share a
+// worker context (`isolate: false`). Any file that introduces mocks, spies,
+// timers, global/env mutations, or a custom environment pragma automatically
+// runs in an isolated project instead.
 const ISOLATION_REQUIRED =
   /\b(?:vi\.(?:mock|doMock|resetModules|stubGlobal|stubEnv|spyOn|useFakeTimers)|process\.env|Object\.defineProperty|setAccessToken)\b|@vitest-environment/;
 
-function collectPureNodeTests(dir: string, acc: string[] = []): string[] {
+function collectPureTests(
+  dir: string,
+  suffix: '.test.ts' | '.test.tsx',
+  acc: string[] = [],
+): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (entry.name === 'node_modules' || full === join(frontendDir, 'src', 'site-ui')) continue;
-      collectPureNodeTests(full, acc);
-    } else if (entry.name.endsWith('.test.ts')) {
+      collectPureTests(full, suffix, acc);
+    } else if (entry.name.endsWith(suffix)) {
       const content = readFileSync(full, 'utf8');
       if (!ISOLATION_REQUIRED.test(content)) {
         acc.push(relative(frontendDir, full).replace(/\\/g, '/'));
@@ -41,28 +46,83 @@ function collectPureNodeTests(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-const pureNodeTests = collectPureNodeTests(join(frontendDir, 'src'));
+const pureNodeTests = collectPureTests(join(frontendDir, 'src'), '.test.ts');
+const pureDomTests = collectPureTests(join(frontendDir, 'src'), '.test.tsx');
+
+// jsdom tests that stub non-configurable `window.location` cannot redefine it
+// inside a Node VM context (vmThreads/vmForks) and run in the `forks` pool.
+const DOM_FORKS_TESTS = ['src/components/analytics/PublicAnalytics.test.tsx'];
+
+const happyDomOptions = {
+  happyDOM: {
+    settings: {
+      navigation: {
+        disableMainFrameNavigation: true,
+        disableFallbackToSetURL: true,
+      },
+    },
+  },
+};
+
+// Vitest 4 internally clears `isolate` for `vmForks`/`vmThreads` so workers are
+// reused across files; when `maxWorkers === 1` (or on a 1-vCPU host), Vitest's
+// `groupSpecs` batches all files into a single VM context and leaks `vi.mock`
+// registrations across files. Fall back to `forks` in single-worker runs.
+function isSingleWorkerRun(): boolean {
+  const argv = process.argv;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (
+      arg === '--maxWorkers=1' ||
+      arg === '--max-workers=1' ||
+      arg === '--no-file-parallelism' ||
+      arg === '--fileParallelism=false' ||
+      arg === '--file-parallelism=false'
+    ) {
+      return true;
+    }
+    if ((arg === '--maxWorkers' || arg === '--max-workers') && argv[i + 1] === '1') return true;
+  }
+  return availableParallelism() <= 1;
+}
+
+const domPool = isSingleWorkerRun() ? 'forks' : 'vmForks';
 
 export default defineConfig({
   test: {
     setupFiles: ['./vitest.setup.ts'],
+    vmMemoryLimit: '768MB',
     projects: [
       {
         extends: true,
         test: {
-          name: 'dom',
+          name: 'dom-pure',
+          pool: 'forks',
           environment: 'happy-dom',
-          environmentOptions: {
-            happyDOM: {
-              settings: {
-                navigation: {
-                  disableMainFrameNavigation: true,
-                  disableFallbackToSetURL: true,
-                },
-              },
-            },
-          },
+          environmentOptions: happyDomOptions,
+          isolate: false,
+          include: pureDomTests,
+          exclude: [...configDefaults.exclude, ...DOM_FORKS_TESTS],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'dom',
+          pool: domPool,
+          environment: 'happy-dom',
+          environmentOptions: happyDomOptions,
           include: ['**/*.test.tsx'],
+          exclude: [...configDefaults.exclude, ...DOM_FORKS_TESTS, ...pureDomTests],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'dom-forks',
+          pool: 'forks',
+          environment: 'jsdom',
+          include: DOM_FORKS_TESTS,
           exclude: [...configDefaults.exclude],
         },
       },
@@ -70,6 +130,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'node-pure',
+          pool: 'forks',
           environment: 'node',
           isolate: false,
           include: pureNodeTests,
@@ -80,6 +141,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'node',
+          pool: 'forks',
           environment: 'node',
           include: ['**/*.test.ts'],
           exclude: [...configDefaults.exclude, ...pureNodeTests],
@@ -91,6 +153,11 @@ export default defineConfig({
     alias: {
       '@': resolve(frontendDir, 'src'),
       ...vitestAlias(frontendDir, siteUi),
+    },
+  },
+  css: {
+    postcss: {
+      plugins: [],
     },
   },
   oxc: {
