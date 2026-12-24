@@ -104,6 +104,10 @@ def test_the_socket_guard_refuses_metadata_and_unspecified_with_private_allowed(
 
 
 @pytest.mark.parametrize("address", PUBLIC_IPV6)
-def test_the_socket_guard_lets_a_public_ipv6_address_through(address):
+def test_the_socket_guard_lets_a_public_ipv6_address_through(monkeypatch, address):
+    # Asked for, not opened: a machine without IPv6 has no such socket.
+    monkeypatch.setattr(socket, "socket", lambda **wanted: wanted)
+
     sock = webhooks.guarded_socket(allow_private=False)(_addr_info(address))
-    sock.close()
+
+    assert sock == {"family": socket.AF_INET6, "type": socket.SOCK_STREAM, "proto": 6}
