@@ -27,8 +27,9 @@ from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.timeout import TimeoutMiddleware
-from serving.servers.routers import anthropic_messages, completions, embeddings, responses
+from serving.servers.routers import completions, responses
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.spend_ledger import ledger_for
 from serving.storage.utils import calculate_cost
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.batch_targets import EMBED, _owner, _setup
@@ -321,7 +322,8 @@ async def test_a_messages_request_the_deadline_cuts_off_after_dispatch_is_billed
     prompt_tokens = row["usage"]["prompt_tokens"]
     assert prompt_tokens > 10_000
     assert row["usage"]["completion_tokens"] == 0
-    charged = await _charged(mock_operational_store, set(anthropic_messages._cost_increment_tasks))
+    await ledger_for(mock_operational_store).flush()
+    charged = await _charged(mock_operational_store, set())
     assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
     assert charged == pytest.approx(prompt_tokens * 0.6 / 1_000_000)
 
@@ -372,7 +374,7 @@ async def _embed_past_the_deadline(
             headers={"X-Probe": "synthetic"} if app_options else None,
         )
     assert response.status_code == 504
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
     return logger, store.increments
 
 
@@ -434,7 +436,7 @@ async def test_an_embedding_whose_client_left_is_billed_and_logged_as_499():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
 
     ((_, row),) = logger.calls
     assert (row["status_code"], row["metadata"]["terminal_state"]) == (499, "client_disconnect")

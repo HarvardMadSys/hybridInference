@@ -50,7 +50,8 @@ from routing.routers import (
     drop_tracebacks,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
-from serving.accounting import Money, get_accounting_policy
+from serving import spend_ledger
+from serving.accounting import get_accounting_policy
 from serving.adapters import dispatch_watch
 from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
@@ -166,8 +167,7 @@ from serving.servers.routers.routing_refusal import (
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
-from serving.spend_ledger import ledger_for
-from serving.storage.utils import calculate_cost, json_safe
+from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
@@ -1581,54 +1581,6 @@ def _count_non_object_tool_inputs(body: dict[str, Any]) -> int:
 # --- DB logging (fire-and-forget) ------------------------------------------
 
 
-# Retains the cost-counter writes carrying this surface's increments, for
-# callers that wait on them (tests); the spend ledger owns the writes.
-_cost_increment_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _schedule_messages_cost_increment(
-    op_store: Any,
-    user_id: str | None,
-    usage: dict[str, Any],
-    pricing: dict[str, str] | None,
-    *,
-    api_key_id: int | None = None,
-) -> Money | None:
-    """Record the daily quota cost of a billed request in the spend ledger.
-
-    The ``/v1/messages`` surface logs ``api_logs.cost_usd`` but that column is
-    not what ``verify_api_key`` reads for quota enforcement -- the per-user
-    daily counter in ``user_daily_cost`` (written from the spend ledger via
-    ``increment_user_costs``) is. Without this, Anthropic-surface traffic
-    (e.g. Claude Code) bypasses the per-user daily cost cap entirely, the same
-    way the chat and embedding paths would if they omitted their own
-    increments (``CostTracker.charge`` /
-    ``embeddings._schedule_cost_increment``).
-
-    ``usage`` is the OpenAI-shaped dict already built for the log row, so the
-    increment reuses the exact same ``calculate_cost`` inputs and stays in
-    lockstep with the logged ``cost_usd``. No-ops for unauthenticated callers,
-    missing stores, or zero-cost (free) models.
-
-    Returns the native charge actually billed (or the computed charge when no
-    counter could be bumped), or ``None`` when pricing is unknown. The caller
-    reports the USD equivalent of exactly this value to the batch observer.
-    """
-    if not pricing:
-        return None
-    cost = calculate_cost(usage, pricing)
-    if op_store is None or not user_id:
-        return cost
-    if not cost or cost <= 0:
-        return cost
-    # In the ledger currency, as priced (``effective_pricing``).
-    task = ledger_for(op_store).record(user_id, cost, api_key_id=api_key_id)
-    if task is not None:
-        _cost_increment_tasks.add(task)
-        task.add_done_callback(_cost_increment_tasks.discard)
-    return cost
-
-
 def _schedule_log_store_task(
     *,
     request_id: str,
@@ -1666,7 +1618,7 @@ def _schedule_log_store_task(
 
     ``op_store`` / ``user_id``, when supplied, advance the per-user daily quota
     counter for successful (status 200) requests via
-    :func:`_schedule_messages_cost_increment`; error rows are logged only.
+    :func:`serving.spend_ledger.charge`; error rows are logged only.
     ``charge`` overrides that rule for a row whose status does not say whether
     it is billed: a stream the client cut short is billed for what the upstream
     did, whatever status its row is logged with.
@@ -1755,7 +1707,7 @@ def _schedule_log_store_task(
     # verify_api_key enforces; error rows (status != 200) are logged but never
     # billed, matching the chat/embedding paths.
     if charge if charge is not None else status_code == 200:
-        charged = _schedule_messages_cost_increment(
+        charged = spend_ledger.charge(
             op_store, user_id, usage_for_cost, pricing, api_key_id=metadata.get("api_key_id")
         )
         # What this request is charged, for a batch attempt watching it. The
@@ -2470,7 +2422,7 @@ def _finalize_cancelled_message(
             input_tokens = _estimate_request_input_tokens(request_payload)
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
             log_metadata["usage_estimated"] = True
-            _schedule_messages_cost_increment(
+            spend_ledger.charge(
                 op_store,
                 user_id,
                 {
