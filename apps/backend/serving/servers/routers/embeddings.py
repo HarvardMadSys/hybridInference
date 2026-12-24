@@ -297,6 +297,10 @@ async def execute_embeddings(
         {
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": derive_affinity_key(auth_key_hash, ip_info),
+            # Who the request is, as the chat and Messages surfaces publish it:
+            # the outbound limiter's fair queue counts by account.
+            "user_id": user_ctx.get("user_id") or "anonymous",
+            "user_name": user_ctx.get("user_name"),
             # Trusted-probe verdict for downstream readers that never see
             # user_ctx: RequestLogMiddleware demotes probe request lines to
             # DEBUG from this, mirroring the chat-completions publish.

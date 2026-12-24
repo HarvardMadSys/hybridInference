@@ -415,6 +415,9 @@ class Settings(BaseSettings):
     upstream_concurrency_max_limit: int = Field(default=64, ge=1)
     upstream_concurrency_probe_success_interval: int = Field(default=100, ge=1)
     upstream_concurrency_acquire_timeout_sec: float = Field(default=30.0, gt=0.0)
+    # Which waiting request a freed slot goes to: the oldest, or, when this is on,
+    # the oldest of the caller who has had the least time on the bucket lately.
+    upstream_concurrency_fair_queue: bool = False
 
     # Slack alerting (optional). Empty SLACK_WEBHOOK_URL disables the feature
     # entirely — no scheduler job is registered and no errors are raised.

@@ -58,7 +58,8 @@ its limit takes a sibling key's free slot instead, when one has one
 may use is full does it queue, on the key it would have used.
 
 **At the limit a request waits, then fails over.** Waiting is FIFO through a
-future queue, bounded by ``acquire_timeout``. On timeout the caller gets
+future queue (by caller instead, when the fair queue below is on), bounded by
+``acquire_timeout``. On timeout the caller gets
 :class:`UpstreamSaturated`, which callers turn into an upstream failure so the
 router's existing fallback chain tries another endpoint. It is deliberately not
 a 429 and carries no HTTP status: the provider never saw the request, so
@@ -66,6 +67,17 @@ attributing a rate-limit to it would mute a healthy key and charge a healthy
 endpoint for this gateway's own admission decision (see
 ``endpoint_health.record_failure``, which exempts it from the breaker for the
 same reason).
+
+**The queue can be fair between callers.** In arrival order, one account that
+sends a thousand requests at once takes nearly every slot that comes free, and
+everybody else waits behind it. With ``fair_queue`` on, a slot that comes free
+goes to the waiting caller who has had the least time on the bucket, counting the
+seconds its requests hold slots while others compete (:class:`_FairWaiterQueue`).
+One caller's own requests stay in arrival order. Nothing is reserved: while a
+bucket has room every request goes at once, and a caller alone in the queue gets
+every slot. A caller who asks for more than its share waits longer than it would
+in arrival order, so more of its requests time out. Counts are per bucket and per
+process. It is off by default.
 
 **A dispatch may wait less.** A router with somewhere better to send a request
 than the back of this queue -- an admin-designated offload route -- pushes a
@@ -195,6 +207,15 @@ class EngineDeclined(UpstreamSaturated):
 DEFAULT_PROBE_INTERVAL_S = 60.0
 #: How many times that a bucket waits at most, after probes a 429 took back.
 _MAX_PROBE_BACKOFF = 32
+
+#: How many slot-seconds a caller can be behind the least served of those it
+#: competes with, when the queue is fair: what it owes for the time it had more
+#: than its share.
+FAIR_QUEUE_MAX_LAG_S = 30.0
+#: Seconds after its last slot that a fair queue remembers a caller for.
+_FORGET_AFTER_S = 600.0
+#: Callers a fair queue remembers before it first looks for ones to forget.
+_FAIR_CALLERS_BEFORE_SWEEP = 256
 
 
 def key_fingerprint(api_key: str | None) -> str:
@@ -334,24 +355,32 @@ class _WaiterQueue:
     client disconnects or queue-wait timeouts becomes O(W^2) on the event loop.
     Backing the line with an ``OrderedDict`` keeps true O(1) FIFO dequeue via
     ``popitem(last=False)`` and O(1) arbitrary removal on cancellation.
+
+    Each waiter is queued with the caller it belongs to, which this order ignores
+    and :class:`_FairWaiterQueue` goes by.
     """
 
     __slots__ = ("_items",)
 
     def __init__(self) -> None:
-        self._items: OrderedDict[asyncio.Future[None], None] = OrderedDict()
+        self._items: OrderedDict[asyncio.Future[None], str] = OrderedDict()
 
-    def append(self, waiter: asyncio.Future[None]) -> None:
+    def append(self, waiter: asyncio.Future[None], caller: str = "") -> None:
         """Enqueue *waiter* at the tail of the FIFO line."""
-        self._items[waiter] = None
+        self._items[waiter] = caller
 
-    def popleft(self) -> asyncio.Future[None]:
-        """Remove and return the oldest queued waiter."""
+    def popleft(self) -> tuple[asyncio.Future[None], str]:
+        """Remove and return the waiter to serve next, with its caller."""
         try:
-            waiter, _ = self._items.popitem(last=False)
+            return self._items.popitem(last=False)
         except KeyError:
             raise IndexError("pop from an empty waiter queue") from None
-        return waiter
+
+    def slot_taken(self, caller: str, *, arriving: bool = False) -> None:
+        """Note that *caller* took a slot. Arrival order does not depend on it."""
+
+    def slot_returned(self, caller: str) -> None:
+        """Note that *caller* gave a slot back. Arrival order does not depend on it."""
 
     def discard(self, waiter: asyncio.Future[None]) -> None:
         """Remove *waiter* if queued; no-op when already popped or absent."""
@@ -366,6 +395,175 @@ class _WaiterQueue:
 
     def __bool__(self) -> bool:
         return bool(self._items)
+
+
+@dataclass(slots=True)
+class _CallerUse:
+    """The slots one caller holds of a bucket, and the slot-seconds counted for it.
+
+    ``used`` is as of ``at`` and grows by ``held`` a second, so a stream still
+    running counts for the time it has held its slot, not only once it ends.
+    """
+
+    at: float
+    used: float = 0.0
+    held: int = 0
+
+    def advance(self, now: float) -> None:
+        """Bring ``used`` up to *now*."""
+        self.used += self.held * max(0.0, now - self.at)
+        self.at = now
+
+
+class _FairWaiterQueue(_WaiterQueue):
+    """Waiters served by whose caller has had the least time on the bucket.
+
+    A caller with several requests waiting has one line of its own, in arrival
+    order. Between callers counted the same, the one holding fewer slots goes
+    first, then the one whose oldest request has waited longer.
+
+    Only time spent competing should count, so an arriving caller's count is kept
+    near those of the callers holding a slot or waiting (:meth:`_arrive`). One who
+    was away, or is new, starts level with the least served of them: it has no
+    credit to burn through ahead of them. One who had the bucket to itself for an
+    hour is at most :data:`FAIR_QUEUE_MAX_LAG_S` behind them: it is not shut out
+    until they have had an hour too.
+
+    Serving and arriving look at each caller known to the bucket once, and
+    removing a waiter stays O(1).
+    """
+
+    __slots__ = ("_arrivals", "_floor", "_lines", "_sweep_at", "_uses")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lines: dict[str, OrderedDict[asyncio.Future[None], int]] = {}
+        self._uses: dict[str, _CallerUse] = {}
+        self._arrivals = 0
+        # The least any competing caller was last counted: where one who arrives
+        # while nobody competes starts.
+        self._floor = 0.0
+        self._sweep_at = _FAIR_CALLERS_BEFORE_SWEEP
+
+    def append(self, waiter: asyncio.Future[None], caller: str = "") -> None:
+        """Enqueue *waiter* at the tail of its caller's line."""
+        if caller not in self._lines:
+            self._arrive(caller)
+        super().append(waiter, caller)
+        self._arrivals += 1
+        self._lines.setdefault(caller, OrderedDict())[waiter] = self._arrivals
+
+    def popleft(self) -> tuple[asyncio.Future[None], str]:
+        """Remove and return the oldest waiter of the caller to serve next."""
+        if not self._lines:
+            raise IndexError("pop from an empty waiter queue")
+        now = time.monotonic()
+        caller = min(self._lines, key=lambda name: self._rank(name, now))
+        waiter = next(iter(self._lines[caller]))
+        if waiter.done():
+            # A wave of waiters gave up in this tick and has not left yet. Drop
+            # them all now rather than rank every caller again for each.
+            for finished in [queued for queued in self._items if queued.done()]:
+                self.discard(finished)
+        else:
+            self.discard(waiter)
+        return waiter, caller
+
+    def _rank(self, caller: str, now: float) -> tuple[float, int, int]:
+        """Return the place of *caller*, who is waiting; the lowest goes first."""
+        use = self._uses[caller]
+        use.advance(now)
+        return use.used, use.held, next(iter(self._lines[caller].values()))
+
+    def discard(self, waiter: asyncio.Future[None]) -> None:
+        """Remove *waiter* if queued; no-op when already popped or absent."""
+        caller = self._items.pop(waiter, None)
+        if caller is None:
+            return
+        line = self._lines[caller]
+        del line[waiter]
+        if not line:
+            del self._lines[caller]
+
+    def slot_taken(self, caller: str, *, arriving: bool = False) -> None:
+        """Start counting one more slot for *caller*, *arriving* if it never queued."""
+        if arriving:
+            self._arrive(caller)
+        use = self._uses[caller]
+        use.advance(time.monotonic())
+        use.held += 1
+
+    def slot_returned(self, caller: str) -> None:
+        """Stop counting one of *caller*'s slots."""
+        use = self._uses.get(caller)
+        if use is None or use.held == 0:
+            return
+        use.advance(time.monotonic())
+        use.held -= 1
+
+    def _arrive(self, caller: str) -> None:
+        """Bring the count of *caller*, who has nothing waiting, near its competitors'."""
+        now = time.monotonic()
+        lowest: float | None = None
+        for name, use in self._uses.items():
+            if name != caller and (use.held or name in self._lines):
+                use.advance(now)
+                lowest = use.used if lowest is None else min(lowest, use.used)
+        if lowest is not None:
+            self._floor = lowest
+        use = self._uses.get(caller)
+        if use is None:
+            if len(self._uses) >= self._sweep_at:
+                self._forget_idle(now)
+            use = self._uses[caller] = _CallerUse(at=now)
+        use.advance(now)
+        if not use.held:
+            # A caller already holding a slot was brought level when it took it;
+            # being behind since then is time it is owed.
+            use.used = max(use.used, self._floor)
+        if lowest is not None:
+            use.used = min(use.used, lowest + FAIR_QUEUE_MAX_LAG_S)
+
+    def _forget_idle(self, now: float) -> None:
+        """Drop the callers who have been away long enough to start level again."""
+        for caller, use in list(self._uses.items()):
+            if not use.held and caller not in self._lines and now - use.at > _FORGET_AFTER_S:
+                del self._uses[caller]
+        self._sweep_at = max(_FAIR_CALLERS_BEFORE_SWEEP, 2 * len(self._uses))
+
+    def clear(self) -> None:
+        """Drop every queued waiter, and every slot counted as held.
+
+        The counts are kept: like a bucket's learned limit, they do not depend on
+        the loop the waiters belonged to.
+        """
+        super().clear()
+        self._lines.clear()
+        now = time.monotonic()
+        for use in self._uses.values():
+            use.advance(now)
+            use.held = 0
+
+
+def _current_caller() -> str:
+    """Return who the current dispatch is counted against when the queue is fair.
+
+    The account, so that several API keys do not make several shares; a batch
+    item counts under its owner. Without one (sign-in is off), the caller's
+    affinity key, which is its IP bucket. Anonymous callers whose address is
+    unknown cannot be told apart and count as one, and so do the gateway's own
+    requests, which publish neither. An experiment's copy runs as its user but
+    counts under the experiment: the user never sent it.
+    """
+    context = req_ctx.get()
+    shadow = context.get(req_ctx.SHADOW_RUN)
+    if shadow is not None:
+        return f"experiment:{shadow}"
+    for key in ("user_id", "affinity_key"):
+        value = context.get(key)
+        if isinstance(value, str) and value and value not in ("anonymous", "_anon"):
+            return f"{key}:{value}"
+    return "anonymous" if "user_id" in context else ""
 
 
 @dataclass
@@ -429,7 +627,7 @@ class _EngineGate:
         does.
         """
         while self.waiters and self.pending < self.limit:
-            waiter = self.waiters.popleft()
+            waiter, _ = self.waiters.popleft()
             if waiter.done():
                 # Timed out or cancelled in the same tick; it holds no place.
                 continue
@@ -529,17 +727,18 @@ class _Bucket:
         """Whether a slot can be taken *now* without jumping the queue.
 
         Queued waiters block the fast path even when a slot is free: they were
-        promised FIFO service, and a newly arriving request that grabbed the
+        promised their turn, and a newly arriving request that grabbed the
         slot ahead of them would starve the oldest one under sustained load.
         """
         return not self.waiters and self.in_flight < self.limit
 
-    def take_slot(self) -> None:
-        """Reserve one in-flight slot for the caller."""
+    def take_slot(self, caller: str = "") -> None:
+        """Reserve one in-flight slot for *caller*, which has not queued for it."""
         self.in_flight += 1
+        self.waiters.slot_taken(caller, arriving=True)
 
-    def complete(self, status_code: int | None) -> None:
-        """Give a slot back and fold *status_code* into the AIMD state.
+    def complete(self, status_code: int | None, caller: str = "") -> None:
+        """Give *caller*'s slot back and fold *status_code* into the AIMD state.
 
         Exactly two outcomes move anything: a 429 shrinks the limit, and an HTTP
         200 counts toward the next probe. Everything else — a 4xx, a 5xx, the 0
@@ -551,6 +750,7 @@ class _Bucket:
         """
         if self.in_flight > 0:
             self.in_flight -= 1
+        self.waiters.slot_returned(caller)
         if status_code == 429:
             self._decrease()
         elif status_code == 200:
@@ -613,21 +813,22 @@ class _Bucket:
         )
 
     def wake_waiters(self) -> None:
-        """Hand slots to the longest-waiting callers while the bucket has room.
+        """Hand slots to the waiters next in the queue while the bucket has room.
 
         The slot is reserved here, not by the woken task: between resolving the
         future and the waiter resuming, another ``acquire`` could otherwise take
         the very slot this grant promised.
         """
         while self.waiters and self.in_flight < self.limit:
-            waiter = self.waiters.popleft()
+            waiter, caller = self.waiters.popleft()
             if waiter.done():
                 # Timed out or cancelled in the same tick; it holds no slot.
                 continue
             self.in_flight += 1
+            self.waiters.slot_taken(caller)
             waiter.set_result(None)
 
-    def abandon(self, waiter: asyncio.Future[None]) -> None:
+    def abandon(self, waiter: asyncio.Future[None], caller: str = "") -> None:
         """Drop a waiter that gave up, returning a slot granted in the same tick.
 
         ``asyncio.wait_for`` can fire its timeout after :meth:`wake_waiters` has
@@ -638,7 +839,7 @@ class _Bucket:
         """
         self.waiters.discard(waiter)
         if waiter.done() and not waiter.cancelled():
-            self.complete(None)
+            self.complete(None, caller)
 
 
 class UpstreamSlot:
@@ -656,14 +857,18 @@ class UpstreamSlot:
     answering (:meth:`first_token`), so no request context is needed to find it.
     """
 
-    __slots__ = ("_admission", "_bucket", "_released")
+    __slots__ = ("_admission", "_bucket", "_caller", "_released")
 
     def __init__(
         self,
         bucket: _Bucket | None,
         admission: _EngineAdmission | None = None,
+        *,
+        caller: str = "",
     ) -> None:
         self._bucket = bucket
+        # Who the bucket counts the slot against (:class:`_FairWaiterQueue`).
+        self._caller = caller
         self._admission = admission
         self._released = bucket is None and admission is None
 
@@ -708,7 +913,7 @@ class UpstreamSlot:
         bucket = self._bucket
         self._bucket = None
         if bucket is not None:
-            bucket.complete(status_code)
+            bucket.complete(status_code, self._caller)
 
 
 # Inert slot for every call the limiter declines to police. Shared because it
@@ -733,6 +938,7 @@ class UpstreamConcurrencyLimiter:
         probe_success_interval: int = 100,
         acquire_timeout: float = 30.0,
         probe_interval_s: float = DEFAULT_PROBE_INTERVAL_S,
+        fair_queue: bool = False,
     ) -> None:
         self._enabled = enabled
         self._max_limit = max(1, int(max_limit))
@@ -740,6 +946,7 @@ class UpstreamConcurrencyLimiter:
         self._probe_success_interval = max(1, int(probe_success_interval))
         self._acquire_timeout = float(acquire_timeout)
         self._probe_interval_s = max(0.0, float(probe_interval_s))
+        self._fair_queue = bool(fair_queue)
         self._buckets: dict[tuple[str, str], _Bucket] = {}
         self._gates: dict[str, _EngineGate] = {}
 
@@ -753,6 +960,7 @@ class UpstreamConcurrencyLimiter:
             max_limit=settings.upstream_concurrency_max_limit,
             probe_success_interval=settings.upstream_concurrency_probe_success_interval,
             acquire_timeout=settings.upstream_concurrency_acquire_timeout_sec,
+            fair_queue=settings.upstream_concurrency_fair_queue,
         )
 
     @property
@@ -829,11 +1037,12 @@ class UpstreamConcurrencyLimiter:
         loop = asyncio.get_running_loop()
         bucket = self._bucket_for(provider, api_key)
         bucket.rebind_loop(loop)
+        caller = _current_caller()
 
         if bucket.has_free_slot():
-            bucket.take_slot()
+            bucket.take_slot(caller)
             report_sent()
-            return UpstreamSlot(bucket)
+            return UpstreamSlot(bucket, caller=caller)
 
         wait, deadline_bound = self._queue_wait()
         if deadline_bound and wait <= 0:
@@ -845,11 +1054,11 @@ class UpstreamConcurrencyLimiter:
 
         report_queued()
         waiter: asyncio.Future[None] = loop.create_future()
-        bucket.waiters.append(waiter)
+        bucket.waiters.append(waiter, caller)
         try:
             await asyncio.wait_for(waiter, wait)
         except TimeoutError:
-            bucket.abandon(waiter)
+            bucket.abandon(waiter, caller)
             if deadline_bound:
                 raise self._queue_wait_expired(bucket) from None
             logger.warning(
@@ -871,11 +1080,11 @@ class UpstreamConcurrencyLimiter:
         except BaseException:
             # Cancellation (client disconnect, router timeout) unwinds the same
             # way, but surfaces as itself rather than as saturation.
-            bucket.abandon(waiter)
+            bucket.abandon(waiter, caller)
             raise
         # Woken: ``wake_waiters`` already reserved the slot in our name.
         report_sent()
-        return UpstreamSlot(bucket)
+        return UpstreamSlot(bucket, caller=caller)
 
     def try_acquire(
         self,
@@ -903,9 +1112,10 @@ class UpstreamConcurrencyLimiter:
         bucket.rebind_loop(asyncio.get_running_loop())
         if not bucket.has_free_slot():
             return None
-        bucket.take_slot()
+        caller = _current_caller()
+        bucket.take_slot(caller)
         report_sent()
-        return UpstreamSlot(bucket)
+        return UpstreamSlot(bucket, caller=caller)
 
     async def _admit_to_engine(self, base_url: str | None) -> UpstreamSlot:
         """Send a dispatch to its local engine, holding it here first if it must wait.
@@ -1073,6 +1283,7 @@ class UpstreamConcurrencyLimiter:
                 max_limit=self._max_limit,
                 probe_success_interval=self._probe_success_interval,
                 probe_interval_s=self._probe_interval_s,
+                waiters=_FairWaiterQueue() if self._fair_queue else _WaiterQueue(),
             )
             self._buckets[(label, fingerprint)] = bucket
         return bucket

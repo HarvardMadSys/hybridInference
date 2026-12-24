@@ -1050,6 +1050,15 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "float",
         restart_required=True,
     ),
+    _setting(
+        "upstream_concurrency_fair_queue",
+        "routing",
+        "When a remote account is at its limit, give the next free slot to the waiting "
+        "caller who has had the least time on it lately, instead of first come, first "
+        "served. Heavy callers wait longer, so more of their requests time out.",
+        "bool",
+        restart_required=True,
+    ),
     ConfigEntry(
         "ROUTER_HEALTH_EWMA_ALPHA",
         "routing",
