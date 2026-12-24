@@ -207,6 +207,9 @@ A stream cut off by the client or a timeout is billed the upstream's reported
 usage or an estimate marked `metadata.usage_estimated`. A request the upstream
 fails isn't billed.
 
+- The estimate of the prompt counts all of its text: messages, tool calls and
+  their results, reasoning, documents and tool definitions. It has no cache
+  counts, so all of it is priced as uncached input.
 - A cut-off Gemini stream is billed the last usage its frames reported,
   thinking included, and at least an estimate of the relayed output; without
   frame usage it's estimated, without its thinking.

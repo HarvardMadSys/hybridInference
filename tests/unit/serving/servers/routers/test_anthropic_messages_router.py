@@ -733,6 +733,18 @@ def test_a_count_the_upstream_reported_before_message_start_is_not_a_seed(one_sa
     assert estimated is True
 
 
+def test_a_request_cut_off_is_billed_for_its_tool_results():
+    """A tool result is input as a message's text is, and most of a coding agent's prompt."""
+    output = "def parse(line):\n    return line.split()\n" * 200
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": output}
+    payload = {"messages": [{"role": "user", "content": [result]}]}
+
+    usage, estimated = anthropic_messages._resolve_stream_usage({}, None, payload)
+
+    assert estimated is True
+    assert usage["input_tokens"] >= anthropic_messages.estimate_text_tokens(output)
+
+
 @pytest.mark.asyncio
 async def test_referer_header_captured_in_logged_metadata(anthropic_test_client, monkeypatch):
     """The inbound Referer header is persisted into the request metadata so it is

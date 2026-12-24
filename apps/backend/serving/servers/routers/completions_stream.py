@@ -76,6 +76,7 @@ from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
     estimate_texts_tokens_bounded,
+    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -1356,7 +1357,9 @@ class StreamSession:
         if isinstance(tools, list) and tools:
             with suppress(TypeError, ValueError):
                 tool_texts = (json.dumps(tools),)
-        prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
+        prompt_tokens = estimate_prompt_tokens_bounded(
+            self._messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(self._messages))
+        )
         relayed = self._relayed_output_tokens()
         try:
             floor = self._hidden_reasoning_floor()

@@ -22,6 +22,7 @@ from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
     run_tokenization,
+    tool_and_reasoning_texts,
 )
 
 
@@ -225,6 +226,78 @@ def test_the_floor_never_raises_an_honest_estimate(kind: str) -> None:
     assert abs(estimate_prompt_tokens_bounded(messages) - estimate_prompt_tokens(messages)) <= (
         0.05 * exact
     )
+
+
+def _reply(**fields: Any) -> dict[str, Any]:
+    return {"role": "assistant", "content": None, **fields}
+
+
+def _turn(kind: str, **fields: Any) -> dict[str, Any]:
+    return {"role": "user", "content": [{"type": kind, **fields}]}
+
+
+# Where a message holds text besides its content: chat's fields, then the
+# blocks of an Anthropic message.
+_TEXT_ELSEWHERE = {
+    "reasoning": lambda text: _reply(reasoning_content=text),
+    "tool call": lambda text: _reply(
+        tool_calls=[{"id": "c1", "function": {"name": "edit", "arguments": text}}]
+    ),
+    "custom tool call": lambda text: _reply(
+        tool_calls=[{"id": "c1", "custom": {"name": "edit", "input": text}}]
+    ),
+    "thinking": lambda text: _turn("thinking", thinking=text, signature="c2ln" * 500),
+    "tool_use": lambda text: _turn("tool_use", id="c1", name="edit", input={"new": text}),
+    "tool_result": lambda text: _turn("tool_result", tool_use_id="c1", content=text),
+    "tool_result blocks": lambda text: _turn(
+        "tool_result", content=[{"type": "text", "text": text}]
+    ),
+    "document": lambda text: _turn("document", source={"type": "text", "data": text}),
+    "document blocks": lambda text: _turn(
+        "document", source={"type": "content", "content": [{"type": "text", "text": text}]}
+    ),
+    "document context": lambda text: _turn("document", title="Notes", context=text),
+    "document in a tool_result": lambda text: _turn(
+        "tool_result", content=[{"type": "document", "source": {"type": "text", "data": text}}]
+    ),
+    "search_result": lambda text: _turn(
+        "search_result", title="Notes", source="a.md", content=[{"type": "text", "text": text}]
+    ),
+}
+
+
+@pytest.mark.parametrize("text", ["alpha beta gamma " * 600, "解析器一次读一个词。" * 300])
+@pytest.mark.parametrize("place", list(_TEXT_ELSEWHERE))
+def test_text_outside_the_content_is_counted_once(place: str, text: str) -> None:
+    message = _TEXT_ELSEWHERE[place](text)
+    estimate = estimate_prompt_tokens_bounded(
+        [message], extra_texts=tool_and_reasoning_texts([message])
+    )
+    as_content = estimate_prompt_tokens_bounded([{"role": "user", "content": text}])
+    assert as_content - 5 <= estimate <= as_content + 15
+
+
+def test_media_outside_the_content_is_not_counted_as_text() -> None:
+    payload = {"type": "base64", "media_type": "application/pdf", "data": "A" * 100_000}
+    media = [{"type": "image", "source": payload}, {"type": "document", "source": payload}]
+    result = {"type": "tool_result", "content": media}
+    assert tool_and_reasoning_texts([{"role": "user", "content": [result, *media]}]) == ()
+
+
+def test_texts_are_collected_whatever_shape_the_messages_have() -> None:
+    nested: Any = "at the bottom"
+    for _ in range(5_000):
+        nested = [{"type": "tool_result", "content": nested}]
+    odd = [None, 1, {"type": ["document"]}, {"type": "document", "source": "a.pdf"}]
+    messages = [
+        None,
+        {"tool_calls": "none"},
+        {"tool_calls": [None, {"function": "none"}]},
+        {"content": odd},
+        {"content": nested},
+    ]
+    assert tool_and_reasoning_texts(messages) == ("at the bottom",)
+    assert tool_and_reasoning_texts(None) == ()
 
 
 @pytest.mark.asyncio

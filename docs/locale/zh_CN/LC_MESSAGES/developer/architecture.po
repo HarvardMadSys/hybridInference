@@ -559,6 +559,13 @@ msgstr "被客户端或超时中断的流，按上游报告的用量或标记为
 
 #: ../developer/architecture.md:210
 msgid ""
+"The estimate of the prompt counts all of its text: messages, tool calls "
+"and their results, reasoning, documents and tool definitions. It has no "
+"cache counts, so all of it is priced as uncached input."
+msgstr "提示词的估算值计入其全部文本：消息、工具调用及其结果、推理、文档和工具定义。估算值没有缓存计数，因此全部按未缓存的输入计价。"
+
+#: ../developer/architecture.md:210
+msgid ""
 "A cut-off Gemini stream is billed the last usage its frames reported, "
 "thinking included, and at least an estimate of the relayed output; "
 "without frame usage it's estimated, without its thinking."
