@@ -6,8 +6,13 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
+from serving.protocols.request_limits import (
+    MAX_LOGPROB_TOKEN_IDS,
+    MAX_STOP_SEQUENCES,
+    chat_limit_problem,
+)
 from serving.protocols.text_completions import (
     MAX_PROMPT_TOKEN_IDS,
     TextCompletion,
@@ -117,6 +122,33 @@ def test_a_prompt_of_token_ids_is_not_first_read_as_every_other_kind(untraced):
 
     request = cost(lambda: TextCompletionRequest(model="m", prompt=ids))
     assert request < 10 * cost(lambda: as_ids.validate_python(ids))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "prompt", [[1, "a", "b", "c"], [1, 2, 3, "a"], [[1, "a", "b", "c"]]], ids=str
+)
+def test_a_prompt_is_read_up_to_its_first_wrong_element(prompt):
+    with pytest.raises(ValidationError) as refused:
+        TextCompletionRequest(model="m", prompt=prompt)
+
+    # One error for each of the four types a prompt may have.
+    assert refused.value.error_count() == 4
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("field", "limit"),
+    [("stop", MAX_STOP_SEQUENCES), ("logprob_token_ids", MAX_LOGPROB_TOKEN_IDS)],
+)
+def test_the_other_lists_are_counted_before_they_are_validated(field, limit):
+    """As on chat, with its limits and messages."""
+    body = {"model": "base", "prompt": "x", field: [None] * (limit + 1)}
+
+    with pytest.raises(TextCompletionRequestError) as refused:
+        chat_request(body)
+
+    assert refused.value.message == chat_limit_problem(body)
 
 
 @pytest.mark.unit
