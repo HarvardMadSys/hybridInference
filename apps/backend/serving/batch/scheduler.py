@@ -88,7 +88,7 @@ from serving.config.batch_routes import (
 )
 from serving.observability import detached_tasks
 from serving.observability.alerts import AlertSeverity, alert_on_transition
-from serving.protocols.text_completions import text_completion_refusal
+from serving.protocols.text_completions import completion_model, text_completion_refusal
 from serving.servers.auth import (
     StoredKeyOrganizationSuspended,
     StoredKeyQuotaExceeded,
@@ -1415,7 +1415,10 @@ class BatchScheduler:
                 batch_route_available(self._services, entry.model_id)
                 or batch_route_paused(self._services, entry.model_id)
             ):
-                message = text_completion_refusal(entry.model_id)
+                routes = getattr(getattr(self._services, "router", None), "routes", None) or {}
+                message = text_completion_refusal(
+                    entry.model_id, chat=not completion_model(routes.get(entry.model_id))
+                )
             await self._complete(
                 entry,
                 error={

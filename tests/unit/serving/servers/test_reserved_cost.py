@@ -225,7 +225,7 @@ def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked)
 
 
 def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
-    """A catalog's ``type: embedding`` leaves the route's config typed ``chat``."""
+    """No output is reserved for an embedding, whatever type the adapter's config carries."""
     embedding = types.SimpleNamespace(config=_config("4", "9", max_output=8_000))
     payload = {"model": "e", "input": ["x"]}
     body = json.dumps(payload).encode() + b" " * 40_000

@@ -66,7 +66,7 @@ export const ADMISSIONS = ['nimbus'] as const;
 export const ROUTERS = ['fixed', 'routewise', 'nimbus'] as const;
 export const NIMBUS_REMOTE_ROUTERS = ['fixed', 'routewise'] as const;
 export type NimbusRemoteRouter = (typeof NIMBUS_REMOTE_ROUTERS)[number];
-export const MODEL_TYPES = ['chat', 'embedding'] as const;
+export const MODEL_TYPES = ['chat', 'completion', 'embedding'] as const;
 
 const FIXED_PARAM_KEYS = new Set<string>(['local_fraction', 'hybrid_composition']);
 const NIMBUS_PARAM_KEYS = new Set<string>(['cloud_ttft', 'cloud_max_input_tokens', 'routewise']);

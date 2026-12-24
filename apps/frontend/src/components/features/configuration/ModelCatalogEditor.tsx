@@ -573,6 +573,7 @@ function ModelCard({
   const id = stringAt(model, 'id');
   const name = stringAt(model, 'name');
   const provider = stringAt(model, 'provider');
+  const modelType = stringAt(model, 'model_type');
   const routes = routesOf(model);
   // The catalog's own values for what its routes accept: only their defaults.
   const capabilityDefaults = ROUTE_CAPABILITY_KEYS.some((key) => key in model);
@@ -625,8 +626,8 @@ function ModelCard({
             {routes ? `${routes.length} ${routes.length === 1 ? 'route' : 'routes'}` : '1 endpoint'}
           </span>
           {router ? <span className={CHIP}>{router}</span> : null}
-          {stringAt(model, 'model_type') === 'embedding' ? (
-            <span className={CHIP}>embedding</span>
+          {modelType === 'completion' || modelType === 'embedding' ? (
+            <span className={CHIP}>{modelType}</span>
           ) : null}
           {flagged ? (
             <span className="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-medium text-red-700">
@@ -700,7 +701,7 @@ function ModelCard({
               <SelectInput
                 id={fid('model_type')}
                 label="Type"
-                value={stringAt(model, 'model_type')}
+                value={modelType}
                 options={MODEL_TYPES}
                 defaultLabel="chat (default)"
                 onChange={(value) => setText('model_type', value)}

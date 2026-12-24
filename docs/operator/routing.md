@@ -755,6 +755,8 @@ section). Otherwise they get 404 and aren't listed.
 when:
 
 - the caller may not use its model;
+- its model is a `model_type: completion` model, which takes no chat request
+  (boot logs a warning for it);
 - none of its endpoints is admitted;
 - the request needs tools or an input kind the model lacks;
 - the prompt estimate (times 1.25, plus `max_tokens`) doesn't fit its smallest

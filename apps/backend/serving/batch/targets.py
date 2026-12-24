@@ -78,7 +78,9 @@ from serving.protocols.responses_translator import (
 )
 from serving.protocols.text_completions import (
     TextCompletionRequestError,
+    chat_refusal,
     chat_request,
+    completion_model,
     serves_text_completions,
     text_completion_refusal,
 )
@@ -616,6 +618,13 @@ async def _cached_route_model(
         route = ctx.routes.get(resolver(model) if resolver else model)
         return canonical, route
     canonical, route = await _admit_route_model(model, ctx, alias_resolver=resolver)
+    if target != TARGET_COMPLETIONS and completion_model(route):
+        # No chat template: every item would reach an engine that can only
+        # answer 400. Refused as the online surface refuses it, naming the
+        # target's endpoint as OpenAI does (no leading slash).
+        raise ItemRejected(
+            "invalid_request", chat_refusal(TARGET_PATHS[target].lstrip("/")), param="model"
+        )
     ctx._models[key] = canonical
     return canonical, route
 
@@ -669,7 +678,10 @@ async def _admit_completions(body: dict[str, Any], ctx: AdmissionContext) -> str
         # Refused now, as the item would be when it runs (execute_chat): no
         # route batch work may use sends a prompt to an engine untemplated.
         raise ItemRejected(
-            BATCH_ROUTE_UNAVAILABLE, text_completion_refusal(chat.model), status=400, param="model"
+            BATCH_ROUTE_UNAVAILABLE,
+            text_completion_refusal(chat.model, chat=not completion_model(route)),
+            status=400,
+            param="model",
         )
     if chat.logprob_token_ids:
         refusal = logprob_token_ids_refusal(chat.model, serving)

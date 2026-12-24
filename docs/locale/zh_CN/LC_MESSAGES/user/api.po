@@ -102,6 +102,14 @@ msgstr "`supported_features` 中含 `embeddings` 的模型只能通过 `/v1/embe
 
 #: ../user/api.md:50
 msgid ""
+"Models with `completions` in `supported_features` work only through "
+"`/v1/completions` ([Complete raw text](#complete-raw-text))."
+msgstr ""
+"`supported_features` 中含 `completions` 的模型只能通过 `/v1/completions` "
+"调用（见[补全原始文本](#complete-raw-text)）。"
+
+#: ../user/api.md:50
+msgid ""
 "A model with `on_demand: true` starts on shared GPUs at its first "
 "request. Expect a slow first answer, or `503` while it waits for a GPU."
 msgstr "`on_demand: true` 的模型会在第一次被请求时才在共享 GPU 上启动。第一次回答会较慢，等待 GPU 期间也可能返回 `503`。"
@@ -113,10 +121,11 @@ msgstr "`auto` 和 `auto-<name>` 模型会为每个请求挑选一个合适的�
 #: ../user/api.md:53
 msgid ""
 "`/anthropic/v1/models` returns Anthropic's shape, as does `/v1/models` "
-"with an `anthropic-version` header."
+"with an `anthropic-version` header. That list leaves out the models that "
+"work only through `/v1/embeddings` or `/v1/completions`."
 msgstr ""
-"`/anthropic/v1/models` 返回 Anthropic 的格式；带 `anthropic-version` 请求头的 "
-"`/v1/models` 也一样。"
+"`/anthropic/v1/models` 返回 Anthropic 的格式，带 `anthropic-version` 请求头的 "
+"`/v1/models` 也一样。这份列表不包含只能通过 `/v1/embeddings` 或 `/v1/completions` 调用的模型。"
 
 #: ../user/api.md:56
 msgid "Send a chat completion"
@@ -149,6 +158,22 @@ msgid ""
 msgstr ""
 "只有部署在自托管引擎（vLLM 和 SGLang）上的模型支持它。其他模型会返回 400，"
 "请改用 `/v1/chat/completions`。"
+
+#: ../user/api.md:105
+msgid ""
+"A model with `completions` in `supported_features`, such as a base model,"
+" has no chat template and answers only here. A chat request to it, "
+"through `/v1/chat/completions`, `/v1/responses` or `/v1/messages`, gets "
+"400 with OpenAI's message, which names the endpoint you called: `This is "
+"not a chat model and thus not supported in the v1/chat/completions "
+"endpoint. Did you mean to use v1/completions?` OpenAI answers 404 here, "
+"but on the gateway a 404 means an unknown model."
+msgstr ""
+"`supported_features` 中含 `completions` 的模型（例如基座模型）没有聊天模板，只响应这个端点。通过 "
+"`/v1/chat/completions`、`/v1/responses` 或 `/v1/messages` 向它发送 chat 请求会得到 "
+"400，错误信息沿用 OpenAI 的原文，其中写的是你调用的端点：`This is not a chat model and thus not "
+"supported in the v1/chat/completions endpoint. Did you mean to use "
+"v1/completions?` OpenAI 在这种情况下返回 404，但在网关上 404 表示模型未知。"
 
 #: ../user/api.md:102
 msgid ""
@@ -369,8 +394,11 @@ msgstr ""
 #: ../user/api.md
 msgid ""
 "The request is malformed, or asks for something the model can't do, such "
-"as a prompt longer than its context window. The message says what"
-msgstr "请求格式有误，或要求了模型做不到的事，例如提示词超过了它的上下文窗口。错误信息会说明具体原因"
+"as a prompt longer than its context window or a chat request to a model "
+"that answers only `/v1/completions`. The message says what"
+msgstr ""
+"请求格式有误，或要求了模型做不到的事，例如提示词超过了它的上下文窗口，或向只响应 `/v1/completions` 的模型发送 chat "
+"请求。错误信息会说明具体原因"
 
 #: ../user/api.md
 msgid "Fix the request"

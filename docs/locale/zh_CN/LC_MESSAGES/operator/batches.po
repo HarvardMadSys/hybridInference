@@ -856,6 +856,15 @@ msgstr ""
 "（Nimbus 准入进程只接纳聊天流）：没有时，批次会以同样方式被拒绝，排队的条目也会以同样方式失败。"
 
 #: ../operator/batches.md:117
+msgid ""
+"A `model_type: completion` model takes text-completions batches only. A "
+"chat completions, Messages or Responses batch that names it is refused "
+"when it's created."
+msgstr ""
+"`model_type: completion` 的模型只接受文本补全批次。指定它的 Chat Completions、Messages 或 "
+"Responses 批次会在创建时被拒绝。"
+
+#: ../operator/batches.md:117
 msgid "Lab machines"
 msgstr "实验室机器"
 

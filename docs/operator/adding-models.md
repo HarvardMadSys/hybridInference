@@ -36,6 +36,11 @@ differ between inputs. Test each route as the only route of a separate
 admin-only model, because embedding models try routes in order and ignore
 `X-Route-Pin`.
 
+For a `model_type: completion` model, skip the reasoning items and the tool,
+image and structured-output tests. Run the other checks through
+`/v1/completions` with prompts to continue, such as `The capital of France is`,
+and check that `/v1/chat/completions` answers `400`.
+
 ### Before you test
 
 - Use a test deployment if you have one.
@@ -295,7 +300,7 @@ are in [Route configuration](#route-configuration).
 | `base_url` | string | required here or on every route | API base URL |
 | `api_key` | string | | API key, as a `${NAME}` reference |
 | `provider_model_id` | string | `id` | Model name sent upstream |
-| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
+| `model_type` | string | `chat` | `chat`, `completion` or `embedding` (alias `type`). A `completion` model, such as a base model, has no chat template. It's served on `/v1/completions` only, which needs a `vllm` or `sglang` route without `admission`. Chat Completions, Responses and Messages requests for it are refused with `400`, batched or not. Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
 | `aliases` | list[string] | | Other names for the model |
 | `quantization` | string | `bf16` | Quantization format |
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |

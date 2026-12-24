@@ -306,6 +306,32 @@ describe('the model catalog editor', () => {
     expect(card('chat-a').queryByRole('link')).not.toBeInTheDocument();
   });
 
+  it('marks a completion or embedding model in its summary, and offers completion as a type', () => {
+    const models = {
+      models: [
+        { id: 'chat-c', provider: 'vllm', base_url: '${C_URL}' },
+        { id: 'base-d', provider: 'vllm', base_url: '${D_URL}', model_type: 'completion' },
+        { id: 'embed-e', provider: 'openai_compat', base_url: '${E_URL}', model_type: 'embedding' },
+      ],
+    };
+    renderCatalog(catalogEntry(models));
+
+    // Three models start closed, so each card shows only its summary.
+    expect(card('base-d').getByText('completion')).toBeInTheDocument();
+    expect(card('embed-e').getByText('embedding')).toBeInTheDocument();
+    expect(card('chat-c').queryByText(/^(chat|completion|embedding)$/)).not.toBeInTheDocument();
+
+    fireEvent.click(card('chat-c').getByRole('button', { expanded: false }));
+    const typeSelect = card('chat-c').getByLabelText('Type');
+    expect(
+      within(openOptions(typeSelect))
+        .getAllByRole('option')
+        .map((option) => option.getAttribute('data-value')),
+    ).toEqual(['', 'chat', 'completion', 'embedding']);
+    chooseValue(typeSelect, 'completion');
+    expect(draftDocument().models[0].model_type).toBe('completion');
+  });
+
   it('opens the model a refused save names', () => {
     const many = { models: ['m1', 'm2', 'm3', 'm4'].map((id) => ({ id, provider: 'vllm' })) };
     renderCatalog(catalogEntry(many), "weight must be a number, 0 or more (model 'm3', route 1)");

@@ -619,6 +619,12 @@ msgid ""
 " of the model's routes share the `route_id`;"
 msgstr "源模型、目标模型或指定的路由不存在，或者该模型有多条路由使用同一个 `route_id`；"
 
+#: ../operator/experiments.md:159
+msgid ""
+"the target model is a `model_type: completion` model, which takes no chat"
+" request;"
+msgstr "目标模型是 `model_type: completion` 的模型，它不接受 chat 请求；"
+
 #: ../operator/experiments.md:155
 msgid "an administrator disabled the route or its provider;"
 msgstr "管理员禁用了该路由或它的 provider；"
