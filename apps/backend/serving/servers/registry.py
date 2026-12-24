@@ -38,6 +38,7 @@ from serving.adapters.base import (
     validate_admission_lease_socket,
     validate_persisted_deployment_type,
 )
+from serving.adapters.opencode_go import is_opencode_url
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
     MAX_MAP_ENTRIES,
@@ -1055,6 +1056,11 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
 
     model_cfg = ModelConfig(**cfg)
 
+    # A custom provider is "openai_compat" whatever its Base URL, and OpenCode
+    # refuses chat requests without its own headers.
+    if kind == "opencode_go" or (kind == "openai_compat" and is_opencode_url(model_cfg.base_url)):
+        return OpenCodeGoAdapter(model_cfg)
+
     # All OpenAI-compatible services use the same adapter
     if kind in (
         "vllm",
@@ -1077,8 +1083,6 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
 
     if kind == "openrouter":
         return OpenRouterAdapter(model_cfg)
-    if kind == "opencode_go":
-        return OpenCodeGoAdapter(model_cfg)
 
     if kind == "claude":
         return ClaudeAdapter(model_cfg)
