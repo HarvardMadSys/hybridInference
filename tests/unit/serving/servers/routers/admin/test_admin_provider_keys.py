@@ -1002,6 +1002,46 @@ async def test_removed_env_key_stays_listed_while_configuration_still_holds_it(c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["by-ref/enable", "disable-env"])
+async def test_a_removed_env_key_stays_removed_until_it_is_set_again(client, monkeypatch, path):
+    """Its reservation went with it: enabled again, it would serve every tier.
+
+    Recorded as disabled, it could be enabled again.
+    """
+    http, store = client
+    secret = "zai-env-stays-removed-gggg"
+    monkeypatch.setenv("ZAI_API_KEY", secret)
+    monkeypatch.setattr(app_config, "update", _blank_saved_settings)
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="stays-removed",
+            name="stays-removed",
+            provider="zai",
+            base_url="https://api.example.com",
+            api_keys=[secret],
+            provider_model_id="stays-removed",
+        )
+    )
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    key_hash = dynamic_keys.env_key_hash(secret)
+    key = {"provider": "zai", "env_key_id": f"env:{key_hash[:32]}", "key_ref": key_hash[:32]}
+    removed = await http.post("/admin/provider-keys/remove-env", json=key, headers=AUTH)
+    assert removed.status_code == 200, removed.text
+
+    refused = await http.post(f"/admin/provider-keys/{path}", json=key, headers=AUTH)
+
+    assert refused.status_code == 409, refused.text
+    assert "removed" in refused.json()["detail"]
+    assert store.removed == {("zai", key_hash)}
+    assert secret not in adapter._key_pool.snapshot_keys()
+
+    await app_config.update({"ZAI_API_KEY": secret}, updated_by="admin")
+    accepted = await http.post(f"/admin/provider-keys/{path}", json=key, headers=AUTH)
+    assert accepted.status_code == 200, accepted.text
+    assert store.removed == set()
+
+
+@pytest.mark.asyncio
 async def test_remove_env_key_does_not_blank_settings_it_does_not_hold(client, monkeypatch):
     """An adapter-only key has no setting to clear, and still leaves the list."""
     http, store = client
@@ -1893,6 +1933,52 @@ async def test_by_ref_enable_clears_tombstone_when_env_var_still_set(client, mon
     assert en.json()["pools_updated"] == 1
     assert ("zai", dynamic_keys.env_key_hash(env_key)) not in store.disabled
     assert env_key in adapter._key_pool.snapshot_keys()
+
+
+@pytest.mark.asyncio
+async def test_by_ref_enable_leaves_a_removed_env_copy_removed(client):
+    """A DB row with the same value is enabled on its own, at its own tier."""
+    http, store = client
+    shared = "shared-zai-removed-ffffffffffff"
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="removed-copy-model",
+            name="removed-copy-model",
+            provider="zai",
+            base_url="https://api.example.com",
+            api_keys=[shared],
+            provider_model_id="removed-copy-model",
+        )
+    )
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    add = await http.post(
+        "/admin/provider-keys",
+        json={"provider": "zai", "api_key": shared, "min_role": "pro"},
+        headers=AUTH,
+    )
+    key_id = add.json()["key"]["id"]
+    await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    key_hash = dynamic_keys.env_key_hash(shared)
+    removed = await http.post(
+        "/admin/provider-keys/remove-env",
+        json={"provider": "zai", "env_key_id": f"env:{key_hash[:32]}"},
+        headers=AUTH,
+    )
+    assert removed.status_code == 200, removed.text
+    assert shared not in adapter._key_pool.snapshot_keys()
+
+    en = await http.post(
+        "/admin/provider-keys/by-ref/enable",
+        json={"provider": "zai", "key_ref": key_hash[:32]},
+        headers=AUTH,
+    )
+
+    assert en.status_code == 200, en.text
+    assert en.json()["source"] == "db"
+    assert store.rows[key_id].status == "active"
+    assert store.removed == {("zai", key_hash)}
+    assert shared in adapter._key_pool.snapshot_keys()
+    assert dynamic_keys.resolve_key_min_role("zai", shared) == "pro"
 
 
 @pytest.mark.asyncio

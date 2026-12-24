@@ -51,6 +51,8 @@ from serving.utils.upstream_errors import mask_provider_key
 
 router = APIRouter(prefix="/admin")
 
+_REMOVED_ENV_KEY = "This environment key was removed. Set the provider key again to use it."
+
 logger = get_logger(__name__)
 
 
@@ -473,6 +475,10 @@ async def disable_provider_env_key(
     if target_key is None:
         raise HTTPException(404, "Env provider key not found")
 
+    target_hash = dynamic_keys.env_key_hash(target_key)
+    if await _is_removed_env_key(op_store, payload.provider, target_hash):
+        raise HTTPException(409, _REMOVED_ENV_KEY)
+
     pools_updated = await _tombstone_env_key(
         op_store, payload.provider, target_key, admin_id, actor
     )
@@ -518,6 +524,21 @@ async def _tombstone_env_key(
     return pools_updated
 
 
+async def _is_removed_env_key(op_store, provider: str, key_hash: str) -> bool:
+    """Whether an env key was removed and is not configured again.
+
+    Its reservation was dropped with it, so enabling it would open it to every
+    tier. Disabling it would replace the record that it was removed.
+    """
+    try:
+        removed_hashes = set(await op_store.list_removed_provider_env_key_hashes(provider))
+    except Exception as exc:
+        raise HTTPException(503, f"Failed to load provider keys for {provider}: {exc}") from exc
+    return key_hash in removed_hashes and key_hash not in dynamic_keys.configured_env_key_hashes(
+        provider
+    )
+
+
 @router.post("/provider-keys/enable-env", response_model=EnableProviderEnvKeyResponse)
 async def enable_provider_env_key(
     payload: EnableProviderEnvKeyRequest,
@@ -549,20 +570,8 @@ async def enable_provider_env_key(
     if target_hash is None:
         raise HTTPException(404, "Disabled env provider key not found")
 
-    try:
-        removed_hashes = set(await op_store.list_removed_provider_env_key_hashes(payload.provider))
-    except Exception as exc:
-        raise HTTPException(
-            503,
-            f"Failed to load provider keys for {payload.provider}: {exc}",
-        ) from exc
-    if target_hash in removed_hashes and target_hash not in dynamic_keys.configured_env_key_hashes(
-        payload.provider
-    ):
-        raise HTTPException(
-            409,
-            "This environment key was removed. Set the provider key again before enabling it.",
-        )
+    if await _is_removed_env_key(op_store, payload.provider, target_hash):
+        raise HTTPException(409, _REMOVED_ENV_KEY)
 
     pools_updated = await _clear_env_tombstone(op_store, payload.provider, target_hash, actor)
 
@@ -1223,6 +1232,8 @@ async def enable_provider_key_by_ref(
     Clears the disabled state at every source holding the credential, so no
     stale tombstone or disabled row is left behind to strip the key from its
     pool at the next restart — or to render a second, disabled card for it.
+    An env copy that was removed stays removed: a DB row with the same value is
+    enabled on its own, at its own tier, and without one the call is refused.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
@@ -1240,9 +1251,12 @@ async def enable_provider_key_by_ref(
 
     pools_updated = 0
     if targets.env_hash is not None and targets.env_disabled:
-        pools_updated += await _clear_env_tombstone(
-            op_store, payload.provider, targets.env_hash, actor
-        )
+        if not await _is_removed_env_key(op_store, payload.provider, targets.env_hash):
+            pools_updated += await _clear_env_tombstone(
+                op_store, payload.provider, targets.env_hash, actor
+            )
+        elif targets.source == "env":
+            raise HTTPException(409, _REMOVED_ENV_KEY)
     for key_id in targets.disabled_db_ids:
         db_result = await enable_provider_key(key_id, actor, op_store)
         pools_updated += db_result.pools_updated
