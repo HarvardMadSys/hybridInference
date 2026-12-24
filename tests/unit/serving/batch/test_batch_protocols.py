@@ -918,6 +918,43 @@ async def test_chat_with_a_tool_the_client_does_not_run_is_refused(monkeypatch):
     assert "tools.0: tool type 'web_search' is not supported" in refused.value.message
 
 
+@pytest.mark.parametrize(
+    ("target", "extra", "named"),
+    [
+        (
+            "chat",
+            {"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": False}},
+            "chat_template_kwargs.enable_thinking, reasoning_effort",
+        ),
+        ("chat", {"reasoning_effort": ""}, "reasoning_effort must be a non-empty string"),
+        ("responses", {"reasoning": {"effort": ""}}, "reasoning.effort must be a non-empty string"),
+        (
+            "messages",
+            {"thinking": {"type": "disabled", "budget_tokens": 1024}},
+            "thinking.type, thinking.budget_tokens",
+        ),
+        # Claude Code sends these two together, and the endpoint serves them.
+        ("messages", {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}, None),
+    ],
+)
+async def test_reasoning_settings_the_endpoint_refuses_are_refused_at_creation(
+    monkeypatch, target, extra, named
+):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[(_NATIVE, 1.0)])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    body = {**_VALID_BODIES[target], **extra}
+    ctx = _admission_context(profiles.PROFILES["2023-06-01"])
+    canonical, problem = await targets.check_item(target, body, ctx)
+    if named is None:
+        assert (canonical, problem) == ("m", None)
+        return
+    assert canonical is None and problem is not None
+    assert (problem.code, problem.status) == ("invalid_request", 400)
+    assert named in problem.message
+
+
 async def test_a_messages_request_without_the_batchs_version_is_refused(monkeypatch):
     """Admission never runs a Messages request under no version's rules."""
 
