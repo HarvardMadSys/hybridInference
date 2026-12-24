@@ -415,6 +415,20 @@ def _normalize_text_content(content: Any) -> Any:
     return flatten_text_content(content)
 
 
+def _without_media_ids(content: Any) -> Any:
+    """Return *content* without the ``uuid`` of its parts, as a copy where one has it.
+
+    vLLM takes it for the name of the picture, sound or video in its media
+    cache, which all callers of the engine share. Without it the engine names
+    each by its content.
+    """
+    if isinstance(content, list):
+        return [_without_media_ids(part) if isinstance(part, dict) else part for part in content]
+    if isinstance(content, dict) and "uuid" in content:
+        return {key: value for key, value in content.items() if key != "uuid"}
+    return content
+
+
 def _repaired_tool_arguments(raw: Any) -> str | None:
     """Return a replacement for a tool call's ``arguments``, or None to keep it.
 
@@ -1036,18 +1050,22 @@ class OpenAICompatAdapter(BaseAdapter):
     def _clean_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Remove None values and normalize text content for API compatibility.
 
-        Structured content (lists of text/image/audio blocks) is forwarded
-        verbatim when the model declares any non-text input modality. For
-        text-only models the blocks are flattened to a plain string so that
-        upstreams which only accept string content don't 400. Block types the
-        model cannot handle are rejected earlier by the router pre-flight, so
-        anything reaching here is safe to pass through.
+        Structured content (lists of text/image/audio blocks) is forwarded as
+        it is, bar the parts' ids (:func:`_without_media_ids`), when the model
+        declares any non-text input modality. For text-only models the blocks
+        are flattened to a plain string so that upstreams which only accept
+        string content don't 400. Block types the model cannot handle are
+        rejected earlier by the router pre-flight, so anything reaching here
+        is safe to pass through.
         """
         cleaned = {k: v for k, v in message.items() if v is not None}
         modalities = self.config.input_modalities or ["text"]
         supports_structured_content = any(m != "text" for m in modalities)
-        if not supports_structured_content and "content" in cleaned:
-            cleaned["content"] = _normalize_text_content(cleaned["content"])
+        if "content" in cleaned:
+            if supports_structured_content:
+                cleaned["content"] = _without_media_ids(cleaned["content"])
+            else:
+                cleaned["content"] = _normalize_text_content(cleaned["content"])
         return cleaned
 
     def _build_headers(self, api_key_override: str | None = None) -> dict[str, str]:
