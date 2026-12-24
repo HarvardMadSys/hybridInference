@@ -96,7 +96,7 @@ test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
 # Use the documentation toolchain without replacing the gateway's .venv.
-# CI overrides UV_RUN after installing the same group in its own job.
+# CI overrides UV_RUN after installing `dev`, which includes this group.
 docs docs-gettext docs-verify docs-lang: UV_RUN := uv run --isolated --python 3.13 --only-group docs
 
 docs:  ## Build the publishable docs site (every language) into docs/build/html

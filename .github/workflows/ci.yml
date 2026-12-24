@@ -463,12 +463,15 @@ jobs:
         run: uv python install ${{ env.DOCS_PYTHON_VERSION }}
 
       - name: Install dependencies
+        # `dev`, not `docs`: the published site's build command, which lives in
+        # its Cloudflare Pages project, installs `dev`. Installing the same
+        # group here fails the PR when that group can no longer build the site.
         run: |
           set -euo pipefail
           uv venv --python "${DOCS_PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
-            if uv sync --only-group docs; then
+            if uv sync --only-group dev; then
               exit 0
             fi
             if [ "${attempt}" -lt 3 ]; then
@@ -491,7 +494,7 @@ jobs:
         # silently leaving the site stale. The checker covers what `-W` cannot
         # see: a translation reverts to English silently, so a stale or missing
         # catalog builds perfectly clean. Sphinx, myst-parser and
-        # shibuya come from the `docs` dependency group, so the
+        # shibuya come from the `docs` group, which `dev` includes, so the
         # versions track uv.lock.
         #
         # --no-sync: plain `uv run` would re-sync the environment and pull the
