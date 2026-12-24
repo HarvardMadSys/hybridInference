@@ -215,7 +215,8 @@ file; see `--help`.
   clock, used if it's within a minute of the gateway's.
 - `sglang` lists every engine, vLLM included (`engine` says which), with
   parsed `metrics`, raw `prometheus` text, or both. Prometheus text exposing
-  several models becomes one engine per model, `<id>:<model>`.
+  several models becomes one engine per model, `<id>:<model>`. A text naming
+  more than 16 models is refused with the whole body.
 - An engine its proxy stopped sends `"state": "idle"` in `server` and no
   figures; it's stored as idle with no sample.
 - `metrics` may include `ttft_n`, the number of requests behind `ttft_avg_s`
