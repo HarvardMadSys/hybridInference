@@ -1149,16 +1149,8 @@ class AdminRequestMetricsResponse(BaseModel):
     windows: list[AdminRequestMetricsWindow]
 
 
-class AdminHistogramBucket(BaseModel):
-    """A single histogram bucket for a metric distribution."""
-
-    lower_bound: float
-    upper_bound: float | None = None
-    count: int
-
-
 class AdminMetricDistribution(BaseModel):
-    """Distribution summary (count, percentiles, histogram) for a single metric."""
+    """Distribution summary (count, percentiles) for a single metric."""
 
     count: int
     mean: float | None = None
@@ -1168,7 +1160,6 @@ class AdminMetricDistribution(BaseModel):
     p90: float | None = None
     p95: float | None = None
     p99: float | None = None
-    histogram: list[AdminHistogramBucket] = Field(default_factory=list)
 
 
 class AdminPerformanceMetricsWindow(BaseModel):
@@ -3882,7 +3873,6 @@ __all__ = [
     "APIKeyDetailUsage",
     "APIKeyListItem",
     "AdminAnalyticsResponse",
-    "AdminHistogramBucket",
     "AdminMetricDistribution",
     "AdminPerformanceMetricsResponse",
     "AdminPerformanceMetricsWindow",

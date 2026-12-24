@@ -50,7 +50,6 @@ from serving.servers.deps import (
 from serving.servers.routers.admin import request_volume
 from serving.servers.routers.admin._common import (
     REQUEST_OUTCOME_FILTERS,
-    _build_histogram,
     _escape_ilike_substring_term,
     _round_or_none,
     accounts_named,
@@ -84,15 +83,6 @@ REQUEST_METRIC_WINDOWS: tuple[tuple[str, str, int, int], ...] = (
 )
 
 
-# Inner edges for histogram buckets, passed to width_bucket(x, ARRAY[...]).
-# With N = len(edges), width_bucket returns bucket 0 for x < edges[0]
-# (underflow; ignored here because these metrics are never negative),
-# buckets 1..N-1 for bounded ranges [edges[k-1], edges[k]), and bucket N
-# for the final open-ended overflow bucket [edges[-1], +inf).
-_TOKEN_HISTOGRAM_EDGES: tuple[float, ...] = (0, 32, 128, 512, 2048, 8192, 32768, 131072)
-_LATENCY_HISTOGRAM_EDGES: tuple[float, ...] = (0, 50, 100, 250, 500, 1000, 2500, 5000, 10000)
-_THROUGHPUT_HISTOGRAM_EDGES: tuple[float, ...] = (0, 5, 10, 25, 50, 100, 250, 500, 1000)
-
 # Exact percentiles over a month of logs, and the newest scatter points of each
 # series over 90 days, take seconds to minutes on a production-sized api_logs
 # and need not be fresher than a few minutes; each view shows when its numbers
@@ -109,13 +99,8 @@ _PERFORMANCE_FIRST_WAIT_SECONDS = 20.0
 _PERFORMANCE_RETRY_SECONDS = 120.0
 
 
-def _distribution_from_row(
-    row: Any,
-    prefix: str,
-    edges: tuple[float, ...],
-    bucket_counts: dict[int, int],
-) -> AdminMetricDistribution:
-    """Build a distribution from a stats row + histogram counts dict."""
+def _distribution_from_row(row: Any, prefix: str) -> AdminMetricDistribution:
+    """Build a distribution from a stats row."""
     percentiles = row[f"{prefix}_percentiles"] or ()
     p50, p90, p95, p99 = (*percentiles, None, None, None, None)[:4]
     return AdminMetricDistribution(
@@ -127,13 +112,10 @@ def _distribution_from_row(
         p90=_round_or_none(p90),
         p95=_round_or_none(p95),
         p99=_round_or_none(p99),
-        histogram=_build_histogram(edges, bucket_counts),
     )
 
 
-# Shared CTE prefix used by both the stats query and the histogram query for
-# each window. Defining it once keeps the row filter / throughput derivation in sync
-# so the "histogram sums to count" invariant cannot drift.
+# The rows and derived columns the stats query of each window reads.
 _PERF_METRICS_CTE = f"""
 WITH base AS (
     SELECT
@@ -477,8 +459,7 @@ async def admin_get_request_metrics(
 async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetricsResponse:
     """Return prompt/response length and latency distributions per lookback window.
 
-    For each window, computes percentiles (p50/p90/p95/p99), mean/min/max, count,
-    and a small histogram for:
+    For each window, computes percentiles (p50/p90/p95/p99), mean/min/max and count for:
 
     - prompt_tokens (over rows where prompt_tokens > 0)
     - completion_tokens (over rows where completion_tokens > 0)
@@ -489,130 +470,67 @@ async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetri
 
     Only successful requests (status_code 200-399) are included.
     """
-    token_edges = list(_TOKEN_HISTOGRAM_EDGES)
-    latency_edges = list(_LATENCY_HISTOGRAM_EDGES)
-    throughput_edges = list(_THROUGHPUT_HISTOGRAM_EDGES)
-
     windows: list[AdminPerformanceMetricsWindow] = []
     async with pool.acquire() as conn:
         for key, label, window_minutes, _bucket_minutes in REQUEST_METRIC_WINDOWS:
-            # The count and the histogram read one snapshot, and one NOW(): read
-            # in two, a row committed between them lands in a bucket but not in
-            # the count, and the histogram no longer sums to it.
-            async with conn.transaction(isolation="repeatable_read", readonly=True):
-                # Aggregate stats — one row, one query per window.
-                stats_row = await conn.fetchrow(
-                    _PERF_METRICS_CTE
-                    + """
-                    SELECT
-                        COUNT(*) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_count,
-                        AVG(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_mean,
-                        MIN(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_min,
-                        MAX(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY prompt_tokens)
-                            FILTER (WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0)
-                            AS pt_percentiles,
+            # Aggregate stats — one row, one query per window.
+            stats_row = await conn.fetchrow(
+                _PERF_METRICS_CTE
+                + """
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_count,
+                    AVG(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_mean,
+                    MIN(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_min,
+                    MAX(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY prompt_tokens)
+                        FILTER (WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0)
+                        AS pt_percentiles,
 
-                        COUNT(*) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_count,
-                        AVG(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_mean,
-                        MIN(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_min,
-                        MAX(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY completion_tokens)
-                            FILTER (WHERE completion_tokens IS NOT NULL AND completion_tokens > 0)
-                            AS ct_percentiles,
+                    COUNT(*) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_count,
+                    AVG(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_mean,
+                    MIN(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_min,
+                    MAX(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY completion_tokens)
+                        FILTER (WHERE completion_tokens IS NOT NULL AND completion_tokens > 0)
+                        AS ct_percentiles,
 
-                        COUNT(*) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_count,
-                        AVG(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_mean,
-                        MIN(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_min,
-                        MAX(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY ttft_ms)
-                            FILTER (WHERE ttft_ms IS NOT NULL) AS tt_percentiles,
+                    COUNT(*) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_count,
+                    AVG(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_mean,
+                    MIN(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_min,
+                    MAX(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY ttft_ms)
+                        FILTER (WHERE ttft_ms IS NOT NULL) AS tt_percentiles,
 
-                        COUNT(*) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_count,
-                        AVG(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_mean,
-                        MIN(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_min,
-                        MAX(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY throughput_tps)
-                            FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles
-                    FROM derived
-                    """,
-                    window_minutes,
-                )
-
-                # Histogram counts — one row per (metric, bucket).
-                hist_rows = await conn.fetch(
-                    _PERF_METRICS_CTE
-                    + """
-                    SELECT 'prompt_tokens' AS metric,
-                           width_bucket(prompt_tokens::float, $2::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'completion_tokens' AS metric,
-                           width_bucket(completion_tokens::float, $2::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'ttft_ms' AS metric,
-                           width_bucket(ttft_ms, $3::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE ttft_ms IS NOT NULL
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'throughput_tps' AS metric,
-                           width_bucket(throughput_tps, $4::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE throughput_tps IS NOT NULL
-                    GROUP BY bucket
-                    """,
-                    window_minutes,
-                    token_edges,
-                    latency_edges,
-                    throughput_edges,
-                )
-
-            histograms: dict[str, dict[int, int]] = {
-                "prompt_tokens": {},
-                "completion_tokens": {},
-                "ttft_ms": {},
-                "throughput_tps": {},
-            }
-            for row in hist_rows:
-                metric = row["metric"]
-                bucket = int(row["bucket"] or 0)
-                cnt = int(row["cnt"] or 0)
-                # width_bucket can return 0 for negative values; for token
-                # metrics this can't happen (filtered to > 0), but for throughput_tps
-                # we already clamped. Fold any underflow into bucket 1 just
-                # in case so that sum(histogram) == count holds.
-                target = bucket if bucket >= 1 else 1
-                histograms[metric][target] = histograms[metric].get(target, 0) + cnt
+                    COUNT(*) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_count,
+                    AVG(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_mean,
+                    MIN(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_min,
+                    MAX(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY throughput_tps)
+                        FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles
+                FROM derived
+                """,
+                window_minutes,
+            )
 
             # `stats_row` is always non-None: an aggregate SELECT without
             # GROUP BY returns exactly one row even when `derived` is empty.
@@ -620,18 +538,10 @@ async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetri
                 key=key,
                 label=label,
                 window_minutes=window_minutes,
-                prompt_tokens=_distribution_from_row(
-                    stats_row, "pt", _TOKEN_HISTOGRAM_EDGES, histograms["prompt_tokens"]
-                ),
-                completion_tokens=_distribution_from_row(
-                    stats_row, "ct", _TOKEN_HISTOGRAM_EDGES, histograms["completion_tokens"]
-                ),
-                ttft_ms=_distribution_from_row(
-                    stats_row, "tt", _LATENCY_HISTOGRAM_EDGES, histograms["ttft_ms"]
-                ),
-                throughput_tps=_distribution_from_row(
-                    stats_row, "tp", _THROUGHPUT_HISTOGRAM_EDGES, histograms["throughput_tps"]
-                ),
+                prompt_tokens=_distribution_from_row(stats_row, "pt"),
+                completion_tokens=_distribution_from_row(stats_row, "ct"),
+                ttft_ms=_distribution_from_row(stats_row, "tt"),
+                throughput_tps=_distribution_from_row(stats_row, "tp"),
             )
             windows.append(window)
 
@@ -857,9 +767,6 @@ PERFORMANCE_METRICS: RefreshingResult[AdminPerformanceMetricsResponse] = Refresh
             _load_performance_metrics,
             _PERF_METRICS_CTE,
             REQUEST_METRIC_WINDOWS,
-            _TOKEN_HISTOGRAM_EDGES,
-            _LATENCY_HISTOGRAM_EDGES,
-            _THROUGHPUT_HISTOGRAM_EDGES,
             AdminPerformanceMetricsResponse,
         ),
     ),
