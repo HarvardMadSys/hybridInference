@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -1379,6 +1380,23 @@ def test_the_reporter_notes_never_print_an_address_credentials(monkeypatch, engi
     err = capsys.readouterr().err
     assert "api_key_env names CHAT_ENGINE_KEY" in err and "127.0.0.1:30000/metrics" in err
     assert "hunter2" not in err
+
+
+@pytest.mark.parametrize("engine_id", ["node-a-chat", None])
+def test_a_failed_scrape_never_prints_an_address_credentials(monkeypatch, capsys, engine_id):
+    def unusable(req, timeout):
+        raise http.client.InvalidURL("nonnumeric port: 'hunter2@127.0.0.1'")
+
+    monkeypatch.setattr(reporter.urllib.request, "urlopen", unusable)
+    monkeypatch.setattr(reporter, "read_host", lambda: {})
+    monkeypatch.setattr(reporter, "_error_log", {})
+    target = {"id": engine_id, "url": "http://ops:hunter2@127.0.0.1/v1/loads"}
+    args = argparse.Namespace(skip_gpu=True, skip_sglang=False, once=True)
+
+    reporter.scrape(args, [target])
+
+    shown = engine_id or "http://127.0.0.1/v1/loads"
+    assert capsys.readouterr().err == f"sglang scrape {shown}: broken HTTP answer: InvalidURL\n"
 
 
 def test_no_webhook_means_no_alert(monkeypatch, engine, alerts):
