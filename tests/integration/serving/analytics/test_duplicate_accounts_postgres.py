@@ -20,6 +20,7 @@ import pytest_asyncio
 from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.analytics import duplicate_accounts
 from serving.analytics.duplicate_accounts import gather_duplicate_scan
+from serving.storage import session_retention
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres
 from tests.fixtures.accounting_schema import add_native_columns
@@ -253,6 +254,24 @@ async def test_a_short_window_drops_older_evidence(pool):
     # browser-a sent a request five hours ago.
     assert sorted(group["user_ids"] for group in report["groups"]) == [
         ["browser-a", "browser-b"],
+    ]
+
+
+async def test_a_browser_stops_linking_once_its_ended_session_is_purged(pool):
+    """The scan reads every browser that has a row, so an ended one's must go."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE browser_sessions SET expires_at = NOW() - INTERVAL '2 days' WHERE id = 'bs-1'"
+        )
+
+    await session_retention.purge_ended_browsers(pool)
+
+    async with pool.acquire() as conn:
+        report = (await gather_duplicate_scan(conn, days=14, now=NOW)).report()
+    assert sorted(group["user_ids"] for group in report["groups"]) == [
+        ["alias-a", "alias-b"],
+        ["burst-a", "burst-b"],
+        ["hours-a", "hours-b"],
     ]
 
 
