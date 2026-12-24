@@ -1152,7 +1152,7 @@ export function ConfigurationNotices({
           <h2 className="text-[13px] font-semibold text-amber-900">Restart pending</h2>
           <p className="mt-1 text-[12px] text-amber-800">
             {config.pending_restart.length === 1 ? 'This setting was' : 'These settings were'} saved
-            but apply only after the backend restarts: <KeyList keys={config.pending_restart} />.
+            but apply only after the gateway restarts: <KeyList keys={config.pending_restart} />.
           </p>
           <div className="mt-3">
             {config.restart_supported ? (

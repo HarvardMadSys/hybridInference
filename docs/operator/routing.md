@@ -556,7 +556,7 @@ Example, distribution and pinned-image deployments manage this service separatel
 
 To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine.
 
-With Docker Compose, recreate existing backend containers during the upgrade
+With Docker Compose, recreate existing gateway containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
 manager from the repository root.
@@ -600,7 +600,7 @@ sudo systemctl enable --now hybrid_inference_nimbus_manager.service
    estimates in milliseconds, the fixed delay and the delay per input token.
    The example values are placeholders. Set a maximum cloud input length if
    needed, then save the routing policy. Workers pick up the change without
-   a backend restart.
+   a gateway restart.
 
 For a managed process, use a Hugging Face model ID in the profile's `name`.
 Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events

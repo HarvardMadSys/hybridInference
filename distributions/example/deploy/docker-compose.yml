@@ -2,7 +2,7 @@ name: hybridinference-example
 
 services:
   backend:
-    container_name: ${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-backend}
+    container_name: ${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-gateway}
     environment:
       DB_ENABLED: "false"
       USER_AUTH_ENABLED: "false"

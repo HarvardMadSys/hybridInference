@@ -16,11 +16,21 @@ full commit SHA, plus any local modifications; `main` and `dev` move. An image
 digest (`image@sha256:…`) pins the exact container artifact, which may differ
 from the host checkout.
 
-Only releases get images: when `main` moves and CI passes, the backend and
+Only releases get images: when `main` moves and CI passes, the gateway and
 console images are published as `sha-<full-sha>` plus short-SHA aliases (older
 ones as `dev-<full-sha>`). Build an unreleased `dev` commit from source. The
 `0.1.0` in `pyproject.toml` and `apps/frontend/package.json` identifies no
 build.
+
+The release images are `hybridinference-gateway` and `hybridinference-console`
+under `ghcr.io/harvardmadsys/`. Existing updaters can still use
+`hybridinference-backend`, which receives the same signed image digest.
+Use that name for releases that predate the rename.
+
+The default Docker container is now `hybridinference-gateway`. Update scripts
+that address the container directly when you recreate it. The Compose service
+is still `backend`, so `make logs s=backend`, `http://backend:8080` and
+`BACKEND_IMAGE` keep working.
 
 ### Checking where an image came from
 
@@ -31,7 +41,7 @@ wrote), and sign the build provenance. A tag or the
 before you pin a digest, check that this repository's CI built it from `main`:
 
 ```bash
-gh attestation verify oci://ghcr.io/harvardmadsys/hybridinference-backend@sha256:<digest> \
+gh attestation verify oci://ghcr.io/harvardmadsys/hybridinference-gateway@sha256:<digest> \
   --repo HarvardMadSys/hybridInference \
   --signer-workflow HarvardMadSys/hybridInference/.github/workflows/ci.yml \
   --source-ref refs/heads/main --source-digest <full-sha> \
@@ -65,11 +75,11 @@ digests:
 
 ```bash
 docker inspect --format '{{.Name}} image={{.Config.Image}} id={{.Image}}' \
-  hybridinference-backend hybridinference-frontend
+  hybridinference-gateway hybridinference-frontend
 ```
 
 The console footer shows its build SHA if one was supplied (`build dev` or
-`local build` means none); the backend revision is separate.
+`local build` means none); the gateway revision is separate.
 
 ## Compatibility and breaking changes
 
@@ -86,7 +96,7 @@ release notes; generated commit summaries don't cover upgrades.
 
 ## Upgrade and rollback
 
-1. Record the current and target revisions, the backend and console image
+1. Record the current and target revisions, the gateway and console image
    identities, and the active distribution. Keep the previous images so a
    rollback needs no rebuild.
 2. Read the target's configuration requirements and merge them into the
@@ -94,7 +104,7 @@ release notes; generated commit summaries don't cover upgrades.
    example files. An upgrade never rotates secrets. If you rotate one:
    changing `JWT_SECRET_KEY` signs everyone out, changing `API_KEY_SECRET`
    breaks every API key, and changing `ERASURE_FENCE_SECRET` (or
-   `API_KEY_SECRET` while it stands in for it) stops the backend from starting.
+   `API_KEY_SECRET` while it stands in for it) stops the gateway from starting.
    Keep the `.env` you upgraded from until rollback is no longer an option
    ([Upgrading a deployment that kept its settings in `.env`](deployment.md#upgrading-a-deployment-that-kept-its-settings-in-env)).
 3. Back up each database and check the backup restores

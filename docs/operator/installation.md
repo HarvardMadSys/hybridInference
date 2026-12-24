@@ -39,7 +39,7 @@ make ps     # show the services and their health
 curl -s http://localhost:8080/health
 ```
 
-The backend listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` and
+The gateway listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` and
 Postgres on `127.0.0.1:5432`; read the [Deployment Guide](deployment.md) before
 exposing any of them.
 
@@ -50,17 +50,17 @@ Data lives in the volume `hybridinference_postgres_data`, which
 
 ### First-run setup
 
-On first start against an empty database, the backend generates
+On first start against an empty database, the gateway generates
 `JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects API
 keys), stores them in the database, and logs a one-time setup code.
 
 On a fresh standalone install, `make up` waits for the services to be ready
 and shows the code in your terminal until you create the first administrator.
 It omits the code in CI and when output is redirected. If you need the code
-during setup, check the backend logs.
+during setup, check the gateway logs.
 
 ```bash
-docker logs hybridinference-backend 2>&1 | grep 'setup code'
+docker logs hybridinference-gateway 2>&1 | grep 'setup code'
 ```
 
 Open `http://localhost:3001`, which redirects to the setup page.
@@ -181,7 +181,7 @@ environment, then the registered default. Only whole values are substituted:
 
 **Admin → Settings → Providers** lists the variables the catalog uses, marks
 the required ones and stores their values (**Add variable** for unlisted
-names); restart the backend after a change. Keys whose description says so,
+names); restart the gateway after a change. Keys whose description says so,
 such as `OPENROUTER_API_KEY`, also accept `OPENROUTER_API_KEY1` to
 `OPENROUTER_API_KEY20`, and every one with a value joins the provider's key
 pool. Keys added under **Keys** in **Admin → Routing → Providers** join the

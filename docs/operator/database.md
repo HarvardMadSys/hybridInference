@@ -13,7 +13,7 @@ These are the application defaults. The standalone Docker stack supplies its own
 | Variable | Default | Notes |
 |---|---|---|
 | `DB_ENABLED` | `true` | `false`, `0` or `no` disables the database entirely |
-| `DB_HOST` | `localhost` | Compose sets `postgres` inside the backend container |
+| `DB_HOST` | `localhost` | Compose sets `postgres` inside the gateway container |
 | `DB_PORT` | `5432` | Under Compose, the host side of the port mapping; the container always uses 5432 |
 | `DB_NAME` | `hybridinference` | Defaults to `hybridinference` in the standalone stack |
 | `DB_USER` | `postgres` | Supplied by the standalone stack |
@@ -24,7 +24,7 @@ privacy** (**Privacy**, or **Advanced** for `ERASURE_FENCE_*`):
 
 | Setting | Default | Notes |
 |---|---|---|
-| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a backend restart. See [Request logging and privacy](#request-logging-and-privacy) |
+| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a gateway restart. See [Request logging and privacy](#request-logging-and-privacy) |
 | `ERASURE_FENCE_SECRET` | *(empty)* | Key for the records that keep deleted accounts deleted; can never change once set. See [Secrets for deleting accounts](#secrets-for-deleting-accounts) |
 | `ERASURE_FENCE_PROTOCOL_READY` | `false` | Turns on permanent account deletion |
 
@@ -256,7 +256,7 @@ in it, from other accounts on the host:
 ```
 
 To restore over a running database, stop only the backend first,
-`docker stop hybridinference-backend` (`make down` stops Postgres too):
+`docker stop hybridinference-gateway` (`make down` stops Postgres too):
 
 ```bash
 docker exec -i hybridinference-postgres \

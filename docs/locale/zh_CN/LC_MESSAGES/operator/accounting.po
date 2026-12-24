@@ -436,9 +436,9 @@ msgstr ""
 msgid ""
 "Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, "
 "for example with `python -m serving.config.manage set SITE_CONFIGURATION "
-"'<json>'` in the backend image:"
+"'<json>'` in the gateway image:"
 msgstr ""
-"在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在后端镜像中运行 `python -m "
+"在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在网关镜像中运行 `python -m "
 "serving.config.manage set SITE_CONFIGURATION '<json>'`："
 
 #: ../operator/accounting.md:110

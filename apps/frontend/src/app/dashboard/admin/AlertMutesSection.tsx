@@ -205,7 +205,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
           <span className={`${PILL} bg-amber-50 text-amber-700`}>{mutedCount} muted</span>
         )
       }
-      description="Mute one kind of backend alert without silencing the rest. A muted type sends nothing, and an incident that opens while it is muted also closes without a recovery message. An incident that was already posted still gets its recovery."
+      description="Mute one kind of gateway alert without silencing the rest. A muted type sends nothing, and an incident that opens while it is muted also closes without a recovery message. An incident that was already posted still gets its recovery."
     >
       {error && (
         <div className="mb-3">

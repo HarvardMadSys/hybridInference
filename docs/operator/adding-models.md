@@ -18,7 +18,7 @@ and other metadata **Create model** doesn't offer.
 
 A catalog change applies after `make restart s=backend`. A route's context,
 output limit, image input, tool support and reasoning-effort map, edited in
-**Admin → Routing → Routes**, apply live in every backend process; the catalog
+**Admin → Routing → Routes**, apply live in every gateway process; the catalog
 only sets their defaults ([Routing tab](configuration.md#routing-tab)).
 Reference credentials, browser session cookies included, as `${NAME}` secret
 settings: the catalog refuses inline ones.
@@ -243,7 +243,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 
 ### Opening the model
 
-- After the restart, look in the backend log for `Registered N routes` and any
+- After the restart, look in the gateway log for `Registered N routes` and any
   warning about the model; the line appears even when a model is skipped. Read
   the model's `/v1/models` entry with an admin key. It shows the smallest
   context and output limit across routes, tools if any route has them, and

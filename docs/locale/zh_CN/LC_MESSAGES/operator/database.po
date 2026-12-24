@@ -77,8 +77,8 @@ msgid "`localhost`"
 msgstr ""
 
 #: ../operator/database.md
-msgid "Compose sets `postgres` inside the backend container"
-msgstr "Compose 在后端容器内将其设为 `postgres`"
+msgid "Compose sets `postgres` inside the gateway container"
+msgstr "Compose 在网关容器内将其设为 `postgres`"
 
 #: ../operator/database.md
 msgid "`DB_PORT`"
@@ -148,9 +148,9 @@ msgstr ""
 
 #: ../operator/database.md
 msgid ""
-"Store prompts and responses; applies after a backend restart. See "
+"Store prompts and responses; applies after a gateway restart. See "
 "[Request logging and privacy](#request-logging-and-privacy)"
-msgstr "存储提示词和响应；重启后端后生效。见[请求日志与隐私](#request-logging-and-privacy)"
+msgstr "存储提示词和响应；重启网关后生效。见[请求日志与隐私](#request-logging-and-privacy)"
 
 #: ../operator/database.md
 msgid "`ERASURE_FENCE_SECRET`"
@@ -908,9 +908,9 @@ msgstr "手动操作时使用自定义格式的 `pg_dump`，绝不要给 `docker
 #: ../operator/database.md:215
 msgid ""
 "To restore over a running database, stop only the backend first, `docker "
-"stop hybridinference-backend` (`make down` stops Postgres too):"
+"stop hybridinference-gateway` (`make down` stops Postgres too):"
 msgstr ""
-"要恢复到正在运行的数据库，先只停止后端，`docker stop hybridinference-backend`（`make down` 会连 "
+"要恢复到正在运行的数据库，先只停止网关，`docker stop hybridinference-gateway`（`make down` 会连 "
 "Postgres 一起停掉）："
 
 #: ../operator/database.md:224

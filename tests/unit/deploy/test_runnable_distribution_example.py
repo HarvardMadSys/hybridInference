@@ -123,9 +123,10 @@ def test_example_compose_resolves_public_paths_and_forwards_upstream_env() -> No
     override = yaml.safe_load(EXAMPLE_COMPOSE.read_text())
     backend = override["services"]["backend"]
 
+    assert base["services"]["backend"]["container_name"] == "hybridinference-gateway"
     assert override["name"] == "hybridinference-example"
     assert backend["container_name"] == (
-        "${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-backend}"
+        "${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-gateway}"
     )
     assert override["services"]["example-provider"]["container_name"] == (
         "${EXAMPLE_PROVIDER_CONTAINER_NAME:-hybridinference-example-provider}"
@@ -406,7 +407,7 @@ def test_shell_can_override_the_example_upstream_in_compose() -> None:
     assert proc.returncode == 0, proc.stderr
     rendered = json.loads(proc.stdout)
     assert rendered["name"] == "hybridinference-example"
-    assert rendered["services"]["backend"]["container_name"] == ("hybridinference-example-backend")
+    assert rendered["services"]["backend"]["container_name"] == ("hybridinference-example-gateway")
     assert rendered["services"]["backend"]["ports"][0]["published"] == "28080"
     backend_env = rendered["services"]["backend"]["environment"]
     assert backend_env["EXAMPLE_UPSTREAM_BASE_URL"] == "https://api.example.test/v1"
