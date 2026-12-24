@@ -24,6 +24,7 @@ import aiohttp
 
 from serving.http import (
     AsyncHTTPClient,
+    SentKeyMask,
     UpstreamPayloadTooLarge,
     read_error_text,
     stream_timeout,
@@ -181,6 +182,33 @@ _NON_USAGE_EVENTS = frozenset(
         "error",
     }
 )
+
+
+#: The events an answer is made of. Anything else in the stream may be an error:
+#: an ``error`` event, one without a name, or a body that is no event stream.
+_ANSWER_EVENTS = (
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "ping",
+)
+_ANSWER_EVENT_STARTS = tuple(f"event: {name}\n" for name in _ANSWER_EVENTS)
+
+
+def _may_hold_an_error(messages: list[SSEMessage], unfinished: str) -> bool:
+    """Return whether a read may hold an error, told by the names of its events alone.
+
+    ``messages`` are the events the read ended, ``unfinished`` is the start of
+    the one still arriving.
+    """
+    if any(message.event not in _ANSWER_EVENTS for message in messages):
+        return True
+    return bool(unfinished) and not any(
+        start.startswith(unfinished[: len(start)]) for start in _ANSWER_EVENT_STARTS
+    )
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
@@ -1083,6 +1111,7 @@ class AnthropicAdapter(BaseAdapter):
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
         timeout = stream_timeout()
+        headers = self._upstream_headers(streaming=True)
         accum = ToolCallAccumulator()
 
         input_tokens = 0
@@ -1101,7 +1130,7 @@ class AnthropicAdapter(BaseAdapter):
             async with session.post(
                 self._upstream_url(),
                 json=payload,
-                headers=self._upstream_headers(streaming=True),
+                headers=headers,
                 timeout=timeout,
             ) as resp:
                 if resp.status >= 400:
@@ -1122,7 +1151,7 @@ class AnthropicAdapter(BaseAdapter):
                             saw_output = True
                             report_first_token(slot)
 
-                        result = handle_stream_event(evt, accum)
+                        result = handle_stream_event(evt, accum, headers)
 
                         if result.hidden_reasoning:
                             report_hidden_reasoning(output_cap)
@@ -1223,7 +1252,8 @@ class AnthropicAdapter(BaseAdapter):
     ) -> AsyncGenerator[bytes, None]:
         """Anthropic-format streaming identity passthrough.
 
-        Forwards raw upstream SSE bytes to the caller and accumulates the
+        Forwards raw upstream SSE bytes to the caller, an error without the
+        request's own key (``SentKeyMask``), and accumulates the
         per-event usage counts into ``usage_sink`` so the router can
         record them in DB logging once the stream completes.
 
@@ -1254,6 +1284,8 @@ class AnthropicAdapter(BaseAdapter):
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
         timeout = stream_timeout()
+        headers = self._upstream_headers(streaming=True, extra_headers=extra_headers)
+        key_mask = SentKeyMask(headers)
 
         usage = {
             "input_tokens": 0,
@@ -1266,7 +1298,7 @@ class AnthropicAdapter(BaseAdapter):
             async with session.post(
                 self._upstream_url(),
                 json=forward,
-                headers=self._upstream_headers(streaming=True, extra_headers=extra_headers),
+                headers=headers,
                 timeout=timeout,
             ) as resp:
                 if resp.status >= 400:
@@ -1290,14 +1322,23 @@ class AnthropicAdapter(BaseAdapter):
 
                 async for chunk in resp.content.iter_any():
                     # Read before the bytes go on, not when the caller next pulls:
-                    # this generator sleeps at the yield. They go on verbatim.
-                    read(_feed(parser, chunk))
-                    yield chunk
+                    # this generator sleeps at the yield. They go on verbatim,
+                    # except for the request's own key in an error.
+                    messages = _feed(parser, chunk)
+                    read(messages)
+                    if _may_hold_an_error(messages, parser.unfinished):
+                        chunk = key_mask.feed(chunk)
+                    else:
+                        chunk = key_mask.flush() + chunk
+                    if chunk:
+                        yield chunk
                 # Clean EOF with the last event left unterminated: complete it for
                 # usage extraction, or this request's output tokens go uncounted.
                 # Only our accounting needs this -- the client already received
-                # those bytes verbatim above, so nothing is added to the wire.
+                # those bytes above, so nothing is added to the wire.
                 read(parser.flush())
+                if held := key_mask.flush():
+                    yield held
 
         if usage_sink is not None:
             usage_sink.update(usage)

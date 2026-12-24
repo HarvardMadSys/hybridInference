@@ -9,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from serving.http import stream_post_validated
+from serving.http import mask_sent_keys, stream_post_validated
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
@@ -528,7 +528,8 @@ class GeminiAdapter(BaseAdapter):
         # MAX_TOKENS while thinking, or the answer was filtered. The answer is
         # empty then, and its usage is billed.
         if "content" not in candidate and not candidate.get("finishReason"):
-            raise ValueError(f"No content in candidate: {json.dumps(candidate)}")
+            shown = mask_sent_keys(json.dumps(candidate), self._auth_headers())
+            raise ValueError(f"No content in candidate: {shown}")
 
         content_parts = (candidate.get("content") or {}).get("parts", [])
 
@@ -700,7 +701,8 @@ class GeminiAdapter(BaseAdapter):
                     if isinstance(data, dict) and data.get("error"):
                         error = data["error"]
                         raise UpstreamStreamError(
-                            _stream_error_message(error), _stream_error_status(error)
+                            mask_sent_keys(_stream_error_message(error), headers),
+                            _stream_error_status(error),
                         )
                     if _prompt_blocked(data):
                         finish_reason_raw = "SAFETY"

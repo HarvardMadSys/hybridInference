@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json as jsonlib
+import logging
 import re
 import sys
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -37,7 +38,7 @@ from serving.utils.upstream_errors import mask_secrets
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Mapping
 
 # SGLang answers a request whose image, audio or video it cannot decode with a
 # 500 -- "An exception occurred while loading IMAGE data at index 0: ... cannot
@@ -78,11 +79,45 @@ _KEY_HEADERS = ("Authorization", "x-api-key", "x-goog-api-key", "api-key")
 _MIN_KEY_CHARS = 8
 
 
-def _sent_keys(resp: Any) -> list[str]:
-    """Return the provider keys carried by the request that *resp* answers."""
-    headers = getattr(resp.request_info, "headers", None) or {}
-    keys = [str(headers.get(name, "")).rpartition(" ")[2] for name in _KEY_HEADERS]
+def _sent_keys(headers: Mapping[str, str] | None) -> list[str]:
+    """Return the provider keys that *headers*, a request's, carry."""
+    keys = [str((headers or {}).get(name, "")).rpartition(" ")[2] for name in _KEY_HEADERS]
     return [key for key in keys if len(key) >= _MIN_KEY_CHARS]
+
+
+def mask_sent_keys(text: str, headers: Mapping[str, str] | None) -> str:
+    """*text*, an upstream's error, without the key that its request's *headers* carried.
+
+    The key reads ``***``, whatever its form: a provider may repeat it, and what
+    it says of a request reaches the caller and the logs.
+    """
+    return mask_secrets(text, _sent_keys(headers))
+
+
+class SentKeyMask:
+    """:func:`mask_sent_keys` for bytes that go on to the caller as they arrive.
+
+    A read may end in the middle of the key. So the end of what was read waits
+    here for the next read while it could be the start of the key.
+    """
+
+    def __init__(self, headers: Mapping[str, str] | None) -> None:
+        self._keys = sorted((key.encode() for key in _sent_keys(headers)), key=len, reverse=True)
+        self._held = b""
+
+    def feed(self, read: bytes) -> bytes:
+        """Return what can go on now, without the key."""
+        read = self.flush() + read
+        for key in self._keys:
+            read = read.replace(key, b"***")
+        starts = (key[:size] for key in self._keys for size in range(len(key) - 1, 0, -1))
+        self._held = max((start for start in starts if read.endswith(start)), key=len, default=b"")
+        return read.removesuffix(self._held)
+
+    def flush(self) -> bytes:
+        """Return the bytes that waited for a next read."""
+        held, self._held = self._held, b""
+        return held
 
 
 def upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseError:
@@ -92,13 +127,13 @@ def upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseE
     survives for logging and user-facing display. One construction for both the
     JSON and the streaming path, so the status they raise cannot drift apart.
 
-    The key the request carried reads ``***`` in the body and the reason, whatever
-    its form: a provider may repeat it, and both reach the caller and the logs.
+    The key the request carried reads ``***`` in the body and the reason
+    (:func:`mask_sent_keys`).
     """
-    keys = _sent_keys(resp)
-    error_body = mask_secrets(error_body, keys)
+    headers = getattr(resp.request_info, "headers", None)
+    error_body = mask_sent_keys(error_body, headers)
     status = resp.status
-    message = mask_secrets(resp.reason or "Unknown error", keys)
+    message = mask_sent_keys(resp.reason or "Unknown error", headers)
     if status == 500 and error_body and _UNDECODABLE_MEDIA_RE.search(error_body):
         status = 400
         message = "Bad Request (upstream answered 500: the request's media could not be decoded)"
@@ -333,13 +368,31 @@ def _response_charset(resp: Any) -> str:
 _JSON_CONTENT_TYPE_RE = re.compile(r"^application/(?:[\w.+-]+?\+)?json")
 
 
-async def _json_from_body(resp: Any, body: bytes) -> Any:
+#: Where an answer holds its result: completions, embeddings, Gemini and Messages.
+_RESULT_FIELDS = ("choices", "data", "candidates", "content")
+
+
+def _may_be_an_error(answer: Any) -> bool:
+    """Return whether the JSON *answer* of a 200 has no result, or an error beside it."""
+    if not isinstance(answer, dict) or answer.get("error"):
+        return True
+    choices = answer.get("choices")
+    if isinstance(choices, list) and any(isinstance(c, dict) and c.get("error") for c in choices):
+        return True
+    return not any(answer.get(field) for field in _RESULT_FIELDS)
+
+
+async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None) -> Any:
     """Decode a body read with :func:`read_body` as ``resp.json()`` would have.
 
     The same content-type check (an ``aiohttp.ContentTypeError`` for anything
     but JSON), ``None`` for an empty body, and the declared charset. A large
     body is decoded with :func:`loads_yielding`, so the event loop keeps
     running while it is.
+
+    An error the upstream reports in a 200 is decoded without the key that
+    *headers*, the request's, carried (:func:`mask_sent_keys`). A result is
+    never searched for it.
     """
     content_type = str(resp.headers.get("Content-Type", "")).lower()
     if not _JSON_CONTENT_TYPE_RE.match(content_type):
@@ -354,6 +407,16 @@ async def _json_from_body(resp: Any, body: bytes) -> Any:
     if not stripped:
         return None
     text = stripped.decode(_response_charset(resp))
+    answer = await _loads(text)
+    if _may_be_an_error(answer):
+        masked = mask_sent_keys(text, headers)
+        if masked != text:
+            answer = await _loads(masked)
+    return answer
+
+
+async def _loads(text: str) -> Any:
+    """Decode *text* in one piece when that is quick, else with :func:`loads_yielding`."""
     if len(text) < YIELDING_DECODE_MIN_CHARS:
         return jsonlib.loads(text)
     return await loads_yielding(text)
@@ -686,7 +749,7 @@ class AsyncHTTPClient:
                     error_body = await read_error_text(resp)
                 raise upstream_status_error(resp, error_body)
             body = await read_body(resp, max_body_bytes)
-            return cast("dict[str, Any]", await _json_from_body(resp, body))
+            return cast("dict[str, Any]", await _json_from_body(resp, body, headers))
 
     async def json_get(
         self,
@@ -709,7 +772,7 @@ class AsyncHTTPClient:
                     error_body = await read_error_text(resp)
                 raise upstream_status_error(resp, error_body)
             body = await read_body(resp, max_body_bytes)
-            return cast("dict[str, Any]", await _json_from_body(resp, body))
+            return cast("dict[str, Any]", await _json_from_body(resp, body, headers))
 
     async def stream_post(
         self,
@@ -823,7 +886,7 @@ class AsyncHTTPClient:
         exc_val: BaseException | None = None
         exc_tb: Any = None
         try:
-            async for chunk in self._iterate_response_body(resp, mode, url):
+            async for chunk in self._iterate_response_body(resp, mode, url, headers):
                 yield chunk
         except BaseException:
             exc_type, exc_val, exc_tb = sys.exc_info()
@@ -831,7 +894,9 @@ class AsyncHTTPClient:
         finally:
             await cm.__aexit__(exc_type, exc_val, exc_tb)
 
-    async def _iterate_response_body(self, resp: Any, mode: str, url: str) -> AsyncIterator[str]:
+    async def _iterate_response_body(
+        self, resp: Any, mode: str, url: str, headers: dict[str, str] | None
+    ) -> AsyncIterator[str]:
         """Yield SSE / NDJSON lines from an already-connected response.
 
         No retry: any failure here means the upstream has begun responding,
@@ -870,6 +935,11 @@ class AsyncHTTPClient:
             )
             logger.debug(f"Response headers: {dict(resp.headers)}")
 
+            # The debug lines show how the stream begins, without the key of the
+            # request (*headers*), which an error in it may repeat.
+            debugging = logger.isEnabledFor(logging.DEBUG)
+            key_mask = SentKeyMask(headers)
+
             parser = SSEParser(max_frame_chars=MAX_FRAME_CHARS)
             chunk_count = 0
             message_count = 0
@@ -886,10 +956,11 @@ class AsyncHTTPClient:
                 nonlocal chunk_count
                 async for raw in resp.content.iter_chunked(4096):
                     chunk_count += 1
+                    shown = key_mask.feed(raw) if debugging else b""
                     if chunk_count <= 5 or chunk_count % 10 == 0:
                         logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
                         # Show first few bytes to debug encoding issues
-                        preview = raw[:200].decode("utf-8", errors="replace")
+                        preview = shown[:200].decode("utf-8", errors="replace")
                         logger.debug(f"Chunk {chunk_count} preview: {preview}")
 
                     try:
@@ -929,8 +1000,9 @@ class AsyncHTTPClient:
                         continue
 
                     message_count += 1
+                    shown = mask_sent_keys(msg.data, headers) if debugging else ""
                     if message_count <= 10 or message_count % 10 == 0:
-                        logger.debug(f"Message {message_count} SSE data: {msg.data[:200]}")
+                        logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
 
                     # Preserve legacy adapter expectations (no trailing newlines)
                     if msg.data.strip() == "[DONE]":
@@ -940,10 +1012,9 @@ class AsyncHTTPClient:
                         yield "data: [DONE]"
                         return
 
-                    output = f"data: {msg.data}"
                     if message_count <= 5:
-                        logger.debug(f"Yielding message {message_count}: {output[:200]}")
-                    yield output
+                        logger.debug(f"Yielding message {message_count}: data: {shown[:200]}")
+                    yield f"data: {msg.data}"
 
             logger.info(f"Stream complete: chunks={chunk_count}, messages={message_count}")
         else:

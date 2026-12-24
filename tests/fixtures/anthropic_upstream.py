@@ -77,14 +77,18 @@ def native_body(**extra: Any) -> dict[str, Any]:
 
 
 def record_upstream(
-    monkeypatch: Any, *, message: dict[str, Any] = MESSAGE, stream: bytes = STREAM
+    monkeypatch: Any,
+    *,
+    message: dict[str, Any] = MESSAGE,
+    stream: bytes | list[bytes] = STREAM,
 ) -> list[dict[str, Any]]:
     """Answer every upstream call with *message* or *stream*, and record it.
 
-    Returns the list each call's ``json`` body and ``headers`` are appended to:
-    empty when nothing was sent.
+    A list as *stream* is the reads it arrives in. Returns the list each call's
+    ``json`` body and ``headers`` are appended to: empty when nothing was sent.
     """
     sent: list[dict[str, Any]] = []
+    reads = [stream] if isinstance(stream, bytes) else stream
 
     async def json_post(self, url, json=None, headers=None, **_kw):
         sent.append({"json": json, "headers": headers})
@@ -92,7 +96,8 @@ def record_upstream(
 
     class _Content:
         async def iter_any(self):
-            yield stream
+            for read in reads:
+                yield read
 
     class _Resp:
         status = 200

@@ -14,12 +14,16 @@ from __future__ import annotations
 import base64
 import json
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from serving.http import mask_sent_keys
 from serving.utils.token_utils import optional_token_count
 
 from .anthropic_translator import _normalize_tool_input
 from .base import UsageInfo, converts_client_body
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # ---------------------------------------------------------------------------
 # Image constants
@@ -599,10 +603,13 @@ def _event_usage(usage: Any) -> dict[str, Any]:
 def handle_stream_event(
     event: dict[str, Any],
     accumulator: ToolCallAccumulator,
+    headers: Mapping[str, str] | None = None,
 ) -> StreamEventResult:
     """Dispatch a single Claude SSE event and return typed result.
 
-    Returns a StreamEventResult with the relevant delta populated.
+    Returns a StreamEventResult with the relevant delta populated. An ``error``
+    event raises :func:`stream_error`, without the key that *headers*, those of
+    the request, carried.
 
     The chat stream leaves out ``thinking`` and ``redacted_thinking`` blocks,
     whose text is empty or a summary. The start of one sets
@@ -657,7 +664,7 @@ def handle_stream_event(
         return StreamEventResult(is_done=True)
 
     if event_type == "error":
-        raise stream_error(event.get("error"))
+        raise stream_error(event.get("error"), headers)
 
     return StreamEventResult()
 
@@ -677,7 +684,7 @@ _ERROR_TYPE_STATUS = {
 }
 
 
-def stream_error(error: Any) -> Exception:
+def stream_error(error: Any, headers: Mapping[str, str] | None = None) -> Exception:
     """Return the exception for an ``error`` event a Messages stream ended with.
 
     Skipped as an unknown event, it let the stream end as though complete
@@ -685,7 +692,8 @@ def stream_error(error: Any) -> Exception:
     partial tool call dropped, nothing for the router to fall back from. An
     ``UpstreamStreamError`` carries the status the type stands for, so the
     circuit breaker classifies it as it would the same refusal before the
-    stream began; an unknown type is a 502.
+    stream began; an unknown type is a 502. Its text leaves out the key that
+    the request's *headers* carried.
     """
     from .openai_compat import UpstreamStreamError
 
@@ -693,7 +701,8 @@ def stream_error(error: Any) -> Exception:
     message = error.get("message") if isinstance(error, dict) else None
     status = _ERROR_TYPE_STATUS.get(error_type, 502) if isinstance(error_type, str) else 502
     text = message.strip() if isinstance(message, str) and message.strip() else None
-    return UpstreamStreamError(text or "Upstream reported an error mid-stream", status)
+    text = mask_sent_keys(text or "Upstream reported an error mid-stream", headers)
+    return UpstreamStreamError(text, status)
 
 
 class StreamEventResult:
