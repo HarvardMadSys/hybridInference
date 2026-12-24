@@ -93,6 +93,16 @@ async def test_guesses_through_the_session_are_still_bounded():
     assert limited.value.detail == "Too many attempts. Try again in 15 minutes."
 
 
+async def test_sign_in_attempts_from_other_addresses_do_not_refuse_the_owner():
+    """A resolved owner is counted under its session as well, not with every sign-in attempt."""
+    for n in range(10):
+        for _ in range(5):
+            await check_and_record_login("alice@example.edu", f"203.0.113.{n + 1}")
+    assert await check_and_record_login("alice@example.edu", "8.8.4.4") == (False, "account")
+
+    await _confirm(PASSWORD, _request("8.8.4.4"))
+
+
 async def test_a_resolved_client_keeps_its_hourly_window():
     for n in range(20):
         await check_and_record_login(f"stranger-{n}@example.com", "8.8.8.8")
