@@ -215,3 +215,22 @@ def claude_code_session_requests() -> list[tuple[str, dict[str, Any]]]:
         for name, session in claude_code_sessions(group).items()
         for index, request in enumerate(session["requests"])
     ]
+
+
+def claude_code_requests_with_thinking_off() -> list[tuple[str, dict[str, Any]]]:
+    """What Claude Code sends once its user has switched thinking off: a turn and a title.
+
+    Both disable thinking and name an effort (``xhigh`` and ``high``). The title is
+    as recorded, from the session whose title goes without thinking whatever the
+    user chose. The turn, from the same session, is changed as the client then
+    changes it: thinking disabled, and no ``context_management``, which only
+    edits thinking blocks.
+    """
+    turn, title = next(
+        session["requests"][:2]
+        for session in claude_code_sessions().values()
+        if {"thinking", "output_config"} <= session["requests"][1]["body"].keys()
+    )
+    body = {**turn["body"], "thinking": {"type": "disabled"}}
+    del body["context_management"]
+    return [("turn", {**turn, "body": body}), ("title", title)]
