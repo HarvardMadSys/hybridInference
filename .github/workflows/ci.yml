@@ -1000,7 +1000,7 @@ jobs:
         id: tutorial-build
         continue-on-error: true
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with: &tutorial-bake
+        with:
           source: .
           github-token: ""
           files: ops/ci/tutorial-bake.json
@@ -1015,7 +1015,12 @@ jobs:
       - name: Build both tutorial images (retry)
         if: steps.tutorial-build.outcome == 'failure'
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with: *tutorial-bake
+        with:
+          source: .
+          github-token: ""
+          files: ops/ci/tutorial-bake.json
+          push: false
+          load: true
 
       # Compose could otherwise build a missing tag before the image ID checks.
       - name: Require both loaded tutorial images
