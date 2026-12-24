@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from typing import Any
 
@@ -566,6 +567,46 @@ async def test_a_response_past_the_limit_is_stopped_while_streaming(
 
     with pytest.raises(mcp_client.McpError, match="too large"):
         await mcp_client._read_body(_Response())  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_compressed_answer_is_refused_before_it_is_read() -> None:
+    asked_for: list[str] = []
+    read: list[str] = []
+
+    async def _body():
+        read.append("body")
+        yield gzip.compress(b"{}")
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        asked_for.append(request.headers["accept-encoding"])
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, content=_body())
+
+    headers = mcp_client._clean_headers({"Accept-Encoding": "gzip"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_answer)) as client:
+        session = mcp_client._Session(client, TARGET, headers)
+        with pytest.raises(mcp_client.McpError, match="compressed its answer"):
+            await session.request("tools/list")
+
+    assert asked_for == ["identity"]
+    assert read == []
+
+
+@pytest.mark.asyncio
+async def test_the_pages_of_a_listing_share_one_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each page below is an answer of about 100 bytes.
+    monkeypatch.setattr(mcp_client, "_MAX_TOTAL_BYTES", 250)
+    first = {"tools": [{"name": "a"}], "nextCursor": "c1"}
+    second = {"tools": [{"name": "b"}], "nextCursor": "c2"}
+    last = {"tools": [{"name": "c"}]}
+
+    async def _list(*pages: dict[str, Any]) -> list[str]:
+        session = mcp_client._Session(_FakeClient(list(pages)), TARGET, {})  # type: ignore[arg-type]
+        return [tool["name"] for tool in await mcp_client._list_all_tools(session)]
+
+    assert await _list(first, last) == ["a", "c"]
+    with pytest.raises(mcp_client.McpError, match="too large in total"):
+        await _list(first, second, last)
 
 
 def test_structured_content_is_used_when_no_text_is_present() -> None:
