@@ -67,7 +67,7 @@ from routing.routers import (
     exceeds_context_window,
     request_refusals_end_fallback,
 )
-from routing.streaming import has_non_empty_content
+from routing.streaming import close_stream, has_non_empty_content
 from routing.telemetry import (
     adapter_pricing_snapshot,
     failed_attempt,
@@ -457,17 +457,6 @@ def _row_refused_for_its_content(status_code: Any) -> bool:
 # empty completion -- is its verdict on the response, not an endpoint fault.
 _ATTEMPT_TTFT_MS_KEY = "attempt_ttft_ms"
 _ATTEMPT_COMPLETED_KEY = "attempt_completed"
-
-
-async def _close_stream(stream: Any) -> None:
-    """Close an async stream that may still be open; a failure to close is not raised.
-
-    A no-op for a stream that already finished. Cancellation still propagates.
-    """
-    aclose = getattr(stream, "aclose", None)
-    if callable(aclose):
-        with contextlib.suppress(Exception):
-            await aclose()
 
 
 def _memoized_cdf_ms(profile: ProviderProfile, now: float) -> Callable[[float], float]:
@@ -3569,7 +3558,7 @@ class RouteWiseRouter:
                 # adapter's stream -- a hedge's legs, and the backup's capacity
                 # with them -- to the event loop's async-generator finalizer,
                 # which runs at some later point, in another context.
-                await _close_stream(stream)
+                await close_stream(stream)
             finally:
                 if getattr(adapter, "config", None) is not original_config:
                     decision.metadata["backup_won"] = True
@@ -3830,7 +3819,7 @@ class RouteWiseRouter:
                         # yield above; close the attempt now, in this task, so
                         # its stream and reservation are released here and
                         # not by the event loop's finalizer later.
-                        await _close_stream(attempt_stream)
+                        await close_stream(attempt_stream)
 
                     decision.metadata["is_streaming"] = True
                     routing: dict[str, Any] = {}
