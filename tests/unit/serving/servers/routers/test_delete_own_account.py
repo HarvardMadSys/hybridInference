@@ -315,7 +315,10 @@ async def test_delete_account_code_requires_a_signed_in_account(setup):
     store = Store(phone_account())
     with pytest.raises(HTTPException) as exc:
         await phone_auth_routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="delete_account"), store
+            request(),
+            PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
+            BackgroundTasks(),
+            store,
         )
     assert exc.value.status_code == 401
     store.reserve_phone_code.assert_not_called()
@@ -345,6 +348,7 @@ async def test_delete_account_code_goes_only_to_the_accounts_own_number(
     await phone_auth_routes.send_phone_code(
         request(authorization=f"Bearer {token}"),
         PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
+        BackgroundTasks(),
         store,
     )
     # Any other number is sent nothing, and nothing is counted against it.
