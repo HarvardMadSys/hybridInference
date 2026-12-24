@@ -3195,6 +3195,13 @@ async def execute_messages(
     # the pristine copy above rather than ``body``, which dispatch rewrites from
     # here on; recorded into the log metadata further down.
     declared_session = session_identity(ctx.origin.headers, request_payload_for_log)
+    req_ctx.update(
+        {
+            req_ctx.CLIENT_SESSION: (
+                declared_session.session_id if declared_session is not None else None
+            )
+        }
+    )
     # The body declarations are for the gateway, not for any provider:
     # Anthropic's Messages metadata admits ``user_id`` alone, and the native path
     # forwards this body verbatim, so leaving one in would turn a labelled

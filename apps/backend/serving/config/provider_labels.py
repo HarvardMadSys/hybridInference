@@ -41,6 +41,7 @@ BUILT_IN_DISPLAY_NAMES: dict[str, str] = {
     "ollama": "Ollama",
     "openai": "OpenAI",
     "openai_compat": "OpenAI-compatible",
+    "opencode_go": "OpenCode Go",
     "openrouter": "OpenRouter",
     "sglang": "SGLang",
     "staging": "staging",

@@ -597,6 +597,7 @@ profile.
 | `kimi` | OpenAI-compat | Moonshot/Kimi pay-per-token API under `/v1` (Kimi usage profile) |
 | `zai` | OpenAI-compat | Z.AI's API under `/api/paas/v4/`; the profile appends `/chat/completions` without another version segment |
 | `minimax` | OpenAI-compat | MiniMax API (MiniMax usage profile) |
+| `opencode_go` | OpenAI-compat | OpenCode Go, OpenCode's subscription, for your own use only. See [OpenCode Go routes](#opencode-go-routes) |
 | `openrouter` | Custom | OpenRouter; `openrouter[<slug>]` pins one upstream. See [OpenRouter routes](#openrouter-routes) |
 | `gemini` | Custom | Google Gemini API |
 | `claude` | Custom | Anthropic Claude via Google Vertex |
@@ -658,6 +659,47 @@ Errors follow the normal fallback and
 - 402 and 403 don't count by themselves, but in an `api_keys:` pool they rotate
   and then mute the key, so an account out of credit soon opens the circuit.
 - 403 doesn't page, because providers also use it to refuse single requests.
+
+## OpenCode Go routes
+
+[OpenCode Go](https://opencode.ai/docs/go/) is a subscription you call with an
+API key. Its [terms](https://opencode.ai/legal/terms-of-service) allow only your
+own internal use, not use for a third party or resale. Use it on a gateway you
+run for yourself, never on one that serves other people. `required_role: admin`
+keeps its models to administrators.
+
+1. Add the key as `OPENCODE_GO_API_KEY` in **Admin → Settings** and run
+   `make restart s=backend`. **OpenCode Go** then appears as a provider in
+   **Admin → Routing**.
+2. In **Create model**, choose it, keep the base URL and set the provider model
+   id to one that `https://opencode.ai/inference/go/v1/models` lists.
+
+In `MODEL_CATALOG`, the same route is:
+
+```json
+{
+  "kind": "opencode_go",
+  "base_url": "https://opencode.ai/inference/go/openai/v1",
+  "api_key": "${OPENCODE_GO_API_KEY}",
+  "provider_model_id": "<model id>"
+}
+```
+
+The gateway also sends:
+
+- `x-opencode-session`, which Go requires. It stays the same for a whole
+  conversation: a digest of the caller and the session the client declared or,
+  without one, of the conversation's opening. The client's own session id isn't
+  sent.
+- `User-Agent: hybridinference/1.0`, because Go asks clients to name
+  themselves. A `User-Agent` in the route's `extra_headers` replaces it.
+
+Go limits usage per 5 hours, week and month. At a limit it refuses requests:
+they fall back to the model's other routes, and the circuit alert treats it as a
+spent plan. If **Use balance** is on in your OpenCode account, Go charges your
+balance instead, and the gateway can't see that. RouteWise can't read what is
+left of the plan unless a [backend
+extension](../developer/backend-extensions.md) registers a quota source for it.
 
 ## Troubleshooting
 

@@ -1035,6 +1035,14 @@ class OpenAICompatAdapter(BaseAdapter):
             headers[BATCH_QUEUED_HEADER] = "1" if queued else "0"
         return headers
 
+    def _request_headers(self, messages: list[dict[str, Any]]) -> dict[str, str]:
+        """Return the headers this one request needs beyond :meth:`_build_headers`.
+
+        Hook for subclasses, called with the client's messages. A key rotation
+        sends the same headers again with the next key.
+        """
+        return {}
+
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
         """Take an outbound concurrency slot for the key this request will use.
 
@@ -1087,7 +1095,12 @@ class OpenAICompatAdapter(BaseAdapter):
         return api_key, lease, None
 
     async def _post_with_pool(
-        self, url: str, payload: dict[str, Any], *, max_body_bytes: int | None = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        max_body_bytes: int | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """POST JSON with sequential key-pool rotation on any upstream error.
 
@@ -1113,11 +1126,12 @@ class OpenAICompatAdapter(BaseAdapter):
 
         ``max_body_bytes``, when given, bounds the response body read (see
         ``AsyncHTTPClient.json_post``); otherwise the client's default applies.
+        ``request_headers`` (:meth:`_request_headers`) go with every key tried.
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
         if self._key_pool is None:
-            headers = self._build_headers()
+            headers = {**self._build_headers(), **(request_headers or {})}
             slot = await self._acquire_upstream_slot(self.config.api_key)
             try:
                 response = await self.http.json_post(
@@ -1198,7 +1212,10 @@ class OpenAICompatAdapter(BaseAdapter):
                     last_error = saturated
                     continue
 
-            headers = self._build_headers(api_key_override=api_key)
+            headers = {
+                **self._build_headers(api_key_override=api_key),
+                **(request_headers or {}),
+            }
             try:
                 response = await self.http.json_post(
                     url=url,
@@ -1277,6 +1294,7 @@ class OpenAICompatAdapter(BaseAdapter):
         timeout: Any = None,
         *,
         grant: ClientLease | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1304,7 +1322,8 @@ class OpenAICompatAdapter(BaseAdapter):
         I/O error may instead be a disconnect after the upstream returned 2xx and
         began streaming, so it propagates without rotating to avoid re-submitting
         (duplicate generation / double billing). Mid-stream errors are handled by
-        the streaming consumer, not here.
+        the streaming consumer, not here. ``request_headers``
+        (:meth:`_request_headers`) go with every key tried.
         """
 
         def open_stream(headers: dict[str, str]) -> AsyncIterator[str]:
@@ -1323,7 +1342,7 @@ class OpenAICompatAdapter(BaseAdapter):
             return self.http.stream_post(url=url, json=payload, headers=headers, timeout=timeout)
 
         if self._key_pool is None:
-            headers = self._build_headers()
+            headers = {**self._build_headers(), **(request_headers or {})}
             slot = await self._acquire_upstream_slot(self.config.api_key)
             try:
                 stream_iter = open_stream(headers)
@@ -1393,7 +1412,10 @@ class OpenAICompatAdapter(BaseAdapter):
                     last_error = saturated
                     continue
 
-            headers = self._build_headers(api_key_override=api_key)
+            headers = {
+                **self._build_headers(api_key_override=api_key),
+                **(request_headers or {}),
+            }
             try:
                 stream_iter = open_stream(headers)
                 first = await stream_iter.__anext__()
@@ -1687,7 +1709,11 @@ class OpenAICompatAdapter(BaseAdapter):
         if _log_payload:
             logger.debug(f"[OpenAICompat] Payload: {payload}")
 
-        response = await self._post_with_pool(url, payload)
+        # Passed only when an adapter has some: the other kinds' call is unchanged.
+        extra = self._request_headers(messages)
+        response = await self._post_with_pool(
+            url, payload, **({"request_headers": extra} if extra else {})
+        )
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -1769,7 +1795,13 @@ class OpenAICompatAdapter(BaseAdapter):
             admission as grant,
             aclosing(
                 self._stream_prepared(
-                    url, payload, cleaned_messages, reasoning_asked, grant, stream_timeout
+                    url,
+                    payload,
+                    cleaned_messages,
+                    reasoning_asked,
+                    grant,
+                    stream_timeout,
+                    request_headers=self._request_headers(messages),
                 )
             ) as stream,
         ):
@@ -1878,6 +1910,7 @@ class OpenAICompatAdapter(BaseAdapter):
         stream_timeout: aiohttp.ClientTimeout | None,
         *,
         text_completion: bool = False,
+        request_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """Read an upstream stream into chat chunks.
 
@@ -2035,6 +2068,7 @@ class OpenAICompatAdapter(BaseAdapter):
             payload,
             timeout=stream_timeout,
             **({"grant": grant} if grant is not None else {}),
+            **({"request_headers": request_headers} if request_headers else {}),
         ):
             stream_iter = it
             active_lease = lease

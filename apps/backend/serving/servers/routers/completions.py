@@ -1464,6 +1464,7 @@ async def execute_chat(
             "request_id": request_id,
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": affinity_key,
+            req_ctx.CLIENT_SESSION: session_id,
             # synthetic_probe is already published, right after the trust
             # check — before the early 404/403 exits above.
             # User identity for blast-radius reporting — the routing layer reads
