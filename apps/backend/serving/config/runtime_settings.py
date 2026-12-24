@@ -297,6 +297,63 @@ def runtime_setting_security_relevant(key: str) -> bool:
 _SENTINEL = object()
 
 
+_PARSERS: dict[str, TypeAdapter[Any]] = {
+    "bool": TypeAdapter(bool),
+    "int": TypeAdapter(int),
+    "float": TypeAdapter(float),
+}
+
+_TYPES: dict[str, tuple[Any, str]] = {
+    "bool": (bool, "a boolean"),
+    "int": (int, "an integer"),
+    "float": ((int, float), "a numeric"),
+    "str": (str, "a string"),
+}
+
+
+def decode_setting(raw: str, value_type: str) -> Any:
+    """Read a setting's text: a ``site_settings`` row, a backup's or the environment's.
+
+    Parsed as ``Settings`` parses the variable. ``ValueError`` when it is not a *value_type*.
+    """
+    parser = _PARSERS.get(value_type)
+    return raw if parser is None else parser.validate_python(raw.strip())
+
+
+def check_setting(key: str, value: Any) -> None:
+    """Raise ``ValueError`` unless *value* has setting *key*'s type and is within its bounds."""
+    entry = RUNTIME_SETTINGS_REGISTRY[key]
+    allowed, words = _TYPES[entry["type"]]
+    # ``bool`` is a subclass of ``int``: a JSON ``true`` would be stored as
+    # ``"True"``, which then fails to read back as a number.
+    if not isinstance(value, allowed) or (isinstance(value, bool) and allowed is not bool):
+        raise ValueError(f"Setting '{key}' expects {words} value")
+    if entry["type"] not in ("int", "float"):
+        return
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:  # an integer no float holds
+        finite = False
+    # Before the bounds: NaN compares false to both of them.
+    if not finite:
+        raise ValueError(f"Setting '{key}' expects a finite numeric value")
+    low, high = entry.get("min"), entry.get("max")
+    if low is not None and value < low:
+        raise ValueError(f"Setting '{key}' value {value} is below min ({low})")
+    if high is not None and value > high:
+        raise ValueError(f"Setting '{key}' value {value} is above max ({high})")
+
+
+def read_setting(key: str, raw: str) -> Any:
+    """Decode *raw* as setting *key* and check it. ``ValueError`` names the setting."""
+    try:
+        value = decode_setting(raw, RUNTIME_SETTINGS_REGISTRY[key]["type"])
+    except ValidationError:
+        value = None  # Of no setting's type, so refused below in the words a save uses.
+    check_setting(key, value)
+    return value
+
+
 class RuntimeSettings:
     """Cached reader for runtime settings backed by the operational store."""
 
@@ -313,20 +370,12 @@ class RuntimeSettings:
     def _coerce(self, raw: str | None, value_type: str) -> Any:
         if raw is None:
             return None
-        if value_type == "bool":
-            # Parsed as Settings parses the variable, so every spelling a write
-            # accepts reads as it means: a configuration restore stored the
-            # backup's word as it was, and ``on`` read as false here turned
-            # user_auth_enabled off. A word no write accepts still reads false.
-            try:
-                return _PARSERS["bool"].validate_python(raw.strip())
-            except ValidationError:
+        try:
+            return decode_setting(raw, value_type)
+        except ValidationError:
+            if value_type == "bool":  # A word no write accepts reads false.
                 return False
-        if value_type == "int":
-            return int(raw)
-        if value_type == "float":
-            return float(raw)
-        return raw
+            raise
 
     async def _read_from_db(self, key: str) -> Any:
         entry = RUNTIME_SETTINGS_REGISTRY.get(key)
@@ -336,6 +385,17 @@ class RuntimeSettings:
         if row is not None:
             return self._coerce(row.get("value"), row.get("value_type", entry["type"]))
         return None
+
+    async def stored_value(self, key: str) -> Any:
+        """What *key* holds now, uncached: its row (as text if unreadable), else the fallback."""
+        entry = RUNTIME_SETTINGS_REGISTRY[key]
+        row = await self._store.get_setting(key)
+        if row is None or row.get("value") is None:
+            return self._fallback(key, entry)
+        try:
+            return self._coerce(row["value"], entry["type"])
+        except ValueError:
+            return row["value"]
 
     async def get_bool(self, key: str) -> bool:
         """Return the setting value as a bool."""
@@ -465,12 +525,10 @@ class RuntimeSettings:
         """Return metadata for every registered setting."""
         results: list[dict[str, Any]] = []
         for key, entry in RUNTIME_SETTINGS_REGISTRY.items():
-            db_val = await self._read_from_db(key)
-            value = db_val if db_val is not None else self._fallback(key, entry)
             results.append(
                 {
                     "key": key,
-                    "value": value,
+                    "value": await self.stored_value(key),
                     "value_type": entry["type"],
                     "default_value": entry["default"],
                     "description": entry["description"],
@@ -491,12 +549,6 @@ FROM unnest($1::text[], $2::text[], $3::text[]) AS imported(key, value, value_ty
 ON CONFLICT (key) DO NOTHING
 RETURNING key
 """
-
-_PARSERS: dict[str, TypeAdapter[Any]] = {
-    "bool": TypeAdapter(bool),
-    "int": TypeAdapter(int),
-    "float": TypeAdapter(float),
-}
 
 
 def _environment_raw(key: str) -> str:
@@ -533,26 +585,11 @@ def _environment_value(key: str, entry: dict[str, Any]) -> str | None:
     raw = _environment_raw(key)
     if not raw.strip():
         return None
-    parser = _PARSERS.get(entry["type"])
-    if parser is None:
-        return raw
     try:
-        value = parser.validate_python(raw.strip())
-    except ValidationError:
-        logger.warning(
-            f"Not importing {key.upper()}: {raw.strip()!r} is not a valid {entry['type']}"
-        )
+        return str(read_setting(key, raw))
+    except ValueError as exc:
+        logger.warning(f"Not importing {key.upper()}: {exc}")
         return None
-    low, high = entry.get("min"), entry.get("max")
-    # NaN compares false with both bounds, so a non-finite number is refused on its own.
-    if (
-        (isinstance(value, float) and not math.isfinite(value))
-        or (low is not None and value < low)
-        or (high is not None and value > high)
-    ):
-        logger.warning(f"Not importing {key.upper()}: {value} is outside the allowed range")
-        return None
-    return str(value)
 
 
 async def import_environment_values(pool: Any) -> list[str]:

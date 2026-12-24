@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import math
 from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.routewise.config import RouteWiseConfig
-from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
+from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, read_setting
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -85,41 +84,8 @@ def _parse_model_setting_key(setting_key: str) -> tuple[str, str] | None:
 
 
 def _coerce_setting_value(key: str, raw: Any) -> bool | int | float:
-    entry = RUNTIME_SETTINGS_REGISTRY[key]
-    value_type = str(entry["type"])
-    if value_type == "bool":
-        if isinstance(raw, bool):
-            value: bool | int | float = raw
-        elif isinstance(raw, str):
-            normalized = raw.strip().lower()
-            if normalized in {"true", "1", "yes", "on"}:
-                value = True
-            elif normalized in {"false", "0", "no", "off"}:
-                value = False
-            else:
-                raise ValueError(f"invalid boolean value for {key}: {raw!r}")
-        else:
-            raise ValueError(f"invalid boolean value for {key}: {raw!r}")
-    elif value_type == "int":
-        if isinstance(raw, bool):
-            raise ValueError(f"invalid integer value for {key}: {raw!r}")
-        value = int(raw)
-    elif value_type == "float":
-        if isinstance(raw, bool):
-            raise ValueError(f"invalid numeric value for {key}: {raw!r}")
-        value = float(raw)
-        if not math.isfinite(value):
-            raise ValueError(f"non-finite numeric value for {key}: {raw!r}")
-    else:  # pragma: no cover - registry contract for the four curated keys
-        raise TypeError(f"unsupported RouteWise setting type: {value_type}")
-
-    minimum = entry.get("min")
-    maximum = entry.get("max")
-    if minimum is not None and value < minimum:
-        raise ValueError(f"{key} value {value!r} is below minimum {minimum!r}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{key} value {value!r} is above maximum {maximum!r}")
-    return value
+    """Read an override as setting *key*; ``ValueError`` when it is not a value a save accepts."""
+    return read_setting(key, str(raw))
 
 
 class RouteWiseSettingsResolver:

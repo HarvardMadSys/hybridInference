@@ -49,6 +49,7 @@ from serving.config.provider_labels import (
 from serving.config.route_states import RouteState
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
+    read_setting,
     runtime_setting_security_relevant,
 )
 
@@ -249,38 +250,6 @@ async def _removed_env_keys(
     }
 
 
-def _validate_runtime_setting_string(key: str, raw: str) -> str:
-    entry = RUNTIME_SETTINGS_REGISTRY[key]
-    expected_type = str(entry["type"])
-    if expected_type == "bool":
-        normalized = raw.strip().lower()
-        if normalized not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
-            raise ValueError(f"Setting '{key}' expects a boolean value")
-        return expected_type
-    if expected_type == "int":
-        try:
-            num: int | float = int(raw.strip())
-        except ValueError as exc:
-            raise ValueError(f"Setting '{key}' expects an integer value") from exc
-    elif expected_type == "float":
-        try:
-            num = float(raw.strip())
-        except ValueError as exc:
-            raise ValueError(f"Setting '{key}' expects a numeric value") from exc
-        if not math.isfinite(num):
-            raise ValueError(f"Setting '{key}' expects a finite numeric value")
-    else:
-        return expected_type
-
-    lo = entry.get("min")
-    hi = entry.get("max")
-    if lo is not None and num < lo:
-        raise ValueError(f"Setting '{key}' value {num} is below min ({lo})")
-    if hi is not None and num > hi:
-        raise ValueError(f"Setting '{key}' value {num} is above max ({hi})")
-    return expected_type
-
-
 def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | None, str]:
     """Return the row a restore writes for *item*; its value is ``None`` when withheld.
 
@@ -315,14 +284,11 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
 
     if key in RUNTIME_SETTINGS_REGISTRY:
         try:
-            expected_type = _validate_runtime_setting_string(key, value)
+            typed = read_setting(key, value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if expected_type == "bool":
-            # Stored the way the admin API writes it, not as the word the backup
-            # held: a reader that missed ``on`` read user_auth_enabled as false.
-            value = str(value.strip().lower() in {"true", "1", "yes", "on"})
-        return key, value, expected_type
+        # Stored the way the admin API writes it, not as the word the backup held.
+        return key, str(typed), RUNTIME_SETTINGS_REGISTRY[key]["type"]
 
     if key.startswith(MODEL_ROUTEWISE_SETTING_PREFIX):
         if _parse_model_setting_key is not None and _coerce_setting_value is not None:
