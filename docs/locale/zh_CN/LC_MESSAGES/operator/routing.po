@@ -1503,6 +1503,15 @@ msgstr ""
 "`POST /admin/provider-keys/remove-env`（请求体与禁用相同）彻底删除一个环境变量 key：它清空包含该 key"
 " 的设置项，并在重新配置之前拒绝再启用它。"
 
+#: ../operator/routing.md:690
+msgid ""
+"Adding the same key in the Keys tab creates a database key with its own "
+"`min_role`. The environment key stays removed, so no request uses the "
+"credential once that database key is disabled or deleted."
+msgstr ""
+"在 Keys 标签页中添加同一个 key，会创建一个有自己 `min_role` 的数据库 key。环境变量 key "
+"仍保持删除状态，所以这个数据库 key 被停用或删除后，不会再有请求使用该凭据。"
+
 #: ../operator/routing.md:505
 #, python-brace-format
 msgid ""
