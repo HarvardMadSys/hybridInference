@@ -374,7 +374,7 @@ class PostgresLogStore(LogStore):
 
     # -- request logging -----------------------------------------------------
 
-    def _prepare_log_row(
+    async def _prepare_log_row(
         self,
         *,
         request_id: str,
@@ -492,7 +492,9 @@ class PostgresLogStore(LogStore):
         # derived from the inbound prompt like conversation shape so it is
         # recorded independent of full-content storage and lets the automation
         # score read cheap columns instead of de-TOASTing the payload per row.
-        last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = user_message_stats(prompt)
+        last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = await user_message_stats(
+            prompt
+        )
         # Agent identity declared in the system prompt (e.g. "You are Claude
         # Code, ..."). Stored in metadata so the admin list query can label the
         # client by its declared name, falling back to User-Agent parsing when
@@ -646,7 +648,7 @@ class PostgresLogStore(LogStore):
         Nothing is written under an experiment's shadow, which keeps its row
         (:mod:`serving.experiments.isolation`).
         """
-        prepared = self._prepare_log_row(
+        prepared = await self._prepare_log_row(
             request_id=request_id,
             model_id=model_id,
             provider=provider,
@@ -683,7 +685,7 @@ class PostgresLogStore(LogStore):
         prepared: list[tuple[str, tuple[Any, ...], list[str]]] = []
         chars = 0
         for row in rows:
-            shaped = self._prepare_log_row(**row)
+            shaped = await self._prepare_log_row(**row)
             if shaped is None:
                 continue
             prepared.append(shaped)
