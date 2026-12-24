@@ -216,11 +216,7 @@ async def test_a_system_parameter_wins_over_system_messages(upstream, kind, mode
     assert upstream.sent["system"] == "from the parameter"
 
 
-@pytest.mark.parametrize(
-    ("kind", "mode"),
-    # Anthropic streaming is left out: it does not pass top_k on (fixed separately).
-    [p for p in PATHS if p.id != "anthropic-stream"],
-)
+@pytest.mark.parametrize(("kind", "mode"), PATHS)
 async def test_top_k_is_passed_only_to_a_model_that_declares_it(upstream, kind, mode):
     await _send(kind, mode, upstream, USER, top_k=40)
     declared = upstream.requests.pop()["json"]
@@ -280,14 +276,29 @@ async def test_vertex_none_with_tool_history_preserves_tools_and_history(upstrea
     assert sent["messages"][1]["content"][0]["type"] == "tool_result"
 
 
-@pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_vertex_parallel_tool_calls_false_disables_parallel_tool_use(upstream, mode):
-    await _send("claude", mode, upstream, USER, tools=TOOLS, parallel_tool_calls=False)
+@pytest.mark.parametrize(
+    ("choice", "sent"),
+    [
+        pytest.param(None, {"type": "auto", "disable_parallel_tool_use": True}, id="omitted"),
+        pytest.param("required", {"type": "any", "disable_parallel_tool_use": True}, id="required"),
+        pytest.param(
+            {"type": "function", "function": {"name": "weather"}},
+            {"type": "tool", "name": "weather", "disable_parallel_tool_use": True},
+            id="function",
+        ),
+        # Anthropic's "none" has no such field.
+        pytest.param("none", {"type": "none"}, id="none"),
+    ],
+)
+@pytest.mark.parametrize(("kind", "mode"), PATHS)
+async def test_parallel_tool_calls_false_disables_parallel_tool_use(
+    upstream, kind, mode, choice, sent
+):
+    await _send(
+        kind, mode, upstream, USER, tools=TOOLS, tool_choice=choice, parallel_tool_calls=False
+    )
 
-    assert upstream.sent["tool_choice"] == {
-        "type": "auto",
-        "disable_parallel_tool_use": True,
-    }
+    assert upstream.sent["tool_choice"] == sent
 
 
 @pytest.mark.parametrize(
