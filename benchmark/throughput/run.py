@@ -38,6 +38,7 @@ from benchmark.common.config import (
     TrafficSpec,
     cpu_plan_from_legacy_seven,
     load_cpu_plan,
+    validate_db_name,
     validate_run_spec,
 )
 from benchmark.common.database import DatabaseHandle, managed_database
@@ -856,6 +857,8 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
     )
     if obs.output_dir is None:
         raise ValueError("throughput run_from_spec requires observability.output_dir")
+    if data.db_name is not None:
+        validate_db_name(data.db_name)
     if obs.output_dir.exists() and (obs.output_dir.is_file() or any(obs.output_dir.iterdir())):
         raise ConfigError(
             f"output directory already exists and must not be reused: {obs.output_dir}"
@@ -874,6 +877,7 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         mode=data.accounting_mode,
         request_probe=obs.request_probe or "detail",
         disk=data.db_mode == "private-disk",
+        db_name=data.db_name,
         prefill=data.prefill_rows,
         analytics=data.analytics,
         single_project=data.single_project,

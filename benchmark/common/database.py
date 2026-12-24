@@ -136,7 +136,9 @@ def managed_database(
     Only stops a container created by this invocation. Never calls
     ``make test-db-local-down`` or stops shared containers.
     """
-    resolved_name = validate_db_name(db_name or harness.default_bench_db_name())
+    resolved_name = validate_db_name(
+        db_name if db_name is not None else harness.default_bench_db_name()
+    )
 
     if db_mode == "shared-local":
         harness.prepare_benchmark_database(resolved_name)

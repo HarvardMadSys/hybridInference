@@ -197,8 +197,8 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
         )
         data = DataSpec(
             db_mode=args.db_mode or base.data.db_mode,
-            db_name=args.db_name or base.data.db_name,
-            block_device=args.block or base.data.block_device,
+            db_name=args.db_name if args.db_name is not None else base.data.db_name,
+            block_device=args.block if args.block is not None else base.data.block_device,
             prefill_rows=args.prefill,
             store_full_content=args.store_full_content,
             accounting_mode=args.accounting or base.data.accounting_mode,

@@ -1934,3 +1934,214 @@ def test_unified_throughput_accepts_existing_empty_dir_and_protects_non_empty(
         validate_run_spec(spec_file)
     with pytest.raises(ConfigError, match="must not be reused"):
         throughput_run.run_from_spec(spec_file, alloc_empty)
+
+
+@pytest.mark.unit
+def test_unified_throughput_db_name_forwarding_default_and_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Unified throughput forwards custom --db-name, preserves default isolation, and enforces validation."""
+    from dataclasses import replace
+
+    from benchmark.common.config import build_execution_plan, validate_db_name
+    from benchmark.common.database import managed_database
+
+    provisioned: list[tuple[str | None, str]] = []
+
+    @contextmanager
+    def fake_managed_database(
+        db_mode: str,
+        *,
+        db_name: str | None = None,
+        pg_cpus: tuple[int, ...] = (),
+        block_device: Path | None = None,
+        shared_cpus: bool = False,
+    ):
+        _ = (pg_cpus, block_device, shared_cpus)
+        resolved = validate_db_name(
+            db_name if db_name is not None else harness.default_bench_db_name()
+        )
+        provisioned.append((db_name, resolved))
+        yield DatabaseHandle(
+            mode=db_mode,  # type: ignore[arg-type]
+            host="127.0.0.1",
+            port=59998,
+            user="postgres",
+            password="ephemeral-secret-not-global",
+            db_name=resolved,
+            container_id="cid-db-name-test",
+            sampled_device=None,
+        )
+
+    async def fake_run(args: Namespace, _tmp: Path) -> None:
+        with throughput_run.private_db(args) as active_db_name:
+            args.db = active_db_name
+        (args.output / "run0.json").write_text('{"raw": true}\n', encoding="utf-8")
+        args._engine_info = _fake_engine_info()
+        args._direct_report = {
+            "load": {
+                "scheduled": 50,
+                "ok": 50,
+                "scheduled_rps": 50.0,
+                "sent_rps": 50.0,
+                "scheduler_ms": {"p99": 0.5},
+                "added_ms": {"n": 50},
+            }
+        }
+        args._run_meta = {
+            "settings": {"fsync": "on"},
+            "runtime": {"event_loop_class": "uvloop.Loop"},
+            "warmup_idle_rss_mb": 120.0,
+            "worker_pid": 1234,
+            "sampled_device": None,
+            "io_available": False,
+            "run_reports": [
+                (
+                    "rps10-r1",
+                    1,
+                    {
+                        "target": 10,
+                        "seconds": 3,
+                        "prefix": "run0",
+                        "drain_s": 0.01,
+                        "load": {
+                            "scheduled": 30,
+                            "sent": 30,
+                            "ok": 30,
+                            "dropped": 0,
+                            "late_writes": 0,
+                            "scheduled_rps": 10.0,
+                            "sent_rps": 10.0,
+                            "complete_rps": 10.0,
+                            "cohort_rps": 10.0,
+                            "goodput": 10.0,
+                            "peak": 1,
+                            "e2e_ms": {"n": 30, "p50": 12.0, "p95": 15.0, "p99": 16.0, "max": 18.0},
+                            "added_ms": {"n": 30, "p50": 2.0, "p95": 4.0, "p99": 5.0, "max": 6.0},
+                            "scheduler_ms": {
+                                "n": 30,
+                                "p50": 0.1,
+                                "p95": 0.2,
+                                "p99": 0.3,
+                                "max": 0.4,
+                            },
+                            "outcomes": {"200/ok": 30},
+                        },
+                        "gateway": _sample_telemetry(cpu_pct=5.0, wall_sec=3.0),
+                        "rss": {
+                            "avg_mb": 120.0,
+                            "peak_mb": 120.0,
+                            "end_mb": 120.0,
+                            "steady_sample_count": 3,
+                        },
+                        "rss_timeline": [{"elapsed_s": 1.0, "rss_mb": 120.0}],
+                        "timeline": [{"elapsed_ms": 1000, "persisted": 10}],
+                        "audit": {
+                            "issues": {},
+                            "rows": 30,
+                            "expected_micro_usd": 510,
+                            "charged_micro_usd": 510,
+                        },
+                        "reservations": 0,
+                        "accounted": True,
+                        "complete": True,
+                    },
+                )
+            ],
+        }
+
+    monkeypatch.setattr(throughput_run, "managed_database", fake_managed_database)
+    monkeypatch.setattr(throughput_run, "run", fake_run)
+
+    # 1. Explicit --db-name: plan, execution, and manifest provenance must all agree.
+    custom_out = tmp_path / "custom_db_run"
+    custom_spec, _ = parse_args_to_run_spec(
+        [
+            "--suite",
+            "throughput-smoke",
+            "--db-name",
+            "custom_test_benchmark",
+            "--output",
+            str(custom_out),
+        ]
+    )
+    custom_alloc = validate_run_spec(custom_spec)
+    custom_plan = build_execution_plan(custom_spec, custom_alloc)
+    assert custom_plan["run_spec"]["data"]["db_name"] == "custom_test_benchmark"
+
+    throughput_run.run_from_spec(custom_spec, custom_alloc)
+    custom_manifest, custom_trials = load_run_bundle(custom_out)
+    assert provisioned[-1] == ("custom_test_benchmark", "custom_test_benchmark")
+    assert custom_manifest["run_spec"]["data"]["db_name"] == "custom_test_benchmark"
+    assert custom_manifest["database"]["db_name"] == "custom_test_benchmark"
+    assert custom_trials["verdict"]["valid"] is True
+
+    # Also verify explicit --scenario throughput path forwards --db-name identically.
+    scen_out = tmp_path / "scenario_custom_db_run"
+    scen_spec, _ = parse_args_to_run_spec(
+        [
+            "--scenario",
+            "throughput",
+            "--rates",
+            "10",
+            "--warm-sec",
+            "1",
+            "--duration-sec",
+            "3",
+            "--direct-rate",
+            "25",
+            "--direct-seconds",
+            "2",
+            "--db-name",
+            "scenario_test_benchmark",
+            "--output",
+            str(scen_out),
+        ]
+    )
+    scen_alloc = validate_run_spec(scen_spec)
+    throughput_run.run_from_spec(scen_spec, scen_alloc)
+    scen_manifest, _ = load_run_bundle(scen_out)
+    assert provisioned[-1] == ("scenario_test_benchmark", "scenario_test_benchmark")
+    assert scen_manifest["run_spec"]["data"]["db_name"] == "scenario_test_benchmark"
+    assert scen_manifest["database"]["db_name"] == "scenario_test_benchmark"
+
+    # 2. Omitted --db-name: execution uses worktree-isolated default and manifest reports it.
+    default_out = tmp_path / "default_db_run"
+    default_spec, _ = parse_args_to_run_spec(
+        ["--suite", "throughput-smoke", "--output", str(default_out)]
+    )
+    default_alloc = validate_run_spec(default_spec)
+    expected_default_db = harness.default_bench_db_name()
+    assert "_test_" in expected_default_db
+
+    throughput_run.run_from_spec(default_spec, default_alloc)
+    default_manifest, default_trials = load_run_bundle(default_out)
+    assert provisioned[-1] == (None, expected_default_db)
+    assert default_manifest["run_spec"]["data"]["db_name"] is None
+    assert default_manifest["database"]["db_name"] == expected_default_db
+    assert default_trials["verdict"]["valid"] is True
+
+    # 3. Validation guardrails: invalid DB names (including empty string) are rejected before execution.
+    for bad_name in ("prod_db", "bad-name_test_db", ""):
+        bad_spec, _ = parse_args_to_run_spec(
+            ["--suite", "throughput-smoke", "--db-name", bad_name, "--plan-only"]
+        )
+        assert bad_spec.data.db_name == bad_name
+        with pytest.raises(ConfigError, match="_test_"):
+            validate_run_spec(bad_spec)
+
+        bad_out = tmp_path / f"bad_db_{len(bad_name)}"
+        bad_direct_spec = replace(
+            default_spec,
+            data=replace(default_spec.data, db_name=bad_name),
+            observability=replace(default_spec.observability, output_dir=bad_out),
+        )
+        with pytest.raises(ConfigError, match="_test_"):
+            throughput_run.run_from_spec(bad_direct_spec, default_alloc)
+        assert not bad_out.exists()
+
+        with (
+            pytest.raises(ConfigError, match="_test_"),
+            managed_database("private-tmpfs", db_name=bad_name),
+        ):
+            pass
