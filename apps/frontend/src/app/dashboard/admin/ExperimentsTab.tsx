@@ -75,10 +75,14 @@ import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
  */
 export const RESEARCH_ID_PREFIX = 'oe-';
 
-const RESEARCH_NOTE =
-  'Proposed by the research platform. It takes only the requests of users who ' +
-  "consented to research use, keeps no text and shares no capacity with users' requests; " +
-  'every save keeps those rules.';
+function researchNote(source?: string | null): string {
+  const platform = source ? `the research platform (${source})` : 'the research platform';
+  return (
+    `Proposed by ${platform}. It takes only the requests of users who ` +
+    "consented to research use, keeps no text and shares no capacity with users' requests. " +
+    'Every save keeps those rules.'
+  );
+}
 
 /** The longest stretch of an added text the table shows; the whole text is its title. */
 const CHANGE_PREVIEW_CHARS = 80;
@@ -585,6 +589,7 @@ export function ExperimentsTab() {
               ) : null}
               <ExperimentsTable
                 experiments={experiments}
+                researchSource={data?.research_source}
                 busy={confirmation.busy}
                 savingKey={confirmation.savingKey}
                 onEdit={(experiment) => setEditing({ experiment })}
@@ -838,6 +843,7 @@ function TodayCell({ experiment }: { experiment: Experiment }) {
 
 function ExperimentsTable({
   experiments,
+  researchSource,
   busy,
   savingKey,
   onEdit,
@@ -846,6 +852,7 @@ function ExperimentsTable({
   onDelete,
 }: {
   experiments: Experiment[];
+  researchSource?: string | null;
   busy: boolean;
   savingKey: string | null;
   onEdit: (experiment: Experiment) => void;
@@ -890,9 +897,9 @@ function ExperimentsTable({
                   {id.startsWith(RESEARCH_ID_PREFIX) ? (
                     <span
                       className={`${PILL} ml-1.5 bg-teal-50 text-teal-700`}
-                      title={RESEARCH_NOTE}
+                      title={researchNote(researchSource)}
                     >
-                      Research
+                      {researchSource ? `Research (${researchSource})` : 'Research'}
                     </span>
                   ) : null}
                   {experiment.notes ? (

@@ -247,27 +247,23 @@
     "source": "The required terms are unavailable. Reload before continuing.",
     "text": "暂时无法加载需要确认的条款。请刷新页面后再继续。"
   },
-  "auth.research_gate.admin": {
+  "auth.consent.admin": {
     "source": "As an administrator, you can open Admin without agreeing.",
     "text": "你是管理员，不同意也可以打开管理后台。"
   },
-  "auth.research_gate.admin_link": {
+  "auth.consent.admin_link": {
     "source": "Open Admin",
     "text": "打开管理后台"
   },
-  "auth.research_gate.agree": {
+  "auth.consent.agree": {
     "source": "Agree and continue",
     "text": "同意并继续"
   },
-  "auth.research_gate.decline": {
+  "auth.consent.decline": {
     "source": "Decline and sign out",
     "text": "拒绝并退出登录"
   },
-  "auth.research_gate.kicker": {
-    "source": "BEFORE YOU CONTINUE",
-    "text": "继续之前"
-  },
-  "auth.research_gate.reload_failed": {
+  "auth.consent.reload_failed": {
     "source": "Your consent was recorded, but your account could not be reloaded. Try again.",
     "text": "已记录你的同意，但未能重新加载账号信息。请再试一次。"
   },

@@ -9,9 +9,21 @@ export const consentTerms: { en: ConsentCopy } = {
       '{app_name} data use. Questions go to {contact_email}.',
       'Example publication policy.',
     ],
-    signup_intro: 'Please review the extra items for {app_name}.',
-    gate_title: 'Account terms',
-    gate_intro: 'Accept the terms to continue.',
+    signup: {
+      kicker: 'Joining the study',
+      title: 'Review the terms of {app_name}',
+      intro: 'Please review the extra items for {app_name}.',
+      confirmations: ['age', 'terms', 'study', 'publication'],
+      submit: 'Continue',
+    },
+    sign_in: {
+      kicker: 'Before you continue',
+      title: 'Account terms',
+      intro: 'Accept the terms to continue.',
+      confirmations: ['terms', 'publication', 'study'],
+      submit: 'Join the study',
+      decline: 'Decline and sign out',
+    },
     notice: 'Example data notice.',
     items: [
       {

@@ -153,26 +153,37 @@ msgstr "同步函数。返回 `True` 表示该请求可用于要求授权的实�
 
 #: ../developer/backend-extensions.md:44
 msgid ""
-"Each translation supplies `header`, `overview`, `data_use` (paragraphs), "
-"`signup_intro`, `gate_title`, `gate_intro`, `notice` and a nonempty "
-"`items` list. Each item needs an `id`, `title`, `body` and checkbox "
-"`label`. Body blocks can be paragraphs, lists of bullets or a pair of "
-"strings named `contact` and `fallback`, selected by the availability of a"
-" contact email. Keep item ids unique and in the same order across "
-"languages. The console reserves `age` and `terms`. The console inserts "
-"`{app_name}` and `{contact_email}` as text. Load terms at extension "
-"startup. The gateway publishes the validated copy as `consent_terms` on "
-"`/site-config` only while collecting consent."
+"Each translation supplies `header`, `overview`, `data_use` "
+"(paragraphs), `notice`, a nonempty `items` list and two screens, "
+"`signup` and `sign_in`. Each item needs an `id`, `title`, `body` and "
+"checkbox `label`. Body blocks can be paragraphs, lists of bullets or a"
+" pair of strings named `contact` and `fallback`, selected by the "
+"availability of a contact email. The console inserts `{app_name}` and "
+"`{contact_email}` as text."
 msgstr ""
-"每种语言均需提供 "
-"`header`、`overview`、`data_use`（段落）、`signup_intro`、`gate_title`、`gate_intro`、`notice`"
-" 和非空的 `items` 列表。每项包含 `id`、`title`、`body` 和复选框的 `label`。正文块可用段落、项目列表或包含 "
-"`contact` 与 `fallback` 两个字符串的对象，后者根据有无联系邮箱选择文案。各项 ID "
-"必须唯一，各种语言的顺序必须一致。控制台保留 `age` 和 `terms`，以纯文本插入 `{app_name}` 和 "
-"`{contact_email}`。扩展启动时加载条款。网关仅在收集授权时通过 `/site-config` 的 `consent_terms` "
-"发布校验后的文案。"
+"每种语言均需提供 `header`、`overview`、`data_use`（段落）、`notice`、非空的 `items` 列表，以及"
+" `signup` 和 `sign_in` 两个页面。每项包含 `id`、`title`、`body` 和复选框的 "
+"`label`。正文块可用段落、项目列表或包含 `contact` 与 `fallback` "
+"两个字符串的对象，后者根据有无联系邮箱选择文案。控制台以纯文本插入 `{app_name}` 和 `{contact_email}`。"
 
-#: ../developer/backend-extensions.md:54
+#: ../developer/backend-extensions.md:51
+msgid ""
+"Each screen specifies `kicker`, `title`, `intro`, `submit` and an "
+"ordered list of `confirmations`. The sign-in screen also specifies "
+"`decline`. Include `terms` and every item id exactly once on both "
+"screens. Include `age` on signup and optionally on sign-in. The "
+"console reserves `age` and `terms`. Keep item ids unique and preserve "
+"the order of each list across languages. Load terms at extension "
+"startup. The gateway publishes the validated copy as `consent_terms` "
+"on `/site-config` only while collecting consent."
+msgstr ""
+"每个页面提供 `kicker`、`title`、`intro`、`submit` 和有序的 `confirmations` "
+"列表。登录页还需要 `decline`。两个页面的确认列表都必须包含 `terms` 和所有项目 ID，各出现一次。注册页必须包含 "
+"`age`，登录页可选。控制台保留 `age` 和 `terms` 两个 ID。各项目 ID "
+"必须唯一，每份列表的顺序须在各语言间保持一致。扩展启动时加载条款。网关仅在收集授权时通过 `/site-config` 的 "
+"`consent_terms` 发布校验后的文案。"
+
+#: ../developer/backend-extensions.md:59
 msgid ""
 "[Enabling collection and upgrading](../operator/distribution-"
 "customization.md#research-consent) covers the existing setting and "
@@ -182,15 +193,15 @@ msgstr ""
 "[启用授权和升级](../operator/distribution-customization.md#research-"
 "consent)介绍现有设置和记录。编译时引入的法律条款模块仍负责其完整的确认清单和正文。"
 
-#: ../developer/backend-extensions.md:58
+#: ../developer/backend-extensions.md:63
 msgid "Additional identity clients"
 msgstr "其他身份客户端"
 
-#: ../developer/backend-extensions.md:60
+#: ../developer/backend-extensions.md:65
 msgid "Register each audience in trusted startup code. For example,"
 msgstr "在受信任的启动代码中注册每个受众。示例如下。"
 
-#: ../developer/backend-extensions.md:72
+#: ../developer/backend-extensions.md:77
 msgid ""
 "Set its exact callback URLs under Integrations. Each client owns one "
 "guarded `IDENTITY_*_REDIRECTS` setting. The console learns only "
@@ -282,7 +293,7 @@ msgstr "没有配置 dispatch token，因此不提供内部端点"
 msgid "Quota reporting"
 msgstr "配额上报"
 
-#: ../developer/backend-extensions.md:54
+#: ../developer/backend-extensions.md:59
 msgid ""
 "The **Quotas** section of **Admin → Routing → Providers** and RouteWise's"
 " quota-aware routing read usage from quota sources. The gateway has one of"
@@ -299,7 +310,7 @@ msgstr ""
 " `serving.admin.provider_quotas.register_quota_fetcher(provider, "
 "display_name, fetch)`（为同一 provider 再次注册需要 `override=True`）。"
 
-#: ../developer/backend-extensions.md:61
+#: ../developer/backend-extensions.md:66
 msgid ""
 "The gateway awaits `fetch(operational_store, services)`; RouteWise passes"
 " `(None, None)`. The fetcher only queries usage, returns one "
@@ -315,7 +326,7 @@ msgstr ""
 "`reset_at`），并把自身的失败转换成结果而不是抛出异常。路由的 `quota_source.provider`、`usage_label`"
 " 和 `unit` 必须与某个结果及其用量行完全一致；provider 名称由你决定。"
 
-#: ../developer/backend-extensions.md:69
+#: ../developer/backend-extensions.md:74
 msgid ""
 "For Admin, optional `display_label` and `display_unit` can clarify a "
 "window or unit without changing those identifiers. They do not convert values. "
@@ -324,21 +335,21 @@ msgstr ""
 "管理后台可以通过可选字段 `display_label` 和 `display_unit` 标明额度的时间窗口或单位。"
 "这两个字段只影响显示，不会修改上述标识符或换算数值。以 100 为满额的百分比使用 `%` 作为单位。"
 
-#: ../developer/backend-extensions.md:73
+#: ../developer/backend-extensions.md:78
 msgid ""
 "Report the account and window the quota pool shares; separate independent"
 " accounts."
 msgstr "上报额度池共享的账户和时间窗口；相互独立的账户分开上报。"
 
-#: ../developer/backend-extensions.md:71
+#: ../developer/backend-extensions.md:76
 msgid "Never report a failed query as zero usage."
 msgstr "绝不要把查询失败报成零用量。"
 
-#: ../developer/backend-extensions.md:72
+#: ../developer/backend-extensions.md:77
 msgid "RouteWise spends one request at a time, so report counts, not percentages."
 msgstr "RouteWise 一次消耗一个请求，所以请上报计数，而不是百分比。"
 
-#: ../developer/backend-extensions.md:74
+#: ../developer/backend-extensions.md:79
 msgid ""
 "A route's `quota.limit` only cross-checks the source's. A source is "
 "unready until its first successful snapshot; a failed refresh keeps the "
@@ -347,11 +358,22 @@ msgstr ""
 "路由的 `quota.limit` "
 "只用来核对来源的上限。来源在第一次成功获取快照之前处于未就绪状态；刷新失败时保留上一次快照，并加上此后计数的请求。"
 
-#: ../developer/backend-extensions.md:78
+#: ../developer/backend-extensions.md:83
+msgid ""
+"To name an external proposer in the admin experiment list, call "
+"`serving.servers.routers.admin.experiments.register_research_source(label)`"
+" once at startup. This label is for display only. It grants no access "
+"and does not change the research API."
+msgstr ""
+"如需在管理端的实验列表中标明外部提案方，启动时调用一次 "
+"`serving.servers.routers.admin.experiments.register_research_source(label)`。该标签只用于展示，不授予权限，也不改变科研"
+" API。"
+
+#: ../developer/backend-extensions.md:88
 msgid "Run a local quota source"
 msgstr "运行本地配额来源"
 
-#: ../developer/backend-extensions.md:80
+#: ../developer/backend-extensions.md:90
 msgid ""
 "The [example extension](../../distributions/example/quota_extension.py) "
 "reads `/usage` from the bundled fake provider. Its in-memory daily "
@@ -363,7 +385,7 @@ msgstr ""
 "`/usage`。它的每日计数保存在内存中，进程重启或到 UTC 午夜时清零，所以只是演示。在仓库根目录完成开发环境设置后，启动一个额度 "
 "provider 和一个更慢、带价格的回退（价格是虚构的）："
 
-#: ../developer/backend-extensions.md:96
+#: ../developer/backend-extensions.md:106
 msgid ""
 "Start the gateway with the opt-in [quota "
 "registry](../../config/examples/models.routewise.quota.json). These "
@@ -374,13 +396,13 @@ msgstr ""
 "用可选的[额度注册表](../../config/examples/models.routewise.quota.json)启动网关。这些设置关闭了"
 " `.env` 加载和用户认证，并使用公开的管理令牌和 JWT 密钥：只在回环地址上使用，绝不要用于真实部署。"
 
-#: ../developer/backend-extensions.md:115
+#: ../developer/backend-extensions.md:125
 msgid ""
 "Check what the console shows, then send a few requests after the first "
 "five-second probe and snapshot cycle:"
 msgstr "查看控制台显示的内容，然后在第一个五秒的探测和快照周期之后发送几个请求："
 
-#: ../developer/backend-extensions.md:129
+#: ../developer/backend-extensions.md:139
 msgid ""
 "The response says which fixture answered: the fallback, until RouteWise "
 "has a usage snapshot and evidence for the quota route's cost envelope. "
@@ -392,7 +414,7 @@ msgstr ""
 "拿到用量快照和额度路由成本包络的依据之前，都是回退。聊天请求（包括主动探测）会消耗模拟额度。要模拟额度耗尽，用 `--quota-limit "
 "100 --quota-used 100` 重启额度模拟服务；下一次快照之后，请求会再次走回退。"
 
-#: ../developer/backend-extensions.md:135
+#: ../developer/backend-extensions.md:145
 msgid ""
 "To see the card, configure the same extension and registry on a local "
 "full-stack demo backend ([Quickstart](../operator/router-tutorial.md)) "
@@ -403,7 +425,7 @@ msgstr ""
 "tutorial.md)），打开 **Routing → Providers**，**Quotas** 在密钥下方。在 Compose "
 "中，`127.0.0.1` 指的是后端容器，而不是宿主机。"
 
-#: ../developer/backend-extensions.md:140
+#: ../developer/backend-extensions.md:150
 msgid ""
 "For a real integration, copy the extension, query a source you're "
 "authorized to use, keep the result contract, time out every request, and "

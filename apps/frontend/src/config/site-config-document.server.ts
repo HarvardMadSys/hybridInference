@@ -206,13 +206,19 @@ const confirmation = z.object({
     .min(1),
   label: text,
 });
+const consentScreen = z.object({
+  kicker: text,
+  title: text,
+  intro: text,
+  confirmations: z.array(text).min(1),
+  submit: text,
+});
 const consentCopy = z.object({
   header: text,
   overview: text,
   data_use: z.array(text).min(1),
-  signup_intro: text,
-  gate_title: text,
-  gate_intro: text,
+  signup: consentScreen,
+  sign_in: consentScreen.extend({ decline: text }),
   notice: text,
   items: z.array(confirmation).min(1),
 });
@@ -221,12 +227,27 @@ const consentTerms = z
   .object({ en: consentCopy, 'zh-CN': consentCopy.optional() })
   .refine((terms) => {
     const ids = terms.en.items.map((item) => item.id);
-    return (
-      new Set(['age', 'terms', ...ids]).size === ids.length + 2 &&
-      (!terms['zh-CN'] ||
-        (terms['zh-CN'].items.length === ids.length &&
-          terms['zh-CN'].items.every((item, index) => item.id === ids[index])))
-    );
+    const all = new Set(['age', 'terms', ...ids]);
+    if (all.size !== ids.length + 2) return false;
+    const translation = terms['zh-CN'];
+    if (
+      translation &&
+      (translation.items.length !== ids.length ||
+        translation.items.some((item, index) => item.id !== ids[index]))
+    )
+      return false;
+    return (['signup', 'sign_in'] as const).every((surface) => {
+      const order = terms.en[surface].confirmations;
+      const required =
+        surface === 'sign_in' && !order.includes('age') ? ['terms', ...ids] : [...all];
+      if (order.length !== required.length || required.some((id) => !order.includes(id)))
+        return false;
+      const translated = translation?.[surface].confirmations;
+      return (
+        !translated ||
+        (translated.length === order.length && translated.every((id, index) => id === order[index]))
+      );
+    });
   });
 
 const versionedSiteConfigDocumentSchema = z

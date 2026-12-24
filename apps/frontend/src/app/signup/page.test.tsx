@@ -144,6 +144,7 @@ describe('SignupPage', () => {
       for (const name of RESEARCH_CONSENT_CHECKBOXES) {
         expect(screen.getByRole('checkbox', { name })).not.toBeChecked();
       }
+      expect(screen.getByText('Review the terms of Study Lab')).toBeInTheDocument();
       expect(screen.getByText(/please review the extra items for/i)).toBeInTheDocument();
       const terms = screen.getByRole('region', { name: 'Terms of Service' });
       expect(terms).toHaveTextContent(/is an example service/i);

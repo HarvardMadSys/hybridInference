@@ -19,7 +19,7 @@ import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
 import {
-  givesResearchConsent,
+  acceptsDeploymentTerms,
   NO_CONSENT,
   SignupConsentStep,
   type ConsentProgress,
@@ -132,7 +132,11 @@ function SignupContent() {
   const password = watch('password') ?? '';
   // What the consent step's checked items amount to, sent with either way of
   // signing up: the gateway requires it while the deployment asks for it.
-  const researchConsent = givesResearchConsent(consent, features.researchConsent, useConsentCopy());
+  const researchConsent = acceptsDeploymentTerms(
+    consent,
+    features.researchConsent,
+    useConsentCopy(),
+  );
 
   useEffect(() => {
     if (step === 'form') {

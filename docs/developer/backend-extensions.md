@@ -42,12 +42,17 @@ extension. Supply these keyword arguments.
 | `eligible(consented_at, received_at)` | Synchronous. Return `True` to admit a request to a consent-filtered experiment or research export. The gateway excludes missing, ambiguous and later consent times before calling. |
 
 Each translation supplies `header`, `overview`, `data_use` (paragraphs),
-`signup_intro`, `gate_title`, `gate_intro`, `notice` and a nonempty `items` list.
+`notice`, a nonempty `items` list and two screens, `signup` and `sign_in`.
 Each item needs an `id`, `title`, `body` and checkbox `label`. Body blocks can be
 paragraphs, lists of bullets or a pair of strings named `contact` and
-`fallback`, selected by the availability of a contact email. Keep item ids
-unique and in the same order across languages. The console reserves `age`
-and `terms`. The console inserts `{app_name}` and `{contact_email}` as text.
+`fallback`, selected by the availability of a contact email. The console
+inserts `{app_name}` and `{contact_email}` as text.
+
+Each screen specifies `kicker`, `title`, `intro`, `submit` and an ordered list
+of `confirmations`. The sign-in screen also specifies `decline`. Include
+`terms` and every item id exactly once on both screens. Include `age` on
+signup and optionally on sign-in. The console reserves `age` and `terms`.
+Keep item ids unique and preserve the order of each list across languages.
 Load terms at extension startup. The gateway publishes the validated copy as
 `consent_terms` on `/site-config` only while collecting consent.
 
@@ -74,6 +79,11 @@ Set its exact callback URLs under Integrations. Each client owns one guarded
 and labels from `identity_clients` on `/site-config`. The server checks callbacks
 and binds the code and token to the client. Only pass `include_email=True`
 for an application authorized to receive the account's verified email.
+
+To name an external proposer in the admin experiment list, call
+`serving.servers.routers.admin.experiments.register_research_source(label)`
+once at startup. This label is for display only. It grants no access and
+does not change the research API.
 
 ## Cloud Agent access
 

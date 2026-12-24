@@ -74,6 +74,15 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/admin")
 
 _PATH = "/experiments"
+_research_source: str | None = None
+
+
+def register_research_source(label: str) -> None:
+    """Name the deployment's external proposer on the admin experiment list only."""
+    global _research_source
+    if _research_source is not None or not label.strip():
+        raise ValueError("Invalid or duplicate research source")
+    _research_source = label.strip()
 
 
 # -- confirmation and audit ---------------------------------------------------
@@ -128,7 +137,9 @@ async def list_experiments(
 ) -> ListExperimentsResponse:
     """List every experiment, whether it runs now and why not, and its spend today."""
     control.require_db(op_store)
-    return await control.list_experiments(services, op_store)
+    listing = await control.list_experiments(services, op_store)
+    listing.research_source = _research_source
+    return listing
 
 
 @router.get(f"{_PATH}/settings", response_model=ExperimentSettings)

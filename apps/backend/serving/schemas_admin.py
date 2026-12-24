@@ -3623,6 +3623,7 @@ class ListExperimentsResponse(BaseModel):
     experiments: list[ExperimentItem]
     unreadable: list[UnreadableExperiment] = Field(default_factory=list)
     limits: ExperimentLimits
+    research_source: str | None = None
 
 
 class DeleteExperimentResponse(BaseModel):

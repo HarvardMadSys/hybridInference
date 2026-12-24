@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -101,6 +102,37 @@ def test_invalid_confirmation_ids_abort_startup(consent_policy, monkeypatch, bad
     monkeypatch.setattr(research_consent, "_policy", None)
     consent_policy["en"]["items"][0]["id"] = bad_id
     with pytest.raises(ValueError):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+@pytest.mark.parametrize(
+    ("screen", "order"),
+    [
+        ("signup", ["terms", "extra"]),
+        ("signup", ["age", "extra"]),
+        ("sign_in", ["age", "terms"]),
+        ("sign_in", ["terms", "extra", "extra"]),
+        ("sign_in", ["terms", "extra", "unknown"]),
+    ],
+)
+def test_screen_cannot_silently_drop_a_confirmation_or_introduce_one(
+    screen, order, consent_policy, monkeypatch
+):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["en"][screen]["confirmations"] = order
+    with pytest.raises(ValueError, match="screen confirmations"):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+def test_changing_locale_cannot_change_the_flow(consent_policy, monkeypatch):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["zh-CN"] = deepcopy(consent_policy["en"])
+    consent_policy["zh-CN"]["sign_in"]["confirmations"].reverse()
+    with pytest.raises(ValueError, match="translations"):
         research_consent.register_consent_policy(
             terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
         )

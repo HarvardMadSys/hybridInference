@@ -19,13 +19,19 @@ export function useConsentCopy() {
     if (!source) return undefined;
     const values = { app_name: appName, contact_email: contactEmail || '' };
     const format = (text: string) => fill(text, values);
+    const screen = (page: typeof source.signup) => ({
+      kicker: format(page.kicker),
+      title: format(page.title),
+      intro: format(page.intro),
+      confirmations: page.confirmations,
+      submit: format(page.submit),
+    });
     return {
       header: format(source.header),
       overview: format(source.overview),
       data_use: source.data_use.map(format),
-      signup_intro: format(source.signup_intro),
-      gate_title: format(source.gate_title),
-      gate_intro: format(source.gate_intro),
+      signup: screen(source.signup),
+      sign_in: { ...screen(source.sign_in), decline: format(source.sign_in.decline) },
       notice: format(source.notice),
       items: source.items.map((item) => ({
         id: item.id,

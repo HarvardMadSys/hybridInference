@@ -3668,6 +3668,7 @@ export interface ExperimentLimits {
 }
 
 export interface ListExperimentsResponse {
+  research_source?: string | null;
   settings: ExperimentSettings;
   /** False when the process that answered has not read the experiments for a minute. */
   snapshot_fresh: boolean;

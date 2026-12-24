@@ -167,6 +167,31 @@ describe('resolveRuntimeSiteConfig', () => {
     const enabled = { ...document, features: { ...document.features, research_consent: true } };
     expect(resolveRuntimeSiteConfig(enabled).consentTerms).toEqual(consentTerms);
     expect(resolveRuntimeSiteConfig(enabled).identityClients).toEqual({ example: 'Example' });
+    for (const [surface, confirmations] of [
+      ['signup', ['terms', 'study', 'publication']],
+      ['sign_in', ['terms', 'study']],
+      ['sign_in', ['terms', 'study', 'study']],
+      ['sign_in', ['terms', 'study', 'undeclared']],
+    ] as const) {
+      const copy = consentTerms.en;
+      const changed = { ...copy, [surface]: { ...copy[surface], confirmations } };
+      expect(() =>
+        resolveRuntimeSiteConfig({
+          ...enabled,
+          consent_terms: { en: changed },
+        }),
+      ).toThrow(SiteConfigLoadError);
+    }
+    const reordered = {
+      ...consentTerms.en.sign_in,
+      confirmations: ['terms', 'study', 'publication'],
+    };
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...enabled,
+        consent_terms: { ...consentTerms, 'zh-CN': { ...consentTerms.en, sign_in: reordered } },
+      }),
+    ).toThrow(SiteConfigLoadError);
     const item = consentTerms.en.items[0];
     for (const items of [[], [item, item], [{ ...item, id: 'terms' }]]) {
       expect(() =>

@@ -453,6 +453,20 @@ async def test_every_endpoint_needs_an_administrator(api, method, path, body):
     api.audit.assert_not_awaited()
 
 
+async def test_only_a_registered_deployment_names_the_research_source(api, monkeypatch):
+    from serving.servers.routers.admin import experiments
+
+    monkeypatch.setattr(experiments, "_research_source", None)
+    assert (await api.client.get(PATH, headers=ADMIN_TOKEN)).json().get("research_source") is None
+    with pytest.raises(ValueError):
+        experiments.register_research_source("  ")
+    experiments.register_research_source("Study Lab")
+    with pytest.raises(ValueError):
+        experiments.register_research_source("Replacement")
+    listing = await api.client.get(PATH, headers=ADMIN_TOKEN)
+    assert listing.json()["research_source"] == "Study Lab"
+
+
 async def test_the_settings_path_is_not_an_experiment_id(api):
     settings_read = await api.client.get(f"{PATH}/settings", headers=ADMIN_TOKEN)
     saved = await api.client.put(f"{PATH}/settings", headers=ADMIN_TOKEN, json=_body())

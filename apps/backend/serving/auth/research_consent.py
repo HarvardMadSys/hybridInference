@@ -38,13 +38,24 @@ class _Confirmation(BaseModel):
     label: _Text
 
 
+class _Screen(BaseModel):
+    kicker: _Text
+    title: _Text
+    intro: _Text
+    confirmations: list[_Text] = Field(min_length=1)
+    submit: _Text
+
+
+class _SignInScreen(_Screen):
+    decline: _Text
+
+
 class _Terms(BaseModel):
     header: _Text
     overview: _Text
     data_use: list[_Text] = Field(min_length=1)
-    signup_intro: _Text
-    gate_title: _Text
-    gate_intro: _Text
+    signup: _Screen
+    sign_in: _SignInScreen
     notice: _Text
     items: list[_Confirmation] = Field(min_length=1)
 
@@ -78,11 +89,26 @@ def register_consent_policy(
     translations = TypeAdapter(dict[str, _Terms]).validate_python(terms)
     if "en" not in translations:
         raise ValueError("Consent terms need an English fallback")
-    ids = [item.id for item in translations["en"].items]
+    primary = translations["en"]
+    ids = [item.id for item in primary.items]
     if len(ids) != len(set(ids)) or {"age", "terms"}.intersection(ids):
         raise ValueError("Consent confirmation ids must be unique")
-    if any([item.id for item in copy.items] != ids for copy in translations.values()):
-        raise ValueError("Consent translations must ask for the same confirmations")
+    # Registration always includes age and terms. A returning account may
+    # already have confirmed its age. Both screens must show all policy items.
+    for screen in (primary.signup, primary.sign_in):
+        order = screen.confirmations
+        required = {"terms", *ids}
+        if screen is primary.signup or "age" in order:
+            required.add("age")
+        if set(order) != required or len(order) != len(required):
+            raise ValueError("Invalid consent screen confirmations")
+    for copy in translations.values():
+        if (
+            [item.id for item in copy.items] != ids
+            or copy.signup.confirmations != primary.signup.confirmations
+            or copy.sign_in.confirmations != primary.sign_in.confirmations
+        ):
+            raise ValueError("Consent translations must ask for the same confirmations")
     public = {locale: copy.model_dump() for locale, copy in translations.items()}
     _policy = _Policy(public, refusal, signup, pending, eligible)
 

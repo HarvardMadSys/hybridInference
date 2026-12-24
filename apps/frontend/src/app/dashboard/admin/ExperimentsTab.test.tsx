@@ -177,6 +177,24 @@ describe('ExperimentsTab', () => {
     expect(system.textContent).toContain('…');
   });
 
+  it('uses the deployment label only on externally proposed experiments', async () => {
+    const experiments = [
+      makeExperiment({ experiment_id: 'oe-sample' }),
+      makeExperiment({ experiment_id: 'local' }),
+    ];
+    vi.mocked(listExperiments).mockResolvedValue({
+      ...makeExperimentList({ experiments }),
+      research_source: 'Study Lab',
+    });
+    await renderTab();
+    const badge = screen.getByText('Research (Study Lab)');
+    expect(badge).toHaveAttribute(
+      'title',
+      expect.stringContaining('research platform (Study Lab)'),
+    );
+    expect(badge.closest('tr')).toHaveTextContent('oe-sample');
+  });
+
   it('shows the text a research prompt experiment adds before it is started', async () => {
     const experiment = makeExperiment({
       experiment_id: 'oe-concise',
@@ -193,6 +211,7 @@ describe('ExperimentsTab', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Start' }));
     const dialog = await screen.findByRole('dialog', { name: 'Start experiment oe-concise?' });
+    expect(screen.getByText('Research')).toBeInTheDocument();
 
     expect(dialog).toHaveTextContent("Each shadow's prompt is changed first");
     expect(within(dialog).getByText(/Be concise\./)).toHaveTextContent('Be concise. Use lists.');
