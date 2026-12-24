@@ -54,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -465,9 +466,12 @@ def _attempt() -> object:
     if scoped is not None:
         return scoped
     try:
-        return asyncio.current_task()
+        task = asyncio.current_task()
     except RuntimeError:
         return None
+    # Weak: the task's context holds the record, and what checks the request before each
+    # send. Together they would keep the request until a full garbage collection.
+    return None if task is None else weakref.ref(task)
 
 
 def _tell(hook: str, *args: Any, key: str = req_ctx.UPSTREAM_DISPATCH_WATCH) -> None:
