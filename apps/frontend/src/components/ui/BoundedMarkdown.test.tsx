@@ -51,6 +51,8 @@ const COSTLY: Record<string, string> = {
   'lines that are drawn as rules': `${'***\n'.repeat(100)}\n`.repeat(101),
   'words that indented quote marks do not part': `[${`${'a '.repeat(300)}\n    >\n`.repeat(25)}`,
   'rows under a single mark, which is no table': `|\n|-|\n${`|${'a] '.repeat(120)}\n`.repeat(30)}`,
+  'a table with a line of equals signs': `|a|b|\n|-|-|\n===\n${'|c|d|\n'.repeat(3500)}`,
+  'a table where a definition has its title': `[a]: b "\n|a|b|\n|-|-|\n${'|c|d|\n'.repeat(3500)}"`,
 };
 
 const REALISTIC: Record<string, string> = {
@@ -69,6 +71,7 @@ const REALISTIC: Record<string, string> = {
     `${'这是一段普通的中文说明，介绍系统的功能。'.repeat(50)}\n\n`.repeat(100),
   'a picture in the text': `![Plot](data:image/png;base64,${`iVBORw0KGgo+AAAA/${'NSUhEUgA'.repeat(6)}`.repeat(3000)})`,
   'a long file in a fence': `Here it is:\n\n\`\`\`json\n${'{ "a": [1, 2, "[b"], "c_d": "https://a.example/" },\n'.repeat(4900)}\`\`\`\n`,
+  'a long table in a fence': `\`\`\`\n| Name | Size |\n|---|---|\n${'| a_b.c | 12 |\n'.repeat(4900)}\`\`\`\n`,
   'a list of links': '- [`src/a_b.ts`](https://a.example/src/a_b.ts), **new** [1]\n'.repeat(3000),
   'a log': '2026-12-24 08:28:13 [INFO] app.name: GET /v1/a took 12 ms (ok)\n'.repeat(250),
 };

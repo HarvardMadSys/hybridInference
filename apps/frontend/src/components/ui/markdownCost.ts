@@ -24,11 +24,12 @@ const WORD_OR_MARK = /[a-z\d/]+|[\u0080-\uffff]+|\S/gi;
 /** An address may begin with an `h` inside a word too, after a digit or a slash. */
 const ADDRESS_START = /[\d/]h/gi;
 
-/** What the parser looks for inside a paragraph. */
+/** What Markdown looks for inside a paragraph, without what GitHub adds. */
 const INLINE =
-  'attention autolink characterEscape characterReference codeText emailAutolink gfmFootnoteCall ' +
-  'gfmPotentialFootnoteCall hardBreakEscape htmlText labelEnd labelStartImage labelStartLink ' +
-  'protocolAutolink strikethrough tasklistCheck wwwAutolink';
+  'attention autolink characterEscape characterReference codeText hardBreakEscape htmlText ' +
+  'labelEnd labelStartImage labelStartLink';
+/** Without these too, all lines of a table are in one paragraph. */
+const TABLE = 'definition setextUnderline table';
 const TEXTS = new Set(['paragraph', 'heading', 'tableCell']);
 
 interface MarkdownNode {
@@ -51,21 +52,29 @@ const inner = (row: string) => {
   return count(cells.replace(/\\[\\|]/g, ''), /\|/g);
 };
 
-/** What the lines open. A table's row is drawn with at least the header's columns. */
+/** What the lines open, tables aside. */
 function blocksIn(part: string): number {
   let blocks = 0;
-  let columns = 0;
   for (const line of part.split('\n')) {
     const start = BLOCK_START.exec(line);
     if (start) blocks += count(start[0], CONTAINER) || 1;
+  }
+  return Math.max(blocks, 1);
+}
+
+/** The rows and cells of a table in it. A row is drawn with at least the header's columns. */
+function cellsIn(part: string): number {
+  let cells = 0;
+  let columns = 0;
+  for (const line of part.split('\n')) {
     if (DELIMITER_ROW.test(line)) {
       columns = Math.max(columns, count(line, /-+/g));
       // The header above, and what a table is made of besides its rows.
-      blocks += columns + 4;
+      cells += columns + 4;
     }
-    if (columns > 0) blocks += 1 + Math.max(columns, inner(line) + 1);
+    if (columns > 0) cells += 1 + Math.max(columns, inner(line) + 1);
   }
-  return Math.max(blocks, 1);
+  return cells;
 }
 
 /** The rows of what is a table for certain, since no text goes on from one to the next. */
@@ -84,8 +93,8 @@ const workIn = (text: string) =>
   (count(text, WORD_OR_MARK) + count(text, ADDRESS_START)) ** 2 +
   text.length * count(text, /[<`(]/g);
 
-/** The paragraphs, headings and cells that the parser finds when it looks for nothing in them. */
-function paragraphsOf(text: string): string[] {
+/** The paragraphs, headings and cells that the parser finds when it does not look for `ignored`. */
+function paragraphsOf(text: string, ignored: string): string[] {
   const texts: string[] = [];
   const take = ({ type, position, children }: MarkdownNode) => {
     if (TEXTS.has(type)) texts.push(text.slice(position?.start.offset, position?.end.offset));
@@ -93,7 +102,9 @@ function paragraphsOf(text: string): string[] {
   };
   function takeTexts(this: unknown) {
     const data = (this as { data(): ParserData }).data();
-    data.micromarkExtensions?.push({ disable: { null: INLINE.split(' ') } });
+    // GitHub's rules stop at every word, where an address may begin, even if they are ignored.
+    data.micromarkExtensions = data.micromarkExtensions?.map((rules) => ({ ...rules, text: {} }));
+    data.micromarkExtensions?.push({ disable: { null: ignored.split(' ') } });
     // The transforms look for addresses in the text.
     data.fromMarkdownExtensions = data.fromMarkdownExtensions?.map((extensions) =>
       extensions.filter((extension) => !extension.transforms),
@@ -111,12 +122,18 @@ function paragraphsOf(text: string): string[] {
 export function costsTooMuch(source: string): boolean {
   const text = source.trimEnd().replace(/\r\n?/g, '\n');
   const parts = text.split(PARAGRAPH_END);
-  if (sum(parts, blocksIn) > MAX_BLOCKS) return true;
+  const blocks = sum(parts, blocksIn);
+  if (blocks > MAX_BLOCKS) return true;
   if (sum(parts, (part) => part.split('\n').length ** 2) > MAX_LINES ** 2) return true;
-  if (sum(parts.flatMap(rowsOf), workIn) <= MAX_WORDS ** 2) return false;
-  // Parts are more than paragraphs: code, HTML and other tables too. So ask the parser.
+  const tooManyCells = (texts: string[]) => blocks + sum(texts, cellsIn) > MAX_BLOCKS;
+  const tooManyWords = (texts: string[]) => sum(texts, workIn) > MAX_WORDS ** 2;
   try {
-    return sum(paragraphsOf(text), workIn) > MAX_WORDS ** 2;
+    // Parts are more than paragraphs and tables: code and HTML too. So ask the parser. To find the
+    // cells is what takes long, so where they may be too many, it takes tables for paragraphs.
+    return (
+      (tooManyCells(parts) && tooManyCells(paragraphsOf(text, `${INLINE} ${TABLE}`))) ||
+      (tooManyWords(parts.flatMap(rowsOf)) && tooManyWords(paragraphsOf(text, INLINE)))
+    );
   } catch {
     // The text overwhelms the parser, or an update changed what `paragraphsOf` relies on.
     return true;
