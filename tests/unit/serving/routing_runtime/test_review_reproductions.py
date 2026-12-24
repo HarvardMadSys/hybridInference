@@ -1716,6 +1716,9 @@ async def test_cancelled_stop_task_before_first_step_cleans_up_without_spinning_
             return r1_ref
 
         r1_ref = await _retire_and_cancel_before_step()
+        # On CPython 3.13.0 the current wakeup can still hold CancelledError's
+        # traceback, including the helper's local router. Let that callback return.
+        await asyncio.sleep(0)
         gc.collect()
         assert r1_ref() is None
     finally:
