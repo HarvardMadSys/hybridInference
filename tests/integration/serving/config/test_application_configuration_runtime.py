@@ -40,10 +40,10 @@ def _startup_phase(log_path):
         tail = log.read(8192)
     for phase in (
         "Application startup failed",
+        "Traceback",
         "Application startup complete",
         "Waiting for application startup",
         "Started server process",
-        "Traceback",
     ):
         if phase.encode() in tail:
             return phase
@@ -87,10 +87,23 @@ async def _ready(client, process, log_path, *, timeout=20):
     )
 
 
-@pytest.mark.parametrize("exit_code", [3, None], ids=["exit", "timeout"])
-async def test_readiness_failure_reports_progress_without_credentials(tmp_path, exit_code):
+@pytest.mark.parametrize(
+    ("exit_code", "last_line", "phase"),
+    [
+        (3, "Application startup failed.", "Application startup failed"),
+        (1, "RuntimeError: private", "Traceback"),
+        (None, "Application startup failed.", "Application startup failed"),
+    ],
+    ids=["startup-failure", "uncaught-exception", "timeout"],
+)
+async def test_readiness_failure_reports_progress_without_credentials(
+    tmp_path, exit_code, last_line, phase
+):
     log = tmp_path / "gateway-1-2.log"
-    log.write_text("Application startup failed. password=private\n")
+    log.write_text(
+        "Started server process\nWaiting for application startup\n"
+        f"Traceback (most recent call last): password=private\n{last_line}\n"
+    )
     exited = asyncio.Event()
     process = SimpleNamespace(pid=42, returncode=None, wait=exited.wait)
 
@@ -109,9 +122,9 @@ async def test_readiness_failure_reports_progress_without_credentials(tmp_path, 
     if exit_code is None:
         assert "timed out" in message
     else:
-        assert "exited with code 3" in message and "HTTP 503" in message
+        assert f"exited with code {exit_code}" in message and "HTTP 503" in message
     assert "gateway-1-2" in message and "port=8001" in message
-    assert "Application startup failed" in message
+    assert message.endswith(phase)
     assert "private" not in message
 
 
