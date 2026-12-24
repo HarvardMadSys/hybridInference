@@ -30,7 +30,9 @@ const DEEP: Record<string, string> = {
   'bullets on one line': `${'- '.repeat(60)}x`,
   'numbers on one line': `${'1. '.repeat(60)}x`,
   'quote marks on one line': `${'>'.repeat(600)} x`,
+  'quote marks before a line across the page': `${'>'.repeat(600)} ---`,
   'lists indented line by line': steps(60, '  '),
+  'lists that go on after a line across the page': `${steps(40, '  ')}\n${`${'- '.repeat(60)}\n${steps(40, '  ')}`.replace(/^/gm, ' '.repeat(80))}`,
   'lists indented with tabs': steps(60, '\t'),
   'nested emphasis': `${'*a **b '.repeat(30)}c${' d** e*'.repeat(30)}`,
   'nested images': `${'!['.repeat(60)}x${'](u)'.repeat(60)}`,
@@ -59,6 +61,7 @@ const REALISTIC: Record<string, string> = {
   'a drawn separator': `\`\`\`\n${'>'.repeat(200)}\n${'*'.repeat(200)}\n\`\`\``,
   'many marks in one paragraph': 'a **b** _c_ [d](u) ~~e~~ snake_case_name '.repeat(250),
   'marks without another half': 'char *name;\nint *_count[\n'.repeat(500),
+  'brackets across the paragraphs of a Windows file': `${'see [a\r\n\r\n'.repeat(60)}${'b] c\r\n\r\n'.repeat(60)}`,
   'a table of 1,500 rows': `| Name | Size | Note |\n|---|---|---|\n${'| a_b.c | 12 | - |\n'.repeat(1500)}`,
   'a table of links': `| Name | Status |\n|---|---|\n${'| [a_b](https://a.example/a "A b") | **[![CI](https://a.example/ci.svg)](https://a.example/ci)** |\n'.repeat(1000)}`,
   'a table of people in HTML': `<table>\n${'<tr><td align="center"><a href="https://a.example/u?v=4"><img src="https://a.example/u.png" alt="A B"/><br /><sub><b>A B</b></sub></a></td></tr>\n'.repeat(1000)}</table>\n`,
@@ -132,11 +135,9 @@ describe('Markdown that nests too deeply or holds too much to render', () => {
     expect(screen.getByText('Another').tagName).toBe('STRONG');
   });
 
-  it('renders what is long without being deep or costly', () => {
-    for (const [name, text] of Object.entries(REALISTIC)) {
-      expect.soft(nestsTooDeep(text), name).toBe(false);
-      expect.soft(costsTooMuch(text), name).toBe(false);
-    }
+  it.each(Object.entries(REALISTIC))('renders %s', (_name, text) => {
+    expect(nestsTooDeep(text)).toBe(false);
+    expect(costsTooMuch(text)).toBe(false);
   });
 });
 
@@ -150,5 +151,12 @@ describe('Markdown that fails to render', () => {
     rerender(<Markdown text="**odd** no more" />);
     expect(screen.getByText('odd').tagName).toBe('STRONG');
     expect(container.querySelector('pre')).toBeNull();
+  });
+
+  it('is shown as written when the parser already fails while its cost is worked out', () => {
+    broken.text = 'odd';
+    const text = `odd ${'a '.repeat(7200)}`;
+    const { container } = render(<Markdown text={text} />);
+    expect(container.querySelector('pre')?.textContent).toBe(text);
   });
 });

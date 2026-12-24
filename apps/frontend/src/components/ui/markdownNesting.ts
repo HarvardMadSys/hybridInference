@@ -6,7 +6,6 @@ const MAX_DEPTH = 50;
 /** Quotes cost far less, and a row of `>` is also a separator that output draws. */
 const MAX_QUOTES = 500;
 
-const LINE_END = /\r\n?|\n/;
 const CONTAINER_MARKER = /[ \t]*(?:>|([-+*]|\d{1,9}[.)])(?=[ \t]|$)|(\[\^(?:\\\S|[^\]\s\\])+\]:))/y;
 /** `- - -` draws a line across the page. */
 const THEMATIC_BREAK = /^[ \t>]*([-*])(?:[ \t]*\1)*[ \t]*$/;
@@ -20,8 +19,10 @@ function containersTooDeep(text: string): boolean {
   // Where the text of each open list or footnote starts.
   const lists: number[] = [];
   // Four columns is a tab's most.
-  for (const line of text.replaceAll('\t', '    ').split(LINE_END)) {
+  for (const line of text.replaceAll('\t', '    ').split('\n')) {
     let quotes = 0;
+    // How many lists and footnotes the line itself is in.
+    let around: number | undefined;
     CONTAINER_MARKER.lastIndex = 0;
     for (;;) {
       const match = CONTAINER_MARKER.exec(line);
@@ -30,13 +31,15 @@ function containersTooDeep(text: string): boolean {
       const marker = match[1] ?? match[2];
       if (marker === undefined) {
         quotes += 1;
-      } else {
-        while (lists.length > 0 && lists[lists.length - 1] > end - marker.length) lists.pop();
-        lists.push(match[2] ? 4 : end + 1);
+        if (quotes > MAX_QUOTES) return true;
+        continue;
       }
-      if (lists.length > MAX_DEPTH || quotes > MAX_QUOTES) {
+      while (lists.length > 0 && lists[lists.length - 1] > end - marker.length) lists.pop();
+      around ??= lists.length;
+      lists.push(match[2] ? 4 : end + 1);
+      if (lists.length > MAX_DEPTH) {
         if (!THEMATIC_BREAK.test(line)) return true;
-        lists.length = 0;
+        lists.length = around;
         break;
       }
     }
@@ -86,6 +89,7 @@ function inlineTooDeep(text: string): boolean {
 }
 
 /** Decided in one pass over the text, erring on the side of too deep only near the limits. */
-export function nestsTooDeep(text: string): boolean {
+export function nestsTooDeep(source: string): boolean {
+  const text = source.replace(/\r\n?/g, '\n');
   return containersTooDeep(text) || inlineTooDeep(text);
 }

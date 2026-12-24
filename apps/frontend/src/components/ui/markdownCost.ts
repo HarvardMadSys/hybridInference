@@ -115,5 +115,10 @@ export function costsTooMuch(source: string): boolean {
   if (sum(parts, (part) => part.split('\n').length ** 2) > MAX_LINES ** 2) return true;
   if (sum(parts.flatMap(rowsOf), workIn) <= MAX_WORDS ** 2) return false;
   // Parts are more than paragraphs: code, HTML and other tables too. So ask the parser.
-  return sum(paragraphsOf(text), workIn) > MAX_WORDS ** 2;
+  try {
+    return sum(paragraphsOf(text), workIn) > MAX_WORDS ** 2;
+  } catch {
+    // The text overwhelms the parser, or an update changed what `paragraphsOf` relies on.
+    return true;
+  }
 }

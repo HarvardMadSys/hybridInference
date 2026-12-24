@@ -65,9 +65,9 @@ const happyDomOptions = {
 };
 
 // Vitest 4 internally clears `isolate` for `vmForks`/`vmThreads` so workers are
-// reused across files; when `maxWorkers === 1` (or on a 1-vCPU host), Vitest's
-// `groupSpecs` batches all files into a single VM context and leaks `vi.mock`
-// registrations across files. Fall back to `forks` in single-worker runs.
+// reused across files; when it starts a single worker, Vitest's `groupSpecs`
+// batches all files into a single VM context and leaks `vi.mock` registrations
+// across files. Fall back to `forks` in single-worker runs.
 function isSingleWorkerRun(): boolean {
   const argv = process.argv;
   for (let i = 0; i < argv.length; i += 1) {
@@ -83,7 +83,8 @@ function isSingleWorkerRun(): boolean {
     }
     if ((arg === '--maxWorkers' || arg === '--max-workers') && argv[i + 1] === '1') return true;
   }
-  return availableParallelism() <= 1;
+  // By default there is one worker less than processors, and in watch mode half as many.
+  return availableParallelism() <= 3;
 }
 
 const domPool = isSingleWorkerRun() ? 'forks' : 'vmForks';
