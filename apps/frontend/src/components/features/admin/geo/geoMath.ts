@@ -4,8 +4,6 @@ import type { GeoAnalyticsResponse, GeoBucketRow, GeoMetric } from '@/lib/api/ad
 
 export type { GeoMetric } from '@/lib/api/admin';
 
-const UNKNOWN_CONTINENT = '?';
-
 // The night panel: one glowing accent for every view of origin volume, white
 // for the selection. Position on the globe already says where traffic comes
 // from, so color only has to say how much — and a selected country reads the
@@ -19,18 +17,14 @@ export const ORIGIN_COLORS = {
   core: '#e0f2fe',
   /** The selected country, over the volume marks. */
   selected: '#ffffff',
-  /** Land points of the dot-matrix globe. */
-  land: '#94a3b8',
 } as const;
 
 type GeoColumnIndex = Readonly<Record<string, number>>;
 
 export interface GeoMetricModel {
   metric: GeoMetric;
-  continentSeries: Map<string, number[]>;
   countryHourP99: number;
   countryWindowP99: number;
-  continentHourP99: number;
 }
 
 export interface HourOrigin {
@@ -44,13 +38,10 @@ export interface OriginSummary {
   totalRequests: number;
   totalValue: number;
   activeCountries: number;
-  unlocatedFraction: number;
   origins: HourOrigin[];
   top: HourOrigin | null;
   topShare: number;
 }
-
-type HourOriginSummary = OriginSummary;
 
 export function buildColumnIndex(columns: readonly string[]): GeoColumnIndex {
   return Object.fromEntries(columns.map((column, index) => [column, index]));
@@ -74,16 +65,8 @@ function stringAt(row: readonly unknown[], index: number): string {
   return typeof value === 'string' ? value : '';
 }
 
-function fraction(part: number, total: number): number {
-  return total > 0 ? part / total : 0;
-}
-
 function clampFraction(value: number): number {
   return Math.max(0, Math.min(1, value));
-}
-
-function isLocatedContinent(continent: string): boolean {
-  return Boolean(continent) && continent !== UNKNOWN_CONTINENT;
 }
 
 function metricValue(row: GeoBucketRow, metric: GeoMetric, bucketIndex: GeoColumnIndex): number {
@@ -102,28 +85,6 @@ export function positiveNearestRankPercentile(
   const boundedPercentile = Math.max(0, Math.min(1, percentile));
   const rank = Math.max(1, Math.ceil(boundedPercentile * positive.length));
   return positive[rank - 1];
-}
-
-/** Build gap-preserving per-continent series for one metric. */
-export function buildContinentSeries(
-  data: GeoAnalyticsResponse,
-  metric: GeoMetric,
-): Map<string, number[]> {
-  const bucketIndex = buildColumnIndex(data.bucket_cols);
-  const continentPosition = requiredIndex(bucketIndex, 'cont');
-  requiredIndex(bucketIndex, metric);
-
-  const hourCount = data.hours_index.length;
-  const series = new Map<string, number[]>();
-  for (let hourIndex = 0; hourIndex < hourCount; hourIndex += 1) {
-    for (const row of data.hours[hourIndex]?.b ?? []) {
-      const continent = stringAt(row, continentPosition);
-      if (!isLocatedContinent(continent)) continue;
-      if (!series.has(continent)) series.set(continent, Array(hourCount).fill(0));
-      series.get(continent)![hourIndex] += metricValue(row, metric, bucketIndex);
-    }
-  }
-  return series;
 }
 
 /**
@@ -148,7 +109,7 @@ export function buildOriginSeries(
   });
 }
 
-/** Derive stable range-wide series and separate p99 visual caps. */
+/** Derive stable range-wide p99 visual caps. */
 export function deriveGeoMetricModel(
   data: GeoAnalyticsResponse,
   metric: GeoMetric,
@@ -164,8 +125,7 @@ export function deriveGeoMetricModel(
     for (const row of hour.b) {
       const country = stringAt(row, countryPosition);
       // A country can still be plotted when the GeoIP record omits its
-      // continent. Keep it in the globe's magnitude domain; the continent
-      // ribbon independently excludes unknown continent buckets.
+      // continent. Keep it in the globe's magnitude domain.
       if (!country || country.startsWith('?')) continue;
       const value = metricValue(row, metric, bucketIndex);
       byCountry.set(country, (byCountry.get(country) ?? 0) + value);
@@ -174,14 +134,10 @@ export function deriveGeoMetricModel(
     countryHourValues.push(...byCountry.values());
   }
 
-  const continentSeries = buildContinentSeries(data, metric);
-  const continentHourValues = [...continentSeries.values()].flat();
   return {
     metric,
-    continentSeries,
     countryHourP99: positiveNearestRankPercentile(countryHourValues, 0.99),
     countryWindowP99: positiveNearestRankPercentile([...countryWindowValues.values()], 0.99),
-    continentHourP99: positiveNearestRankPercentile(continentHourValues, 0.99),
   };
 }
 
@@ -190,7 +146,6 @@ function emptyOriginSummary(): OriginSummary {
     totalRequests: 0,
     totalValue: 0,
     activeCountries: 0,
-    unlocatedFraction: 0,
     origins: [],
     top: null,
     topShare: 0,
@@ -209,7 +164,6 @@ function originSummaryForHours(
 
   let totalRequests = 0;
   let totalValue = 0;
-  let locatedRequests = 0;
   const byCountry = new Map<string, HourOrigin>();
   for (const hour of hours) {
     for (const row of hour.b) {
@@ -219,7 +173,6 @@ function originSummaryForHours(
       totalValue += value;
       const country = stringAt(row, countryPosition);
       if (!country || country.startsWith('?')) continue;
-      locatedRequests += requests;
       const entry = byCountry.get(country) ?? {
         country,
         continent: stringAt(row, continentPosition),
@@ -242,7 +195,6 @@ function originSummaryForHours(
     totalRequests,
     totalValue,
     activeCountries: origins.filter((origin) => origin.requests > 0).length,
-    unlocatedFraction: clampFraction(fraction(totalRequests - locatedRequests, totalRequests)),
     origins,
     top,
     topShare: top && totalValue > 0 ? clampFraction(top.value / totalValue) : 0,
@@ -262,7 +214,7 @@ export function hourOriginSummary(
   data: GeoAnalyticsResponse,
   hourIndex: number,
   metricModel: GeoMetricModel,
-): HourOriginSummary {
+): OriginSummary {
   const hour = data.hours[hourIndex];
   if (!hour || hourIndex < 0 || hourIndex >= data.hours_index.length) {
     return emptyOriginSummary();
