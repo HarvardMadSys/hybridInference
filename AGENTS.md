@@ -298,33 +298,26 @@ create it, and `storage/postgres_operational.py` reads and writes it.
 [test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
 
-### 6.7 The research platform (openEval)
+### 6.7 Distribution reports and research integrations
 
-The research platform lives in
-[openEval](https://github.com/HarvardMadSys/openEval), a separate service with
-its own database. **Do its work there: pages, applications, the data use
-agreement and its deployment.** This repository keeps only the gateway's side
-of the contract (backend paths relative to `apps/backend/serving/`):
+Keep report implementations, prompts, account classifications and public
+disclosure policy in distribution repositories. The gateway registers trusted
+extensions through `serving.analytics.site_reports`. See
+[Backend extensions](docs/developer/backend-extensions.md#site-reports).
+The optional console module is reviewed administrator code.
 
-- Research API: `servers/routers/research.py` (`/internal/research/*`), behind
-  the credential in `servers/routers/research_auth.py`
-  (`RESEARCH_PLATFORM_CREDENTIALS`). It answers with the allowlist models of
-  `servers/routers/research_schemas.py`: openEval sees a field only once a
-  research model declares it, so never return Admin's models there.
-- Experiment operations: `servers/routers/experiment_control.py`, shared by
-  Admin and the research API. Change a rule there, not in one router.
-- The research policy: `experiments/research_policy.py`. Research experiments
-  are the `oe-` ids; every save of one, from either side, keeps the policy,
-  and Admin creates no `oe-` id.
-- Sign-in: the distribution registers its identity client through
-  `utils/identity_tokens.py` and its consent policy through
-  `auth/research_consent.py`. The gateway enforces callback and audience
-  isolation and preserves account consent timestamps.
+- Keep platform-specific routes and projections with the distribution. The
+  gateway mounts the router under `/internal/research` with the dedicated
+  credential check in `servers/routers/research_auth.py`.
+- `servers/routers/experiment_control.py` serves both the platform and Admin.
+  Keep the `oe-` reservation and the protections for historical experiments
+  in `experiments/research_policy.py`. Only administrators may start them.
+- Sign-in and consent plug into `utils/identity_tokens.py` and
+  `auth/research_consent.py`. Preserve callback and audience isolation and
+  existing consent timestamps.
 
-openEval proposes and administrators start: the research credential never
-starts or widens an experiment. See
-[docs/operator/research-platform.md](docs/operator/research-platform.md) and
-the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
+Check both enabled and absent extensions. A saved flag alone must never add
+an administrator route, start an analysis job or copy a research request.
 
 ## 7. Common tasks
 

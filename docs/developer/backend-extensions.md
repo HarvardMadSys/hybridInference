@@ -85,6 +85,18 @@ To name an external proposer in the admin experiment list, call
 once at startup. This label is for display only. It grants no access and
 does not change the research API.
 
+## Site reports
+
+Call `register_site_reports(SiteReports(...))` once from `register()`. The types live in `serving.analytics.site_reports`. Missing entries stay disabled. The gateway mounts each `AdminReport` behind its administrator check and runs only the scheduling callbacks supplied at startup. A `research_platform` router receives the platform credential check under `/internal/research`. Keep platform-specific input and response models in the extension.
+
+`content_export` enables raw content for administrators. `research_export` supplies a label and a projection for each consent-filtered record and its content fields. The gateway rechecks both permissions when a download link is used. A `public_stats` policy sets aggregation limits and projects both new and previously stored snapshots. A zero language sample size disables text sampling.
+
+### Building the report panels
+
+A trusted distribution can implement `ReportUI` from `apps/frontend/src/report-ui/contract.ts`. Supply `index.ts`, a `manifest.json` with `api` set to `1` and a boolean `publicStats`, and optional additive translation catalogs under `messages/`. Pass `--build-context report-ui=/path/to/module --build-arg REPORT_UI_API=1` to the frontend Docker build. Omitting both builds the empty registry.
+
+Review these components as privileged administrator code. They are compiled into the console separately from the restricted Site UI. The gateway supplies only plain labels in `report_panels` on `/site-config`. A missing panel or missing runtime capability keeps the corresponding report out of the console. Deploy compatible gateway and console builds together.
+
 ## Cloud Agent access
 
 Register one synchronous callback with

@@ -214,6 +214,79 @@ msgstr ""
 "config` 的 `identity_clients` 获取已配置的客户端 ID "
 "和显示名称。服务端检查回调地址，并将授权码和令牌绑定到客户端。仅对有权获取账户已验证邮箱的应用传入 `include_email=True`。"
 
+#: ../developer/backend-extensions.md:83
+msgid ""
+"To name an external proposer in the admin experiment list, call "
+"`serving.servers.routers.admin.experiments.register_research_source(label)`"
+" once at startup. This label is for display only. It grants no access "
+"and does not change the research API."
+msgstr ""
+"如需在管理端的实验列表中标明外部提案方，启动时调用一次 "
+"`serving.servers.routers.admin.experiments.register_research_source(label)`。该标签只用于展示，不授予权限，也不改变科研"
+" API。"
+
+#: ../developer/backend-extensions.md:88
+msgid "Site reports"
+msgstr "站点报告"
+
+#: ../developer/backend-extensions.md:90
+msgid ""
+"Call `register_site_reports(SiteReports(...))` once from `register()`. "
+"The types live in `serving.analytics.site_reports`. Missing entries stay "
+"disabled. The gateway mounts each `AdminReport` behind its administrator "
+"check and runs only the scheduling callbacks supplied at startup. A "
+"`research_platform` router receives the platform credential check under "
+"`/internal/research`. Keep platform-specific input and response models in"
+" the extension."
+msgstr ""
+"在 `register()` 中调用一次 `register_site_reports(SiteReports(...))`。相关类型位于 "
+"`serving.analytics.site_reports`。缺省项保持关闭。网关为每个 `AdminReport` "
+"加上管理员校验，只运行启动时提供的调度回调。`research_platform` 路由在 `/internal/research` "
+"下接受平台凭据校验。平台特有的输入和响应模型应放在扩展中。"
+
+#: ../developer/backend-extensions.md:92
+msgid ""
+"`content_export` enables raw content for administrators. "
+"`research_export` supplies a label and a projection for each consent-"
+"filtered record and its content fields. The gateway rechecks both "
+"permissions when a download link is used. A `public_stats` policy sets "
+"aggregation limits and projects both new and previously stored snapshots."
+" A zero language sample size disables text sampling."
+msgstr ""
+"`content_export` 允许管理员导出原文。`research_export` "
+"提供控件名称，并决定每条通过授权筛选的记录及其内容字段可以导出哪些数据。使用下载链接时，网关会重新检查这两项权限。`public_stats` "
+"策略设置聚合阈值，并过滤新旧快照中的字段。将语言样本量设为零会关闭原文抽样。"
+
+#: ../developer/backend-extensions.md:94
+msgid "Building the report panels"
+msgstr "构建报告面板"
+
+#: ../developer/backend-extensions.md:96
+msgid ""
+"A trusted distribution can implement `ReportUI` from `apps/frontend/src"
+"/report-ui/contract.ts`. Supply `index.ts`, a `manifest.json` with `api` "
+"set to `1` and a boolean `publicStats`, and optional additive translation"
+" catalogs under `messages/`. Pass `--build-context report-"
+"ui=/path/to/module --build-arg REPORT_UI_API=1` to the frontend Docker "
+"build. Omitting both builds the empty registry."
+msgstr ""
+"受信任的发行版可实现 `apps/frontend/src/report-ui/contract.ts` 中的 `ReportUI`。请提供 "
+"`index.ts` 和 `manifest.json`，将 `api` 设为 `1`，将 `publicStats` 设为布尔值。可在 "
+"`messages/` 下添加增量翻译目录。构建前端 Docker 镜像时传入 `--build-context report-"
+"ui=/path/to/module --build-arg REPORT_UI_API=1`。省略这两个参数将构建空注册表。"
+
+#: ../developer/backend-extensions.md:98
+msgid ""
+"Review these components as privileged administrator code. They are "
+"compiled into the console separately from the restricted Site UI. The "
+"gateway supplies only plain labels in `report_panels` on `/site-config`. "
+"A missing panel or missing runtime capability keeps the corresponding "
+"report out of the console. Deploy compatible gateway and console builds "
+"together."
+msgstr ""
+"请按管理员权限代码的标准审查这些组件。它们与权限受限的 Site UI 分开编译进控制台。网关仅通过 `/site-config` 的 "
+"`report_panels` 字段提供纯文本标签。缺少面板或对应的运行时能力时，控制台不会显示相关报告。请配套部署兼容的网关和控制台版本。"
+
 #: ../developer/backend-extensions.md:30
 msgid "Cloud Agent access"
 msgstr "云端 Agent 访问权限"
@@ -357,17 +430,6 @@ msgid ""
 msgstr ""
 "路由的 `quota.limit` "
 "只用来核对来源的上限。来源在第一次成功获取快照之前处于未就绪状态；刷新失败时保留上一次快照，并加上此后计数的请求。"
-
-#: ../developer/backend-extensions.md:83
-msgid ""
-"To name an external proposer in the admin experiment list, call "
-"`serving.servers.routers.admin.experiments.register_research_source(label)`"
-" once at startup. This label is for display only. It grants no access "
-"and does not change the research API."
-msgstr ""
-"如需在管理端的实验列表中标明外部提案方，启动时调用一次 "
-"`serving.servers.routers.admin.experiments.register_research_source(label)`。该标签只用于展示，不授予权限，也不改变科研"
-" API。"
 
 #: ../developer/backend-extensions.md:88
 msgid "Run a local quota source"

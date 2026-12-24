@@ -1,10 +1,10 @@
 """The research platform's credential for the research API.
 
-The research platform (openEval) calls ``/internal/research/*`` with a bearer
+A registered research platform calls ``/internal/research/*`` with a bearer
 token of its own. ``app_config`` stores only the SHA-256 of each token, never
 the token::
 
-    RESEARCH_PLATFORM_CREDENTIALS = [{"id": "openeval-1",
+    RESEARCH_PLATFORM_CREDENTIALS = [{"id": "platform-1",
         "sha256": "<64 hex>", "expires_at": "2027-06-30T00:00:00Z"}]
 
 A list, so a token can be replaced without downtime: add the new entry, switch

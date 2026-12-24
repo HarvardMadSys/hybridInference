@@ -51,17 +51,9 @@ if it declines. API keys keep working either way. Consent is recorded once,
 with no terms version; nothing withdraws it, and changing the research terms
 doesn't ask again.
 
-For a research dataset, export from Admin → Recent Requests with
-**Research consent only** (`research_consent=true` on `/admin/export/requests`).
-It includes only the requests each account sent at or after its consent, and
-identifies accounts by id alone, without name or email. With **Include
-prompt & response**, it also leaves out client addresses, user agents, session,
-key and project ids, and the request fields in which a client names its own
-users (such as `user` and `metadata`).
+[Site reports](../developer/backend-extensions.md#site-reports) supply two independent export permissions. `include_content=true` requests prompts and responses. `research_consent=true` restricts the export to eligible requests made at or after consent and applies the distribution's field selection. The gateway checks these permissions for direct requests and previously issued download links. Without either permission, administrators can still export ordinary request metadata.
 
-Prompt, response, tool and error text is not sanitised: it goes out as stored,
-with any names, addresses or secrets it contains. Review and clean it before you
-share the dataset.
+Review every dataset before sharing. Consent filtering alone cannot remove names, addresses or secrets from free text.
 
 ## Configuration-only customization
 
@@ -92,7 +84,7 @@ switch for each feature; its **JSON** view shows the whole document.
 | `features.rag: false` | Turns off the RAG endpoints |
 | `features.organizations: false` | Turns off **Admin → Organizations**, the organization console and their API routes, which return 404. Refused while an organization exists; see [Turn organizations off](organizations.md#turn-organizations-off) |
 | `features.openinfra: true` | Publishes at `/openinfra` the GPU fleet and engine metrics that OpenInfra reporters collect. The `OPENINFRA_INGEST_TOKEN` setting controls collection; see [OpenInfra](openinfra.md) |
-| `features.public_stats: true` | Publishes usage statistics; see [Public usage statistics](#public-usage-statistics) |
+| `features.public_stats: true` | Allows publication under an installed policy. See [Public usage statistics](#public-usage-statistics). |
 | `accounting.currency` | `USD` by default. Switching to `CNY` needs an offline ledger migration first, and Admin refuses it once the gateway runs on a ledger; see [Accounting Currency](accounting.md) |
 
 The document takes no file paths. The rest of the configuration is in
@@ -103,15 +95,11 @@ router, and in `ROUTING_POLICY`, `ALERT_RULES` and `SITE_BRANDING`
 
 ### Public usage statistics
 
-With `features.public_stats: true`, schedule
-`python -m serving.analytics.public_stats` with the backend's environment,
-`DB_*` and `BACKEND_EXTENSIONS` included, for example through
-`docker compose exec backend`. Without a stored model catalog, its snapshot has
-no per-model section. Charts and headline numbers start at the oldest log in
-the retained tables; `--weeks N` limits the charts to the last N weeks. To
-count rows pruned before those tables existed, stream their `api_logs` archives
-through `python -m serving.analytics.public_stats_backfill`, which refuses any
-range it would count twice.
+Install a [publication policy](../developer/backend-extensions.md#site-reports) and schedule `python -m serving.analytics.public_stats` with the backend's `DB_*` and `BACKEND_EXTENSIONS` settings. The policy selects fields, disclosure thresholds and whether to sample text for language statistics. Without a policy the job exits before opening the database.
+
+`features.public_stats: true` allows the gateway to publish a permitted snapshot at `/public-stats`. The console also needs the matching panel. Turning off publication hides the endpoint without stopping scheduled aggregation. Before stopping the job, check any log retention process that relies on its checkpoints.
+
+Use `--weeks N` to limit the chart window. Without a stored model catalog the snapshot omits the model breakdown. For earlier archives, `python -m serving.analytics.public_stats_backfill` checks for overlap with retained data before counting a range.
 
 ### Activating a manifest
 
