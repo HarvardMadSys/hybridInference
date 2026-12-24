@@ -17,6 +17,7 @@ import { NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { agoText } from '@/components/features/admin/batchHealthText';
 import { batchProblems } from '@/components/features/admin/batchLiveState';
 import { getBatchHealth, type BatchHealth } from '@/lib/api/batches';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 /** How often the Batches pages read `/admin/batch/health` again while shown. */
@@ -61,15 +62,9 @@ export function BatchHealthProvider({ children }: { children: ReactNode }) {
   const [refreshedAt, setRefreshedAt] = useState<number | null>(null);
   // Only the latest read may land: an earlier one answering late is dropped.
   const generation = useRef(0);
-  const askedAt = useRef(0);
-  // Whether the latest read is still out. The timer waits for it rather than
-  // replacing it: were every read slower than the timer, none would land.
-  const reading = useRef(false);
 
   const refresh = useCallback(async () => {
     const mine = ++generation.current;
-    askedAt.current = Date.now();
-    reading.current = true;
     setLoading(true);
     try {
       const next = await getBatchHealth();
@@ -80,35 +75,18 @@ export function BatchHealthProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       if (mine === generation.current) setError(getErrorMessage(err));
     } finally {
-      if (mine === generation.current) {
-        reading.current = false;
-        setLoading(false);
-      }
+      if (mine === generation.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden' && !reading.current) void refresh();
-    }, BATCH_HEALTH_REFRESH_MS);
-    const onVisible = () => {
-      if (
-        document.visibilityState !== 'hidden' &&
-        !reading.current &&
-        Date.now() - askedAt.current >= BATCH_HEALTH_REFRESH_MS
-      ) {
-        void refresh();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
       // An answer arriving after the section is gone is dropped.
       generation.current += 1;
     };
   }, [refresh]);
+  useVisiblePolling(refresh, BATCH_HEALTH_REFRESH_MS, !loading);
 
   const value = useMemo(
     () => ({ health, error, loading, refreshedAt, refresh }),

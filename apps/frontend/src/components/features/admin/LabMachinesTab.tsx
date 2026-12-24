@@ -55,6 +55,7 @@ import {
   type LabMachines,
   type LabMachinesWriteResult,
 } from '@/lib/api/batches';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 /** How often the page reads the machines again while it is shown. */
@@ -710,15 +711,12 @@ export function LabMachinesTab() {
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void load();
-    }, LAB_REFRESH_MS);
     return () => {
-      clearInterval(timer);
       // An answer arriving after the page is gone is dropped.
       generation.current += 1;
     };
   }, [load]);
+  useVisiblePolling(load, LAB_REFRESH_MS, !loading);
 
   /** After a write: keep what could not reach a proxy, then read the machines again. */
   const afterWrite = async (result: LabMachinesWriteResult | null | undefined) => {
