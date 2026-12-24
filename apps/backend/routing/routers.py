@@ -482,6 +482,16 @@ def _select_surfaced_error(attempts: Sequence[_RouteAttempt]) -> _RouteAttempt:
     return attempts[select_surfaced_error([attempt.error for attempt in attempts])]
 
 
+def drop_tracebacks(errors: Iterable[BaseException | None]) -> None:
+    """Drop the tracebacks of these errors, and of the errors that led to them."""
+    links = [*errors]
+    while links:
+        link = links.pop()
+        if link is not None and link.__traceback__ is not None:
+            link.__traceback__ = None
+            links += (link.__cause__, link.__context__)
+
+
 def release_errors(errors: Iterable[BaseException]) -> None:
     """Drop the tracebacks of failed attempts' errors, unless the request ends with one.
 
@@ -493,12 +503,7 @@ def release_errors(errors: Iterable[BaseException]) -> None:
     """
     if isinstance(sys.exception(), Exception):
         return
-    links: list[BaseException | None] = [*errors]
-    while links:
-        link = links.pop()
-        if link is not None and link.__traceback__ is not None:
-            link.__traceback__ = None
-            links += (link.__cause__, link.__context__)
+    drop_tracebacks(errors)
 
 
 def _reported_attempts(attempts: Sequence[_RouteAttempt]) -> list[_RouteAttempt]:

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 from llm_routewise.core import CheckpointBackupDispatch, CheckpointBackupSelector
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.routers import drop_tracebacks
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
     chunk_buffer_size,
@@ -140,7 +141,10 @@ class HedgedAdapter(BaseAdapter):
         self.failed_attempts: list[dict[str, Any]] = []
         # Each failed leg's endpoint and exception, in order: what
         # ``failed_attempts`` records, with the exception kept for the caller's
-        # retry rules (``routing.routers.request_refusals_end_fallback``).
+        # retry rules (``routing.routers.request_refusals_end_fallback``). The
+        # caller takes the list over: an exception's traceback holds this
+        # adapter, and the two would keep the request until a full garbage
+        # collection.
         self.leg_failures: list[tuple[str, BaseException]] = []
         self.leg_first_content_ttft_ms: dict[str, float] = {}
         # Event-loop time the leg that won the stream race was started.
@@ -499,6 +503,11 @@ class HedgedAdapter(BaseAdapter):
             for t in pending:
                 await _safe_await_task(t)
             raise
+        finally:
+            # The primary's error, raised here, holds this frame: nothing in it
+            # may lead back to that error (see ``leg_failures``).
+            primary_error = exc = None
+            primary_task = task = done = None
 
     # ---------------------------------------------------------------
     # Streaming race
@@ -941,6 +950,9 @@ class HedgedAdapter(BaseAdapter):
                 close_generator=True,
             )
             raise
+        finally:
+            # As in chat_completion: a leg's error holds this frame.
+            primary_error = done = None
 
 
 # ---------------------------------------------------------------------------
@@ -948,10 +960,26 @@ class HedgedAdapter(BaseAdapter):
 # ---------------------------------------------------------------------------
 
 
-async def _safe_await_task(task: asyncio.Task[Any]) -> None:
-    """Await a task, suppressing any exception (CancelledError or otherwise)."""
-    with contextlib.suppress(BaseException):
-        await task
+async def _safe_await_task(task: asyncio.Task[Any] | None) -> None:
+    """Wait for a task to end, suppressing any exception (CancelledError or otherwise)."""
+    if task is None:
+        return
+    # Awaiting a task that has already failed would chain its error to the one a
+    # caller is handling.
+    if not task.done():
+        with contextlib.suppress(BaseException):
+            await task
+    _let_go_of_error(task)
+
+
+def _let_go_of_error(task: asyncio.Task[Any]) -> None:
+    """Drop the traceback of a task's error that ends here.
+
+    It holds the callers' frames, they hold the task, and the task holds the error:
+    a cycle that would keep the request until a full garbage collection.
+    """
+    if task.done() and not task.cancelled():
+        drop_tracebacks([task.exception()])
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -976,11 +1004,10 @@ async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
             return
 
         close_task.cancel()
-        with contextlib.suppress(BaseException):
-            await close_task
+        await _safe_await_task(close_task)
         raise
     except Exception:
-        pass
+        _let_go_of_error(close_task)
 
 
 _chunk_buffer_size = chunk_buffer_size

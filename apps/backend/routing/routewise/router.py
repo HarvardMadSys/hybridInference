@@ -406,6 +406,15 @@ def _primary_failure_starts_backup(exc: BaseException) -> bool:
     )
 
 
+def _take_leg_failures(adapter: BaseAdapter) -> list[tuple[str | None, BaseException]]:
+    """Take a hedge's failed legs and their errors off it; none for any other adapter."""
+    legs = getattr(adapter, "leg_failures", None) if isinstance(adapter, HedgedAdapter) else None
+    if not legs:
+        return []
+    adapter.leg_failures = []
+    return legs
+
+
 def _attempt_failures(
     adapter: BaseAdapter,
     endpoint_id: str,
@@ -417,10 +426,7 @@ def _attempt_failures(
     raises the primary's error for the whole; any other attempt is the one
     endpoint and the error it raised.
     """
-    legs = getattr(adapter, "leg_failures", None) if isinstance(adapter, HedgedAdapter) else None
-    if legs:
-        return list(legs)
-    return [(endpoint_id, exc)]
+    return _take_leg_failures(adapter) or [(endpoint_id, exc)]
 
 
 def _refused_for_its_content(obs: RoutingObservation) -> bool:
@@ -2545,7 +2551,8 @@ class RouteWiseRouter:
         self,
         *,
         model_id: str,
-        decision: RoutingDecision,
+        trace: RoutingTrace,
+        metadata: dict[str, Any],
         context: dict[str, Any] | None,
         prompt_tokens: int,
         predicted_output_tokens: float,
@@ -2560,7 +2567,8 @@ class RouteWiseRouter:
         with self._route_commit_lock:
             return self._select_checkpoint_backup_locked(
                 model_id=model_id,
-                decision=decision,
+                trace=trace,
+                metadata=metadata,
                 context=context,
                 prompt_tokens=prompt_tokens,
                 predicted_output_tokens=predicted_output_tokens,
@@ -2576,7 +2584,8 @@ class RouteWiseRouter:
         self,
         *,
         model_id: str,
-        decision: RoutingDecision,
+        trace: RoutingTrace,
+        metadata: dict[str, Any],
         context: dict[str, Any] | None,
         prompt_tokens: int,
         predicted_output_tokens: float,
@@ -2602,7 +2611,7 @@ class RouteWiseRouter:
         candidates = [
             candidate
             for candidate in candidates
-            if candidate.endpoint_id not in decision.trace.excluded_endpoint_ids
+            if candidate.endpoint_id not in trace.excluded_endpoint_ids
         ]
         # One read of the primary's CDF per value for this checkpoint: every
         # backup candidate, and the look ahead below, ask for the same ones.
@@ -2682,7 +2691,7 @@ class RouteWiseRouter:
 
         try:
             self._record_hedge_dispatch(
-                decision=decision,
+                metadata,
                 backup=backup,
                 elapsed_sec=elapsed_sec,
                 success_probability=current.success_probability,
@@ -2741,13 +2750,12 @@ class RouteWiseRouter:
 
     def _record_hedge_dispatch(
         self,
+        meta: dict[str, Any],
         *,
-        decision: RoutingDecision,
         backup: FeasibleProviderCandidate,
         elapsed_sec: float,
         success_probability: float,
     ) -> None:
-        meta = decision.metadata
         meta["backup_provider"] = backup.endpoint_id
         meta["backup_provider_type"] = backup.provider_type
         meta["hedge_delay_ms"] = elapsed_sec * 1000.0
@@ -3097,19 +3105,22 @@ class RouteWiseRouter:
                         trace=trace,
                     )
                     if hedge_plan is not None:
-
+                        # The decision owns the adapter, and the adapter this function:
+                        # naming the decision here would keep both, and the prompt,
+                        # until a full garbage collection.
                         def _select_checkpoint_backup_for_request(
                             elapsed_sec: float,
                             checkpoint_ts: float,
                             *,
-                            decision: RoutingDecision = decision,
+                            metadata: dict[str, Any] = metadata,
                             selected: FeasibleProviderCandidate = selected,
                             checkpoints_sec: tuple[float, ...] = hedge_plan.checkpoints_sec,
                             latency_slo_sec: float = hedge_plan.latency_slo_sec,
                         ) -> CheckpointBackupDispatch | None:
                             return self._select_checkpoint_backup(
                                 model_id=model_id,
-                                decision=decision,
+                                trace=trace,
+                                metadata=metadata,
                                 context=context,
                                 prompt_tokens=prompt_tokens,
                                 predicted_output_tokens=prediction.tokens,
@@ -3733,6 +3744,7 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+                failures.extend(_take_leg_failures(decision.adapter))
             # Their tracebacks hold this frame; kept, they would keep the whole
             # request until a full garbage collection.
             last_error = None
@@ -3917,6 +3929,7 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+                failures.extend(_take_leg_failures(decision.adapter))
             # Their tracebacks hold this frame; kept, they would keep the whole
             # request until a full garbage collection.
             last_error = None
