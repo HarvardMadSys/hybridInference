@@ -2594,7 +2594,14 @@ def _shape_error(body: dict[str, Any]) -> str | None:
     answers anything it cannot read as a 400 the breaker exempts
     (``UntranslatableRequest``), but a stream is committed by then and could
     only say so in-band, so the shape it was seen with is refused here.
+
+    ``model`` is looked up as a name before any of this, so another type raised
+    there. The token count reads the same fields and asks here too: what
+    ``/v1/messages`` refuses, it does not count.
     """
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return "Invalid field: model must be a string"
     messages = body.get("messages")
     if not isinstance(messages, list):
         return "Invalid field: messages must be an array"
@@ -5031,6 +5038,9 @@ async def anthropic_count_tokens(
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
         return _anthropic_error(400, limit_problem)
+    shape_error = _shape_error(body)
+    if shape_error is not None:
+        return _anthropic_error(400, shape_error)
 
     # Enforce the same model visibility as /v1/messages: an unknown, admin-only,
     # or per-user-disabled model must 404 here too, so token counting can't be

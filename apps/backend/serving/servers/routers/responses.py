@@ -330,6 +330,8 @@ async def execute_responses(
     # non-None identity — never let a None user_id bypass ownership scoping.
     user_id = ctx.user_ctx.get("user_id") or "anonymous"
     previous_response_id = body.get("previous_response_id")
+    if not isinstance(previous_response_id, str | None):
+        raise HTTPException(400, "Invalid 'previous_response_id': expected a string")
     # store defaults to true; only an explicit ``false`` disables persistence
     # (missing or null → true). Persistence also requires a write-enabled store
     # (privacy mode disables writes), so the echoed value reflects whether the
