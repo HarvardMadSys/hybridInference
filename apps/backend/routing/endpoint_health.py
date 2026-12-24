@@ -317,8 +317,6 @@ def _uncharged_failure_event(exc: BaseException) -> str | None:
     :func:`failure_may_lose_prefix_cache` reads the same classification, so the
     two cannot disagree about which failures are the endpoint's.
     """
-    if getattr(exc, "uncharged_policy_refusal", False) is True:
-        return "security_policy_skip_breaker"
     if isinstance(exc, KeyPoolRoleRestricted):
         # The endpoint holds no key this caller's *tier* may spend, but it is
         # still serving the tiers that own those keys — nothing was even sent
@@ -394,6 +392,14 @@ def _uncharged_failure_event(exc: BaseException) -> str | None:
         # of the model. A backend whose job has ended is reported by the proxy
         # as ``model_queued``, and a refused or dropped connection still counts.
         return "upstream_timeout_skip_breaker"
+    if getattr(exc, "uncharged_policy_refusal", False) is True:
+        # The outbound gate blocked the attempt before it was sent: the route,
+        # its provider or the chosen key was taken out of service, or the
+        # model's policy forbids it. Asked last, because the adapters put the
+        # same mark on a refusal of their own key pool or account limit, and
+        # those must keep the names above: the key-pool exhaustion burst rule
+        # counts by them.
+        return "security_policy_skip_breaker"
     return None
 
 
