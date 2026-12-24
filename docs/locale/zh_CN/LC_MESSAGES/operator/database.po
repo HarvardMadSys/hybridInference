@@ -907,11 +907,36 @@ msgstr "手动操作时使用自定义格式的 `pg_dump`，绝不要给 `docker
 
 #: ../operator/database.md:215
 msgid ""
-"To restore over a running database, stop only the backend first, `docker "
-"stop hybridinference-backend` (`make down` stops Postgres too):"
+"To restore, first run `make restore-check` on the dump: the command below"
+" deletes the whole database, with everything written since the backup, and"
+" creates it again from the dump. Then stop every client of the database: "
+"the backend with `docker stop hybridinference-backend`, pgAdmin and your "
+"own tools (`make down` stops Postgres too)."
 msgstr ""
-"要恢复到正在运行的数据库，先只停止后端，`docker stop hybridinference-backend`（`make down` 会连 "
-"Postgres 一起停掉）："
+"恢复之前，先对转储文件运行 `make restore-check`：下面的命令会删除整个数据库，连同备份之后写入的所有内容，再用转储文件重新创建。然后停止数据库的所有客户端：用"
+" `docker stop hybridinference-backend` 停止后端，并停止 pgAdmin 和你自己的工具（`make down` 会连 "
+"Postgres 一起停掉）。"
+
+#: ../operator/database.md:226
+msgid ""
+"If a client is still connected, the command stops and changes nothing. "
+"After any other error the database is incomplete: fix the cause and run "
+"the command again. If the error names a role this server lacks, create the"
+" role or add `--no-owner --no-privileges`."
+msgstr ""
+"如果仍有客户端连接，命令会停止，不做任何更改。出现其他任何错误时，数据库是不完整的：排除原因后，再次运行该命令。如果错误中提到此服务器上没有的角色，请创建该角色，或加上"
+" `--no-owner --no-privileges`。"
+
+#: ../operator/database.md:231
+msgid ""
+"The database returns with the name and schema revision it had then. `make "
+"up` migrates it to the installed release and starts the backend again. To "
+"go back to an older release, run `make rollback` instead, or `make build` "
+"in that release's checkout: `make up` would migrate the backup forward "
+"again."
+msgstr ""
+"恢复后的数据库使用备份时的名称和 schema 修订版本。`make up` 会把它迁移到当前安装的版本，并重新启动后端。要回退到旧版本，请改为运行 "
+"`make rollback`，或在该版本的检出目录中运行 `make build`：`make up` 会再次把备份向前迁移。"
 
 #: ../operator/database.md:224
 msgid ""
