@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import logging
 from typing import Any
 
 import httpx
@@ -121,6 +122,24 @@ async def test_request_ids_stay_unique_across_a_cached_session() -> None:
 
     ids = [request["id"] for request in server.requests if "id" in request]
     assert len(ids) == len(set(ids))
+
+
+@pytest.mark.asyncio
+async def test_the_log_names_only_the_host_of_a_server(caplog) -> None:
+    target = mcp_client._Target("https://mcp.example/rpc?key=made-up", "mcp.example", "mcp.example")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(202))
+    async with httpx.AsyncClient(transport=transport) as client:
+        session = mcp_client._Session(client, target, {}, session_id="s-1")
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            await session.notify("notifications/initialized")
+            await session.close()
+
+    lines = [record.getMessage() for record in caplog.records if record.name == "httpx"]
+    assert [line.split("#")[0] for line in lines] == [
+        "HTTP Request: POST https://mcp.example/",
+        "HTTP Request: DELETE https://mcp.example/",
+    ]
+    assert "made-up" not in caplog.text
 
 
 @pytest.mark.asyncio
