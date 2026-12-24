@@ -20,13 +20,14 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.servers.routers.admin import metrics
-from serving.storage import admin_view_results, perf_metrics_index
+from serving.storage import admin_view_results, perf_metrics_index, postgres_log
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import migrations as mig, postgres
 
@@ -649,3 +650,36 @@ async def test_a_hard_delete_drops_the_stored_views(db):
     await log_store.hard_delete_user_data("alice")
     async with db.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM admin_view_results") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hard_delete_in_many_slices_drops_the_stored_views_once(db, monkeypatch):
+    """Each drop supersedes a computation that is running, and it gives up after three."""
+    monkeypatch.setattr(postgres_log, "_ERASE_SLICE_ROWS", 1)
+    await _seed(db)
+    before = await admin_view_results.generation(db)
+
+    counts = await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
+
+    assert counts["api_logs"] > 10
+    assert await admin_view_results.generation(db) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_hard_delete_repeated_after_the_last_row_drops_the_stored_views(db, monkeypatch):
+    """The run before it deleted the rows and stopped: none are left, but the views are."""
+    await _seed(db)
+    before = await admin_view_results.generation(db)
+    await admin_view_results.write(db, "v", "def-1", {"n": 1}, datetime.now(UTC), before)
+    log_store = PostgresLogStore(db, fence_secret=_FENCE_SECRET)
+    with monkeypatch.context() as stopping:
+        stopping.setattr(
+            postgres_log.user_usage_rollup, "purge_user", AsyncMock(side_effect=TimeoutError)
+        )
+        with pytest.raises(TimeoutError):
+            await log_store.hard_delete_user_data("alice")
+
+    counts = await log_store.hard_delete_user_data("alice")
+
+    assert counts["api_logs"] == 0
+    assert await admin_view_results.read(db, "v", "def-1") is None

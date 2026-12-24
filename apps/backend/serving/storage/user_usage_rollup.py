@@ -73,8 +73,8 @@ days it deleted rows from, in the delete's own transaction
 (:func:`invalidate_days`): were the two separate, a failed invalidation would
 leave a day marked counted with the deleted rows in it, and nothing would ever
 count it again. Unlike the anonymous request volume
-rollup, these rows name a user, so a hard delete removes them in the same
-transaction that purges the user's ``api_logs`` rows (:func:`purge_user`).
+rollup, these rows name a user, so a hard delete removes them once the user's
+``api_logs`` rows are gone (:func:`purge_user`).
 """
 
 from __future__ import annotations
@@ -1105,11 +1105,11 @@ async def invalidate_days(conn: asyncpg.Connection, days: list[date]) -> None:
 async def purge_user(conn: asyncpg.Connection, user_id: str) -> int:
     """Delete *user_id*'s stored days, in the caller's transaction.
 
-    For the hard delete, which purges the user's ``api_logs`` rows in the same
-    transaction. The lock orders this against a fill: one that read those rows
-    before the purge committed its days first, and they are deleted here; one
-    that starts after waits for the purge to commit and finds no rows. Coverage
-    stays, as the days' counts no longer include the user. Returns the row count.
+    For the hard delete, once the user's ``api_logs`` rows are gone. The lock
+    orders this against a fill: one that read those rows before they were
+    deleted commits its days first, and they are deleted here; one that takes
+    the lock after this finds no rows. Coverage stays, as the days' counts no
+    longer include the user. Returns the row count.
     """
     await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
     status = await conn.execute("DELETE FROM user_usage_daily WHERE user_id = $1", user_id)

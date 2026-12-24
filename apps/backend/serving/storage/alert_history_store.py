@@ -20,9 +20,8 @@ counts it, an ingest request is refused as a whole.
 digest in ``subject_digests``. Before writing it, the transaction takes the
 fence's shared advisory lock on each digest and checks ``erasure_fence``,
 exactly as an ``api_logs`` write does (``erasure_fence``): a record whose subject
-was erased is not written, however long it waited in a buffer, and a
-hard delete that is in progress makes the write wait for it. The hard delete
-removes the subject's rows in its own transaction (:func:`purge_subject`).
+was erased is not written, however long it waited in a buffer. The hard delete
+removes the subject's rows once its fence is committed (:func:`purge_subject`).
 
 Nothing here deletes history on a timer.
 """
@@ -395,7 +394,7 @@ class AlertHistoryStore:
 async def purge_subject(conn: Any, digest: str) -> int:
     """Delete every history row about the subject with fence digest ``digest``.
 
-    Runs inside the hard delete's transaction, after its fence is established.
+    Runs in a transaction of the hard delete, once its fence is committed.
     The ``<> '{}'`` term changes no result (a containing array is never empty)
     but repeats the partial GIN index's predicate, which the planner needs to
     see in the query before it will use that index.
@@ -899,8 +898,8 @@ async def request_evidence(
     Returns ``(status, evidence)``: ``available``, ``erased`` (the owner's
     tombstone exists), ``ownership_mismatch`` or ``not_found`` (never logged,
     purged by retention, or deleted). Reads under the owner's shared fence
-    lock, so a hard delete in progress is waited for, and once it commits the
-    evidence is gone.
+    lock, so from the commit of a hard delete's fence on the answer is
+    ``erased``, whether or not the row is gone yet.
     """
     async with conn.transaction(readonly=True):
         await conn.execute(f"SET LOCAL statement_timeout = '{READ_STATEMENT_TIMEOUT}'")

@@ -367,8 +367,8 @@ a `decline_reason`.
 - **Text**: only with `store_text` and `DB_STORE_FULL_CONTENT`, bounded like
   `api_logs`; otherwise a length and a keyed hash, which still gives an
   identical-answer rate.
-- **Deletion**: an account hard delete purges its rows in the tombstone
-  transaction; an hourly job applies the retention and removes rows of deleted
+- **Deletion**: an account hard delete purges its rows once its tombstone is
+  committed; an hourly job applies the retention and removes rows of deleted
   experiments after a one-hour grace. Until the retention setting has loaded,
   the job deletes nothing by age: the default could delete what a longer
   stored retention keeps.
