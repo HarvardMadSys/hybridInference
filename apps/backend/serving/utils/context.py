@@ -265,6 +265,20 @@ def get() -> dict[str, Any]:
     return value if value is not None else {}
 
 
+def caller() -> str | None:
+    """Return who the current request is for, to tell one caller's failures from everyone's.
+
+    The account, whichever of its API keys or inference grants the request came
+    with; without an account, the affinity key, which is then the client's
+    address bucket. None for a request nobody is behind, a health probe say.
+    """
+    ctx = get()
+    user_id = ctx.get("user_id")
+    if user_id and user_id != "anonymous":
+        return f"account:{user_id}"
+    return ctx.get("affinity_key") or None
+
+
 def set(values: dict[str, Any]) -> None:
     """Set the request-scoped context to the given dict."""
     _ctx.set(values)

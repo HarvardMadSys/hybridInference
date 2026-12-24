@@ -536,18 +536,17 @@ def _monotonic() -> float:
 
 
 def _caller_key() -> str | None:
-    """An opaque, stable name for the credential behind the current request.
+    """An opaque, stable name for the caller behind the current request.
 
-    Every inference surface publishes ``affinity_key`` (the presented key's
-    hash, a grant, or an anonymous client's address bucket). Hashed again and
-    cut short here: enough to tell callers apart in a log line and count them
-    (``client_error_burst``), and in the breaker (``counts_caller_failure``),
-    and no way back to the key's hash.
+    The caller is the account, not the key it presented, because one account may
+    hold many keys (``req_ctx.caller``). Hashed and cut short here: enough to
+    tell callers apart in a log line and count them (``client_error_burst``),
+    and in the breaker (``counts_caller_failure``), without naming the account.
     """
-    affinity = req_ctx.get().get("affinity_key")
-    if not affinity:
+    caller = req_ctx.caller()
+    if caller is None:
         return None
-    return hashlib.sha256(str(affinity).encode()).hexdigest()[:12]
+    return hashlib.sha256(caller.encode()).hexdigest()[:12]
 
 
 def _caller_str() -> str | None:
