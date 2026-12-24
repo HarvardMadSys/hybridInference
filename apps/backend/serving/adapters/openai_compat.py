@@ -16,7 +16,7 @@ import aiohttp
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
-from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated
+from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -1185,7 +1185,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
-        for _pool_epoch in range(4):
+        for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
                 headers = {**self._build_headers(), **(request_headers or {})}
@@ -1228,7 +1228,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 err = self._no_usable_key_error(provider, role, pool=lease_pool)
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise err
-            last_error: BaseException | None = None
+            refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
             restart_pool_epoch = False
@@ -1256,10 +1256,10 @@ class OpenAICompatAdapter(BaseAdapter):
                             "stage": "acquire",
                         },
                     )
-                    if last_error is not None:
+                    if refused:
                         if not sent_any_upstream:
-                            last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                        raise last_error from exhausted
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
                     if not sent_any_upstream:
                         exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
@@ -1283,7 +1283,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            refused.append(saturated)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1317,13 +1317,13 @@ class OpenAICompatAdapter(BaseAdapter):
                             from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 
                             if (
-                                last_error is not None
+                                refused
                                 and isinstance(policy_exc, TargetUnavailableError)
                                 and not isinstance(policy_exc, AllCircuitsOpenError)
                             ):
-                                raise last_error from policy_exc
-                            if last_error is not None:
-                                policy_exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
                     try:
                         sent_any_upstream = True
@@ -1353,7 +1353,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        refused.append(e)
                         continue
                     else:
                         slot.release(status_code=200)
@@ -1386,10 +1386,10 @@ class OpenAICompatAdapter(BaseAdapter):
                     "stage": "all_errored",
                 },
             )
-            if last_error is not None:
+            if refused:
                 if not sent_any_upstream:
-                    last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise last_error
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
             err = self._no_usable_key_error(provider, role, pool=lease_pool)
             if not sent_any_upstream:
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
@@ -1461,7 +1461,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 ),
             )
 
-        for _pool_epoch in range(4):
+        for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
                 headers = {**self._build_headers(), **(request_headers or {})}
@@ -1499,7 +1499,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 err = self._no_usable_key_error(provider, role, pool=lease_pool)
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise err
-            last_error: BaseException | None = None
+            refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
             restart_pool_epoch = False
@@ -1527,10 +1527,10 @@ class OpenAICompatAdapter(BaseAdapter):
                             "stage": "stream_acquire",
                         },
                     )
-                    if last_error is not None:
+                    if refused:
                         if not sent_any_upstream:
-                            last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                        raise last_error from exhausted
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
                     if not sent_any_upstream:
                         exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
@@ -1556,7 +1556,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            refused.append(saturated)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1590,13 +1590,13 @@ class OpenAICompatAdapter(BaseAdapter):
                             from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 
                             if (
-                                last_error is not None
+                                refused
                                 and isinstance(policy_exc, TargetUnavailableError)
                                 and not isinstance(policy_exc, AllCircuitsOpenError)
                             ):
-                                raise last_error from policy_exc
-                            if last_error is not None:
-                                policy_exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
                     try:
                         sent_any_upstream = True
@@ -1637,7 +1637,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        refused.append(e)
                         continue
                     except (TimeoutError, aiohttp.ClientError):
                         slot.release(status_code=None)
@@ -1652,8 +1652,8 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         if sent_any_upstream and getattr(exc, "uncharged_policy_refusal", False):
                             exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
-                            if last_error is not None:
-                                exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                            if refused:
+                                exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
 
                     committed_to_caller = True
@@ -1677,10 +1677,10 @@ class OpenAICompatAdapter(BaseAdapter):
                     "stage": "stream_all_errored",
                 },
             )
-            if last_error is not None:
+            if refused:
                 if not sent_any_upstream:
-                    last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise last_error
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
             err = self._no_usable_key_error(provider, role, pool=lease_pool)
             if not sent_any_upstream:
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]

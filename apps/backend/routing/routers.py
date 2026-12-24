@@ -11,6 +11,7 @@ import asyncio
 import heapq
 import random
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -481,6 +482,25 @@ def _select_surfaced_error(attempts: Sequence[_RouteAttempt]) -> _RouteAttempt:
     return attempts[select_surfaced_error([attempt.error for attempt in attempts])]
 
 
+def release_errors(errors: Iterable[BaseException]) -> None:
+    """Drop the tracebacks of failed attempts' errors, unless the request ends with one.
+
+    A traceback keeps every frame its error passed through, with the prompt in
+    some of them, and the HTTP library can keep an error in one of those frames:
+    a cycle that would hold the request until a full garbage collection. A
+    request that ends with an error keeps them all for the log, where the earlier
+    ones are chained behind it.
+    """
+    if isinstance(sys.exception(), Exception):
+        return
+    links: list[BaseException | None] = [*errors]
+    while links:
+        link = links.pop()
+        if link is not None and link.__traceback__ is not None:
+            link.__traceback__ = None
+            links += (link.__cause__, link.__context__)
+
+
 def _reported_attempts(attempts: Sequence[_RouteAttempt]) -> list[_RouteAttempt]:
     """Return ``attempts`` with each one cut short for the offload route replaced by its retry.
 
@@ -661,7 +681,11 @@ def _raise_surfaced_error(
         routing.setdefault("fallback", True)
     _mark_offload(routing, attempts)
     setattr(exc, _DISPATCH_WALK, walk)
-    raise exc
+    try:
+        raise exc
+    finally:
+        # The traceback holds this frame; see ``FixedRouter.chat_completion``.
+        del exc, selected, reported
 
 
 # How upstreams word "this prompt does not fit the model's context window".
@@ -3183,6 +3207,10 @@ class FixedRouter:
             prefill_tokens=prefill_tokens,
             batch=batch,
         )
+        # Emptied on every exit: an attempt's error holds this frame through its
+        # traceback, so a frame that kept the errors would keep the whole request
+        # until a full garbage collection.
+        attempts: list[_RouteAttempt] = []
         try:
             endpoint_id = endpoint_id_for_adapter(primary)
             if primary_plan.reason is not None:
@@ -3270,11 +3298,11 @@ class FixedRouter:
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = [
+            attempts.append(
                 _RouteAttempt(
                     primary, primary_error, primary_plan.reason, primary, primary_report.sent
                 )
-            ]
+            )
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream instead of the "router"
             # sentinel — mirrors the success-path resp["_routing"] injection.
@@ -3462,6 +3490,7 @@ class FixedRouter:
                     )
                     failed_attempts.append(failed_attempt(execution, fallback_error))
                     attempts.append(attempt)
+                    del attempt
                     refused_window = _widest_refused_window(refused_window, adapter, fallback_error)
                     order.record_failure(fallback_error, adapter)
                     if _stops_after_request_refusals(
@@ -3480,6 +3509,8 @@ class FixedRouter:
             # holding it that long costs nothing, and an early release would let
             # a second probe start while this one is still on the wire.
             self._health_registry.end_dispatch(primary_claim)
+            release_errors(attempt.error for attempt in attempts)
+            attempts.clear()
 
     async def stream_chat_completion(
         self,
@@ -3590,6 +3621,8 @@ class FixedRouter:
         stream: AsyncIterator[Any] | None = None
         primary_report = _DispatchReport(self._prefill_load)
         primary_report.attach(lease)
+        # Emptied on every exit, as in chat_completion.
+        attempts: list[_RouteAttempt] = []
         try:
             primary_endpoint_id = endpoint_id_for_adapter(primary)
             if primary_plan.reason is not None:
@@ -3695,11 +3728,11 @@ class FixedRouter:
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = [
+            attempts.append(
                 _RouteAttempt(
                     primary, primary_error, primary_plan.reason, primary, primary_report.sent
                 )
-            ]
+            )
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream. Unlike the
             # non-streaming twin below, this generator never gets a chance to
@@ -3907,6 +3940,7 @@ class FixedRouter:
                     )
                     failed_attempts.append(failed_attempt(execution, fallback_error))
                     attempts.append(attempt)
+                    del attempt
                     # Once this fallback provider's bytes reached the client the
                     # SSE stream has committed to it (same invariant as the
                     # primary path above). Re-raise instead of splicing yet
@@ -3957,9 +3991,10 @@ class FixedRouter:
             # hung-up client costs a *healthy* single-route model a full cooldown
             # of 503s.
             self._health_registry.end_dispatch(primary_claim)
+            release_errors(attempt.error for attempt in attempts)
+            attempts.clear()
             # A caller that stops between chunks leaves the stream suspended, not
             # ended. Closing it here ends the upstream request and gives back its
-            # outbound slot at once. Dropping it would not after a failed attempt:
-            # that error's traceback keeps this frame, and the stream in it, until
-            # a full garbage collection.
+            # outbound slot at once; dropping it would leave both to the event
+            # loop, some time later.
             await close_stream(stream)

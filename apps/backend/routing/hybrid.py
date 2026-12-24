@@ -313,36 +313,36 @@ class HybridRouter:
             self._backends[decision.backend], decision.target, model_id
         )
 
-        ledger = AttemptLedger()
-        remember = self._rememberer(params.get("request_id"), model_id)
-        for index, attempt in enumerate(plan):
-            if attempt.endpoint_id is not None and attempt.endpoint_id in ledger.dispatched:
-                # The primary attempt may substitute a candidate the plan has not
-                # reached yet, so the plan can still name an endpoint that has
-                # already run. The single router never retried an endpoint it had
-                # dispatched; retrying here would double both the upstream request
-                # and the failure it recorded.
-                continue
-            failures = len(ledger.errors)
-            response = await chat_attempt(
-                self._pool_attempt(model_id, attempt, routing_options, decision, index),
-                model_id=model_id,
-                messages=messages,
-                params=params,
-                ledger=ledger,
-                remember=remember,
-            )
-            if response is None:
-                if len(ledger.errors) > failures and ledger.refusals_end_plan(model_id):
-                    break
-                continue
-            merge_attempt_history(response, ledger.attempts)
-            tag_backend(response, attempt.backend)
-            # Resolve on the success path too: the metadata must say whether the
-            # policy's target was in range regardless of which attempt answered.
-            tag_preference(response, decision.target, preferred_endpoint)
-            return response
-        ledger.raise_after(lambda: _nothing_attempted(model_id))
+        with AttemptLedger() as ledger:
+            remember = self._rememberer(params.get("request_id"), model_id)
+            for index, attempt in enumerate(plan):
+                if attempt.endpoint_id is not None and attempt.endpoint_id in ledger.dispatched:
+                    # The primary attempt may substitute a candidate the plan has not
+                    # reached yet, so the plan can still name an endpoint that has
+                    # already run. The single router never retried an endpoint it had
+                    # dispatched; retrying here would double both the upstream request
+                    # and the failure it recorded.
+                    continue
+                failures = len(ledger.errors)
+                response = await chat_attempt(
+                    self._pool_attempt(model_id, attempt, routing_options, decision, index),
+                    model_id=model_id,
+                    messages=messages,
+                    params=params,
+                    ledger=ledger,
+                    remember=remember,
+                )
+                if response is None:
+                    if len(ledger.errors) > failures and ledger.refusals_end_plan(model_id):
+                        break
+                    continue
+                merge_attempt_history(response, ledger.attempts)
+                tag_backend(response, attempt.backend)
+                # Resolve on the success path too: the metadata must say whether the
+                # policy's target was in range regardless of which attempt answered.
+                tag_preference(response, decision.target, preferred_endpoint)
+                return response
+            ledger.raise_after(lambda: _nothing_attempted(model_id))
 
     def stream_chat_completion(
         self,
@@ -757,46 +757,46 @@ async def _fallback_stream(
     preferred_endpoint = _resolved_endpoint(
         router.backend(decision.backend), decision.target, model_id
     )
-    ledger = AttemptLedger()
-    remember = router._rememberer(params.get("request_id"), model_id)
+    with AttemptLedger() as ledger:
+        remember = router._rememberer(params.get("request_id"), model_id)
 
-    def history_frame() -> dict[str, Any] | None:
-        if not ledger.attempts:
-            return None
-        return attempt_history_chunk(
-            ledger.attempts,
-            target=decision.target,
-            resolved_endpoint=preferred_endpoint,
-        )
-
-    for index, attempt in enumerate(plan):
-        if attempt.endpoint_id is not None and attempt.endpoint_id in ledger.dispatched:
-            # See HybridRouter.chat_completion: the plan can name an endpoint a
-            # substituted primary already ran, and it must not run twice.
-            continue
-        failures = len(ledger.errors)
-        outcome = StreamOutcome()
-        # Closed with this generator, so a client that leaves closes the
-        # backend's stream at once rather than whenever it is collected.
-        async with aclosing(
-            stream_attempt(
-                router._pool_attempt(model_id, attempt, routing_options, decision, index),
-                model_id=model_id,
-                messages=messages,
-                params=params,
-                ledger=ledger,
-                outcome=outcome,
-                lead_frame=history_frame,
-                remember=remember,
+        def history_frame() -> dict[str, Any] | None:
+            if not ledger.attempts:
+                return None
+            return attempt_history_chunk(
+                ledger.attempts,
+                target=decision.target,
+                resolved_endpoint=preferred_endpoint,
             )
-        ) as chunks:
-            async for chunk in chunks:
-                yield chunk
-        if outcome.served:
-            return
-        if len(ledger.errors) > failures and ledger.refusals_end_plan(model_id):
-            break
-    ledger.raise_after(lambda: _nothing_attempted(model_id))
+
+        for index, attempt in enumerate(plan):
+            if attempt.endpoint_id is not None and attempt.endpoint_id in ledger.dispatched:
+                # See HybridRouter.chat_completion: the plan can name an endpoint a
+                # substituted primary already ran, and it must not run twice.
+                continue
+            failures = len(ledger.errors)
+            outcome = StreamOutcome()
+            # Closed with this generator, so a client that leaves closes the
+            # backend's stream at once rather than whenever it is collected.
+            async with aclosing(
+                stream_attempt(
+                    router._pool_attempt(model_id, attempt, routing_options, decision, index),
+                    model_id=model_id,
+                    messages=messages,
+                    params=params,
+                    ledger=ledger,
+                    outcome=outcome,
+                    lead_frame=history_frame,
+                    remember=remember,
+                )
+            ) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+            if outcome.served:
+                return
+            if len(ledger.errors) > failures and ledger.refusals_end_plan(model_id):
+                break
+        ledger.raise_after(lambda: _nothing_attempted(model_id))
 
 
 def _attempt_options(
