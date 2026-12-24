@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AdminRecentRequestItem, AdminRecentRequestsResponse } from '@/lib/api/admin';
@@ -812,9 +812,11 @@ describe('RequestsTab total and paging', () => {
     expect(await screen.findByText('50+ entries')).toBeInTheDocument();
     expect(screen.getByText('(page 1)')).toBeInTheDocument();
     expect(screen.queryByLabelText('Page number to jump to')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+    const pager = screen.getByText('Next').closest('div')!;
+    const nextButton = within(pager).getByRole('button', { name: 'Next' });
+    expect(nextButton).toBeEnabled();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    fireEvent.click(nextButton);
     await waitFor(() =>
       // offset is the 2nd positional argument of listRecentRequests.
       expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(50),
@@ -829,16 +831,17 @@ describe('RequestsTab total and paging', () => {
     render(<RequestsTab />);
 
     await screen.findByText('100 entries');
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    const pager = screen.getByText('Next').closest('div')!;
+    fireEvent.click(within(pager).getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(50));
     await screen.findByText(/^51\D100 of 100$/);
-    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+    expect(within(pager).getByRole('button', { name: 'Next' })).toBeEnabled();
 
     // And the last page is where has_more runs out.
     mockPage({ total: 100, total_exact: true, has_more: false });
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    fireEvent.click(within(pager).getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(100));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled());
+    await waitFor(() => expect(within(pager).getByRole('button', { name: 'Next' })).toBeDisabled());
   });
 
   it('asks for a fresh total on Refresh, not on an ordinary load', async () => {
@@ -850,7 +853,10 @@ describe('RequestsTab total and paging', () => {
     // refresh is the 9th positional argument of listRecentRequests.
     expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[8]).toBe(false);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    const refreshButton = within(screen.getByText('Refresh').closest('div')!).getByRole('button', {
+      name: 'Refresh',
+    });
+    fireEvent.click(refreshButton);
     await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[8]).toBe(true));
   });
 });
@@ -900,7 +906,10 @@ describe('RequestsTab sources', () => {
     });
   });
 
-  afterEach(cleanup);
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+  });
 
   it('lists only interactive requests on Recent Requests and points to the batch list', async () => {
     render(<RequestsTab />);
@@ -1055,10 +1064,14 @@ describe('RequestsTab sources', () => {
     );
 
     // A model typed instead matches every id that contains it, as on Recent Requests.
+    vi.useFakeTimers();
     fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
       target: { value: 'gemma' },
     });
-    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[3]).toBe('gemma'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[3]).toBe('gemma');
     expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[9]?.modelExact).toBeUndefined();
   });
 
