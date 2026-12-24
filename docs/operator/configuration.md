@@ -154,8 +154,11 @@ and availability apply on top of it without editing it.
 
 - Provider, key and route changes reach every backend process within about ten
   seconds. **Applied in each backend process** (**Admin → Routing → Models**)
-  shows which have; compare it with your own list, since a stale process never
-  counts as updated. Changes marked **Restart required** need a restart.
+  shows how many reporting processes applied the current revision. Expand
+  **Missing heartbeats** to inspect the last reports from other processes.
+  They may still serve requests. Check your deployment's process list before
+  assuming the change reached every process.
+  Changes marked **Restart required** need a restart.
 - A process that can't apply a model's change keeps its old routes, shows the
   model as not applied and retries. A route whose host doesn't resolve holds
   back only itself, keeps its previous target, and is retried about once a
