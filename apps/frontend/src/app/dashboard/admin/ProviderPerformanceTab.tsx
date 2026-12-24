@@ -127,11 +127,34 @@ function ScatterDot(props: { cx?: number; cy?: number; fill?: string; fillOpacit
   return <circle cx={cx} cy={cy} r={SCATTER_DOT_RADIUS} fill={fill} fillOpacity={fillOpacity} />;
 }
 
+// One of each for every draw: Recharts draws all the circles again when it is given another
+// element, label or formatter, and a drag to zoom redraws the card with every mouse move.
+const SCATTER_DOT = <ScatterDot />;
+const SCATTER_TICK = { fontSize: 10, fill: '#6b7280' };
+const SCATTER_X_LABEL = {
+  value: 'Input length (tokens)',
+  position: 'insideBottom',
+  offset: -10,
+  style: { fontSize: 11, fill: '#6b7280' },
+} as const;
+const SCATTER_Y_LABEL = {
+  value: 'TTFT (ms)',
+  angle: -90,
+  position: 'insideLeft',
+  style: { fontSize: 11, fill: '#6b7280', textAnchor: 'middle' },
+} as const;
+const formatInputLength = (tokens: number) => Number(tokens).toLocaleString();
+
 function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
-  const safePoints = model.points.filter((p) => p.prompt_tokens > 0);
-  const cached = safePoints.filter((p) => p.cache_hit === true);
-  const uncached = safePoints.filter((p) => p.cache_hit === false);
-  const unknownCache = safePoints.filter((p) => p.cache_hit === null);
+  const { safePoints, cached, uncached, unknownCache } = useMemo(() => {
+    const points = model.points.filter((p) => p.prompt_tokens > 0);
+    return {
+      safePoints: points,
+      cached: points.filter((p) => p.cache_hit === true),
+      uncached: points.filter((p) => p.cache_hit === false),
+      unknownCache: points.filter((p) => p.cache_hit === null),
+    };
+  }, [model.points]);
   const heading = `${model.model_id} · ${model.provider}`;
 
   const [xDomain, setXDomain] = useState<AxisDomain>(['auto', 'auto']);
@@ -374,14 +397,9 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
               allowDataOverflow
               height={X_AXIS_HEIGHT}
               ticks={xScale === 'log' && xTicks.length > 0 ? xTicks : undefined}
-              tickFormatter={(v: number) => Number(v).toLocaleString()}
-              tick={{ fontSize: 10, fill: '#6b7280' }}
-              label={{
-                value: 'Input length (tokens)',
-                position: 'insideBottom',
-                offset: -10,
-                style: { fontSize: 11, fill: '#6b7280' },
-              }}
+              tickFormatter={formatInputLength}
+              tick={SCATTER_TICK}
+              label={SCATTER_X_LABEL}
             />
             <YAxis
               type="number"
@@ -391,13 +409,8 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
               scale={yScale}
               domain={yScale === 'log' ? [Math.max(visibleYMin, 1), visibleYMax] : yDomain}
               allowDataOverflow
-              tick={{ fontSize: 10, fill: '#6b7280' }}
-              label={{
-                value: 'TTFT (ms)',
-                angle: -90,
-                position: 'insideLeft',
-                style: { fontSize: 11, fill: '#6b7280', textAnchor: 'middle' },
-              }}
+              tick={SCATTER_TICK}
+              label={SCATTER_Y_LABEL}
             />
             <Tooltip
               cursor={{ strokeDasharray: '3 3' }}
@@ -411,21 +424,21 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
               data={cached}
               fill="#10b981"
               fillOpacity={0.6}
-              shape={<ScatterDot />}
+              shape={SCATTER_DOT}
             />
             <Scatter
               name="Measured miss"
               data={uncached}
               fill="#64748b"
               fillOpacity={0.6}
-              shape={<ScatterDot />}
+              shape={SCATTER_DOT}
             />
             <Scatter
               name="Unknown"
               data={unknownCache}
               fill="#f59e0b"
               fillOpacity={0.5}
-              shape={<ScatterDot />}
+              shape={SCATTER_DOT}
             />
             {showDragArea ? (
               <ReferenceArea
