@@ -157,6 +157,16 @@ msgid "`401` (`unauthorized`)"
 msgstr ""
 
 #: ../operator/research-platform.md:10
+msgid "The stored list doesn't parse"
+msgstr "存储的列表无法解析"
+
+#: ../operator/research-platform.md:10
+msgid ""
+"`503` (`research_auth_unavailable`): it accepts no token, not even one "
+"from a list in the environment"
+msgstr "`503`（`research_auth_unavailable`）：不接受任何 token，连环境变量里那份列表中的 token 也不接受"
+
+#: ../operator/research-platform.md:10
 msgid ""
 "Settings were last read more than 30 seconds ago, so the process can't "
 "confirm its configuration is current"

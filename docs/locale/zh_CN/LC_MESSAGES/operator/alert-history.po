@@ -528,14 +528,22 @@ msgstr "读取者 token 只能用于读取端点，写入者 token 只能用于�
 
 #: ../operator/alert-history.md:123
 msgid ""
-"Credentials fail closed. If a list doesn't parse, or a worker's settings "
-"snapshot (re-read every 10 seconds) was last confirmed more than 30 "
-"seconds ago, no history token is accepted; admins still get in with their"
-" own credentials. So a revoked credential stops working everywhere within"
-" about 30 seconds."
+"Saving a list that doesn't parse, or that shares an id or hash with the "
+"other list, is refused. A gateway doesn't start with a list in its "
+"environment that doesn't parse, unless a valid one is stored."
 msgstr ""
-"凭据在出错时一律拒绝。如果某个列表无法解析，或某个 worker 的设置快照（每 10 秒重新读取）最后一次确认在 30 秒之前，就不接受任何历史"
-" token；管理员仍可用自己的凭据访问。因此被吊销的凭据会在约 30 秒内在所有地方失效。"
+"无法解析的列表，以及与另一个列表有相同 id 或哈希的列表，都不能保存。如果环境变量里的列表无法解析，又没有存储一份有效的列表，网关就不会启动。"
+
+#: ../operator/alert-history.md:125
+msgid ""
+"Credentials fail closed. If a stored list doesn't parse, or a worker's "
+"settings snapshot (re-read every 10 seconds) was last confirmed more than"
+" 30 seconds ago, no history token is accepted; admins still get in with "
+"their own credentials. So a revoked credential stops working everywhere "
+"within about 30 seconds."
+msgstr ""
+"凭据在出错时一律拒绝。如果存储的某个列表无法解析，或某个 worker 的设置快照（每 10 秒重新读取）最后一次确认在 30 "
+"秒之前，就不接受任何历史 token；管理员仍可用自己的凭据访问。因此被吊销的凭据会在约 30 秒内在所有地方失效。"
 
 #: ../operator/alert-history.md:125
 msgid ""
