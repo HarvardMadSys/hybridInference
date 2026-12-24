@@ -623,7 +623,7 @@ def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() ->
 
 
 def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
-    """One solve loads both run-scoped images; only tutorial scopes are written."""
+    """The default solve loads both run-scoped images; only tutorial scopes are written."""
     job = _workflow("ci.yml")["jobs"]["tutorial-e2e"]
     assert job["runs-on"] == "ubuntu-24.04-arm"
     assert job["permissions"] == {"contents": "read", "packages": "read"}
@@ -636,6 +636,7 @@ def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
     assert build["uses"] == TUTORIAL_BAKE
     action = yaml.safe_load((ROOT / TUTORIAL_BAKE / "action.yml").read_text())
     assert action["runs"] == {"using": "node24", "main": "index.cjs"}
+    assert action["inputs"]["mode"]["default"] == "parallel"
     bake = json.loads((ROOT / "ops/ci/tutorial-bake.json").read_text(encoding="utf-8"))
     assert bake["variable"] == {"COMPOSE_PROJECT_NAME": {"default": None}}
     assert bake["group"]["default"]["targets"] == ["backend", "frontend"]
@@ -655,33 +656,73 @@ def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
         assert bake["target"][image] == target
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node for the local action")
-@pytest.mark.parametrize("exit_code", [0, 17])
-def test_tutorial_bake_loads_both_targets_and_propagates_docker_status(tmp_path, exit_code):
-    docker = tmp_path / "docker"
-    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit "$BAKE_STATUS"\n')
-    docker.chmod(0o755)
-    result = subprocess.run(
-        ["node", str(ROOT / TUTORIAL_BAKE / "index.cjs")],
-        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "BAKE_STATUS": str(exit_code)},
+def _run_tutorial_bake(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("requires Node for the local action")
+    return subprocess.run(
+        [node, str(ROOT / TUTORIAL_BAKE / "index.cjs")],
+        env={"PATH": str(tmp_path), **env},  # Never fall back to the host's Docker.
         cwd=ROOT,
         text=True,
         capture_output=True,
         check=False,
     )
-    assert result.stdout.splitlines() == [
-        "buildx",
-        "bake",
-        "-f",
-        "ops/ci/tutorial-bake.json",
-        "--load",
-    ]
-    assert result.returncode == exit_code
+
+
+@pytest.mark.parametrize(
+    ("mode", "first_status", "frontend_status", "exit_code", "calls"),
+    [
+        ("parallel", "0", "0", 0, [[]]),
+        ("parallel", "17", "0", 17, [[]]),
+        ("parallel", "TERM", "0", 1, [[]]),
+        ("serial", "0", "0", 0, [["backend"], ["frontend"]]),
+        ("serial", "17", "0", 17, [["backend"]]),
+        ("serial", "TERM", "0", 1, [["backend"]]),
+        ("serial", "0", "23", 23, [["backend"], ["frontend"]]),
+        ("serial", "0", "TERM", 1, [["backend"], ["frontend"]]),
+        ("--push", "0", "0", 1, []),
+    ],
+)
+def test_tutorial_bake_runs_exact_commands_and_stops_on_failure(
+    tmp_path: Path,
+    mode: str,
+    first_status: str,
+    frontend_status: str,
+    exit_code: int,
+    calls: list[list[str]],
+) -> None:
+    """Each call records its argv. No target means Bake's parallel default group."""
+    docker = tmp_path / "docker"
+    docker.write_text(
+        r"""#!/bin/sh
+printf '%s\n' docker "$@"
+status=$FIRST_STATUS
+if [ "$6" = frontend ]; then status=$FRONTEND_STATUS; fi
+if [ "$status" = TERM ]; then kill -TERM $$; fi
+exit "$status"
+"""
+    )
+    docker.chmod(0o755)
+    result = _run_tutorial_bake(
+        tmp_path, INPUT_MODE=mode, FIRST_STATUS=first_status, FRONTEND_STATUS=frontend_status
+    )
+    command = ["docker", "buildx", "bake", "-f", "ops/ci/tutorial-bake.json", "--load"]
+    assert result.stdout.splitlines() == [arg for targets in calls for arg in command + targets]
+    assert result.returncode == exit_code, result.stderr
+
+
+def test_tutorial_bake_fails_if_docker_cannot_start(tmp_path: Path) -> None:
+    result = _run_tutorial_bake(tmp_path, INPUT_MODE="serial")
+    assert result.returncode != 0
+    assert "ENOENT" in result.stderr
 
 
 def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
     """Only the first failure is tolerated. Cancellation and a failed retry stop the run."""
-    steps = _workflow("ci.yml")["jobs"]["tutorial-e2e"]["steps"]
+    job = _workflow("ci.yml")["jobs"]["tutorial-e2e"]
+    assert job["if"].startswith("!cancelled() &&")
+    steps = job["steps"]
     setup, fresh = [s for s in steps if "docker/setup-buildx-action@" in s.get("uses", "")]
     build, retry = [s for s in steps if s.get("uses") == TUTORIAL_BAKE]
     check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
@@ -689,10 +730,13 @@ def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
     order = [steps.index(s) for s in (setup, build, fresh, retry, check, start)]
     assert order == sorted(order)
     assert any("BUILDX_CONFIG=${RUNNER_TEMP}/buildx" in s.get("run", "") for s in steps[: order[0]])
+    assert setup["uses"] == fresh["uses"]
+    assert "with" not in setup and "with" not in fresh  # Each gets a new default builder.
     assert build["continue-on-error"] is True
+    # Neither guard admits a cancelled outcome or overrides GitHub's implicit success().
     assert fresh["if"] == retry["if"] == f"steps.{build['id']}.outcome == 'failure'"
-    assert retry["uses"] == build["uses"]
-    assert "with" not in build and "with" not in retry
+    assert "with" not in build
+    assert retry["with"] == {"mode": "serial"}
     for step in (setup, build, check, start):
         assert "if" not in step  # GitHub's implicit success() gate.
     for step in (setup, fresh, retry, check, start):
