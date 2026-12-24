@@ -15,8 +15,9 @@ exclusive of each other on ``POST /v1/batches``:
   (status ``validating``); one bad line fails the batch before anything runs.
   Results arrive as ``output_file_id`` / ``error_file_id``.
 
-Targets: ``/v1/chat/completions``, ``/v1/embeddings``, ``/v1/responses``
-(independent, unstored requests only) and ``/v1/messages`` (Anthropic Messages
+Targets: ``/v1/chat/completions``, ``/v1/completions`` (untemplated text
+completions, on models a self-hosted engine serves), ``/v1/embeddings``,
+``/v1/responses`` (independent, unstored requests only) and ``/v1/messages`` (Anthropic Messages
 bodies, our extension of the OpenAI shape), inline or from a file, whenever
 ``BATCH_ENABLED`` is on. A Messages batch names the Anthropic API version its
 requests are checked and run under in the ``anthropic-version`` header

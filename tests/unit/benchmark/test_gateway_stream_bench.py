@@ -15,11 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from ops.dev.bench_gateway_runner import _LatencyHistogram
-from ops.dev.gateway_stream_bench import (
+from benchmark.common.gateway_runner import _LatencyHistogram
+from benchmark.common.harness import compile_go_engine, default_bench_db_name
+from benchmark.streaming.run import (
     _aggregate_trials,
-    compile_go_engine,
-    default_bench_db_name,
     diagnose_first_bottleneck,
     format_markdown_report,
 )
@@ -532,3 +531,16 @@ def test_diagnose_rejects_failed_request_log_writes_single_and_aggregated() -> N
     diag_agg = diagnose_first_bottleneck([agg])
     assert diag_agg["passed_all"] is False
     assert any("log_write_failures=5" in r for r in diag_agg["reasons"])
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="requires make")
+def test_streaming_make_entrypoint() -> None:
+    """Show help from the repository root without starting the gateway."""
+    result = subprocess.run(
+        ["make", "bench-streaming", "UV_RUN=env", "ARGS=--help"],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--concurrencies" in result.stdout

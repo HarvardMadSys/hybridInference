@@ -317,6 +317,8 @@ def _uncharged_failure_event(exc: BaseException) -> str | None:
     :func:`failure_may_lose_prefix_cache` reads the same classification, so the
     two cannot disagree about which failures are the endpoint's.
     """
+    if getattr(exc, "uncharged_policy_refusal", False) is True:
+        return "security_policy_skip_breaker"
     if isinstance(exc, KeyPoolRoleRestricted):
         # The endpoint holds no key this caller's *tier* may spend, but it is
         # still serving the tiers that own those keys — nothing was even sent

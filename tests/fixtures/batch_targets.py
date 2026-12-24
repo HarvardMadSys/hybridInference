@@ -39,6 +39,9 @@ PRICING = {
 
 
 class _Upstream(BaseAdapter):
+    # An engine route, so it serves /v1/completions (a text completion) too.
+    serves_text_completions = True
+
     def __init__(self, model: str = MODEL) -> None:
         super().__init__(
             ModelConfig(
@@ -136,6 +139,7 @@ def _owner() -> dict[str, Any]:
 
 _BODIES = {
     "chat": {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+    "completions": {"model": MODEL, "prompt": "Once upon", "max_tokens": 8},
     "embeddings": {"model": EMBED, "input": "hello"},
     "messages": {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]},
     "responses": {"model": MODEL, "input": "hi", "store": False},

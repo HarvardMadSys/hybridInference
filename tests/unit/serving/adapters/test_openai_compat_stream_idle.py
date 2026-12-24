@@ -217,3 +217,30 @@ async def test_env_override_widens_the_budget(monkeypatch):
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "2")
     _serve(monkeypatch, steps)
     assert _text(await _collect(_adapter())) == "late"
+
+
+async def test_slow_consumer_pause_at_yield_is_not_charged_to_upstream_idle(monkeypatch):
+    """Pausing between yields for longer than the idle budget must not trip the idle clock."""
+    monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.05")
+    _serve(
+        monkeypatch,
+        [
+            (0.0, _frame({"role": "assistant"})),
+            (0.0, _frame({"content": "a"})),
+            (0.0, _frame({"content": "b"})),
+            (0.0, _frame({"content": "c"})),
+            (0.0, _frame({}, finish_reason="stop")),
+            (0.0, _DONE),
+        ],
+    )
+
+    seen: list[str] = []
+    async for chunk in _adapter().stream_chat_completion([{"role": "user", "content": "hi"}]):
+        if isinstance(chunk, dict):
+            for choice in chunk.get("choices") or ():
+                if text := (choice.get("delta") or {}).get("content"):
+                    seen.append(text)
+        # Consumer pauses 3x the idle budget at yield; upstream was never quiet.
+        await asyncio.sleep(0.12)
+
+    assert "".join(seen) == "abc"

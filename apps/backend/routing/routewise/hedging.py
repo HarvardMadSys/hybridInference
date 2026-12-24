@@ -96,6 +96,7 @@ class HedgedAdapter(BaseAdapter):
         stream_race_deadline_sec: float | None = _STREAM_RACE_DEADLINE_SECONDS,
         primary_release_handoff: Callable[[], Callable[[], None]] | None = None,
         backup_after_primary_failure: Callable[[BaseException], bool] | None = None,
+        fork_bundle_lease: Callable[[], Any] | None = None,
     ) -> None:
         if event_sink is None:
             raise TypeError("event_sink is required")
@@ -123,6 +124,7 @@ class HedgedAdapter(BaseAdapter):
         self.backup_release = backup_release
         self.primary_release_handoff = primary_release_handoff
         self.backup_after_primary_failure = backup_after_primary_failure
+        self._fork_bundle_lease = fork_bundle_lease
         self._primary_released = False
         self._stream_primary_cleanup_task: asyncio.Task[None] | None = None
         self.checkpoint_backup_selector = checkpoint_backup_selector
@@ -259,15 +261,26 @@ class HedgedAdapter(BaseAdapter):
             _cancel_task(primary_next_task)
             return
 
+        bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+
         async def _close_then_release() -> None:
             try:
                 _cancel_task(primary_next_task)
                 await _safe_await_task(primary_next_task)
                 await _safe_aclose(primary_gen)
             finally:
-                release()
+                try:
+                    release()
+                finally:
+                    if bundle_lease is not None:
+                        bundle_lease.release()
 
-        task = asyncio.create_task(_close_then_release())
+        try:
+            task = asyncio.create_task(_close_then_release())
+        except BaseException:
+            if bundle_lease is not None:
+                bundle_lease.release()
+            raise
         detached_tasks.track(task, name="hedge_cleanup")
         self._stream_primary_cleanup_task = task
         task.add_done_callback(_consume_task_result)
@@ -284,9 +297,11 @@ class HedgedAdapter(BaseAdapter):
         *,
         next_task: asyncio.Task[Any] | None = None,
         close_generator: bool = False,
+        captured_dispatch: CheckpointBackupDispatch[BaseAdapter] | None = None,
+        captured_generator: AsyncGenerator[str, None] | None = None,
     ) -> None:
         """Release a stream backup's capacity once its generator/task stops."""
-        dispatch = self._stream_backup_dispatch
+        dispatch = captured_dispatch or self._stream_backup_dispatch
         if dispatch is None or self._stream_backup_released:
             return
         cleanup_task = self._stream_backup_cleanup_task
@@ -297,11 +312,12 @@ class HedgedAdapter(BaseAdapter):
             return
         # Provider capacity remains held until the generator/task has
         # actually stopped.
+        gen_to_close = captured_generator or self._stream_backup_gen
         try:
             _cancel_task(next_task)
             await _safe_await_task(next_task)
-            if close_generator and self._stream_backup_gen is not None:
-                await _safe_aclose(self._stream_backup_gen)
+            if close_generator and gen_to_close is not None:
+                await _safe_aclose(gen_to_close)
         finally:
             self._stream_backup_released = True
             self._finish_backup(dispatch)
@@ -320,12 +336,28 @@ class HedgedAdapter(BaseAdapter):
         ):
             return
         self._stream_backup_cleanup_owns_generator = close_generator
-        task = asyncio.create_task(
-            self._finish_stream_backup(
-                next_task=next_task,
-                close_generator=close_generator,
-            )
-        )
+        captured_dispatch = self._stream_backup_dispatch
+        captured_generator = self._stream_backup_gen
+        bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+
+        async def _drain_backup_then_release_lease() -> None:
+            try:
+                await self._finish_stream_backup(
+                    next_task=next_task,
+                    close_generator=close_generator,
+                    captured_dispatch=captured_dispatch,
+                    captured_generator=captured_generator,
+                )
+            finally:
+                if bundle_lease is not None:
+                    bundle_lease.release()
+
+        try:
+            task = asyncio.create_task(_drain_backup_then_release_lease())
+        except BaseException:
+            if bundle_lease is not None:
+                bundle_lease.release()
+            raise
         detached_tasks.track(task, name="hedge_cleanup")
         self._stream_backup_cleanup_task = task
         task.add_done_callback(_consume_task_result)
@@ -403,11 +435,12 @@ class HedgedAdapter(BaseAdapter):
                     exc = task.exception()
                     if exc is not None:
                         if task is primary_task:
-                            self.event_sink.record_failure(
-                                primary_endpoint,
-                                reason=exc.__class__.__name__,
-                                exc=exc,
-                            )
+                            if not getattr(exc, "uncharged_policy_refusal", False):
+                                self.event_sink.record_failure(
+                                    primary_endpoint,
+                                    reason=exc.__class__.__name__,
+                                    exc=exc,
+                                )
                             self._record_leg_failure(self.primary, primary_endpoint, exc)
                             primary_error = exc
                             # The primary's call is over; a backup may still be
@@ -430,11 +463,12 @@ class HedgedAdapter(BaseAdapter):
                         else:
                             if not isinstance(exc, HedgeBackupUnavailable):
                                 backup_endpoint = _endpoint_id_from_adapter(self.backup)
-                                self.event_sink.record_failure(
-                                    backup_endpoint,
-                                    reason=exc.__class__.__name__,
-                                    exc=exc,
-                                )
+                                if not getattr(exc, "uncharged_policy_refusal", False):
+                                    self.event_sink.record_failure(
+                                        backup_endpoint,
+                                        reason=exc.__class__.__name__,
+                                        exc=exc,
+                                    )
                                 self._record_leg_failure(self.backup, backup_endpoint, exc)
                     else:
                         # Winner found -- cancel the loser.
@@ -732,9 +766,12 @@ class HedgedAdapter(BaseAdapter):
                         primary_next_task = None
                         # Its answer, if any, will not be relayed.
                         dispatch_watch.report_attempt_ended(primary_leg)
-                        self.event_sink.record_failure(
-                            primary_endpoint, reason=e.__class__.__name__, exc=e
-                        )
+                        if not (
+                            not primary_buffer and getattr(e, "uncharged_policy_refusal", False)
+                        ):
+                            self.event_sink.record_failure(
+                                primary_endpoint, reason=e.__class__.__name__, exc=e
+                            )
                         self._record_leg_failure(self.primary, primary_endpoint, e)
                         # The primary's stream raised, so it has stopped; a
                         # backup may carry the request on its own capacity.
@@ -783,9 +820,12 @@ class HedgedAdapter(BaseAdapter):
                         )
                         if not isinstance(e, HedgeBackupUnavailable):
                             endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                            self.event_sink.record_failure(
-                                endpoint, reason=e.__class__.__name__, exc=e
-                            )
+                            if not (
+                                not backup_buffer and getattr(e, "uncharged_policy_refusal", False)
+                            ):
+                                self.event_sink.record_failure(
+                                    endpoint, reason=e.__class__.__name__, exc=e
+                                )
                             self._record_leg_failure(self.backup, endpoint, e)
                         backup_next_task = None
 

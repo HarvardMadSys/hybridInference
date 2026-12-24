@@ -40,11 +40,11 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin._common import _require_aware_utc, _truncate_hour
-from serving.servers.routewise_rebuild import rebuild_routewise_routers
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/admin")
+logger = get_logger(__name__)
 
 _PROVIDER_STATS_MAX_DAYS = 90
 _PROVIDER_STATS_DEFAULT_DAYS = 7
@@ -224,16 +224,35 @@ async def admin_set_provider_disabled(
     affected_models = by_provider.get(provider, (set(), set()))[0]
 
     resolver = getattr(services, "disabled_provider_resolver", None)
+    reconciler = services.routing_reconciler
     if payload.disabled:
         await op_store.set_provider_disabled(provider, admin_id)
+        reconciler.security_gate.observe_disabled_providers(
+            frozenset({provider}),
+            local_fence=True,
+        )
         if resolver is not None:
             resolver.set_disabled(provider)
     else:
         await op_store.clear_provider_disabled(provider)
-        if resolver is not None:
-            resolver.clear_disabled(provider)
+        try:
+            await reconciler.refresh_disabled_providers(op_store)
+        except Exception:
+            logger.warning(
+                "Failed to reload disabled provider set after re-enabling %s; keeping existing fences until reconciliation",
+                provider,
+                exc_info=True,
+            )
+            if resolver is not None:
+                resolver.clear_disabled(provider)
 
-    rebuild_routewise_routers(services)
+    targets = (
+        sorted(affected_models)
+        if payload.disabled
+        else sorted(set(reconciler.live_table.all_bundles()) | set(affected_models))
+    )
+    for mid in targets:
+        await reconciler.reconcile_after_committed_write(mid, op_store=op_store)
 
     # The provider is the target; it is not a user, so target_user_id stays NULL.
     await log_admin_action(

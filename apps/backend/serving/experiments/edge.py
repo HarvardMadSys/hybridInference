@@ -79,8 +79,6 @@ class Capture:
     body: Mapping[str, Any]
     #: Its body as sent, which its shadow parses again for itself.
     raw_body: bytes
-    #: Whether it came in through ``/v1/completions``.
-    legacy_prompt: bool = False
     origin: ClientOrigin
     #: The authenticated caller.
     user_ctx: Mapping[str, Any]
@@ -93,17 +91,15 @@ def _runner(services: Any) -> ExperimentRunner | None:
     return runner if runner is not None and runner.watching() else None
 
 
-def capture_for(surface: str, *, legacy_prompt: bool = False) -> Callable[..., AsyncIterator[None]]:
+def capture_for(surface: str) -> Callable[..., AsyncIterator[None]]:
     """The copy point of a route serving *surface*, to declare last among its dependencies.
 
     Declare it with ``scope="request"``, after the route's concurrency
     dependency, as ``_experiment=Depends(capture_for("chat"), scope="request")``.
 
     Args:
-        surface: The API the route serves: ``chat``, ``completions``,
-            ``responses`` or ``messages``.
-        legacy_prompt: Whether the route serves its body's ``prompt`` as one
-            user message (``/v1/completions``).
+        surface: The API the route serves: ``chat``, ``completions``
+            (``/completion``), ``responses`` or ``messages``.
     """
 
     async def experiment_capture(
@@ -114,7 +110,7 @@ def capture_for(surface: str, *, legacy_prompt: bool = False) -> Callable[..., A
         runner = _runner(getattr(request.app.state, "services", None))
         fork = None
         if runner is not None:
-            fork = await _take(runner, request, user_ctx, surface, legacy_prompt)
+            fork = await _take(runner, request, user_ctx, surface)
         if fork is None:
             yield
             return
@@ -140,7 +136,6 @@ async def _take(
     request: Request,
     user_ctx: Mapping[str, Any],
     surface: str,
-    legacy_prompt: bool,
 ) -> ExperimentFork | None:
     """Hand *request* to *runner*; its sample's mark, or None. Never raises."""
     try:
@@ -160,7 +155,6 @@ async def _take(
                 surface=surface,
                 body=body,
                 raw_body=raw_body,
-                legacy_prompt=legacy_prompt,
                 origin=client_origin(request, authorization=headers.get("authorization")),
                 user_ctx=user_ctx,
             )

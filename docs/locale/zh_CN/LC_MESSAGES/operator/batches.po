@@ -226,12 +226,17 @@ msgid ""
 "`batch_webhooks`, `batch_webhook_events`, `batch_model_limits`, "
 "`batch_user_state`, `batch_interactive_load` and `batch_read_leases`. "
 "Each request a batch runs is an `api_logs` row with `batch_job_id`. "
-"Permanently deleting a user deletes their batches, files, idempotency "
-"records and webhook."
+"That row stores the answer without its per-token logprobs, which the "
+"batch's results keep in full. In the row, each choice's `logprobs` reads "
+"`{\"omitted\": \"logprobs\", \"tokens\": n}`, where `n` is the number of "
+"tokens they covered. Permanently deleting a user deletes their batches, "
+"files, idempotency records and webhook."
 msgstr ""
 "批次保存在运行数据存储中：`batch_jobs`、`batch_items`、`batch_attempts`（每次尝试一行，含其费用）、`batch_idempotency`、`batch_files`、`batch_file_chunks`、`batch_webhooks`、`batch_webhook_events`、`batch_model_limits`、`batch_user_state`、`batch_interactive_load`"
 " 和 `batch_read_leases`。批次运行的每个请求都是一条设置了 `batch_job_id` 的 `api_logs` "
-"记录。永久删除用户会删除其批次、文件、幂等记录和 webhook。"
+"记录。这条记录保存的回答不含逐 token 的 logprobs，完整的 logprobs 保留在批次结果中。在这条记录中，每个 choice 的 "
+"`logprobs` 为 `{\"omitted\": \"logprobs\", \"tokens\": n}`，其中 `n` 是它们覆盖的 token 数。"
+"永久删除用户会删除其批次、文件、幂等记录和 webhook。"
 
 #: ../operator/batches.md:28
 msgid "Watching batch work"
@@ -840,6 +845,25 @@ msgid ""
 "routes are switched-off lab routes (below)."
 msgstr "没有允许批量路由的模型，其批次会被拒绝（`batch_route_unavailable`，`400`），排队的条目也会以同样方式失败。升级后，这可能影响只有云路由的模型：如果希望它们排队的批次完成，请允许其中一条路由。例外是批量路由全部是已关闭的实验室路由的模型（见下文）。"
 
+#: ../operator/batches.md:116
+msgid ""
+"A text-completions batch needs a batch-allowed route of its model with "
+"`kind` `vllm` or `sglang` and no `admission` (a Nimbus admission process "
+"admits chat streams only): without one it's refused, and its queued items "
+"fail, the same way."
+msgstr ""
+"文本补全批次需要其模型有一条允许批量、`kind` 为 `vllm` 或 `sglang` 且没有 `admission` 的路由"
+"（Nimbus 准入进程只接纳聊天流）：没有时，批次会以同样方式被拒绝，排队的条目也会以同样方式失败。"
+
+#: ../operator/batches.md:117
+msgid ""
+"A `model_type: completion` model takes text-completions batches only. A "
+"chat completions, Messages or Responses batch that names it is refused "
+"when it's created."
+msgstr ""
+"`model_type: completion` 的模型只接受文本补全批次。指定它的 Chat Completions、Messages 或 "
+"Responses 批次会在创建时被拒绝。"
+
 #: ../operator/batches.md:117
 msgid "Lab machines"
 msgstr "实验室机器"
@@ -1069,6 +1093,13 @@ msgid ""
 "wait until every process runs the new version;"
 msgstr "旧进程会以 `400` 拒绝 Messages 目标的创建请求；请重试，或等到所有进程都运行新版本；"
 
+#: ../operator/batches.md:159
+msgid ""
+"an old process never runs a text-completions batch, and refuses to create"
+" one with `400`; retry the create, or wait until every process runs the "
+"new version;"
+msgstr "旧进程从不运行文本补全批次，并以 `400` 拒绝创建这类批次；请重试创建请求，或等到所有进程都运行新版本；"
+
 #: ../operator/batches.md:158
 msgid ""
 "an old process ignores an `anthropic-version` header or "
@@ -1189,6 +1220,15 @@ msgid ""
 msgstr ""
 "回滚到 #1660 或之后的版本：通过 `/v1/batches` 创建的 Messages "
 "批次。该版本既不运行也不让它们过期，但可以取消和删除它们。"
+
+#: ../operator/batches.md:191
+msgid ""
+"To a version from before text-completions batches: those batches. That "
+"version neither runs nor expires them, though it can cancel and delete "
+"them."
+msgstr ""
+"回滚到尚无文本补全批次的版本：这些批次。该版本既不运行也不让它们过期，"
+"但可以取消和删除它们。"
 
 #: ../operator/batches.md:189
 msgid ""

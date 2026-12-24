@@ -1164,16 +1164,10 @@ async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_l
         monkeypatch,
     )
 
-    real_wait_for = asyncio.wait_for
-
-    async def fast_wait_for(awaitable, timeout=None):
-        shortened = 0.01 if timeout is not None and timeout > 0.01 else timeout
-        return await real_wait_for(awaitable, timeout=shortened)
-
-    # Keepalive lives in StreamSession (completions_stream); patch its asyncio.
+    # Keepalive lives in StreamSession (completions_stream).
     from serving.servers.routers import completions_stream
 
-    monkeypatch.setattr(completions_stream.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setattr(completions_stream, "_KEEPALIVE_INTERVAL", 0.01)
 
     transport = ASGITransport(app=app)
     async with (
@@ -1332,6 +1326,38 @@ async def test_a_buffered_reply_is_logged_with_the_reasoning_its_client_declined
     assert "reasoning_content" not in db_kwargs["response"]["choices"][0]["message"]
     unfiltered = db_kwargs["unfiltered_response"]["choices"][0]["message"]
     assert unfiltered["reasoning_content"] == "Let me see."
+
+
+@pytest.mark.asyncio
+async def test_an_online_reply_is_logged_with_its_logprobs(mock_log_store):
+    """Only a batch item's row leaves them out: its batch item stores them (bounded_log)."""
+    logprobs = {"content": [{"token": "Hi", "logprob": -0.5, "bytes": [72, 105]}]}
+
+    class LogprobsAdapter(DummyAdapter):
+        async def chat_completion(self, messages, **params):
+            reply = await super().chat_completion(messages, **params)
+            reply["choices"][0]["logprobs"] = logprobs
+            return reply
+
+    router = FixedRouter()
+    router.register_route("m", [(LogprobsAdapter(_mk_cfg("m")), 1.0)])
+    app = FastAPI(title="Online Logprobs App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        reply = await client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "Hi"}], "logprobs": True},
+        )
+
+    assert reply.json()["choices"][0]["logprobs"] == logprobs
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert db_kwargs["response"]["choices"][0]["logprobs"] == logprobs
+    assert db_kwargs["unfiltered_response"]["choices"][0]["logprobs"] == logprobs
 
 
 @pytest.mark.asyncio

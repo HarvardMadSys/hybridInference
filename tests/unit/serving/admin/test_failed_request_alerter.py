@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -71,6 +72,44 @@ def test_both_queries_exclude_gateway_model_not_found():
         # Must NOT use the broad substring form that would also drop upstream
         # provider 404s (e.g. "404, message='Not Found', url=...").
         assert "ILIKE '%not found%'" not in sql
+
+
+def _like(pattern: str, text: str) -> bool:
+    """SQL ``LIKE`` (no ESCAPE clause) with *pattern* as written inside an SQL string literal."""
+    regex = "".join(
+        ".*" if char == "%" else "." if char == "_" else re.escape(char)
+        for char in pattern.replace("''", "'")
+    )
+    return re.fullmatch(regex, text, re.DOTALL) is not None
+
+
+def test_every_query_excludes_a_request_sent_to_the_wrong_completions_endpoint():
+    """Chat to a completion model, or a text completion to a model no engine serves.
+
+    Both are the caller's to change. The gateway logs both by their messages
+    (``serving.protocols.text_completions``), except a Messages request's
+    rejection row, which keeps the code ``not_a_chat_model``. The patterns are
+    anchored at the start, so an upstream's 400 quoting either still counts.
+    """
+    from serving.admin.failed_request_alerter import (
+        FAILED_REQUEST_BREAKDOWN_SQL,
+        FAILED_REQUEST_COUNT_SQL,
+        FAILED_REQUEST_RATE_SQL,
+    )
+    from serving.protocols.text_completions import chat_refusal, text_completion_refusal
+
+    chat_to_completion_model = "This is not a chat model and thus not supported in the %"
+    text_to_chat_model = "Model ''%'' does not support /v1/completions, %"
+    for sql in (FAILED_REQUEST_COUNT_SQL, FAILED_REQUEST_BREAKDOWN_SQL, FAILED_REQUEST_RATE_SQL):
+        assert f"error NOT LIKE '{chat_to_completion_model}'" in sql
+        assert f"error NOT LIKE '{text_to_chat_model}'" in sql
+        assert "error <> 'not_a_chat_model'" in sql
+
+    for endpoint in ("v1/chat/completions", "v1/responses"):
+        assert _like(chat_to_completion_model, chat_refusal(endpoint))
+    assert _like(text_to_chat_model, text_completion_refusal("org/base-7b"))
+    upstream = f"ClientResponseError: 400, message={chat_refusal()!r}"
+    assert not _like(chat_to_completion_model, upstream)
 
 
 def test_both_queries_exclude_rate_limit_rejections_by_status():

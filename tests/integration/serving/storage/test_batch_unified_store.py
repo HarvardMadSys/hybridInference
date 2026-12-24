@@ -40,6 +40,12 @@ PREVIOUS_RELEASE_KINDS: frozenset[tuple[str, str]] = frozenset(
         ("anthropic", "messages"),
     }
 )
+#: ``SUPPORTED_JOB_KINDS`` as the release before text completions (dev
+#: ``b743c30a7``) shipped it.
+PRE_COMPLETIONS_KINDS: frozenset[tuple[str, str]] = PREVIOUS_RELEASE_KINDS | {
+    ("openai_inline", "messages"),
+    ("openai_file", "messages"),
+}
 
 
 @pytest_asyncio.fixture
@@ -167,6 +173,45 @@ async def test_a_previous_release_worker_matches_no_new_messages_batch(pool, sto
         return {row["id"] for row in rows}
 
     assert await matching(PREVIOUS_RELEASE_KINDS) == {legacy["id"], chat["id"]}
+    assert await matching(SUPPORTED_JOB_KINDS) == set(ids)
+
+
+async def test_a_worker_from_before_text_completions_matches_no_completions_batch(pool, store):
+    """A text completion batch waits for this release: the old worker neither runs nor sweeps it."""
+    user, model = _user(store), _model()
+    item = {"custom_id": "t", "model_id": model, "request": {"model": model, "prompt": "Hi"}}
+    inline = await _create(
+        store, user, [item], api_surface="openai_inline", target="completions",
+        endpoint="/v1/completions",
+    )  # fmt: skip
+    from_file = await _create(
+        store, user, [], api_surface="openai_file", phase="validating", input_file_id=None,
+        target="completions", endpoint="/v1/completions", model_ids=[model],
+    )  # fmt: skip
+    chat = await _create(
+        store, user, [{"custom_id": "c", "model_id": model, "request": {"model": model}}],
+        api_surface="openai_inline", target="chat", endpoint="/v1/chat/completions",
+    )  # fmt: skip
+    ids = [inline["id"], from_file["id"], chat["id"]]
+
+    async def matching(kinds: frozenset[tuple[str, str]]) -> set[str]:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT j.id FROM batch_jobs AS j "
+                f"WHERE j.id = ANY($1::text[]) AND {_supported_kinds_sql('j', kinds)}",
+                ids,
+            )
+        return {row["id"] for row in rows}
+
+    assert (
+        PRE_COMPLETIONS_KINDS
+        | {
+            ("openai_inline", "completions"),
+            ("openai_file", "completions"),
+        }
+        == SUPPORTED_JOB_KINDS
+    )
+    assert await matching(PRE_COMPLETIONS_KINDS) == {chat["id"]}
     assert await matching(SUPPORTED_JOB_KINDS) == set(ids)
 
 
@@ -324,3 +369,24 @@ async def test_a_new_messages_batch_and_a_legacy_one_are_read_and_listed_alike(s
     # The other one is untouched and still claimable with its version.
     (item,) = await _claim(store, model)
     assert (item["batch_id"], item["protocol_profile"]) == (new["id"], "2026-10-21")
+
+
+async def test_a_claim_leaves_out_the_batches_of_the_targets_it_names(store):
+    """While only a model's text routes wait for a lab machine, its text batches are not claimed."""
+    user, model = _user(store), _model()
+    text = await _create(
+        store, user, [{"custom_id": "t", "model_id": model, "request": {"model": model, "prompt": "Hi"}}],
+        api_surface="openai_inline", target="completions", endpoint="/v1/completions",
+    )  # fmt: skip
+    chat = await _create(
+        store, user, [{"custom_id": "c", "model_id": model, "request": {"model": model}}],
+        api_surface="openai_inline", target="chat", endpoint="/v1/chat/completions",
+    )  # fmt: skip
+
+    claimed = await store.claim_items(
+        model_id=model, worker_id="w1", limit=10, max_running=100, lease_seconds=300,
+        exclude_targets=["completions"],
+    )  # fmt: skip
+
+    assert [item["batch_id"] for item in claimed] == [chat["id"]]
+    assert [item["batch_id"] for item in await _claim(store, model)] == [text["id"]]

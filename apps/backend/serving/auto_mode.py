@@ -57,6 +57,7 @@ from routing.model_selection import (
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.protocols.text_completions import completion_model
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -229,7 +230,8 @@ class AutoMode:
 
         A model the caller could not use by name -- unregistered, unpublished,
         above its role, disabled by it, outside its grant -- is left out
-        (``model_access_denial``). Only queries: admission is read through
+        (``model_access_denial``), and so is a completion model, which takes no
+        chat request. Only queries: admission is read through
         ``eligible_adapters``, which claims nothing.
         """
         profile = self.config.resolve(requested)
@@ -238,7 +240,7 @@ class AutoMode:
         reachable: dict[str, _Reachable] = {}
         for model_id in dict.fromkeys(candidate.model_id for candidate in profile.candidates):
             route = router_exec.routes.get(model_id)
-            if route is None or not route.adapters:
+            if route is None or not route.adapters or completion_model(route):
                 continue
             denial = await model_access_denial(
                 route,
@@ -393,6 +395,15 @@ def auto_mode_from_document(data: Any, routes: Mapping[str, Any]) -> AutoMode | 
     check = check_against_catalog(config, _registered_catalog(routes))
     for warning in check.warnings:
         logger.warning(f"Auto mode: {warning}")
+    for profile in config.profiles.values():
+        for candidate in profile.candidates:
+            route = routes.get(candidate.model_id)
+            if route is not None and completion_model(route):
+                # Skipped at every selection (AutoMode.reachable).
+                logger.warning(
+                    f"Auto mode: auto.profiles.{profile.name}: {candidate}: a completion "
+                    "model takes no chat request; skipped"
+                )
     if check.conflicts:
         for conflict in check.conflicts:
             logger.error(f"Auto mode is off: {conflict}")

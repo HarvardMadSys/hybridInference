@@ -353,6 +353,7 @@ async def model_access_denial(
     user_ctx: dict[str, Any] | None,
     *,
     visibility_resolver: Any | None = None,
+    effective_required_role: str | None = None,
     grant_scope: bool = True,
 ) -> ModelAccessDenial | None:
     """Return why ``user_ctx`` may not use the model behind ``route``, or None.
@@ -394,9 +395,14 @@ async def model_access_denial(
     # the model's role: the deployment offers it through that application to
     # every user (serving.reserved_models). Everyone else is.
     if not is_model_reserved_for(canonical, user_ctx):
-        required = baseline_required_role(route)
-        if visibility_resolver is not None:
-            required = await visibility_resolver.get_effective_required_role(canonical, required)
+        if effective_required_role is not None:
+            required = effective_required_role
+        else:
+            required = baseline_required_role(route)
+            if visibility_resolver is not None:
+                required = await visibility_resolver.get_effective_required_role(
+                    canonical, required
+                )
         if not has_role((user_ctx or {}).get("role") or "free", required):
             return ModelAccessDenial.ROLE
     if is_model_disabled_for_user(canonical, user_ctx):

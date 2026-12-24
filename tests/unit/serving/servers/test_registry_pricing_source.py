@@ -7,7 +7,7 @@ import yaml
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
-from serving.servers.routers.admin.provider_routes import _config_to_dict
+from serving.routing_runtime.specs import _config_to_dict
 from tests.fixtures.model_catalog import register_models_file
 
 SOURCE = {"provider": "deepseek", "model": "deepseek-flash"}

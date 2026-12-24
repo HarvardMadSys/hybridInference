@@ -6,6 +6,7 @@ import json
 import pytest
 
 from serving.stream import (
+    ReusableTimeout,
     StreamQueue,
     StreamText,
     _stream_chunk_upper_bound,
@@ -238,3 +239,148 @@ async def test_stream_queue_enforces_exact_wire_byte_bound_both_directions(
         await queue.get()
     assert queue._bytes == 0
     assert not queue.full()
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_arms_single_timer_handle_across_many_frames(monkeypatch):
+    """Steady-state streaming reuses one TimerHandle instead of rebuilding per frame."""
+    loop = asyncio.get_running_loop()
+    call_at_count = 0
+    real_call_at = loop.call_at
+
+    def counting_call_at(*args, **kwargs):
+        nonlocal call_at_count
+        call_at_count += 1
+        return real_call_at(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_at", counting_call_at)
+    timer = ReusableTimeout()
+    try:
+        for _ in range(200):
+            with timer.arm(10.0):
+                await asyncio.sleep(0)
+    finally:
+        timer.close()
+
+    assert call_at_count == 1
+    assert timer._handle is None
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_dormant_between_awaits_and_rearms_after_pause():
+    """Time spent outside ``with timer.arm(...)`` (e.g. consumer backpressure) never fires it."""
+    timer = ReusableTimeout()
+    try:
+        with timer.arm(0.03):
+            await asyncio.sleep(0)
+        # Sleep well past the armed handle's deadline while disarmed.
+        await asyncio.sleep(0.09)
+        assert timer._handle is None
+
+        # Next await re-arms cleanly and expires accurately on a real stall.
+        with pytest.raises(TimeoutError), timer.arm(0.04):
+            await asyncio.sleep(5.0)
+    finally:
+        timer.close()
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_reschedules_stale_handle_and_expires_accurately():
+    """Advancing the deadline defers expiry to the full delay of the stalled await."""
+    loop = asyncio.get_running_loop()
+    timer = ReusableTimeout()
+    try:
+        # Arm initial handle for t0 + 0.06s.
+        with timer.arm(0.06):
+            await asyncio.sleep(0.03)
+        # Second await pushes deadline to t0 + 0.09s; initial handle wakes at t0 + 0.06s
+        # and must reschedule rather than expiring early.
+        start = loop.time()
+        with pytest.raises(TimeoutError), timer.arm(0.06):
+            await asyncio.sleep(5.0)
+        elapsed = loop.time() - start
+        assert elapsed >= 0.045
+    finally:
+        timer.close()
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_preserves_external_cancellation_including_race():
+    """External cancellation always propagates as CancelledError, never TimeoutError."""
+    started = asyncio.Event()
+    timer = ReusableTimeout()
+
+    async def worker() -> None:
+        try:
+            with timer.arm(5.0):
+                started.set()
+                await asyncio.sleep(10.0)
+        finally:
+            timer.close()
+
+    task = asyncio.create_task(worker())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Race: both timer expiry and an external cancel hit the same task.
+    timer2 = ReusableTimeout()
+    ready = asyncio.Event()
+
+    async def racing_worker() -> None:
+        try:
+            with timer2.arm(0.02):
+                ready.set()
+                await asyncio.sleep(10.0)
+        finally:
+            timer2.close()
+
+    task2 = asyncio.create_task(racing_worker())
+    await ready.wait()
+    orig_on_timeout = timer2._on_timeout
+
+    def _on_timeout_and_external_cancel() -> None:
+        orig_on_timeout()
+        task2.cancel()
+
+    assert timer2._handle is not None
+    timer2._handle.cancel()
+    timer2._handle = asyncio.get_running_loop().call_soon(_on_timeout_and_external_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_shortened_delay_and_zero_delay():
+    """Shortening delay eagerly replaces the long handle; delay <= 0 expires immediately."""
+    timer = ReusableTimeout()
+    try:
+        with timer.arm(60.0):
+            await asyncio.sleep(0)
+        with pytest.raises(TimeoutError), timer.arm(0.03):
+            await asyncio.sleep(5.0)
+        with pytest.raises(TimeoutError), timer.arm(0.0):
+            await asyncio.sleep(5.0)
+    finally:
+        timer.close()
+
+
+@pytest.mark.asyncio
+async def test_reusable_timeout_task_hop_cancels_active_task_not_creator():
+    """If an async generator hops tasks, expiry cancels the awaiting task, not the creator."""
+    timer = ReusableTimeout()
+    try:
+        with timer.arm(10.0):
+            await asyncio.sleep(0)
+
+        async def second_task() -> None:
+            with timer.arm(0.03):
+                await asyncio.sleep(5.0)
+
+        with pytest.raises(TimeoutError):
+            await asyncio.create_task(second_task())
+        current = asyncio.current_task()
+        assert current is not None and current.cancelling() == 0
+    finally:
+        timer.close()

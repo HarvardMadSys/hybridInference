@@ -27,7 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
+from serving.http import stream_post_validated
 from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
@@ -146,6 +148,7 @@ class ClaudeAdapter(BaseAdapter):
         }
 
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             data = await self.http.json_post(
                 endpoint,
                 json=payload,
@@ -270,11 +273,15 @@ class ClaudeAdapter(BaseAdapter):
             # off every generation still streaming at two minutes. stream_post
             # bounds opening the connection; the gateway bounds the request.
             async for line in idle_bounded(
-                self.http.stream_post(
+                stream_post_validated(
+                    self.http,
                     endpoint,
                     json=payload,
                     headers=headers,
                     mode="auto",
+                    before_attempt=lambda: req_ctx.validate_upstream_send(
+                        self, api_key=self.config.api_key
+                    ),
                 ),
                 self.config,
             ):

@@ -1173,6 +1173,8 @@ def outcome_status(exc: BaseException | None) -> int | None:
     """
     if exc is None:
         return 200
+    if getattr(exc, "uncharged_policy_refusal", False):
+        return None
     if isinstance(exc, aiohttp.ClientResponseError):
         return exc.status
     if isinstance(exc, Exception):

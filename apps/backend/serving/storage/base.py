@@ -2709,6 +2709,14 @@ class OperationalStore(ABC):
     async def list_all_provider_route_states(self) -> list[Row]:
         """Return every route's admin state: disabled and/or removed, by (model, route id)."""
 
+    async def list_provider_route_states_for_model(self, model_id: str) -> list[Row]:
+        """Return stored admin route states for one model ordered by route id."""
+        return [
+            row
+            for row in await self.list_all_provider_route_states()
+            if str(row.get("model_id")) == model_id
+        ]
+
     @abstractmethod
     async def set_provider_route_state(
         self,

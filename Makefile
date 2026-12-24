@@ -7,7 +7,7 @@ ifneq ($(origin COMPOSE_PROFILES),undefined)
 export COMPOSE_PROFILES
 endif
 
-.PHONY: help format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
+.PHONY: help bench-streaming bench-throughput format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
 	frontend-install frontend-lint frontend-type-check frontend-test frontend-check \
 	check-all all-with-frontend \
 	test-db-local test-db-local-reset test-db-local-clean test-db-local-down docs docs-gettext docs-translate \
@@ -36,6 +36,12 @@ BLUE := \033[34m
 help:  ## Show this help message
 	@echo "$(BOLD)Available targets:$(RESET)"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(BLUE)%-15s$(RESET) %s\n", $$1, $$2}'
+
+bench-streaming:  ## Measure concurrent SSE streams with a local gateway
+	$(UV_RUN) python -m benchmark.streaming.run $(if $(strip $(ARGS)),$(ARGS),--help)
+
+bench-throughput:  ## Measure request throughput (use ARGS for CPU, disk and output options)
+	$(UV_RUN) python -m benchmark.throughput.run $(if $(strip $(ARGS)),$(ARGS),--help)
 
 format:  ## Format code with ruff (configured for Google style)
 	@echo "$(YELLOW)Running formatter...$(RESET)"
@@ -90,7 +96,7 @@ test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
 # Use the documentation toolchain without replacing the gateway's .venv.
-# CI overrides UV_RUN after installing the same group in its own job.
+# CI overrides UV_RUN after installing `dev`, which includes this group.
 docs docs-gettext docs-verify docs-lang: UV_RUN := uv run --isolated --python 3.13 --only-group docs
 
 docs:  ## Build the publishable docs site (every language) into docs/build/html

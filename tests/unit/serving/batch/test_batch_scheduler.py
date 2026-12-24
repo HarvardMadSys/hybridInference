@@ -30,12 +30,16 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_provider
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
-from serving.storage.batch_store import ORGANIZATION_PAUSE_SECONDS, PAUSE_ORGANIZATION_SUSPENDED
+from serving.storage.batch_store import (
+    ORGANIZATION_PAUSE_SECONDS,
+    PAUSE_ORGANIZATION_SUSPENDED,
+    encode_response,
+)
 
 OWNER = "owner-1"
 OK = DispatchResult(
     status_code=200,
-    response={"id": "chatcmpl-1", "object": "chat.completion", "choices": []},
+    response=encode_response({"id": "chatcmpl-1", "object": "chat.completion", "choices": []}),
     prompt_tokens=10,
     completion_tokens=5,
     cost_usd=0.25,
@@ -159,8 +163,10 @@ class FakeStore:
         lease_seconds,
         user_rooms=None,
         exclude_ids=None,
+        exclude_targets=None,
     ):
         rooms = dict(user_rooms or {})
+        skipped_targets = set(exclude_targets or ())
         self.claims.append(
             {
                 "model_id": model_id,
@@ -168,6 +174,7 @@ class FakeStore:
                 "max_running": max_running,
                 "user_rooms": rooms,
                 "exclude_ids": sorted(exclude_ids or ()),
+                "exclude_targets": sorted(skipped_targets),
             }
         )
         now = datetime.now(UTC)
@@ -179,6 +186,8 @@ class FakeStore:
             if len(claimed) >= room:
                 break
             if item["model_id"] != model_id or item["status"] != "queued":
+                continue
+            if item.get("target", "chat") in skipped_targets:
                 continue
             if not self._claimable_batch(item["batch_id"], now):
                 continue
@@ -1081,7 +1090,9 @@ def _route_table(model: str, base_url: str, **config: Any) -> Any:
     from serving.adapters.base import ModelConfig
 
     adapter = types.SimpleNamespace(
-        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url, **config)
+        config=ModelConfig(id=model, name=model, provider="p", base_url=base_url, **config),
+        # An engine route, so a text completion has a route that serves it.
+        serves_text_completions=True,
     )
     router = FixedRouter()
     router.register_route(model, [(adapter, 1.0)])
@@ -1145,6 +1156,99 @@ async def test_a_model_whose_lab_routes_are_off_is_not_claimed_until_one_is_on(w
     _switch(router, on=True)
     await until(lambda: store.count("completed") == 2)
     assert len(dispatch.calls) == 2
+
+
+def _text_and_chat_route_table(*, text_lab_on: bool, chat_route: str) -> Any:
+    """``m1`` with one route that serves only chat and one lab route on ``lab-a``.
+
+    ``chat_route`` is ``"local"`` (a route batch work may use) or ``"lab"`` (a
+    second lab route on the same machine). The lab route at 19301 serves text
+    completions; ``text_lab_on`` is the machine's switch.
+    """
+    from routing.routers import FixedRouter
+    from serving.adapters.base import ModelConfig
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachineResolver
+
+    def adapter(port: int, *, lab: bool, text: bool) -> Any:
+        return types.SimpleNamespace(
+            config=ModelConfig(
+                id="m1",
+                name="m1",
+                provider="p",
+                base_url=f"http://localhost:{port}",
+                endpoint_id=f"m1:local-{port}",
+                route_metadata={"lab_machine": "lab-a"} if lab else None,
+            ),
+            serves_text_completions=text,
+        )
+
+    router = FixedRouter()
+    router.register_route(
+        "m1",
+        [
+            (adapter(8000, lab=chat_route == "lab", text=False), 1.0),
+            (adapter(19301, lab=True, text=True), 1.0),
+        ],
+    )
+    router.batch_route_resolver = BatchRouteResolver(
+        store=None, lab_machines=LabMachineResolver(store=None)
+    )
+    _switch(router, on=text_lab_on)
+    return router
+
+
+async def test_text_items_waiting_for_their_lab_route_are_not_claimed_while_chat_runs(
+    worker, dispatch
+):
+    """Only the lab route serves a text completion: its items wait unclaimed, chat runs on."""
+    store = FakeStore()
+    store.add(2, target="completions")
+    store.add(1, target="chat", batch="b2")
+    router = _text_and_chat_route_table(text_lab_on=False, chat_route="local")
+    timings = dataclasses.replace(SLOW, poll_seconds=0.005)
+    scheduler = worker(store, caps={"m1": 4}, router=router, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.status(3) == "completed")
+    await until(lambda: store.calls["active_models"] >= 3)
+
+    assert store.claims and all(c["exclude_targets"] == ["completions"] for c in store.claims)
+    assert (store.status(1), store.status(2)) == ("queued", "queued")
+    assert store.calls["release_item"] == 0
+    assert len(dispatch.calls) == 1
+
+    _switch(router, on=True)
+    await until(lambda: store.count("completed") == 3)
+
+
+async def test_a_text_item_with_no_route_that_serves_one_waits_with_its_paused_model(
+    worker, dispatch
+):
+    """While no route of the model may take batch work, its text items wait too, then fail."""
+    from serving.config.batch_routes import BATCH_ROUTE_UNAVAILABLE
+
+    store = FakeStore()
+    store.add(1, target="completions")
+    store.add(1, target="chat", batch="b2")
+    router = _text_and_chat_route_table(text_lab_on=False, chat_route="lab")
+    # The text route goes; only the chat lab route, switched off, is left.
+    router.batch_route_resolver.set_choice("m1", "m1:local-19301", False)
+    timings = dataclasses.replace(SLOW, poll_seconds=0.005)
+    scheduler = worker(store, caps={"m1": 4}, router=router, timings=timings)
+
+    scheduler.start()
+    await until(lambda: store.calls["active_models"] >= 3)
+    assert store.claims == []
+    assert (store.status(1), store.status(2)) == ("queued", "queued")
+
+    _switch(router, on=True)
+    await until(lambda: store.status(1) == "failed" and store.status(2) == "completed")
+
+    error = store.items[1]["error"]
+    assert error["code"] == BATCH_ROUTE_UNAVAILABLE
+    assert "does not support /v1/completions" in error["message"]
+    assert len(dispatch.calls) == 1
 
 
 async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
@@ -1317,6 +1421,7 @@ class LeasedStore(FakeStore):
         lease_seconds,
         user_rooms=None,
         exclude_ids=None,
+        exclude_targets=None,
     ):
         self.claims.append({"model_id": model_id, "exclude_ids": sorted(exclude_ids or ())})
         now = datetime.now(UTC)
@@ -1809,6 +1914,16 @@ _IGNORED_FIELD_ITEMS = (
         {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": _ESSAY},
         id="messages-max_completion_tokens",
     ),
+    pytest.param(
+        "completions",
+        {
+            "model": "m1",
+            "prompt": "write a very long essay",
+            "max_tokens": 20_000,
+            "max_completion_tokens": 1,
+        },
+        id="completions-max_completion_tokens",
+    ),
 )
 
 
@@ -1888,6 +2003,12 @@ _OUTPUT_LIMITS = (
         {"model": "m1", "input": "hi", "max_tokens": 1},
         32_000,
         id="responses-max_tokens-alone",
+    ),
+    pytest.param(
+        "completions",
+        {"model": "m1", "prompt": "hi", "max_tokens": 20_000, "max_completion_tokens": 1},
+        20_000,
+        id="completions-max_tokens",
     ),
 )
 

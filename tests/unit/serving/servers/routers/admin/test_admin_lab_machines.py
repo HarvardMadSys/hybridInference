@@ -817,10 +817,14 @@ async def test_a_retarget_applied_again_at_start_does_not_take_the_key_along(rou
     assert [row["provider"] for row in store.route_configs.values()] == ["elsewhere"]
 
     # A start: the catalog registered afresh, then the saved edits applied.
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
     restarted = _lab_router(proxy.base)
     restarted.batch_route_resolver = services.router.batch_route_resolver
     services.router = restarted
-    await provider_routes.apply_persisted_provider_route_configs(services, store)
+    services.routing_reconciler = RoutingReconciler(services, seed=True)
+    services.live_routing_table = services.routing_reconciler.live_table
+    await services.routing_reconciler.reconcile_model(LAB_MODEL, op_store=store)
     adapter, _route_id = _lab_adapter(services)
     assert adapter.config.base_url == f"{collector.base}/v1"
     assert lab_machine_for_adapter(adapter) == "lab-a"

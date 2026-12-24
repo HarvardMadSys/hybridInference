@@ -282,6 +282,7 @@ describe('modelCatalog', () => {
     const model = { id: 'm', provider: 'openai_compat', route: [route] };
     expect(modelProblems([model])).toEqual({});
     expect(modelProblems([{ ...model, model_type: 'embedding' }])[0][0]).toContain('chat model');
+    expect(modelProblems([{ ...model, model_type: 'completion' }])[0][0]).toContain('chat model');
     expect(modelProblems([{ ...model, provider: 'vllm' }])[0][0]).toContain(
       'sglang or openai_compat',
     );

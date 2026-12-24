@@ -13,7 +13,19 @@ BACKEND_ROOT = REPO_ROOT / "apps" / "backend"
 OPS_ROOT = REPO_ROOT / "ops"
 ROUTING_RUNTIME_DIR = BACKEND_ROOT / "serving" / "routing_runtime"
 CONFIG_DIR = BACKEND_ROOT / "serving" / "config"
-ROUTING_RUNTIME_SUBMODULES = ("errors", "refresh", "provider_specs", "snapshot")
+ROUTING_RUNTIME_SUBMODULES = (
+    "errors",
+    "refresh",
+    "provider_specs",
+    "snapshot",
+    "fence",
+    "specs",
+    "bundle",
+    "seeding",
+    "credentials",
+    "compiler",
+    "reconciler",
+)
 
 FORBIDDEN_ADMIN_PREFIX = "serving.servers.routers.admin"
 FORBIDDEN_SERVER_HTTP_MODULES = (
@@ -186,6 +198,57 @@ assert not loaded, f"importing nimbus_instances loaded unrelated modules: {loade
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_no_dual_track_or_cut_features_in_backend() -> None:
+    """PR 2 must leave zero dual-track compatibility branches or cut/deferred abstractions."""
+    forbidden_names = frozenset(
+        {
+            # Deleted legacy / dual-track compatibility symbols
+            "_uses_unified_reconciler",
+            "has_unified_reconciler",
+            "read_stored_model_routes",
+            "StoredModelRoutes",
+            "ReconcileModelFn",
+            # Cut / deferred features
+            "SharedConcurrencyPoolRegistry",
+            "concurrency_pool_registry",
+            "quota_snapshot_store",
+            "CrossModelPoolConflictError",
+            "reconcile_coordinated_pool_group",
+            "refund_uncharged",
+            "_PinnedCapacityReservation",
+            "ModelRoutingCompiler",
+            "compile_model",
+        }
+    )
+    violations: list[str] = []
+    for path in sorted(BACKEND_ROOT.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(BACKEND_ROOT)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in forbidden_names:
+                    violations.append(f"{rel}:{node.lineno} defines forbidden symbol {node.name!r}")
+            elif isinstance(node, ast.Name):
+                if node.id in forbidden_names:
+                    violations.append(
+                        f"{rel}:{node.lineno} references forbidden symbol {node.id!r}"
+                    )
+            elif isinstance(node, ast.Attribute):
+                if node.attr in forbidden_names:
+                    violations.append(
+                        f"{rel}:{node.lineno} accesses forbidden attribute {node.attr!r}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in forbidden_names:
+                        violations.append(
+                            f"{rel}:{node.lineno} imports forbidden symbol {alias.name!r}"
+                        )
+    assert not violations, "Found forbidden dual-track or cut-feature symbols:\n" + "\n".join(
+        violations
+    )
+
+
 def test_every_public_routing_runtime_symbol_has_non_import_production_usage() -> None:
     submod_files = {name: ROUTING_RUNTIME_DIR / f"{name}.py" for name in ROUTING_RUNTIME_SUBMODULES}
     expected_symbols: set[tuple[str, str]] = set()
@@ -301,6 +364,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from serving.config import revisions
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.routing_runtime.fence import RoutingSecurityGate
 
 class _Ctx:
     def __init__(self, val):
@@ -323,25 +387,38 @@ async def _main():
     pool = SimpleNamespace(acquire=lambda: _Ctx(conn))
     op_bound = SimpleNamespace(
         list_provider_keys=AsyncMock(return_value=[]),
+        list_provider_keys_full=AsyncMock(return_value=[]),
+        list_disabled_provider_env_key_hashes=AsyncMock(return_value=set()),
+        list_removed_provider_env_key_hashes=AsyncMock(return_value=set()),
+        list_provider_env_key_min_roles=AsyncMock(return_value={}),
+        list_provider_key_min_roles=AsyncMock(return_value={}),
         list_all_provider_route_configs=AsyncMock(return_value=[]),
         list_all_provider_route_candidates=AsyncMock(return_value=[]),
     )
-    services = SimpleNamespace(
-        operational_store=SimpleNamespace(on_connection=lambda _: op_bound),
-        model_router_transition_locks={},
+    op_bound.on_connection = lambda _: op_bound
+    async def reconcile_cb(model_id, *, op_store=None):
+        reconciled.append(model_id)
+    reconciler = SimpleNamespace(
+        security_gate=RoutingSecurityGate(),
+        canonical_model_id=lambda model_id: model_id,
+        reconcile_model=reconcile_cb,
+        live_table=SimpleNamespace(all_bundles=lambda: {}),
+        catalog_seeds={},
     )
-    async def reconcile_cb(svc, store, model_id, stored):
-        reconciled.append((model_id, stored))
+    services = SimpleNamespace(
+        operational_store=op_bound,
+        model_router_transition_locks={},
+        routing_reconciler=reconciler,
+    )
     sync = RoutingSynchronizer(
         services,
         pool,
         applied={"m1": 1},
         version=revisions.SourceVersion("0123456789abcdef", 1),
-        reconcile_model=reconcile_cb,
-        read_routes=AsyncMock(return_value={"m1": "detached-rows"}),
+        reload_exclusions=AsyncMock(),
     )
     ok = await sync.refresh(model_id="m1")
-    assert ok is True and reconciled == [("m1", "detached-rows")], reconciled
+    assert ok is True and reconciled == ["m1"], reconciled
 
 asyncio.run(_main())
 forbidden = (

@@ -17,6 +17,9 @@ alert per outage and stay quiet until the reset time — or for ``MIN_ALERT_GAP`
 whichever is longer (see ``routing.endpoint_health``) — rather than re-paging
 every half-open probe for hours.
 
+A provider may also give the time left instead of a timestamp, as OpenCode Go
+does ("5-hour usage limit reached. Resets in 40min.").
+
 The parser is intentionally conservative. It classifies only clear
 "usage limit" phrasing, or a named subscription plan policy — never a transient
 per-minute ``rate limit``, which recovers on its own and must keep alerting
@@ -96,6 +99,23 @@ _RESET_AT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "Resets in 40min", "will reset in 2 hours 15 minutes", "resets in 1h30m": the
+# time left. The captured run is read unit by unit with _DURATION_PART_RE.
+_DURATION_PART = (
+    r"\d+(?:\.\d+)?\s*(?:d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?|s(?:ec(?:ond)?s?)?)(?![a-z])"
+)
+_RESET_IN_RE = re.compile(
+    rf"\breset(?:s|ting)?\s+in\s+({_DURATION_PART}(?:(?:\s|,|\band\b)*{_DURATION_PART})*)",
+    re.IGNORECASE,
+)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.IGNORECASE)
+_DURATION_UNIT = {
+    "d": timedelta(days=1),
+    "h": timedelta(hours=1),
+    "m": timedelta(minutes=1),
+    "s": timedelta(seconds=1),
+}
+
 # A named window ("5 hour", "5-hours", "5hour", "hourly", "daily", "per day", ...).
 # The leading count is optional; without one, ``\b`` keeps "day" out of "today".
 # ``unit`` drives the window length; ``suffix`` is kept only to render the label.
@@ -168,6 +188,20 @@ def _parse_reset_timestamp(raw: str) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _parse_time_left(detail: str) -> timedelta | None:
+    """Return the time left before the reset, when *detail* gives one in range."""
+    match = _RESET_IN_RE.search(detail)
+    if match is None:
+        return None
+    left = timedelta()
+    try:
+        for amount, unit in _DURATION_PART_RE.findall(match.group(1)):
+            left += _DURATION_UNIT[unit.lower()] * float(amount)
+    except OverflowError:
+        return None
+    return left if timedelta() < left <= _UNIT_LENGTH["month"] else None
+
+
 def _estimate_window(detail: str) -> tuple[timedelta, str] | None:
     """Return ``(length, label)`` for the first named usage window, or None."""
     match = _WINDOW_RE.search(_PRICE_RE.sub(" ", detail))
@@ -208,7 +242,7 @@ def detect_usage_limit(detail: str | None, *, now: datetime) -> UsageLimit | Non
     alerts normally. Otherwise returns how long to stay quiet
     (``suppress_until``, floored and capped, UTC), a window label, and the
     provider's own reset claim (``reset_at``, or None when it made none),
-    preferring a declared timestamp over the named window.
+    preferring a declared timestamp or time left over the named window.
 
     Args:
         detail: Operator-facing upstream error text (already secret-scrubbed).
@@ -229,6 +263,8 @@ def detect_usage_limit(detail: str | None, *, now: datetime) -> UsageLimit | Non
         parsed = _parse_reset_timestamp(match.group(1))
         if parsed is not None and parsed > now:
             reset_at = parsed
+    elif (left := _parse_time_left(detail)) is not None:
+        reset_at = now + left
 
     if reset_at is not None:
         window = window_est[1] if window_est is not None else "explicit"

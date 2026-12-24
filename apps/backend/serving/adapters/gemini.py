@@ -9,7 +9,9 @@ from typing import Any
 
 import aiohttp
 
+from serving.http import stream_post_validated
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
+from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
 from serving.utils.tool_json import loads_tool_json
@@ -507,6 +509,7 @@ class GeminiAdapter(BaseAdapter):
         url = f"{self.config.base_url}/models/{model_name}:generateContent"
 
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             data = await self.http.json_post(
                 url,
                 json=request_body,
@@ -670,7 +673,16 @@ class GeminiAdapter(BaseAdapter):
         upstream_outcome: int | None = None
         try:
             async for line in idle_bounded(
-                self.http.stream_post(url, json=request_body, headers=headers, mode="auto"),
+                stream_post_validated(
+                    self.http,
+                    url,
+                    json=request_body,
+                    headers=headers,
+                    mode="auto",
+                    before_attempt=lambda: req_ctx.validate_upstream_send(
+                        self, api_key=self.config.api_key
+                    ),
+                ),
                 self.config,
             ):
                 if not line:

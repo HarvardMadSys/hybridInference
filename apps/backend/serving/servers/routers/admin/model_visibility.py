@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.audit import AuditActor, AuditTarget
@@ -56,6 +58,13 @@ def _effective_required_role_for_admin_list(baseline: str, override: str | None)
     return override
 
 
+def _baseline_role_for_route(route: Any) -> str:
+    raw = getattr(route, "_catalog_or_runtime_baseline_role", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return baseline_required_role(route)
+
+
 @router.get("/models/visibility", response_model=ListModelVisibilityResponse)
 async def list_model_visibility(
     _admin_id: str = Depends(verify_admin_access),
@@ -76,7 +85,7 @@ async def list_model_visibility(
         if not is_canonical_model(model_id, route):
             continue
 
-        baseline = baseline_required_role(route)
+        baseline = _baseline_role_for_route(route)
         override = overrides.get(model_id)
         effective = _effective_required_role_for_admin_list(baseline, override)
         models.append(
@@ -140,9 +149,30 @@ async def update_model_visibility(
         if route is None or not is_canonical_model(model_id, route):
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
-        baseline = baseline_required_role(route)
+        baseline = _baseline_role_for_route(route)
         old_row = await op_store.get_model_visibility_override(model_id)
         old_override = None if old_row is None else old_row.get("required_role")
+        old_effective = _effective_required_role_for_admin_list(baseline, old_override)
+
+        if payload.required_role is not None and payload.required_role not in VALID_ROLES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid required_role: {payload.required_role}",
+            )
+        intended_effective = (
+            baseline if payload.required_role is None else str(payload.required_role)
+        )
+
+        reconciler = services.routing_reconciler
+        live_bundle = reconciler.live_table.resolve(model_id)
+        from serving.config.settings import ROLE_RANK
+
+        tightening = ROLE_RANK.get(intended_effective, 0) > ROLE_RANK.get(old_effective, 0) or (
+            live_bundle is not None
+            and ROLE_RANK.get(intended_effective, 0) > ROLE_RANK.get(live_bundle.required_role, 0)
+        )
+        if tightening:
+            reconciler.security_gate.observe_local_role_tightening(model_id, intended_effective)
 
         resolver = services.model_visibility_resolver
         try:
@@ -150,15 +180,16 @@ async def update_model_visibility(
                 await op_store.delete_model_visibility_override(model_id)
                 new_override = None
             else:
-                if payload.required_role not in VALID_ROLES:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Invalid required_role: {payload.required_role}",
-                    )
                 await op_store.set_model_visibility_override(
                     model_id, payload.required_role, admin_id
                 )
                 new_override = payload.required_role
+        except BaseException:
+            if tightening:
+                pending = getattr(services, "routing_retry_models", None)
+                if isinstance(pending, set):
+                    pending.add(reconciler.canonical_model_id(model_id))
+            raise
         finally:
             # A write may commit before its transport surfaces an error. Fence
             # any pre-existing or in-flight role read regardless of outcome.
@@ -170,6 +201,12 @@ async def update_model_visibility(
             new_effective = await resolver.get_effective_required_role(model_id, baseline)
         elif new_override is not None:
             new_effective = new_override
+
+        await reconciler.reconcile_after_committed_write(
+            model_id,
+            op_store=op_store,
+            already_locked=True,
+        )
 
         await log_admin_action(
             op_store,
@@ -265,7 +302,7 @@ async def update_model_reservation(
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
         await log_config_changes(op_store, changes, actor=actor)
 
-    baseline = baseline_required_role(route)
+    baseline = _baseline_role_for_route(route)
     resolver = services.model_visibility_resolver
     row = await op_store.get_model_visibility_override(model_id)
     override = None if row is None else row.get("required_role")

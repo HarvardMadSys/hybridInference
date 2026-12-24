@@ -16,26 +16,41 @@ from serving.servers.registry import (
 )
 from serving.utils.logging import get_logger
 
+from .errors import RoutingBadRequestError, RoutingValidationError
+
 logger = get_logger(__name__)
 
 __all__ = [
     "OPENROUTER_API_BASE_URL",
+    "OPENROUTER_PROVIDER_RE",
     "PROVIDER_TARGETS",
     "ConfigProviderSpec",
     "ProviderTarget",
+    "apply_target_adapter_defaults",
     "base_url_with_provider_default",
+    "catalog_model_ids",
     "config_managed_provider_names",
     "config_route_provider_labels",
     "configured_provider_specs",
     "credential_owner",
     "is_config_managed_provider",
+    "model_config_provider_for_target",
+    "normalize_openrouter_sort",
+    "openrouter_pin_for_target",
+    "primary_provider_for_target",
     "registry_provider_names",
     "reserved_for_built_in_adapters",
     "route_provider_slug",
+    "same_upstream_target",
+    "stored_catalog_model_ids",
+    "target_for_provider",
     "warn_of_custom_providers_under_reserved_names",
 ]
 
+_OPENCODE_GO_API_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_./-]*$")
+_OPENROUTER_SORT_POLICIES: frozenset[str] = frozenset({"price", "throughput", "latency"})
 _ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "chutes": "https://llm.chutes.ai",
@@ -44,6 +59,7 @@ _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "kimi": "https://api.moonshot.ai/v1",
     "minimax": "https://api.minimax.io/v1",
     "ollama": "https://ollama.com/v1",
+    "opencode_go": _OPENCODE_GO_API_BASE_URL,
     "openrouter": OPENROUTER_API_BASE_URL,
     "sglang": "http://host.docker.internal:8001/v1",
     "vllm": "http://host.docker.internal:8002/v1",
@@ -130,6 +146,13 @@ _BUILT_IN_TARGETS: dict[str, ProviderTarget] = {
         kind="minimax",
         key_provider="minimax",
         default_base_url=_BASE_URL_SETTINGS["minimax"][1],
+    ),
+    "opencode_go": ProviderTarget(
+        provider="opencode_go",
+        label="OpenCode Go",
+        kind="opencode_go",
+        key_provider="opencode_go",
+        default_base_url=_OPENCODE_GO_API_BASE_URL,
     ),
     "openrouter": ProviderTarget(
         provider="openrouter",
@@ -561,3 +584,155 @@ def is_config_managed_provider(
     delete endpoint).
     """
     return provider in config_managed_provider_names(config_specs)
+
+
+def _openrouter_provider_label(provider_slug: str, provider_name: str | None) -> str:
+    """Return a display label for an OpenRouter pinned sub-provider."""
+    label = (provider_name or "").strip() or provider_slug
+    return f"OpenRouter ({label})"
+
+
+def target_for_provider(provider: str) -> ProviderTarget:
+    """Resolve an upstream provider slug into a concrete ``ProviderTarget``."""
+    cleaned = str(provider or "").strip().lower()
+    if not cleaned:
+        raise RoutingValidationError("provider must not be blank")
+    base_kind, pinned = parse_openrouter_kind(cleaned)
+    if base_kind == "openrouter" and pinned:
+        if not OPENROUTER_PROVIDER_RE.fullmatch(pinned):
+            raise RoutingValidationError("openrouter_provider has invalid characters")
+        return ProviderTarget(
+            provider=cleaned,
+            label=_openrouter_provider_label(pinned, None),
+            kind=f"openrouter[{pinned}]",
+            key_provider="openrouter",
+            default_base_url=OPENROUTER_API_BASE_URL,
+        )
+
+    custom = provider_registry.get_provider_definition(cleaned)
+    if custom is not None:
+        return ProviderTarget(
+            provider=custom.provider,
+            label=custom.display_name,
+            kind=custom.adapter_kind,
+            key_provider=custom.provider,
+            default_base_url=custom.default_base_url,
+            chat_path="/chat/completions",
+        )
+    if cleaned in PROVIDER_TARGETS:
+        return PROVIDER_TARGETS[cleaned]
+    known = dynamic_keys.get_known_providers()
+    if cleaned in known:
+        return ProviderTarget(
+            provider=cleaned,
+            label=cleaned,
+            kind=cleaned,
+            key_provider=cleaned,
+            default_base_url="",
+        )
+    if OPENROUTER_PROVIDER_RE.fullmatch(cleaned):
+        return ProviderTarget(
+            provider=cleaned,
+            label=_openrouter_provider_label(cleaned, None),
+            kind=f"openrouter[{cleaned}]",
+            key_provider="openrouter",
+            default_base_url=OPENROUTER_API_BASE_URL,
+        )
+    raise RoutingBadRequestError(
+        f"Unknown provider {cleaned!r}: not a built-in kind, a custom provider, "
+        "or a provider with a configured route or key"
+    )
+
+
+def openrouter_pin_for_target(target: ProviderTarget) -> str | None:
+    """Return the pinned OpenRouter sub-provider slug for *target*, if any."""
+    base_kind, pinned = parse_openrouter_kind(target.kind)
+    return None if base_kind != "openrouter" else pinned
+
+
+def primary_provider_for_target(target: ProviderTarget) -> str:
+    """Return the primary upstream provider slug for *target*."""
+    base_kind, _pinned = parse_openrouter_kind(target.kind)
+    return "openrouter" if base_kind == "openrouter" else target.provider
+
+
+def model_config_provider_for_target(target: ProviderTarget) -> str:
+    """Return the provider label to store on ModelConfig for a route target."""
+    base_kind, _pinned = parse_openrouter_kind(target.kind)
+    if base_kind == "openrouter":
+        return "openrouter"
+    if base_kind == "openai_compat" and target.provider != base_kind:
+        return target.provider
+    return base_kind
+
+
+def apply_target_adapter_defaults(cfg: dict[str, Any], target: ProviderTarget) -> None:
+    """Reset target-derived adapter fields on a cloned ModelConfig dictionary."""
+    cfg["chat_path"] = target.chat_path
+    cfg["openrouter_pinned_provider"] = None
+    cfg["provider_profile"] = None
+
+
+def same_upstream_target(target: ProviderTarget, current_provider: str) -> bool:
+    """Return whether *target* routes through the same upstream as *current_provider*."""
+    try:
+        current = target_for_provider(current_provider)
+    except (RoutingBadRequestError, RoutingValidationError):
+        return False
+    if parse_openrouter_kind(target.kind)[0] == "openrouter":
+        return target.kind == current.kind
+    return target.provider == current.provider
+
+
+def normalize_openrouter_sort(upstream_provider: str, openrouter_sort: str | None) -> str | None:
+    """Validate and normalize an optional OpenRouter endpoint sort policy."""
+    sort = openrouter_sort.strip() if openrouter_sort else None
+    if not sort:
+        return None
+    if upstream_provider != "openrouter":
+        raise RoutingValidationError(
+            "openrouter_sort is only valid when upstream_provider is openrouter"
+        )
+    if sort not in _OPENROUTER_SORT_POLICIES:
+        allowed = ", ".join(sorted(_OPENROUTER_SORT_POLICIES))
+        raise RoutingValidationError(f"openrouter_sort must be one of: {allowed}")
+    return sort
+
+
+def stored_catalog_model_ids() -> set[str] | None:
+    """Return ids in the latest stored catalog, or None when that set is not known.
+
+    None keeps every live model. A process that has not loaded configuration,
+    or a catalog the validator refuses, must not be treated as an empty catalog:
+    that would drop the deployment's models. A saved empty catalog is an empty set.
+    """
+    from serving.config import app_config
+
+    if not app_config.loaded_from_database():
+        return None
+    if app_config.validation_problem("MODEL_CATALOG"):
+        return None
+    return catalog_model_ids(app_config.configured_value("MODEL_CATALOG") or "")
+
+
+def catalog_model_ids(raw: str) -> set[str] | None:
+    """Read model IDs from a resolved catalog, distinguishing empty from invalid documents."""
+    from serving.config.documents import DocumentError, parse
+
+    try:
+        document = parse(raw)
+    except DocumentError:
+        return None
+    models = document.get("models")
+    if models is None:
+        return set()
+    if not isinstance(models, list):
+        return None
+    found: set[str] = set()
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        model_id = model.get("id")
+        if isinstance(model_id, str) and model_id:
+            found.add(model_id)
+    return found

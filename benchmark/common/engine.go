@@ -20,6 +20,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/signal"
 	"strconv"
@@ -375,6 +376,27 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
 	m.total.Add(1)
 	ctx := r.Context()
+	// Reserved synthetic IDs used only by the request correctness suite.
+	switch {
+	case strings.HasPrefix(benchID, "fault-down") || (strings.HasPrefix(benchID, "fault-fallback") && model == "bench-primary"):
+		http.Error(w, "synthetic unavailable", http.StatusServiceUnavailable)
+		return
+	case strings.HasPrefix(benchID, "fault-client"):
+		if !sleepCtx(ctx, 500*time.Millisecond) {
+			m.disconnects.Add(1)
+			return
+		}
+	case strings.HasPrefix(benchID, "fault-timeout"):
+		if !sleepCtx(ctx, 2500*time.Millisecond) {
+			m.disconnects.Add(1)
+			return
+		}
+	case strings.HasPrefix(benchID, "fault-close"):
+		if !sleepCtx(ctx, 250*time.Millisecond) {
+			m.disconnects.Add(1)
+			return
+		}
+	}
 	if !sleepCtx(ctx, m.defaultTTFT) {
 		m.disconnects.Add(1)
 		return
@@ -497,6 +519,8 @@ func runMock(args []string) error {
 	mux.HandleFunc("/v1/models", modelsHandler)
 	mux.HandleFunc("/models", modelsHandler)
 	mux.HandleFunc("/v1/chat/completions", m.handleCompletions)
+	mux.HandleFunc("/secondary/chat/completions", m.handleCompletions)
+	mux.HandleFunc("/secondary/v1/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/__mock__/stats", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, mockStats{m.active.Load(), m.total.Load(), m.completed.Load(), m.disconnects.Load()})
@@ -1152,20 +1176,176 @@ func runLoad(args []string) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: gateway_stream_bench_engine <mock|load> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: gateway_bench_engine <mock|load|requests> [flags]")
 		os.Exit(2)
 	}
 	var err error
 	switch os.Args[1] {
 	case "mock":
 		err = runMock(os.Args[2:])
+	case "requests":
+		err = runRequests(os.Args[2:])
 	case "load":
 		err = runLoad(os.Args[2:])
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected mock or load)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected mock, load or requests)", os.Args[1])
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
+
+// Keep one compact record per planned slot, including shed arrivals. Emit only
+// after the last response, so the reporter cannot throttle the scheduler.
+type arrival struct {
+	ID                        string
+	Account                   int
+	Plan, Dispatch, Sent, End int64 // microseconds relative to window start
+	Finish                    int64 // Unix microseconds for matching gateway persistence
+	Status                    int
+	Result                    string
+	Active                    int
+}
+
+func runRequests(args []string) error {
+	fs := flag.NewFlagSet("requests", flag.ContinueOnError)
+	url := fs.String("url", "", "loopback HTTP origin")
+	model := fs.String("model", "bench-chat", "model")
+	path := fs.String("keys", "", "synthetic keys")
+	prefix := fs.String("prefix", "bench", "trial ID")
+	rate := fs.Int("rate", 100, "scheduled arrivals per second")
+	seconds := fs.Int("seconds", 60, "window")
+	maxActive := fs.Int("limit", 1024, "drop arrivals at this in-flight bound")
+	frames := fs.Int("frames", 0, "numbered content frames, zero selects JSON")
+	size := fs.Int("size", 1024, "prompt bytes")
+	timeout := fs.Int("timeout-ms", 15000, "client timeout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *rate <= 0 || *rate > 100000 || *seconds <= 0 || *seconds > 3600 || *rate**seconds > 2000000 || *maxActive < 1 || *size < 64 || *size > 1048576 || *frames < 0 || *frames > 4 || *timeout <= 0 || len(*prefix) > 32 {
+		return errors.New("invalid request scenario")
+	}
+	origin, err := http.NewRequest("GET", *url, nil)
+	if err != nil || origin.URL.Scheme != "http" || origin.URL.Hostname() != "127.0.0.1" || origin.URL.Port() == "" || origin.URL.Path != "" || origin.URL.User != nil || origin.URL.RawQuery != "" {
+		return errors.New("loopback origin required")
+	}
+	keys, err := readKeysFile(*path)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		if *path != "" {
+			return errors.New("empty key file")
+		}
+		keys = []string{""}
+	}
+	client := http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: *maxActive}, Timeout: time.Duration(*timeout) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
+	rows := make([]arrival, *rate**seconds)
+	padding := strings.Repeat("bench text ", *size/11+1)
+	var wg sync.WaitGroup
+	var active atomic.Int64
+	start := time.Now()
+	for i := range rows {
+		a := &rows[i]
+		a.ID = fmt.Sprintf("%s-%d", *prefix, i)
+		a.Account = i % len(keys)
+		a.Plan = int64(i) * 1000000 / int64(*rate)
+		time.Sleep(time.Until(start.Add(time.Duration(a.Plan) * time.Microsecond)))
+		if active.Load() >= int64(*maxActive) {
+			a.Result = "dropped"
+			continue
+		}
+		a.Active = int(active.Add(1))
+		wg.Add(1)
+		go func(a *arrival) {
+			defer wg.Done()
+			defer active.Add(-1)
+			a.Dispatch = time.Since(start).Microseconds()
+			tag := "[bench_id:" + a.ID + "]"
+			body := map[string]any{"model": *model, "stream": *frames > 0, "max_tokens": 8, "messages": []map[string]string{{"role": "user", "content": tag + padding[:*size-len(tag)]}}}
+			if *frames > 0 {
+				body["stream_options"] = map[string]bool{"include_usage": true}
+			}
+			raw, _ := json.Marshal(body)
+			req, err := http.NewRequest("POST", *url+"/v1/chat/completions", bytes.NewReader(raw))
+			if err != nil {
+				a.Result = "invalid_request"
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("User-Agent", a.ID)
+			req.Header.Set("X-Request-ID", a.ID)
+			if key := keys[a.Account]; key != "" {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+			var sent atomic.Int64
+			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					sent.CompareAndSwap(0, time.Since(start).Microseconds())
+				}
+			}}
+			resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+			defer func() {
+				a.End = time.Since(start).Microseconds()
+				a.Finish = time.Now().UnixMicro()
+				a.Sent = sent.Load()
+			}()
+			if err != nil {
+				a.Result = "transport"
+				if errors.Is(err, context.DeadlineExceeded) {
+					a.Result = "timeout"
+				}
+				return
+			}
+			defer resp.Body.Close()
+			a.Status = resp.StatusCode
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				a.Result = "read"
+				return
+			}
+			if a.Status != 200 {
+				a.Result = "http"
+				reason := strings.ToLower(classifyHTTPError(a.Status, data) + " " + string(data))
+				for _, val := range []string{"quota", "concurr", "budget", "database", "timeout", "rate limit", "unavailable", "service is busy"} {
+					if strings.Contains(reason, val) {
+						a.Result = val
+						break
+					}
+				}
+				return
+			}
+			a.Result = "invalid_body"
+			if *frames > 0 {
+				n := 0
+				done, err := forEachSSEFrame(bytes.NewReader(data), func(idx int) bool {
+					if idx != n {
+						return false
+					}
+					n++
+					return true
+				})
+				if err != nil || !done || n != *frames {
+					return
+				}
+			} else {
+				var reply struct {
+					Usage struct {
+						Prompt     int `json:"prompt_tokens"`
+						Completion int `json:"completion_tokens"`
+					} `json:"usage"`
+					Choices []struct{ Message struct{ Content string } }
+				}
+				if json.Unmarshal(data, &reply) != nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1 || len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
+					return
+				}
+			}
+			a.Result = "ok"
+		}(a)
+	}
+	time.Sleep(time.Until(start.Add(time.Duration(*seconds) * time.Second)))
+	wg.Wait()
+	return json.NewEncoder(os.Stdout).Encode(rows)
 }

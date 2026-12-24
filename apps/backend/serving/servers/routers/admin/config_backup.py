@@ -1905,6 +1905,7 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     invalidate_signup_policy_cache()
     invalidate_allowlist_cache()
 
+    has_live_router = getattr(services, "router", None) is not None
     if op_store is not None:
         try:
             alert_mutes.init_alert_mutes(op_store)
@@ -1916,37 +1917,48 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
         except Exception:
             logger.warning("Failed to refresh alert snooze after restore", exc_info=True)
 
-        if _has_async_method(op_store, "list_provider_definitions"):
-            try:
-                config_specs = _configured_provider_specs()
-                await provider_registry.apply_provider_definitions_at_boot(
-                    op_store,
-                    reserved_providers=_config_managed_provider_names(config_specs),
-                    config_label_providers=config_route_provider_labels(config_specs),
-                )
-                # A backup taken before a name was reserved can hold a custom
-                # provider under it.
-                warn_of_custom_providers_under_reserved_names()
-            except Exception:
-                logger.warning(
-                    "Failed to refresh provider definitions after restore", exc_info=True
-                )
+        if not has_live_router:
+            if _has_async_method(op_store, "list_provider_definitions"):
+                try:
+                    config_specs = _configured_provider_specs()
+                    await provider_registry.apply_provider_definitions_at_boot(
+                        op_store,
+                        reserved_providers=_config_managed_provider_names(config_specs),
+                        config_label_providers=config_route_provider_labels(config_specs),
+                        remove_missing=True,
+                    )
+                    warn_of_custom_providers_under_reserved_names()
+                except Exception:
+                    logger.warning(
+                        "Failed to refresh provider definitions after restore", exc_info=True
+                    )
+            if _has_async_method(op_store, "list_provider_keys"):
+                try:
+                    await dynamic_keys.apply_db_keys_at_boot(op_store)
+                except Exception:
+                    logger.warning(
+                        "Failed to refresh dynamic provider keys after restore", exc_info=True
+                    )
+            if _has_async_method(op_store, "list_provider_key_min_roles"):
+                try:
+                    await dynamic_keys.load_min_role_declarations(op_store)
+                except Exception:
+                    logger.warning(
+                        "Failed to reload provider key tier reservations after restore",
+                        exc_info=True,
+                    )
 
-        if _has_async_method(op_store, "list_provider_keys"):
-            try:
-                await dynamic_keys.apply_db_keys_at_boot(op_store)
-            except Exception:
-                logger.warning(
-                    "Failed to refresh dynamic provider keys after restore", exc_info=True
-                )
-
-    disabled_resolver = getattr(services, "disabled_provider_resolver", None)
-    if disabled_resolver is not None:
-        await _call_store(disabled_resolver, "load_all")
-
-    route_state_resolver = getattr(services, "route_state_resolver", None)
-    if route_state_resolver is not None:
-        await _call_store(route_state_resolver, "load_all")
+    if not has_live_router:
+        for attr in (
+            "disabled_provider_resolver",
+            "route_state_resolver",
+            "weight_override_resolver",
+            "routewise_settings_resolver",
+            "offload_route_resolver",
+        ):
+            resolver = getattr(services, attr, None)
+            if resolver is not None:
+                await _call_store(resolver, "load_all")
 
     batch_route_resolver = getattr(services, "batch_route_resolver", None)
     if batch_route_resolver is not None:
@@ -1956,38 +1968,18 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     if lab_machine_resolver is not None:
         await _call_store(lab_machine_resolver, "load_all")
 
-    weight_resolver = getattr(services, "weight_override_resolver", None)
-    if weight_resolver is not None:
-        await _call_store(weight_resolver, "load_all")
-
-    routewise_resolver = getattr(services, "routewise_settings_resolver", None)
-    if routewise_resolver is not None:
-        await _call_store(routewise_resolver, "load_all")
-
-    offload_resolver = getattr(services, "offload_route_resolver", None)
-    if offload_resolver is not None:
-        await _call_store(offload_resolver, "load_all")
-
     experiment_resolver = getattr(services, "experiment_resolver", None)
     if experiment_resolver is not None:
         await _call_store(experiment_resolver, "load_all")
 
     route_error = None
-    if op_store is not None and getattr(services, "router", None) is not None:
+    if op_store is not None and has_live_router:
         try:
             await reconcile_live_routes_from_store(services, op_store)
         except Exception as exc:
-            # Finish refreshing keys and invalidating caches before reporting
-            # the committed but incompletely applied restore to the operator.
+            # Finish invalidating caches before reporting the committed but
+            # incompletely applied restore to the operator.
             route_error = exc
-        if _has_async_method(op_store, "list_provider_key_min_roles"):
-            try:
-                await dynamic_keys.load_min_role_declarations(op_store)
-            except Exception:
-                logger.warning(
-                    "Failed to reload provider key tier reservations after restore",
-                    exc_info=True,
-                )
 
     vis_resolver = getattr(services, "model_visibility_resolver", None)
     if vis_resolver is not None and callable(getattr(vis_resolver, "invalidate_cache", None)):
@@ -2060,6 +2052,8 @@ async def _plan_or_refuse(
         changes, not_restored, _summary = await _restore_plan(payload, op_store)
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    except RoutingRuntimeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     before = None
     if any(
         f"site_settings:{key}" in changes

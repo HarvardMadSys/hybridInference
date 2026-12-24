@@ -242,24 +242,40 @@ async def test_delete_route_weight_clears_override(admin_client):
     op_store.list_weight_overrides_for_model.return_value = [
         {"model_id": "public-model", "endpoint_id": "public-model:remote", "weight": 4.0}
     ]
-    model_router_registry.refresh_route_tables = MagicMock()
+
+    async def _delete_override(_model_id: str, _endpoint_id: str) -> bool:
+        op_store.list_weight_overrides_for_model.return_value = []
+        return True
+
+    op_store.delete_weight_override = AsyncMock(side_effect=_delete_override)
     model_router_registry.get_router = MagicMock(
         side_effect=AssertionError("should not call get_router")
     )
 
-    response = await client.delete(
-        "/admin/routing/weights/public-model/public-model:remote",
-        headers={"Authorization": "Bearer test-admin"},
-    )
+    services = client._transport.app.state.services
+    try:
+        response = await client.delete(
+            "/admin/routing/weights/public-model/public-model:remote",
+            headers={"Authorization": "Bearer test-admin"},
+        )
 
-    assert response.status_code == 200
-    op_store.delete_weight_override.assert_awaited_once_with("public-model", "public-model:remote")
-    row = response.json()
-    assert row["endpoint_id"] == "public-model:remote"
-    assert row["strategy"] == "routewise"
-    assert row["override_weight"] is None
-    assert row["effective_weight"] == 2.0
-    model_router_registry.refresh_route_tables.assert_called_once_with()
+        assert response.status_code == 200
+        op_store.delete_weight_override.assert_awaited_once_with(
+            "public-model", "public-model:remote"
+        )
+        row = response.json()
+        assert row["endpoint_id"] == "public-model:remote"
+        assert row["strategy"] == "routewise"
+        assert row["override_weight"] is None
+        assert row["effective_weight"] == 2.0
+        bundle = services.live_routing_table.resolve("public-model")
+        assert bundle is not None
+        assert (
+            bundle.route_table.weight_override_resolver.get_snapshot_for_model("public-model") == {}
+        )
+    finally:
+        for managed in list(services.managed_routers):
+            await managed.stop()
 
 
 def _lab_adapter(model_id: str, endpoint_id: str):

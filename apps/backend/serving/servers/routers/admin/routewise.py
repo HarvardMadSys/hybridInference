@@ -13,7 +13,6 @@ from serving.config.routewise_model_settings import (
     ROUTEWISE_SETTING_KEYS,
     ResolvedRouteWiseSetting,
     RouteWiseSettingsResolver,
-    apply_routewise_settings_to_router,
     model_routewise_setting_key,
 )
 from serving.config.runtime_settings import (
@@ -246,6 +245,7 @@ async def _refresh_live_routewise_routers(
         return
     resolver = await _routewise_settings_resolver(services, op_store, rt)
     await resolver.load_all()
+    reconciler = services.routing_reconciler
 
     model_ids = [*registry.configured_model_ids(), *registry.registered_models()]
     seen: set[str] = set()
@@ -258,12 +258,10 @@ async def _refresh_live_routewise_routers(
             router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
             if router_obj is None:
                 continue
-            await apply_routewise_settings_to_router(
-                resolver,
-                registry,
+            await reconciler.reconcile_after_committed_write(
                 canonical_model_id,
-                router_obj,
-                refresh_probe_task=True,
+                op_store=op_store,
+                already_locked=True,
             )
 
 
@@ -323,6 +321,8 @@ async def update_routewise_setting_endpoint(
         old_value = getattr(get_settings(), key, entry["default"])
 
     await op_store.set_setting(key, str(value), expected_type, admin_id)
+    for rw_key in ROUTEWISE_KEYS:
+        rt.invalidate_key(rw_key)
     try:
         await _refresh_live_routewise_routers(services, rt, op_store)
     except Exception:
@@ -423,12 +423,10 @@ async def update_model_routewise_setting_endpoint(
         router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
         if router_obj is not None:
             try:
-                await apply_routewise_settings_to_router(
-                    resolver,
-                    registry,
+                await services.routing_reconciler.reconcile_after_committed_write(
                     canonical_model_id,
-                    router_obj,
-                    refresh_probe_task=True,
+                    op_store=op_store,
+                    already_locked=True,
                 )
             except Exception:
                 # The persisted value is authoritative. Rolling it back here
@@ -494,12 +492,10 @@ async def reset_model_routewise_setting_endpoint(
         router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
         if router_obj is not None:
             try:
-                await apply_routewise_settings_to_router(
-                    resolver,
-                    registry,
+                await services.routing_reconciler.reconcile_after_committed_write(
                     canonical_model_id,
-                    router_obj,
-                    refresh_probe_task=True,
+                    op_store=op_store,
+                    already_locked=True,
                 )
             except Exception:
                 logger.exception(

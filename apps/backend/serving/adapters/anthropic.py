@@ -1010,6 +1010,7 @@ class AnthropicAdapter(BaseAdapter):
 
         http = AsyncHTTPClient.shared()
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             upstream = await http.json_post(
                 self._upstream_url(),
                 json=payload,
@@ -1095,53 +1096,54 @@ class AnthropicAdapter(BaseAdapter):
         # The slot is chained onto the response context manager so it is held for
         # the whole body iteration below — a generation in flight, not just an
         # open response — and released on every exit, client disconnect included.
-        async with (
-            self._upstream_slot() as slot,
-            session.post(
+        async with self._upstream_slot() as slot:
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
+            async with session.post(
                 self._upstream_url(),
                 json=payload,
                 headers=self._upstream_headers(streaming=True),
                 timeout=timeout,
-            ) as resp,
-        ):
-            if resp.status >= 400:
-                raise upstream_status_error(resp, await read_error_text(resp))
-            # The clock wraps the parsed events, so a ping counts as a sign of life.
-            async for message in idle_bounded(_sse_events(resp.content.iter_any()), self.config):
-                for payload in _data_lines(message):
-                    try:
-                        evt = json.loads(payload)
-                    except json.JSONDecodeError:
-                        continue
+            ) as resp:
+                if resp.status >= 400:
+                    raise upstream_status_error(resp, await read_error_text(resp))
+                # The clock wraps the parsed events, so a ping counts as a sign of life.
+                async for message in idle_bounded(
+                    _sse_events(resp.content.iter_any()), self.config
+                ):
+                    for payload in _data_lines(message):
+                        try:
+                            evt = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
 
-                    # Before the handler keeps a tool call's JSON back: a
-                    # router waiting on a first token must hear it now.
-                    if not saw_output and is_output_event(evt):
-                        saw_output = True
-                        report_first_token(slot)
+                        # Before the handler keeps a tool call's JSON back: a
+                        # router waiting on a first token must hear it now.
+                        if not saw_output and is_output_event(evt):
+                            saw_output = True
+                            report_first_token(slot)
 
-                    result = handle_stream_event(evt, accum)
+                        result = handle_stream_event(evt, accum)
 
-                    if result.hidden_reasoning:
-                        report_hidden_reasoning(output_cap)
-                    if result.input_tokens:
-                        input_tokens = result.input_tokens
-                    if result.output_tokens:
-                        output_tokens = result.output_tokens
-                    if result.cache_read_tokens:
-                        cache_read_input_tokens = result.cache_read_tokens
-                    if result.cache_read_reported:
-                        cache_read_reported = True
-                    if result.cache_write_tokens:
-                        cache_creation_input_tokens = result.cache_write_tokens
+                        if result.hidden_reasoning:
+                            report_hidden_reasoning(output_cap)
+                        if result.input_tokens:
+                            input_tokens = result.input_tokens
+                        if result.output_tokens:
+                            output_tokens = result.output_tokens
+                        if result.cache_read_tokens:
+                            cache_read_input_tokens = result.cache_read_tokens
+                        if result.cache_read_reported:
+                            cache_read_reported = True
+                        if result.cache_write_tokens:
+                            cache_creation_input_tokens = result.cache_write_tokens
 
-                    if result.text_delta:
-                        yield self.format_stream_chunk(
-                            result.text_delta, self.config.id, completion_id=completion_id
-                        )
+                        if result.text_delta:
+                            yield self.format_stream_chunk(
+                                result.text_delta, self.config.id, completion_id=completion_id
+                            )
 
-                    if result.finish_reason:
-                        finish_reason = result.finish_reason
+                        if result.finish_reason:
+                            finish_reason = result.finish_reason
 
         # Always emit final usage chunk and [DONE] after upstream closes,
         # even if message_stop was never received (truncated upstream).
@@ -1203,6 +1205,7 @@ class AnthropicAdapter(BaseAdapter):
 
         http = AsyncHTTPClient.shared()
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             return await http.json_post(
                 self._upstream_url(),
                 json=forward,
@@ -1258,44 +1261,43 @@ class AnthropicAdapter(BaseAdapter):
         }
 
         # Slot held for the whole passthrough stream; see stream_chat_completion.
-        async with (
-            self._upstream_slot() as slot,
-            session.post(
+        async with self._upstream_slot() as slot:
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
+            async with session.post(
                 self._upstream_url(),
                 json=forward,
                 headers=self._upstream_headers(streaming=True, extra_headers=extra_headers),
                 timeout=timeout,
-            ) as resp,
-        ):
-            if resp.status >= 400:
-                raise upstream_status_error(resp, await read_error_text(resp))
-            parser = SSEParser()
-            saw_output = False
-            reasoning_reported = False
+            ) as resp:
+                if resp.status >= 400:
+                    raise upstream_status_error(resp, await read_error_text(resp))
+                parser = SSEParser()
+                saw_output = False
+                reasoning_reported = False
 
-            def read(messages: list[SSEMessage]) -> None:
-                # A self-hosted engine behind this route frees its queue's place
-                # for the next request the moment it starts answering.
-                nonlocal saw_output, reasoning_reported
-                if not saw_output and any(_carries_output(message) for message in messages):
-                    saw_output = True
-                    report_first_token(slot)
-                for message in messages:
-                    _count_usage(message, usage)
-                    if not reasoning_reported and _opens_reasoning(message):
-                        reasoning_reported = True
-                        report_hidden_reasoning(output_cap)
+                def read(messages: list[SSEMessage]) -> None:
+                    # A self-hosted engine behind this route frees its queue's place
+                    # for the next request the moment it starts answering.
+                    nonlocal saw_output, reasoning_reported
+                    if not saw_output and any(_carries_output(message) for message in messages):
+                        saw_output = True
+                        report_first_token(slot)
+                    for message in messages:
+                        _count_usage(message, usage)
+                        if not reasoning_reported and _opens_reasoning(message):
+                            reasoning_reported = True
+                            report_hidden_reasoning(output_cap)
 
-            async for chunk in resp.content.iter_any():
-                # Read before the bytes go on, not when the caller next pulls:
-                # this generator sleeps at the yield. They go on verbatim.
-                read(_feed(parser, chunk))
-                yield chunk
-            # Clean EOF with the last event left unterminated: complete it for
-            # usage extraction, or this request's output tokens go uncounted.
-            # Only our accounting needs this -- the client already received
-            # those bytes verbatim above, so nothing is added to the wire.
-            read(parser.flush())
+                async for chunk in resp.content.iter_any():
+                    # Read before the bytes go on, not when the caller next pulls:
+                    # this generator sleeps at the yield. They go on verbatim.
+                    read(_feed(parser, chunk))
+                    yield chunk
+                # Clean EOF with the last event left unterminated: complete it for
+                # usage extraction, or this request's output tokens go uncounted.
+                # Only our accounting needs this -- the client already received
+                # those bytes verbatim above, so nothing is added to the wire.
+                read(parser.flush())
 
         if usage_sink is not None:
             usage_sink.update(usage)

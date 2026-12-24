@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
@@ -24,6 +25,7 @@ from serving.exceptions import UpstreamModelQueued, scrub_error_for_user, user_s
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import effective_pricing, require_embedding_pricing
+from serving.reserved_models import is_model_reserved_for
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency, estimated_as
@@ -35,7 +37,7 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
-from serving.servers.embedding_fallback import rejects_the_input
+from serving.servers.embedding_fallback import FallbackEmbeddingAdapter, rejects_the_input
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
@@ -154,6 +156,8 @@ class EmbeddingServices:
     op_store: Any
     #: Read only for the ``log_synthetic_probes`` toggle; None reads as off.
     runtime_settings: Any
+    #: Full application services container when available (for ``live_routing_table``).
+    app_services: Any | None = None
 
 
 #: Reads the body once ``verify_api_key`` has run; see ``create_embeddings``.
@@ -225,6 +229,7 @@ async def create_embeddings(
             completions_logger=completions_logger,
             op_store=op_store,
             runtime_settings=runtime_settings,
+            app_services=getattr(getattr(http_request.app, "state", None), "services", None),
         ),
     )
 
@@ -422,7 +427,43 @@ async def execute_embeddings(
         except Exception:
             logger.exception(f"[{request_id}] Logging a cancelled embedding request failed")
 
-    if model not in embedding_adapters:
+    live_table = (
+        getattr(services.app_services, "live_routing_table", None)
+        if services.app_services is not None
+        and router_exec is getattr(services.app_services, "router", None)
+        else None
+    )
+    bound_bundle: Any | None = None
+    bundle_lease: Any | None = None
+    if live_table is not None:
+        cand_bundle, cand_lease = live_table.acquire(model)
+        if cand_bundle is not None:
+            if (
+                cand_bundle.model_type == "embedding"
+                and cand_bundle.embedding_adapter is not None
+                and embedding_adapters.get(model) is cand_bundle.embedding_adapter
+                and getattr(router_exec, "embedding_routes", {}).get(model) is cand_bundle.route
+            ):
+                bound_bundle = cand_bundle
+                bundle_lease = cand_lease
+            else:
+                cand_lease.release()
+
+    def _release_lease() -> None:
+        nonlocal bundle_lease
+        if bundle_lease is not None:
+            bundle_lease.release()
+            bundle_lease = None
+
+    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
+    security_gate = (
+        live_table.security_gate
+        if live_table is not None
+        else getattr(effective_router_exec, "dispatch_gate", None)
+    )
+
+    if bound_bundle is None and model not in embedding_adapters:
+        _release_lease()
         _schedule_log(
             provider="router",
             status_code=404,
@@ -452,9 +493,14 @@ async def execute_embeddings(
     # It is refused exactly like an unknown model, with an internal
     # ``embedding_access_policy_missing`` error naming the gap. The error
     # carries only the model id: the caller sees the standard 404 either way.
-    embedding_routes = getattr(router_exec, "embedding_routes", None)
-    route = embedding_routes.get(model) if embedding_routes else None
+    embedding_routes = getattr(effective_router_exec, "embedding_routes", None)
+    route = (
+        bound_bundle.route
+        if bound_bundle is not None
+        else (embedding_routes.get(model) if embedding_routes else None)
+    )
     if route is None:
+        _release_lease()
         logger.error(
             "embedding_access_policy_missing: embedding adapter registered without "
             "an access-gate record; refusing the request",
@@ -472,10 +518,24 @@ async def execute_embeddings(
         raise HTTPException(
             404, model_not_found_detail(model, user_ctx=user_ctx, noun="Embedding model")
         )
-    denial = await model_access_denial(
-        route, model, user_ctx, visibility_resolver=model_visibility_resolver
-    )
+    try:
+        effective_required_role = (
+            live_table.effective_required_role_for_bundle(bound_bundle)
+            if live_table is not None
+            else None
+        )
+        denial = await model_access_denial(
+            route,
+            model,
+            user_ctx,
+            visibility_resolver=model_visibility_resolver,
+            effective_required_role=effective_required_role,
+        )
+    except BaseException:
+        _release_lease()
+        raise
     if denial is not None:
+        _release_lease()
         if denial is ModelAccessDenial.ROLE:
             logger.info(
                 "Insufficient role for embedding model",
@@ -485,8 +545,6 @@ async def execute_embeddings(
                     "role": user_ctx.get("role", "free"),
                 },
             )
-        # An unpublished route is refused without a request log row, as
-        # on the chat surface.
         if denial is not ModelAccessDenial.UNPUBLISHED:
             _schedule_log(
                 provider="router",
@@ -502,15 +560,19 @@ async def execute_embeddings(
             model_not_found_detail(model, user_ctx=user_ctx, noun="Embedding model"),
         )
 
-    adapter = embedding_adapters[model]
+    adapter = (
+        bound_bundle.embedding_adapter if bound_bundle is not None else embedding_adapters[model]
+    )
     if ctx.batch is not None:
-        # A batch item runs only on the backends batch work may use
-        # (serving/config/batch_routes.py). The batch worker fails an item whose
-        # model has none before dispatch; this is the backstop.
-        adapter = batch_embedding_adapter(adapter, model, router_exec)
+        adapter = batch_embedding_adapter(adapter, model, effective_router_exec)
         if adapter is None:
+            _release_lease()
             raise HTTPException(400, batch_route_refusal(model))
-    require_embedding_pricing(adapter)
+    try:
+        require_embedding_pricing(adapter)
+    except BaseException:
+        _release_lease()
+        raise
     adapter_config = getattr(adapter, "config", None)
     provider = getattr(adapter_config, "provider", None) or "unknown"
     endpoint_id = endpoint_id_for_config(adapter_config)
@@ -527,8 +589,59 @@ async def execute_embeddings(
     dispatch = DispatchRecord()
     try:
         try:
-            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}):
-                response = await adapter.embeddings(request.input, **params)
+            caller_role_for_gate = (user_ctx or {}).get("role") or "free"
+            model_role_exempt = bool(is_model_reserved_for(served_model_id, user_ctx))
+            gate_ctx: Any = contextlib.nullcontext()
+            if security_gate is not None:
+                security_gate.check_model_entry(served_model_id)
+                if not isinstance(adapter, FallbackEmbeddingAdapter):
+                    security_gate.check_attempt(
+                        model_id=served_model_id,
+                        endpoint_id=endpoint_id or "",
+                        adapter=adapter,
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                    )
+                    gate_ctx = req_ctx.push(
+                        **{
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None: (
+                                security_gate.check_attempt(
+                                    model_id=served_model_id,
+                                    endpoint_id=endpoint_id or "",
+                                    adapter=a,
+                                    caller_role=caller_role_for_gate,
+                                    model_role_exempt=model_role_exempt,
+                                    selected_api_key=k,
+                                )
+                            )
+                        }
+                    )
+                else:
+                    gate_ctx = req_ctx.push(
+                        **{
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None: (
+                                security_gate.check_attempt(
+                                    model_id=served_model_id,
+                                    endpoint_id=endpoint_id_for_config(getattr(a, "config", None))
+                                    or "",
+                                    adapter=a,
+                                    caller_role=caller_role_for_gate,
+                                    model_role_exempt=model_role_exempt,
+                                    selected_api_key=k,
+                                )
+                            )
+                        }
+                    )
+            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}), gate_ctx:
+                if isinstance(adapter, FallbackEmbeddingAdapter):
+                    response = await adapter.embeddings(
+                        request.input,
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                        **params,
+                    )
+                else:
+                    response = await adapter.embeddings(request.input, **params)
         finally:
             # Attribute the log row and cost increment to the backend whose
             # answer the request got. For a fallback chain
@@ -686,6 +799,19 @@ async def execute_embeddings(
             else "Embedding service error"
         )
         raise HTTPException(exc.status, detail) from exc
+    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+        logger.warning(f"Embedding request unavailable for model={model}: {exc}")
+        _schedule_log(
+            provider=provider,
+            endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
+            status_code=503,
+            response=None,
+            usage=None,
+            pricing=None,
+            error=format_exception_for_db(exc),
+        )
+        raise HTTPException(503, "Embedding service unavailable") from exc
     except KeyPoolExhausted as exc:
         # Every key the adapter could use is muted or reserved above this
         # caller's tier — raised before anything was sent, a local
@@ -730,3 +856,5 @@ async def execute_embeddings(
             error=format_exception_for_db(exc),
         )
         raise HTTPException(500, "Embedding service error") from exc
+    finally:
+        _release_lease()

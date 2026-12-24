@@ -245,6 +245,7 @@ class UserConcurrencyLimiter:
                     "event": "concurrency_rejected",
                     "user_id": user_id,
                     "role": label,
+                    "limit": slot.capacity,
                 },
             )
         return granted, slot.capacity, label
@@ -302,9 +303,12 @@ OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         # The chat request (``ChatCompletionRequest``) reads ``max_tokens`` and
         # its alias ``max_completion_tokens``, the smaller when both are set,
-        # and drops ``max_output_tokens``; the legacy completions and the
-        # playground's chat are served as it.
+        # and drops ``max_output_tokens``; ``/completion`` and the playground's
+        # chat are served as it.
         "chat": ("max_tokens", "max_completion_tokens"),
+        # OpenAI's text completions (``TextCompletionRequest``) read
+        # ``max_tokens`` alone.
+        "completions": ("max_tokens",),
         # Required; forwarded as it is, or translated to the chat ``max_tokens``.
         "messages": ("max_tokens",),
         # Translated to the chat ``max_tokens``
@@ -642,10 +646,6 @@ async def _take_intake_slot(
     )
     if granted:
         return key
-    logger.info(
-        "per-user intake limit hit",
-        extra={"user_id": user_id, "role": role_label, "limit": limit, "route": request.url.path},
-    )
     detached_tasks.rejection_log(  # its row is written after the 4xx is sent
         log_rejection(
             request=request,
@@ -890,15 +890,6 @@ async def enforce_user_concurrency(
         if intake_key is not None:
             limiter.release(intake_key)
     if not granted:
-        logger.info(
-            "per-user concurrency limit hit",
-            extra={
-                "user_id": user_id,
-                "role": role_label,
-                "limit": limit,
-                "route": request.url.path,
-            },
-        )
         detached_tasks.rejection_log(  # its row is written after the 4xx is sent
             log_rejection(
                 request=request,
@@ -1006,10 +997,6 @@ async def enforce_count_tokens_concurrency(
         slot_key, user.get("role", "free") or "free", bool(user.get("is_admin", False)), cap
     )
     if not granted:
-        logger.info(
-            "per-user count_tokens limit hit",
-            extra={"user_id": user_id, "limit": limit, "route": request.url.path},
-        )
         raise HTTPException(
             status_code=429,
             detail={

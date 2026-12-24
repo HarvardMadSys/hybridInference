@@ -1047,12 +1047,13 @@ msgstr ""
 
 #: ../operator/routing.md:353
 msgid ""
-"The gateway ships no fetchers; a backend extension registers one with "
-"`register_quota_fetcher` (see [Quota reporting](../developer/backend-"
-"extensions.md#quota-reporting))."
+"A backend extension registers a fetcher with `register_quota_fetcher` (see"
+" [Quota reporting](../developer/backend-extensions.md#quota-reporting)). "
+"The gateway's only built-in one, for OpenCode Go, reports percentages, "
+"which RouteWise refuses."
 msgstr ""
-"网关不自带任何获取器；由后端扩展用 `register_quota_fetcher` 注册（见[配额上报](../developer"
-"/backend-extensions.md#quota-reporting)）。"
+"由后端扩展用 `register_quota_fetcher` 注册获取器（见[配额上报](../developer"
+"/backend-extensions.md#quota-reporting)）。网关只自带一个，用于 OpenCode Go，它上报的是百分比，RouteWise 不接受。"
 
 #: ../operator/routing.md:356
 msgid ""
@@ -1554,6 +1555,12 @@ msgstr "**由哪个候选处理：** 第一个能处理的。出现以下情况�
 #: ../operator/routing.md:573
 msgid "the caller may not use its model;"
 msgstr "调用方无权使用它的模型；"
+
+#: ../operator/routing.md:758
+msgid ""
+"its model is a `model_type: completion` model, which takes no chat "
+"request (boot logs a warning for it);"
+msgstr "它的模型是 `model_type: completion` 的模型，不接受 chat 请求（启动时会为此记录一条警告）；"
 
 #: ../operator/routing.md:574
 msgid "none of its endpoints is admitted;"

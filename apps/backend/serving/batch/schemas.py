@@ -1,7 +1,7 @@
 """Request and response bodies of the batch API (``/v1/batches``).
 
-A batch has one target (``/v1/chat/completions``, ``/v1/embeddings``,
-``/v1/messages`` or ``/v1/responses``) and its requests arrive in one of two
+A batch has one target (``/v1/chat/completions``, ``/v1/completions``,
+``/v1/embeddings``, ``/v1/messages`` or ``/v1/responses``) and its requests arrive in one of two
 ways, both through ``POST /v1/batches``:
 
 - **inline**: a ``requests`` array whose entries have the shape of the lines of
