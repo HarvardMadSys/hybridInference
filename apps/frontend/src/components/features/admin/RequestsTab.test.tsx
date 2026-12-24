@@ -63,7 +63,7 @@ function getScrollContainer(): HTMLElement {
 }
 
 // jsdom performs no layout, so scrollWidth/clientWidth are both 0 and the
-// drag-to-pan path in RequestTableScrollArea no-ops. Force the container to
+// drag-to-pan path in DragScrollArea no-ops. Force the container to
 // report horizontal overflow so the pointer handlers actually engage.
 function forceOverflow(el: HTMLElement): void {
   Object.defineProperty(el, 'scrollWidth', { configurable: true, value: 1000 });
@@ -289,6 +289,24 @@ describe('RequestsTab row expansion', () => {
     fireEvent.pointerUp(cell, { pointerId: 2, pointerType: 'touch', clientX: 140 });
 
     expect(setPointerCaptureSpy).not.toHaveBeenCalled();
+  });
+
+  it('scrolls with the arrow keys, and from the scrollbar above the table', async () => {
+    render(<RequestsTab />);
+
+    await screen.findByText('gpt-4o-mini');
+    const table = getScrollContainer();
+    forceOverflow(table);
+    // Nothing is laid out here, so have the width read again.
+    fireEvent(window, new Event('resize'));
+
+    fireEvent.keyDown(table, { key: 'ArrowRight' });
+    expect(table.scrollLeft).toBe(100);
+
+    const above = screen.getByLabelText('Scroll request columns horizontally');
+    above.scrollLeft = 300;
+    fireEvent.scroll(above);
+    expect(table.scrollLeft).toBe(300);
   });
 });
 
