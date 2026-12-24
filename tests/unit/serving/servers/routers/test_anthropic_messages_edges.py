@@ -338,6 +338,11 @@ def test_batched_lf_events_parse_in_linear_time():
         ("/v1/messages", b"[]", "Request body must be a JSON object"),
         (
             "/v1/messages",
+            b'{"model": 1, "messages": [], "max_tokens": 5}',
+            "Invalid field: model must be a string",
+        ),
+        (
+            "/v1/messages",
             json.dumps({"model": OPENAI_MODEL, "messages": "hi", "max_tokens": 5}).encode(),
             "Invalid field: messages must be an array",
         ),
@@ -372,6 +377,26 @@ def test_batched_lf_events_parse_in_linear_time():
             "Missing required field: messages",
         ),
         (
+            "/v1/messages/count_tokens",
+            b'{"model": ["a"], "messages": []}',
+            "Invalid field: model must be a string",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json.dumps({"model": OPENAI_MODEL, "messages": 1}).encode(),
+            "Invalid field: messages must be an array",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json.dumps({"model": OPENAI_MODEL, "messages": [], "metadata": "user-1"}).encode(),
+            "Invalid field: metadata must be an object",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json.dumps({"model": OPENAI_MODEL, "messages": [], "tools": ["lookup"]}).encode(),
+            "Invalid field: tools[0] must be an object",
+        ),
+        (
             "/v1/messages",
             json.dumps(
                 {
@@ -399,12 +424,17 @@ def test_batched_lf_events_parse_in_linear_time():
         "no-messages",
         "no-max-tokens",
         "not-an-object",
+        "model-not-a-string",
         "messages-not-an-array",
         "message-not-an-object",
         "metadata-not-an-object",
         "count-not-json",
         "count-not-an-object",
         "count-no-messages",
+        "count-model-not-a-string",
+        "count-messages-not-an-array",
+        "count-metadata-not-an-object",
+        "count-tool-not-an-object",
         "too-many-messages",
         "count-too-many-messages",
     ],

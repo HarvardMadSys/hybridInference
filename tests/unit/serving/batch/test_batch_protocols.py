@@ -905,6 +905,19 @@ async def test_responses_with_malformed_types_or_tools_are_refused(monkeypatch, 
     assert refused.value.param in ("input", "tools")
 
 
+async def test_chat_with_a_tool_the_client_does_not_run_is_refused(monkeypatch):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    body = _VALID_BODIES["chat"]
+    ctx = _admission_context(None)
+    assert await targets.admit_item("chat", body, ctx) == "m"
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("chat", {**body, "tools": [{"type": "web_search"}]}, ctx)
+    assert "tools.0: tool type 'web_search' is not supported" in refused.value.message
+
+
 async def test_a_messages_request_without_the_batchs_version_is_refused(monkeypatch):
     """Admission never runs a Messages request under no version's rules."""
 

@@ -789,15 +789,23 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "sms_otp_send_cooldown_seconds",
         "phone",
-        "Minimum seconds between messages to one phone.",
+        "Minimum seconds between messages to one phone for the same kind of code.",
         "int",
         minimum=60,
     ),
     _setting(
-        "sms_otp_send_per_phone_hour", "phone", "Messages to one phone per hour.", "int", minimum=1
+        "sms_otp_send_per_phone_hour",
+        "phone",
+        "Messages to one phone per hour for each kind of code: signing in, signing up or binding, and confirming an account change.",
+        "int",
+        minimum=1,
     ),
     _setting(
-        "sms_otp_send_per_phone_day", "phone", "Messages to one phone per day.", "int", minimum=1
+        "sms_otp_send_per_phone_day",
+        "phone",
+        "Messages to one phone per day for each kind of code: signing in, signing up or binding, and confirming an account change.",
+        "int",
+        minimum=1,
     ),
     _setting(
         "sms_otp_send_per_ip_hour",

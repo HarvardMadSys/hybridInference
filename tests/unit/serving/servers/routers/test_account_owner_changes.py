@@ -791,7 +791,9 @@ async def test_owner_codes_go_only_to_the_accounts_own_number(
         PhoneCodeRequest(phone=PHONE, purpose=purpose),
         store,
     )
-    assert store.reserve_phone_code.call_args.kwargs["user_id"] == "owner"
+    # Any other number is sent nothing, and nothing is counted against it.
+    reserved = [call.kwargs["user_id"] for call in store.reserve_phone_code.await_args_list]
+    assert reserved == (["owner"] if sent else [])
     assert sender.await_count == (1 if sent else 0)
 
 

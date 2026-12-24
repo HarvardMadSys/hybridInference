@@ -568,8 +568,12 @@ async def test_a_store_failure_does_not_fail_the_request(responses_client, respo
         (b"{not json", "Invalid JSON in request body"),
         (b'["a", "list"]', "Request body must be a JSON object"),
         (json.dumps({"model": TEXT_MODEL}).encode(), "Missing required parameter: 'input'"),
+        (
+            json.dumps({"model": TEXT_MODEL, "input": "hi", "previous_response_id": 1}).encode(),
+            "Invalid 'previous_response_id': expected a string",
+        ),
     ],
-    ids=["not-json", "not-an-object", "no-input"],
+    ids=["not-json", "not-an-object", "no-input", "previous-response-not-a-string"],
 )
 async def test_a_malformed_request_is_a_400(responses_client, content, detail):
     r = await responses_client.post(
