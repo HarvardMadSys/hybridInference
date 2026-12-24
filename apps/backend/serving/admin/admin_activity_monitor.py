@@ -18,9 +18,9 @@ sends up to two cards to the configured Slack or WeCom channel
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
   role it did not have, an administrator's role taken away or an
   administrator suspended, an account with the admin or internal role
-  reactivated, resumed or approved, a change to a setting in
-  :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
-  a route pointed at a new target, or an experiment started or widened, or
+  reactivated, resumed or approved, a change to a setting that needs the
+  administrator's confirmation, a model created or removed or a route
+  pointed at a new target, or an experiment started or widened, or
   experiments turned on or their limits raised, by an administrator or the
   admin token. Refused attempts count too, and so does any refused
   confirmation. So does ``ADMIN_EMAILS`` giving an account the admin role,
@@ -66,6 +66,11 @@ from typing import TYPE_CHECKING, Any
 
 from serving.admin.daily_alert_report import _moment, _plural
 from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.config import app_config
+from serving.config.runtime_settings import (
+    RUNTIME_SETTINGS_REGISTRY,
+    runtime_setting_security_relevant,
+)
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import AlertSeverity, alert_on_transition, configured_sink
 from serving.storage.audit_schema import insert_audit_row
@@ -135,11 +140,16 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "reveal_key": "revealed an API key",
     "export_requests": "exported request logs",
     "batch.requests.read": "read a batch's prompts and answers",
+    "batch.files.download": "downloaded a batch file",
+    "batch.results.read": "read a batch's results",
+    "batch.results.download": "downloaded a batch's results",
     "config.backup": "downloaded a configuration backup",
     "config.restore": "restored a configuration backup",
     "add_provider_key": "added a provider key",
     "delete_provider_key": "deleted a provider key",
     "remove_provider_env_key": "removed a provider key set in the environment",
+    "set_provider_key_min_role": "changed which roles a provider key serves",
+    "set_provider_env_key_min_role": "changed which roles a provider key serves",
     "provider_definition.create": "added a provider definition",
     "provider_definition.update": "changed a provider definition",
     "provider_definition.delete": "deleted a provider definition",
@@ -147,6 +157,9 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "routing.provider_routes.candidate.create": "added a route to a model",
     # With its overrides, its required role among them.
     "routing.provider_routes.model.delete": "removed a model",
+    # Whose sign-ups are approved without an administrator.
+    "signup_domain.add": "added a domain to the signup allowlist",
+    "signup_domain.remove": "removed a domain from the signup allowlist",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",
@@ -182,33 +195,6 @@ _NIMBUS_EDITS = {
 #: users' requests in shadow (``serving.servers.routers.admin.experiments``).
 _EXPERIMENT_SAVES = frozenset({"experiments.create", "experiments.update"})
 _EXPERIMENT_SETTINGS = "experiments.settings"
-
-#: Settings whose change is dangerous: where alerts go, who may sign in or sign
-#: up and how, and which addresses the gateway believes. A change to any
-#: secret setting is dangerous too. Compared upper-case.
-SENSITIVE_SETTINGS: frozenset[str] = frozenset(
-    {
-        "ALERTS_ENABLED",
-        "ALERT_RULES",
-        "SLACK_WEBHOOK_URL",
-        "SLACK_ALERTS_WEBHOOK_URL",
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "SSO_PROVIDERS",
-        "ADMIN_EMAILS",
-        "ADMIN_TWO_FACTOR_REQUIRED",
-        "USER_AUTH_ENABLED",
-        "SIGNUP_ENABLED",
-        "SIGNUP_REQUIRE_EMAIL_VERIFICATION",
-        "TRUST_PROXY_HEADERS",
-        "TRUSTED_PROXIES",
-        "TRUST_CLOUDFLARE_HEADERS",
-        "TRUSTED_CLOUDFLARE_NETWORKS",
-        "TRUST_X_REAL_IP",
-        "TRUSTED_DIRECT_CLIENT_NETWORKS",
-        "CORS_ALLOWED_ORIGINS",
-        "ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS",
-    }
-)
 
 #: Roles whose grant is dangerous, and so is giving back an account that has one.
 RAISED_ROLES = frozenset({"admin", "internal"})
@@ -323,6 +309,17 @@ def _describe_use(label: str, who: str, key: str, use: _Use) -> str:
     return text
 
 
+def _needs_confirming(key: str) -> bool:
+    """Whether the setting *key* (upper-case) changes only once an administrator confirms.
+
+    Decided by the rules the settings routes themselves ask by, so that a card
+    leaves out no setting they guard.
+    """
+    if key.lower() in RUNTIME_SETTINGS_REGISTRY:
+        return runtime_setting_security_relevant(key.lower())
+    return app_config.security_relevant(key)
+
+
 def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str | None:
     """What an audited action did, when it is dangerous; None when it is not."""
     if action in DANGEROUS_ACTIONS:
@@ -385,7 +382,7 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in _SETTING_VERBS:
         key = str(details.get("key") or "").upper()
         secret = details.get("changed") is True or details.get("marked_secret") is True
-        if key in SENSITIVE_SETTINGS or (secret and key):
+        if key and (secret or _needs_confirming(key)):
             return f"{_SETTING_VERBS[action]} the setting {key}"
     return None
 

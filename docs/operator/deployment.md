@@ -536,18 +536,22 @@ refused attempts:
 - Accounts and keys: deleting an account; removing its authenticator, mobile
   number or single sign-on identity; service-account creation or key rotation;
   revealing an API key.
-- Data: exporting request logs, reading batch prompts, downloading or
-  restoring a configuration backup.
-- Providers and models: provider key or definition changes, creating or
-  removing a model, adding or retargeting a route.
+- Data: exporting request logs, reading or downloading users' batch prompts or
+  results, downloading or restoring a configuration backup.
+- Providers and models: adding or removing a provider key or changing which
+  roles it serves, provider definition changes, creating or removing a model,
+  adding or retargeting a route.
 - Operations: muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend.
 - Roles: granting admin or internal, removing admin, suspending an
   administrator, reactivating, resuming or approving an admin or internal
   account, `ADMIN_EMAILS` promotions.
 - Experiments: starting or widening one, enabling them or raising limits.
-- Settings: alert routing, sign-in and sign-up policy, client-address trust,
-  and any secret.
+- Settings: any change that
+  [needs confirming](configuration.md#confirming-a-security-relevant-change),
+  such as to a secret, the model catalog, a provider's address, sign-in or
+  sign-up policy, client-address trust or alert routing; and changes to the
+  signup allowlist.
 - An administrator's own sign-in: authenticator, recovery-code, single sign-on,
   email or mobile changes.
 - Any change that needs confirming, when the confirmation is refused: a wrong

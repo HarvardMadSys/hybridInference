@@ -22,6 +22,12 @@ from serving.admin.admin_activity_monitor import (
     dangerous_findings,
     new_address_findings,
 )
+from serving.config import app_config
+from serving.config.app_config_registry import static_entries
+from serving.config.runtime_settings import (
+    RUNTIME_SETTINGS_REGISTRY,
+    runtime_setting_security_relevant,
+)
 from serving.observability.alert_config import AdminActivity, alert_config_from_data
 from serving.observability.alerts import (
     _STATE_TRANSITIONS,
@@ -29,6 +35,7 @@ from serving.observability.alerts import (
     reset_transition_state,
 )
 from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from tests.fixtures.app_config_store import FakeAppConfigStore
 
 AT = datetime(2026, 11, 28, 13, 5, tzinfo=UTC)
 ROOT = "user:root"
@@ -246,11 +253,47 @@ def test_giving_back_an_account_with_a_privileged_role_is_dangerous(
             {"key": "API_KEY_PEPPER", "changed": True},
             "changed the setting API_KEY_PEPPER",
         ),
-        ("config.update", {"key": "MODEL_CATALOG", "old_value": 1, "new_value": 2}, None),
+        # Where a model's requests, and the provider's keys with them, are sent.
+        ("config.update", {"key": "MODEL_CATALOG"}, "changed the setting MODEL_CATALOG"),
+        ("config.reset", {"key": "MINIMAX_BASE_URL"}, "reset the setting MINIMAX_BASE_URL"),
+        ("config.update", {"key": "LOG_LEVEL", "old_value": 1, "new_value": 2}, None),
+        ("settings.update", {"key": "auto_mode_enabled"}, None),
     ],
 )
-def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, description) -> None:
+async def test_changing_a_sensitive_or_secret_setting_is_dangerous(
+    action, details, description
+) -> None:
+    await app_config.load(FakeAppConfigStore())
+
     assert dangerous_description(action, details) == description
+
+
+async def test_a_change_of_a_setting_is_dangerous_when_it_needs_confirming() -> None:
+    """One rule decides both, so no setting is guarded and yet left out of the card."""
+    await app_config.load(FakeAppConfigStore())
+
+    for entry in static_entries():
+        reported = dangerous_description("config.update", {"key": entry.key}) is not None
+        assert reported == app_config.security_relevant(entry.key), entry.key
+    for key in RUNTIME_SETTINGS_REGISTRY:
+        reported = dangerous_description("settings.update", {"key": key}) is not None
+        assert reported == runtime_setting_security_relevant(key), key
+
+
+@pytest.mark.parametrize(
+    ("action", "description"),
+    [
+        ("batch.files.download", "downloaded a batch file"),
+        ("batch.results.read", "read a batch's results"),
+        ("batch.results.download", "downloaded a batch's results"),
+        ("set_provider_key_min_role", "changed which roles a provider key serves"),
+        ("set_provider_env_key_min_role", "changed which roles a provider key serves"),
+        ("signup_domain.add", "added a domain to the signup allowlist"),
+        ("signup_domain.remove", "removed a domain from the signup allowlist"),
+    ],
+)
+def test_batch_data_key_roles_and_the_signup_allowlist_are_on_the_card(action, description) -> None:
+    assert dangerous_description(action, {}) == description
 
 
 @pytest.mark.parametrize(
