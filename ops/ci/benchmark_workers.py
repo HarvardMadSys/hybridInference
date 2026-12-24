@@ -16,6 +16,7 @@ from statistics import median
 from ops.ci.runner_budget import MAX_WORKERS, cpu_budget
 
 ROOT = Path(__file__).resolve().parents[2]
+DB_HELPER = "ops/dev/test-db-local.sh"
 SUITES = ("routing", "shard-1", "shard-2", "shard-3", "shard-4", "non-db", "db")
 
 
@@ -46,15 +47,12 @@ def suite_files(suite: str) -> list[str]:
         return ["tests/unit/routing"]
     if not suite.startswith("shard-"):
         return []  # pytest's configured testpaths, filtered by marker
+    partitioner = [sys.executable, "ops/ci/partition_pytest_files.py"]
+    help_text = subprocess.check_output([*partitioner, "--help"], cwd=ROOT, text=True)
+    if "--tier" in help_text.split():
+        partitioner.extend(["--tier", "unit"])
     files = subprocess.check_output(
-        [
-            sys.executable,
-            "ops/ci/partition_pytest_files.py",
-            "--shard-count",
-            "4",
-            "--shard-index",
-            suite[-1],
-        ],
+        [*partitioner, "--shard-count", "4", "--shard-index", suite[-1]],
         cwd=ROOT,
         text=True,
     ).splitlines()
@@ -63,15 +61,22 @@ def suite_files(suite: str) -> list[str]:
     return files
 
 
-def measure(workers: int, files: list[str], db: bool) -> tuple[float, list[tuple[str, str]]]:
+def trial_env(workers: int, db: bool) -> dict[str, str]:
     env = dict(os.environ, PYTEST_ADDOPTS="", TESTS_ALLOW_DOTENV="0")
     if db:
-        # Keep the checkout-specific advisory lock through preparation AND pytest.
         env.pop("TEST_DB_LOCAL_NAME", None)
-        env.update(TEST_DB_WORKERS=str(workers), UV_RUN="uv run --offline --no-sync")
-        command = ["ops/dev/test-db-local.sh", "run"]
+        env.update(TEST_DB_WORKERS=str(workers), TEST_DB_LOCAL_PYTHON=sys.executable)
     else:
         env.update(TEST_DB_HOST="localhost", TEST_DB_PORT="1", TEST_DB_REQUIRED="1")
+    return env
+
+
+def measure(workers: int, files: list[str], db: bool) -> tuple[float, list[tuple[str, str]]]:
+    env = trial_env(workers, db)
+    if db:
+        # Keep the checkout-specific advisory lock through preparation AND pytest.
+        command = [DB_HELPER, "run"]
+    else:
         command = [sys.executable, "-m", "pytest", "-q", "-n", str(workers), "--dist=loadfile"]
         command.extend(["-m", "not external and not dbtest", *files])
 
@@ -97,11 +102,28 @@ def benchmark(args: argparse.Namespace) -> dict:
     environment = os.getenv("RUNNER_ENVIRONMENT", "local")
     managed = environment == "self-hosted" or "CI_RUNNER_CPU_BUDGET" in os.environ
     budget = cpu_budget() if managed else None
-    if budget is not None and max(args.workers) > budget:
+    max_workers = max(args.workers)
+    if budget is not None and max_workers > budget:
         raise ValueError(f"requested workers exceed this runner's budget ({budget})")
 
     revision, dirty = checkout(args.allow_dirty)
+
+    def verify_checkout() -> None:
+        if checkout(args.allow_dirty) != (revision, dirty):
+            raise ValueError("checkout changed during benchmark")
+
     files = suite_files(args.suite)
+    if args.suite == "db":
+        # `env` prepares all worker copies under the same lock. Discard its exports.
+        subprocess.run(
+            [DB_HELPER, "env"],
+            cwd=ROOT,
+            env=trial_env(max_workers, db=True),
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        verify_checkout()
+
     timings = {n: [] for n in args.workers}
     baseline = None
     for i in range(args.repeats):
@@ -110,8 +132,7 @@ def benchmark(args: argparse.Namespace) -> dict:
         for n in args.workers[offset:] + args.workers[:offset]:
             print(f"{args.suite}: round {i + 1}, workers={n}", file=sys.stderr)
             elapsed, passed = measure(n, files, args.suite == "db")
-            if checkout(args.allow_dirty) != (revision, dirty):
-                raise ValueError("checkout changed during benchmark")
+            verify_checkout()
             if baseline is not None and passed != baseline:
                 raise ValueError("passing test selection changed during benchmark")
             baseline = passed

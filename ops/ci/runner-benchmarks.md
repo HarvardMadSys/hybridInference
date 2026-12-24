@@ -12,8 +12,18 @@ simultaneous allocations within the host's available capacity.
 
 ## Compare worker counts
 
-Use an idle, reserved machine with the frozen dependencies cached, from the
-root of one clean checkout. Reserve eight workers for this example:
+Run from the root of one clean checkout with frozen dependencies cached.
+On an idle self-hosted runner with the default two-worker budget, specify
+both counts explicitly:
+
+```sh
+uv run --frozen --python 3.12 --offline python -m ops.ci.benchmark_workers \
+  --suite routing --workers 1 2 --repeats 3
+```
+
+Use the CLI default counts (2, 4, 8) only on a machine reserved for eight
+workers. On a self-hosted runner, the service must already grant that budget;
+don't override it in the job:
 
 ```sh
 uv run --frozen --python 3.12 --offline python -m ops.ci.benchmark_workers \
@@ -21,10 +31,13 @@ uv run --frozen --python 3.12 --offline python -m ops.ci.benchmark_workers \
 ```
 
 `routing` is a quick sample. Repeat with `shard-1` through `shard-4` (the CI
-partitioner), `non-db` (all offline non-DB tests), or `db`. Only `db` uses
-Docker: the existing `test-db-local.sh run` starts/reuses local PostgreSQL
-and locks the checkout database through preparation and pytest. Its wall time
-includes preparation and any lock wait. Warm caches equally; avoid other runs.
+partitioner, with `--tier unit` when supported), `non-db` (all offline non-DB
+tests), or `db`. Only `db` uses Docker. Before timing, `test-db-local.sh env`
+prepares the checkout's databases for the largest requested worker count.
+Each timed `run` still includes lock wait, preparation checks and pytest under
+the checkout lock. Preparation and pytest use the benchmark's Python, so a
+ready virtualenv can also run `python -m ops.ci.benchmark_workers` without
+`uv` on `PATH`. Warm caches equally; avoid other runs.
 
 Trials are serial, rotate order and respect the self-hosted budget. JSON on
 stdout includes the revision, runner, wall samples and passes per median wall
