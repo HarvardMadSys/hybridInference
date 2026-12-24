@@ -237,6 +237,21 @@ class ResponseStore:
             return None
         return row["messages"], int(row["messages_bytes"])
 
+    async def conversation_size(self, response_id: str, *, user_id: str) -> int | None:
+        """The size :meth:`get_conversation` reports, without the conversation; ``None`` if none.
+
+        What admission counts of a ``previous_response_id`` follow-up before it
+        runs. The owner is matched in the statement.
+        """
+        async with self._connection() as conn:
+            size = await conn.fetchval(
+                "SELECT octet_length(messages::text) FROM openai_responses "
+                "WHERE id = $1 AND user_id = $2",
+                response_id,
+                user_id,
+            )
+        return None if size is None else int(size)
+
     async def delete(self, response_id: str, *, user_id: str) -> bool:
         """Delete *user_id*'s stored response; True when a row was removed."""
         async with self._connection() as conn:

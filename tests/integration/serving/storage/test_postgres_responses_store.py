@@ -269,7 +269,9 @@ async def test_a_follow_up_reads_the_owners_conversation_and_its_stored_size(sto
         )
     # Measured as the bytes of the text asyncpg hands back, non-ASCII included.
     assert size == len(stored.encode())
+    assert await store.conversation_size(rid, user_id=alice) == size
     assert await store.get_conversation(rid, user_id=bob) is None
+    assert await store.conversation_size(rid, user_id=bob) is None
 
 
 @pytest.mark.parametrize("refused", ["\x00", "\ud83d"], ids=["nul", "surrogate"])

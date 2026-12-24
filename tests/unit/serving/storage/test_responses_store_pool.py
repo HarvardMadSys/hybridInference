@@ -54,6 +54,7 @@ def _short_wait(monkeypatch):
     ("call", "args", "kwargs"),
     [
         ("get_response", ("resp_1",), {"user_id": "u1"}),
+        ("conversation_size", ("resp_1",), {"user_id": "u1"}),
         ("delete", ("resp_1",), {"user_id": "u1"}),
         (
             "save",
