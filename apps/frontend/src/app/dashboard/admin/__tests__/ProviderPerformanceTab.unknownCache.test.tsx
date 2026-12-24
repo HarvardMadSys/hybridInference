@@ -1,30 +1,36 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { type AdminTtftScatterPoint, getTtftScatter } from '@/lib/api/admin';
 import { ProviderPerformanceTab } from '../ProviderPerformanceTab';
+
+/** What each part of the scatter chart was last given. */
+const given = vi.hoisted(() => new Map<string, Record<string, unknown>>());
 
 vi.mock('recharts', () => ({
   CartesianGrid: () => null,
   Legend: () => null,
   Line: ({ name }: { name?: string }) => (name ? <span>{name}</span> : null),
   LineChart: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
-  ReferenceArea: () => null,
+  ReferenceArea: () => <div data-testid="selection" />,
   ResponsiveContainer: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
   // Expose each series' points so a test can see which class a point landed in.
-  Scatter: ({ name, data }: { name?: string; data?: { prompt_tokens: number }[] }) => (
-    <div
-      data-testid="scatter-series"
-      data-name={name}
-      data-prompt-tokens={(data ?? []).map((p) => p.prompt_tokens).join(',')}
-    />
-  ),
+  Scatter: (props: { name: string; data: { prompt_tokens: number }[] }) => {
+    given.set(props.name, props);
+    return (
+      <div
+        data-testid="scatter-series"
+        data-name={props.name}
+        data-prompt-tokens={props.data.map((p) => p.prompt_tokens).join(',')}
+      />
+    );
+  },
   ScatterChart: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
   Tooltip: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
+  XAxis: (props: object) => void given.set('x axis', { ...props }),
+  YAxis: (props: object) => void given.set('y axis', { ...props }),
   ZAxis: () => null,
 }));
 
@@ -118,5 +124,25 @@ describe('ProviderPerformanceTab TTFT scatter with unknown cache usage', () => {
       'Measured miss': '200',
       Unknown: '300,500,600',
     });
+  });
+
+  it('gives the chart nothing new to draw but the selection while one is dragged', async () => {
+    const rect = { left: 0, top: 0, width: 560, height: 260 } as DOMRect;
+    const measured = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(rect);
+    onTestFinished(() => measured.mockRestore());
+    serveScatter([point(100, true), point(200, false), point(9000, null)]);
+    render(<ProviderPerformanceTab />);
+    const [series] = await screen.findAllByTestId('scatter-series');
+
+    const before = new Map(given);
+    fireEvent.mouseDown(series, { clientX: 100, clientY: 40 });
+    fireEvent.mouseMove(series, { clientX: 200, clientY: 90 });
+    expect(screen.getByTestId('selection')).toBeInTheDocument();
+    // Recharts draws every point again for a property that is another object.
+    for (const [part, props] of before) {
+      for (const [name, value] of Object.entries(props)) {
+        expect(given.get(part)![name], `${name} of ${part}`).toBe(value);
+      }
+    }
   });
 });
