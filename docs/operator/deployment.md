@@ -639,9 +639,11 @@ tries, and attempts count before the password is checked:
 A browser that signed in to the account before has a device cookie
 (`<REFRESH_TOKEN_COOKIE_NAME>_device` without any `__Host-` or `__Secure-`
 prefix, valid 180 days, invalidated by changing `JWT_SECRET_KEY`) and five
-attempts per 15 minutes of its own, so others' guesses can't lock it out. Other
-browsers share their address's limits, and behind the bundled console every
-browser has the same address unless the gateway trusts your edge's header
+attempts per 15 minutes of its own, so others' guesses can't lock it out. A
+signed-in session confirming a change with the password also has five of its
+own, within its address's hourly limit. Other browsers share their address's
+limits, and behind the bundled console every browser has the same address
+unless the gateway trusts your edge's header
 ([Behind the console](trusted-proxies-and-client-ips.md#behind-the-console)).
 
 The recovery tools below need no sign-in, and `ADMIN_TOKEN`, if set, still
