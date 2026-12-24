@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { memo } from 'react';
 
 import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { BoundedMarkdown } from '@/components/ui/BoundedMarkdown';
@@ -38,11 +39,7 @@ export function RiskPill({ risk }: { risk: UserPortraitRisk | null }) {
   return <span className={`${PILL} ${RISK_STYLE[risk]}`}>risk: {risk}</span>;
 }
 
-/**
- * One account's portrait for one day. `showUser` adds the account and a link
- * to its detail panel (the day list); the user panel shows the day instead.
- */
-export function UserPortraitCard({
+function PortraitCard({
   portrait,
   showUser = true,
 }: {
@@ -137,3 +134,9 @@ export function UserPortraitCard({
     </article>
   );
 }
+
+/**
+ * One account's portrait for one day. `showUser` adds the account and a link
+ * to its detail panel (the day list); the user panel shows the day instead.
+ */
+export const UserPortraitCard = memo(PortraitCard);
