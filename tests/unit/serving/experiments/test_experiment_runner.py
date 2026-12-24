@@ -198,7 +198,7 @@ async def test_research_replay_requires_platform_filter_and_consent(
     installed, filtered, consented, consent_policy, monkeypatch
 ):
     from fastapi import APIRouter
-    from serving import site_reports
+    from serving.analytics import site_reports
 
     if installed:
         monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))

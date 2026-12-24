@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from serving.analytics.public_stats import LATEST_SNAPSHOT_SQL
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.servers.deps import get_db_pool
-from serving.site_reports import site_reports
+from serving.analytics.site_reports import site_reports
 from serving.utils.single_flight import SingleFlightCache
 
 logger = logging.getLogger(__name__)

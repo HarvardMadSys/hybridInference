@@ -67,12 +67,12 @@ from serving.analytics.language_id import detect_message, user_languages
 from serving.config.settings import has_role
 from serving.model_access import default_required_role_for_model
 from serving.reserved_models import reserved_models
-from serving.site_reports import site_reports
+from serving.analytics.site_reports import site_reports
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from serving.site_reports import StatsPolicy
+    from serving.analytics.site_reports import StatsPolicy
     from collections.abc import Iterable, Mapping
 
 logger = get_logger(__name__)

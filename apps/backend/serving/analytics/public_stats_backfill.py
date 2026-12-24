@@ -622,7 +622,7 @@ async def _main(args: argparse.Namespace) -> int:
     from serving.utils.geo_resolver import GeoResolver
 
     from serving.extensions import load_backend_extensions
-    from serving.site_reports import site_reports
+    from serving.analytics.site_reports import site_reports
 
     load_backend_extensions()
     policy = site_reports().public_stats

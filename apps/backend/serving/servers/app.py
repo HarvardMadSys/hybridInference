@@ -99,7 +99,7 @@ async def lifespan(app: FastAPI):
     app.state.services = services  # type: ignore[attr-defined]
     # Bootstrap loads the configured extensions. Only now is the complete
     # set of optional routes known.
-    from serving.site_reports import install_report_routes
+    from serving.analytics.site_reports import install_report_routes
 
     install_report_routes(app)
     # The batch worker reads services off this app (as the routes do), so it

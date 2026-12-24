@@ -1346,7 +1346,7 @@ async def initialize() -> AppServices:
 
                             register_report_job(sched, pool)
 
-                            from serving.site_reports import schedule_reports
+                            from serving.analytics.site_reports import schedule_reports
 
                             schedule_reports(sched, pool)
 

@@ -28,7 +28,7 @@ from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
 from serving.setup_state import refresh_setup_state
-from serving.site_reports import site_reports
+from serving.analytics.site_reports import site_reports
 from serving.utils.identity_tokens import public_identity_clients
 from serving.utils.sms import is_sms_enabled
 

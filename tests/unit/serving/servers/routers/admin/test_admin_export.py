@@ -16,6 +16,12 @@ from fastapi.testclient import TestClient
 from serving.servers.deps import get_admin_audit_actor, get_db_pool, get_operational_store
 from serving.servers.routers.admin import export
 from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.site_reports import install_exports
+
+
+@pytest.fixture
+def allow_exports(monkeypatch):
+    install_exports(monkeypatch)
 
 
 def _make_mock_row(
@@ -270,6 +276,7 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
 
 
 @pytest.mark.parametrize("research_consent", [True, False])
+@pytest.mark.usefixtures("allow_exports")
 def test_a_research_export_takes_only_requests_sent_after_consent(research_consent):
     """research_consent=true leaves out every account without consent, and what it sent before.
 
@@ -313,6 +320,7 @@ def test_export_rejects_unknown_outcome():
     mock_conn.fetch.assert_not_called()
 
 
+@pytest.mark.usefixtures("allow_exports")
 def test_export_is_audited_before_any_row_is_streamed():
     """An export whose download is dropped must not go unrecorded.
 
@@ -467,58 +475,34 @@ def test_a_line_written_in_pieces_is_the_line_written_whole():
             assert json.loads(written) == json.loads(_old_line(row, include_content))
 
 
-def _research_and_plain(**overrides: Any) -> tuple[dict, dict]:
-    row = _make_mock_row(**overrides)
-    return tuple(
-        json.loads("".join(export._record_pieces(row, include_content=True, research=research)))
-        for research in (True, False)
+@pytest.mark.parametrize("option", ["include_content", "research_consent"])
+def test_unregistered_export_is_rejected_before_log_access(option):
+    pool = _make_mock_pool([[_make_mock_row()]])
+    store = AsyncMock()
+    resp = _client(pool, store).get(
+        "/admin/export/requests?start_time=2024-01-01T00:00:00Z&" + option + "=true"
     )
+    assert resp.status_code == 403
+    pool.acquire.assert_not_called()
+    store.log_admin_action.assert_not_awaited()
 
 
-@pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["object", "string"])
-def test_a_research_export_leaves_out_what_identifies_the_caller(stored):
-    kept_metadata = {"surface": "anthropic_messages", "terminal_state": "completed"}
-    kept_payload = {"model": "m", "temperature": 0.2, "extra_field": 1}
-    metadata = {
-        **kept_metadata,
-        "ip": "203.0.113.7",
-        "peer_ip": "203.0.113.8",
-        "x_forwarded_for": "203.0.113.7",
-        "x_real_ip": "203.0.113.7",
-        "user_agent": "client/1.0",
-        "referer": "https://example.org/people/ada",
-        "session_id": "s-1",
-        "api_key_id": 7,
-        "endpoint_id": "m:local-1",
-        "a_key_added_later": "x",
-    }
-    payload = {
-        **kept_payload,
-        "user": "ada@example.org",
-        "metadata": {"user_id": "user_ada"},
-        "client_metadata": {"session_id": "s-1"},
-        "safety_identifier": "ada",
-        "prompt_cache_key": "ada",
-        "mcp_servers": [{"url": "https://example.org", "authorization_token": "t"}],
-    }
+def test_research_projection_runs_for_metadata_only_and_for_every_content_field():
+    from serving.analytics.site_reports import ResearchExport
 
-    research, plain = _research_and_plain(
-        metadata=stored(metadata), request_payload=stored(payload), tools=[{"type": "function"}]
-    )
+    def project(name, data):
+        if name == "record":
+            return {"request_id": data["request_id"]}
+        return "restricted"
 
-    assert research["metadata"] == kept_metadata
-    assert research["request_payload"] == kept_payload
-    # The conversation itself goes out as stored.
-    assert (research["prompt"], research["response"]) == ("Hello", "World")
-    assert research["tools"] == [{"type": "function"}]
-    # Any other export is unchanged.
-    assert (plain["metadata"], plain["request_payload"]) == (metadata, payload)
-
-
-def test_a_research_export_leaves_out_a_payload_it_cannot_filter():
-    research, plain = _research_and_plain(request_payload="{ada@example.org", metadata=None)
-    assert (research["request_payload"], research["metadata"]) == (None, None)
-    assert plain["request_payload"] == "{ada@example.org"
+    for content in (False, True):
+        written = "".join(export._record_pieces(
+            _make_mock_row(), include_content=content, research=ResearchExport("Example", project)
+        ))
+        row = json.loads(written)
+        assert row.pop("request_id") == "req-abc"
+        assert set(row) == ({"prompt", "response", "tools", "metadata", "request_payload"} if content else set())
+        assert all(value == "restricted" for value in row.values())
 
 
 class _Pool:
@@ -533,6 +517,7 @@ class _Pool:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("allow_exports")
 async def test_a_page_goes_out_in_bounded_chunks_with_the_loop_given_back():
     """A page of long prompts was one 35-126 MB string, built in one 114-375 ms step."""
     import asyncio

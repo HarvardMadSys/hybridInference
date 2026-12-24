@@ -1545,7 +1545,7 @@ async def test_a_disabled_platform_rejects_starting_a_stored_experiment(console_
 
 
 async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin, monkeypatch):
-    from serving import site_reports
+    from serving.analytics import site_reports
     from fastapi import APIRouter
     monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))
 

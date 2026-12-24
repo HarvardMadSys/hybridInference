@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
-from serving import site_reports
+from serving.analytics import site_reports
 
 
 @dataclass(frozen=True)
@@ -21,3 +21,19 @@ class ExampleStats:
 
 def install_stats(monkeypatch, policy=ExampleStats()):
     monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(public_stats=policy))
+
+
+def install_exports(monkeypatch):
+    def select(name, value):
+        if name in {"metadata", "request_payload"}:
+            return {key: item for key, item in (value or {}).items() if key in {"surface", "temperature"}}
+        return value
+
+    monkeypatch.setattr(
+        site_reports,
+        "_reports",
+        site_reports.SiteReports(
+            content_export="Content",
+            research_export=site_reports.ResearchExport("Consented only", select),
+        ),
+    )

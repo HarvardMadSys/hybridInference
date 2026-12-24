@@ -41,12 +41,14 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
+from serving.analytics.site_reports import site_reports
 from serving.utils.jwt import get_jwt_secret
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
 
+    from serving.analytics.site_reports import ResearchExport
     import asyncpg
 
     from serving.audit import AuditActor
@@ -70,45 +72,6 @@ _TEXT_FIELDS = ("prompt", "response")
 #: Its JSONB fields, written decoded.
 _JSONB_FIELDS = ("tools", "metadata", "request_payload")
 
-#: The ``metadata`` a research export keeps: how the request was served and what
-#: was wrong with its output. An allowlist, because the rest names the caller
-#: (IP addresses, session, key, project) or the deployment (endpoints), and a key
-#: added later must not reach a research dataset unnoticed.
-_RESEARCH_METADATA = frozenset(
-    {
-        "surface",
-        "request_type",
-        "synthetic_probe",
-        "terminal_state",
-        "empty_completion",
-        "output_flags",
-        "payload_truncated",
-        "ttft_from_entry_ms",
-        "usage_estimated",
-        "usage_output_floor",
-        "usage_output_floor_bound",
-        "offload",
-        "reasoning_effort",
-    }
-)
-#: The ``request_payload`` fields a research export drops: those in which a
-#: client names its end user, account, device or session, and the MCP servers,
-#: whose entries carry credentials.
-_RESEARCH_PAYLOAD_DROPPED = frozenset(
-    {
-        "user",
-        "user_id",
-        "metadata",
-        "client_metadata",
-        "safety_identifier",
-        "prompt_cache_key",
-        "session_id",
-        "conversation_id",
-        "conversation",
-        "mcp_servers",
-    }
-)
-
 #: How long a download link lasts. It only has to reach the browser's request
 #: for it, issued the moment the console receives it; a download that has
 #: started runs on however long it takes. Short, because the link is a URL and
@@ -131,22 +94,6 @@ def _decode_jsonish(value: Any) -> Any:
         return value
 
 
-def _research_value(name: str, value: Any) -> Any:
-    """What a research export writes for the JSONB field *name*.
-
-    ``tools`` goes out whole, like the prompt and the response. A ``metadata``
-    or ``request_payload`` that is not an object cannot be filtered, so it is
-    left out.
-    """
-    if name == "tools":
-        return value
-    if not isinstance(value, dict):
-        return None
-    if name == "metadata":
-        return {key: item for key, item in value.items() if key in _RESEARCH_METADATA}
-    return {key: item for key, item in value.items() if key not in _RESEARCH_PAYLOAD_DROPPED}
-
-
 def _json_pieces(value: Any) -> Iterator[str]:
     """``json.dumps(value)`` in pieces: a long string is escaped one slice at a time.
 
@@ -163,15 +110,14 @@ def _json_pieces(value: Any) -> Iterator[str]:
 
 
 def _record_pieces(
-    row: Mapping[str, Any], *, include_content: bool, research: bool = False
+    row: Mapping[str, Any], *, include_content: bool, research: ResearchExport | None = None
 ) -> Iterator[str]:
     """One JSONL line for *row*, in pieces that join to its record's ``json.dumps`` and a newline.
 
     The line is the record the export has always written, field for field and
     byte for byte; only the work of writing it is split, so that no step of it
-    is bigger than one slice of a text field or one JSONB value. With
-    *research*, the fields that identify the caller are left out of
-    ``metadata`` and ``request_payload`` (:func:`_research_value`).
+    is bigger than one slice of a text field or one JSONB value. The
+    installed policy selects the research fields before serialization.
     """
     record: dict[str, Any] = {
         "request_id": row["request_id"],
@@ -195,6 +141,8 @@ def _record_pieces(
         # The batch whose worker ran it; None for a direct request.
         "batch_job_id": row.get("batch_job_id"),
     }
+    if research is not None:
+        record = research.project("record", record)
     if not include_content:
         yield json.dumps(record) + "\n"
         return
@@ -203,11 +151,12 @@ def _record_pieces(
     yield json.dumps(record)[:-1]
     for name in _TEXT_FIELDS:
         yield f', "{name}": '
-        yield from _json_pieces(row[name])
+        value = research.project(name, row[name]) if research is not None else row[name]
+        yield from _json_pieces(value)
     for name in _JSONB_FIELDS:
         yield f', "{name}": '
         value = _decode_jsonish(row[name])
-        yield json.dumps(_research_value(name, value) if research else value)
+        yield json.dumps(research.project(name, value) if research is not None else value)
     yield "}\n"
 
 
@@ -292,9 +241,9 @@ def export_filters(
       after their account's research consent (``users.research_consent_at``).
       Requests of an account that never consented, and those it sent before
       it did, are left out, and accounts are named by ``user_id`` alone
-      (``user_name`` and ``user_email`` are null). With ``include_content``,
-      ``metadata`` and ``request_payload`` go without the fields that identify
-      the caller; the prompt, response, tools and error text are not sanitised.
+      (``user_name`` and ``user_email`` are null). The site selects the
+      export fields. Raw text can still identify a caller. Both optional flags
+      require explicit site permission.
     """
     if start_time.tzinfo is None:
         raise HTTPException(422, "start_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
@@ -397,6 +346,18 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     return where_clauses, params
 
 
+def _export_policy(filters: ExportFilters) -> ResearchExport | None:
+    """Check both capabilities on issuance and again before reading any rows."""
+    reports = site_reports()
+    if filters.include_content and not reports.content_export:
+        raise HTTPException(403, "Content export is disabled")
+    if filters.research_consent:
+        if reports.research_export is None:
+            raise HTTPException(403, "Research export is disabled")
+        return reports.research_export
+    return None
+
+
 async def _export_response(
     request: Request,
     filters: ExportFilters,
@@ -412,6 +373,7 @@ async def _export_response(
     ``GET /admin/export/requests``, ``"download_link"`` for a link the console
     had issued.
     """
+    research = _export_policy(filters)
     pool = require_audited_pool(pool, op_store)
 
     where_clauses, params = _where(filters)
@@ -516,7 +478,7 @@ async def _export_response(
                 ):
                     continue
                 for piece in _record_pieces(
-                    row, include_content=include_content, research=filters.research_consent
+                    row, include_content=include_content, research=research
                 ):
                     pieces.append(piece)
                     gathered += len(piece)
@@ -605,6 +567,7 @@ async def admin_export_request_link(
             "A download link is issued to a signed-in admin account. "
             "With ADMIN_TOKEN, request GET /admin/export/requests directly.",
         )
+    _export_policy(filters)
     require_db_pool(pool)
     try:
         token = mint_export_link(user_id=user_id, session_id=session_id, filters=filters)

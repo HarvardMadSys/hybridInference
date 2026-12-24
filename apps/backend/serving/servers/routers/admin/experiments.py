@@ -111,7 +111,7 @@ def _keep_research_policy(
                 "choose another id"
             ),
         )
-    from serving.site_reports import site_reports
+    from serving.analytics.site_reports import site_reports
 
     problems = research_problems(experiment)
     if problems:

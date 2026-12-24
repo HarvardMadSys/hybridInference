@@ -24,6 +24,14 @@ class AdminReport:
     schedule: Callable[[Any, Any], None] | None = None
 
 
+@dataclass(frozen=True)
+class ResearchExport:
+    """Select the allowed record fields and the permitted value of each content field."""
+
+    title: str
+    project: Callable[[str, Any], Any]
+
+
 class StatsPolicy(Protocol):
     """Visibility, sampling bounds and allowed fields for the public charts."""
 
@@ -47,6 +55,8 @@ class SiteReports:
     user_portraits: AdminReport | None = None
     automation_score: AdminReport | None = None
     duplicate_accounts: AdminReport | None = None
+    content_export: str | None = None
+    research_export: ResearchExport | None = None
     public_stats: StatsPolicy | None = None
     research_platform: APIRouter | None = None
 
@@ -64,7 +74,12 @@ class SiteReports:
 
     def panels(self) -> dict[str, str]:
         """Public, plain-text panel names for the shared console."""
-        return {name: panel.title for name, panel in self.admin_reports().items()}
+        titles = {name: panel.title for name, panel in self.admin_reports().items()}
+        if self.content_export:
+            titles["content_export"] = self.content_export
+        if self.research_export is not None:
+            titles["research_export"] = self.research_export.title
+        return titles
 
 
 _EMPTY = SiteReports()
@@ -79,6 +94,10 @@ def register_site_reports(reports: SiteReports) -> None:
     for report in reports.admin_reports().values():
         if not report.title.strip() or not report.router.routes:
             raise ValueError("An admin report needs a title and routes")
+    if any(not title.strip() for title in reports.panels().values()):
+        raise ValueError("Report controls require a title")
+    if reports.research_export is not None and not callable(reports.research_export.project):
+        raise ValueError("A research export must select its allowed fields")
     stats = reports.public_stats
     if stats is not None and (
         min(stats.min_client_requests, stats.min_country_requests,

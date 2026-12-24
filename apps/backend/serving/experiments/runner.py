@@ -74,7 +74,7 @@ from serving.experiments.filters import (
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_prompt
 from serving.experiments.research_policy import is_research_id
-from serving.site_reports import site_reports
+from serving.analytics.site_reports import site_reports
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (

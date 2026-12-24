@@ -18,6 +18,7 @@ from fastapi import Request
 from serving.servers.routers.admin import export
 from tests.fixtures import postgres
 from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.site_reports import install_exports
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -34,7 +35,8 @@ async def _cleanup(pool) -> None:
 
 
 @pytest_asyncio.fixture
-async def pool(consent_policy):
+async def pool(consent_policy, monkeypatch):
+    install_exports(monkeypatch)
     pool = await postgres.create_pool(min_size=1, max_size=3)
     await _cleanup(pool)
     async with pool.acquire() as conn:
