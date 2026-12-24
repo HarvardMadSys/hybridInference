@@ -222,10 +222,50 @@ async def request_connection(pool: Any, *, timeout: float | None = None) -> Asyn
             raise DatabaseBusyError(
                 f"no request-path database connection within {timeout:g}s"
             ) from exc
+        cancelled = False
         try:
             yield conn
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            free_if_closed(conn)
+            _cleanup_before_release(conn, pool=pool, cancelled=cancelled)
+
+
+def _is_cancelling(conn: Any) -> bool:
+    """Return whether an asyncpg connection still has a query cancellation in flight."""
+    with contextlib.suppress(Exception):
+        protocol = getattr(conn, "_protocol", None)
+        check = getattr(protocol, "_is_cancelling", None)
+        return callable(check) and check() is True
+    return False
+
+
+def _cleanup_before_release(conn: Any, *, pool: Any, cancelled: bool) -> None:
+    """Terminate a pooled connection before release if it is closed or cancelling.
+
+    Closed connections need :func:`free_if_closed` so asyncpg frees their pool
+    slot. Cancelled or still-cancelling connections also need synchronous
+    termination before ``Pool.release()`` runs: in asyncpg,
+    ``PoolConnectionHolder.release()`` awaits ``_wait_for_cancellation()`` and
+    then calls ``self._con.reset()`` without re-checking whether the server
+    closed the session meanwhile (for example via
+    ``idle_in_transaction_session_timeout`` under shared-spend overload). When
+    ``ReadyForQuery`` and the server's ``FATAL``/EOF arrive together during
+    that wait, ``_release_on_close()`` returns the holder to the pool and sets
+    ``self._con = None``, causing ``release()`` to fail with
+    ``AttributeError: 'NoneType' object has no attribute 'reset'`` (or hang
+    indefinitely with no release timeout if EOF arrives before
+    ``ReadyForQuery``). Terminating synchronously aborts the socket, detaches
+    the proxy, cancels the background cancel task, and returns the holder to
+    the pool immediately so ``Pool.release()`` becomes a no-op and the original
+    cancellation or timeout propagates intact.
+    """
+    if not isinstance(pool, SingleConnectionPool) and (cancelled or _is_cancelling(conn)):
+        with contextlib.suppress(Exception):
+            conn.terminate()
+        return
+    free_if_closed(conn)
 
 
 def free_if_closed(conn: Any) -> None:
@@ -293,7 +333,14 @@ async def history_read_connection(pool: Any, *, timeout: float | None = None) ->
             raise DatabaseBusyError(
                 f"no database connection for a history read within {timeout:g}s"
             ) from exc
-        yield conn
+        cancelled = False
+        try:
+            yield conn
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            _cleanup_before_release(conn, pool=pool, cancelled=cancelled)
 
 
 class SingleConnectionPool:
