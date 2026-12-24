@@ -36,7 +36,7 @@ from serving.utils.metadata_addresses import refuse_metadata_socket
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
 # SGLang answers a request whose image, audio or video it cannot decode with a
 # 500 -- "An exception occurred while loading IMAGE data at index 0: ... cannot
@@ -700,6 +700,7 @@ class AsyncHTTPClient:
         timeout: aiohttp.ClientTimeout | None = None,
         mode: str = "sse",
         single_attempt: bool = False,
+        before_attempt: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
         """Stream a POST request line-by-line.
 
@@ -749,7 +750,22 @@ class AsyncHTTPClient:
         max_attempts = 1 if single_attempt else 2
         cm: Any = None
         resp: Any = None
+        last_socket_err: BaseException | None = None
         for attempt in range(max_attempts):
+            if before_attempt is not None:
+                try:
+                    before_attempt()
+                except BaseException as policy_exc:
+                    if attempt > 0 and last_socket_err is not None:
+                        policy_exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
+                        from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+
+                        if isinstance(policy_exc, TargetUnavailableError) and not isinstance(
+                            policy_exc, AllCircuitsOpenError
+                        ):
+                            raise last_socket_err from policy_exc
+                        policy_exc.prior_upstream_error = last_socket_err  # type: ignore[attr-defined]
+                    raise
             cm = session.post(url, json=json, headers=headers, timeout=timeout)
             try:
                 resp = await cm.__aenter__()
@@ -759,6 +775,7 @@ class AsyncHTTPClient:
                 aiohttp.ClientOSError,
                 ConnectionResetError,
             ) as err:
+                last_socket_err = err
                 # ClientConnectorError (subclass of ClientOSError) means we
                 # never had a connection to go stale — a real connectivity
                 # failure. Don't retry it, and give up after the last attempt.
@@ -967,3 +984,17 @@ class AsyncHTTPClient:
         """Close the HTTP session."""
         if self._session and not self._session.closed:
             await self._session.close()
+
+
+def stream_post_validated(
+    http: Any,
+    *args: Any,
+    before_attempt: Callable[[], None],
+    **kwargs: Any,
+) -> AsyncIterator[str]:
+    """Open ``http.stream_post`` with per-attempt validation (compatible with test stubs)."""
+    fn = getattr(http, "stream_post", None)
+    if getattr(fn, "__func__", None) is AsyncHTTPClient.stream_post:
+        return fn(*args, before_attempt=before_attempt, **kwargs)
+    before_attempt()
+    return fn(*args, **kwargs)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import time
@@ -192,19 +193,33 @@ def _remove_provider_from_document(
     return {**document, "models": kept}, removed_routes, removed_models
 
 
-async def _remove_provider_from_catalog(
+def _removed_model_ids_for_provider(document: dict[str, Any], provider_slug: str) -> list[str]:
+    """Return the canonical model IDs dropped when *provider_slug* is removed from *document*."""
+    before_models = document.get("models")
+    if not isinstance(before_models, list):
+        return []
+    updated, _routes, removed_count = _remove_provider_from_document(document, provider_slug)
+    if not removed_count:
+        return []
+    kept_ids = {
+        str(m.get("id")).strip()
+        for m in (updated.get("models") or ())
+        if isinstance(m, dict) and str(m.get("id") or "").strip()
+    }
+    dropped: list[str] = []
+    for m in before_models:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        if mid and mid not in kept_ids:
+            dropped.append(mid)
+    return dropped
+
+
+async def _remove_provider_from_catalog_with_models(
     provider_slug: str, *, updated_by: str | None
-) -> tuple[int, int]:
-    """Drop one provider's routes from the stored model catalog.
-
-    Mirrors ``_remove_model_from_catalog`` in provider_routes: the database
-    row then wins over a catalog the environment still holds, so the next
-    start does not register the provider's routes again. A catalog that does
-    not name the provider is left as it is.
-
-    Raises:
-        HTTPException: The catalog names the provider and cannot be saved.
-    """
+) -> tuple[int, int, list[str]]:
+    """Drop one provider's routes from the stored model catalog and report removed model IDs."""
     from serving.config import app_config
     from serving.config.documents import DocumentError, check, encode, parse
 
@@ -214,6 +229,7 @@ async def _remove_provider_from_catalog(
         updated, removed_routes, removed_models = _remove_provider_from_document(
             document, provider_slug
         )
+        dropped_ids = _removed_model_ids_for_provider(document, provider_slug)
         if removed_routes or removed_models:
             check("models", updated)
     except DocumentError as exc:
@@ -222,7 +238,7 @@ async def _remove_provider_from_catalog(
             detail=f"The model catalog cannot be updated: {exc}",
         ) from None
     if not removed_routes and not removed_models:
-        return 0, 0
+        return 0, 0, []
     if app_config.attached_store() is None:
         raise HTTPException(
             status_code=503,
@@ -236,6 +252,16 @@ async def _remove_provider_from_catalog(
         )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return removed_routes, removed_models, dropped_ids
+
+
+async def _remove_provider_from_catalog(
+    provider_slug: str, *, updated_by: str | None
+) -> tuple[int, int]:
+    """Drop one provider's routes from the stored model catalog."""
+    removed_routes, removed_models, _dropped = await _remove_provider_from_catalog_with_models(
+        provider_slug, updated_by=updated_by
+    )
     return removed_routes, removed_models
 
 
@@ -1068,6 +1094,10 @@ async def create_provider_definition(
         resolver = getattr(services, "disabled_provider_resolver", None)
         if resolver is not None:
             resolver.clear_disabled(provider)
+        try:
+            await services.routing_reconciler.refresh_disabled_providers(op_store)
+        except Exception:
+            logger.debug("Could not refresh disabled providers in security gate", exc_info=True)
     # The definition holds this provider's name now. A name once given to a
     # built-in provider by this slug goes, so it cannot return should the slug
     # be built-in again.
@@ -1444,22 +1474,40 @@ async def delete_provider_definition(
     # after that write, before anything else can fail, so the provider stops
     # serving even if a later step raises; every later step is idempotent,
     # so a retry converges.
-    removed_routes, removed_models = await _remove_provider_from_catalog(
+    (
+        removed_routes,
+        removed_models,
+        removed_model_ids,
+    ) = await _remove_provider_from_catalog_with_models(
         provider_slug, updated_by=actor.id or "admin_token"
     )
     await op_store.set_provider_disabled(provider_slug, actor.id)
+    reconciler = services.routing_reconciler
+    reconciler.security_gate.observe_disabled_providers(
+        frozenset({provider_slug}),
+        local_fence=True,
+    )
     resolver = getattr(services, "disabled_provider_resolver", None)
     if resolver is not None:
         resolver.set_disabled(provider_slug)
     deleted_keys = await _delete_provider_keys(op_store, provider_slug)
+    with contextlib.suppress(Exception):
+        await dynamic_keys.reconcile_db_keys(op_store)
     await op_store.delete_setting(display_name_setting_key(provider_slug))
     if row is not None:
         await op_store.delete_provider_definition(provider_slug)
         provider_registry.unregister_provider_definition(provider_slug)
-    if getattr(services, "model_router_registry", None) is not None:
-        from serving.servers.routewise_rebuild import rebuild_routewise_routers
+    from serving.routing_runtime.refresh import model_router_transition_lock
 
-        rebuild_routewise_routers(services)
+    for mid in removed_model_ids:
+        canonical_mid = reconciler.canonical_model_id(mid)
+        async with model_router_transition_lock(services, canonical_mid):
+            await reconciler.retire_catalog_model_and_cleanup_visibility(
+                canonical_mid,
+                op_store=op_store,
+            )
+    for mid in list(reconciler.live_table.all_bundles()):
+        await reconciler.reconcile_after_committed_write(mid, op_store=op_store)
 
     await log_admin_action(
         op_store,

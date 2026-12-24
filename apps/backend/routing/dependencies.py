@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from routing.endpoint_health import EndpointHealthRegistry
+    from routing.protocols import OutboundDispatchGate
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,3 +15,4 @@ class RouterBuildDependencies:
     """Process-scoped collaborators supplied to router strategy factories."""
 
     health_registry: EndpointHealthRegistry
+    dispatch_gate: OutboundDispatchGate | None = None

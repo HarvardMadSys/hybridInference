@@ -20,7 +20,7 @@ import contextlib
 import hashlib
 import secrets
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from serving.adapters.key_pool import DEFAULT_MIN_ROLE, normalize_min_role
@@ -29,12 +29,14 @@ from serving.config.settings import ROLE_RANK
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from serving.adapters.key_pool import KeyPool
     from serving.storage.base import OperationalStore
 
 logger = get_logger(__name__)
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _adapters_by_provider: dict[str, list] = {}
 _db_injection_disabled_adapter_ids: dict[str, set[int]] = {}
 _known_providers: set[str] = set()
@@ -58,6 +60,7 @@ _db_key_min_roles: dict[str, dict[str, str]] = {}
 class _AdapterKeySources:
     env: frozenset[str]
     bound_db: frozenset[str]
+    bound_key_ids: frozenset[str] = frozenset()
 
 
 # Source ownership must survive pool mutation. Runtime adapters carry DB keys in
@@ -75,6 +78,14 @@ _keyless_adapter_ids: dict[str, dict[int, int]] = {}
 # The number of the latest key-less registration; never reset, so a mark taken
 # before a reset never covers a registration made after it.
 _keyless_registrations = 0
+# Monotonic counter incremented on every in-process credential or tier mutation,
+# used to fence offline route builds so an older snapshot can never resurrect a
+# concurrently revoked key or overwrite newer tiers.
+_credential_mutation_seq = 0
+# Latest committed (epoch, provider_revision) from a database snapshot so an
+# out-of-order stale refresh can never re-activate a revoked credential.
+_provider_commit_stamp: tuple[str, int] | None = None
+_retired_credential_epochs: set[str] = set()
 _MAX_NUMBERED_ENV_KEYS = 20
 _PROVIDER_ENV_KEY_VARS: dict[str, tuple[str, str]] = {
     "chutes": ("CHUTES_API_KEY", "CHUTES_API_KEY"),
@@ -93,6 +104,7 @@ _KEY_PROVIDER_ALIASES: dict[str, str] = {}
 
 def reset() -> None:
     """Clear the registry. Test helper — not used in production paths."""
+    global _provider_commit_stamp
     with _lock:
         _adapters_by_provider.clear()
         _db_injection_disabled_adapter_ids.clear()
@@ -103,6 +115,14 @@ def reset() -> None:
         _db_key_min_roles.clear()
         _adapter_key_sources.clear()
         _keyless_adapter_ids.clear()
+        _provider_commit_stamp = None
+        _retired_credential_epochs.clear()
+
+
+def credential_mutation_mark() -> int:
+    """Return the current in-process credential/tier mutation counter."""
+    with _lock:
+        return _credential_mutation_seq
 
 
 def register_adapter_for_provider(
@@ -112,6 +132,7 @@ def register_adapter_for_provider(
     allow_db_key_injection: bool = True,
     api_key_id: str | None = None,
     serves_without_key: bool = False,
+    owned_env_keys: Iterable[str] | None = None,
 ) -> None:
     """Register an adapter under *provider* so its KeyPool can be located later.
 
@@ -140,19 +161,67 @@ def register_adapter_for_provider(
         if adapter not in bucket:
             bucket.append(adapter)
         sources = _adapter_key_sources.setdefault(provider, {})
+        statics = set(_gather_static_keys(adapter))
+        pool = getattr(adapter, "_key_pool", None)
+        if pool is not None:
+            statics.update(pool.snapshot_keys())
+        explicit_env = (
+            {k.strip() for k in owned_env_keys if isinstance(k, str) and k.strip()}
+            if owned_env_keys is not None
+            else None
+        )
+        bound_id_set = (
+            frozenset({api_key_id})
+            if api_key_id is not None and not api_key_id.startswith("env:")
+            else frozenset()
+        )
         if id(adapter) not in sources:
-            statics = set(_gather_static_keys(adapter))
-            pool = getattr(adapter, "_key_pool", None)
-            if pool is not None:
-                statics.update(pool.snapshot_keys())
             if api_key_id is not None:
-                env_keys = statics if api_key_id.startswith("env:") else set()
+                if api_key_id.startswith("env:"):
+                    env_keys = explicit_env if explicit_env is not None else statics
+                else:
+                    env_keys = set()
                 bound_db = statics - env_keys
             else:
                 database_keys = statics & _db_injected_keys.get(provider, set())
-                env_keys = statics - database_keys
+                inferred_env = statics - database_keys
+                env_keys = (
+                    (inferred_env | explicit_env) if explicit_env is not None else inferred_env
+                )
                 bound_db = database_keys if not allow_db_key_injection else set()
-            sources[id(adapter)] = _AdapterKeySources(frozenset(env_keys), frozenset(bound_db))
+            sources[id(adapter)] = _AdapterKeySources(
+                frozenset(env_keys),
+                frozenset(bound_db),
+                bound_id_set,
+            )
+        elif api_key_id is not None and not api_key_id.startswith("env:"):
+            prev_src = sources[id(adapter)]
+            new_bound = statics - prev_src.env
+            new_ids = prev_src.bound_key_ids | bound_id_set
+            if new_bound != prev_src.bound_db or new_ids != prev_src.bound_key_ids:
+                sources[id(adapter)] = _AdapterKeySources(
+                    prev_src.env,
+                    frozenset(new_bound),
+                    new_ids,
+                )
+        elif api_key_id is not None and api_key_id.startswith("env:") and explicit_env is not None:
+            prev_src = sources[id(adapter)]
+            merged_env = prev_src.env | explicit_env
+            if merged_env != prev_src.env:
+                sources[id(adapter)] = _AdapterKeySources(
+                    frozenset(merged_env),
+                    prev_src.bound_db,
+                    prev_src.bound_key_ids,
+                )
+        elif allow_db_key_injection:
+            prev_src = sources[id(adapter)]
+            merged_env = (prev_src.env | explicit_env) if explicit_env is not None else prev_src.env
+            if prev_src.bound_db or prev_src.bound_key_ids or merged_env != prev_src.env:
+                sources[id(adapter)] = _AdapterKeySources(
+                    frozenset(merged_env),
+                    frozenset(),
+                    frozenset(),
+                )
         disabled = _db_injection_disabled_adapter_ids.setdefault(provider, set())
         if allow_db_key_injection:
             disabled.discard(id(adapter))
@@ -212,6 +281,7 @@ def unregister_known_provider(provider: str) -> bool:
     depend on them. Returns True when the provider was removed from the known
     provider set.
     """
+    global _credential_mutation_seq
     with _lock:
         if _adapters_by_provider.get(provider):
             return False
@@ -227,6 +297,8 @@ def unregister_known_provider(provider: str) -> bool:
         _db_key_min_roles.pop(provider, None)
         _adapter_key_sources.pop(provider, None)
         _keyless_adapter_ids.pop(provider, None)
+        if before:
+            _credential_mutation_seq += 1
         return before
 
 
@@ -412,7 +484,9 @@ def set_env_key_min_role(provider: str, key_hash: str, min_role: str) -> int:
     Returns the number of live pools holding that key — 0 is normal for a key that
     is currently disabled or served by an adapter that has no pool yet.
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         _record_declaration_locked(_env_key_min_roles, provider, key_hash, min_role)
         _apply_min_roles_locked(provider)
         return _pools_holding_hash_locked(provider, key_hash)
@@ -432,8 +506,10 @@ def declare_db_key_min_role_no_relax(provider: str, raw_key: str, min_role: str)
 
     Returns the tier now cached for *raw_key*.
     """
+    global _credential_mutation_seq
     requested = normalize_min_role(min_role)
     with _lock:
+        _credential_mutation_seq += 1
         cached = _db_key_min_roles.get(provider, {}).get(raw_key, DEFAULT_MIN_ROLE)
         effective = max((cached, requested), key=lambda role: ROLE_RANK.get(role, 0))
         _record_declaration_locked(_db_key_min_roles, provider, raw_key, effective)
@@ -467,7 +543,9 @@ def _record_declaration_locked(
 
 def load_env_key_min_roles(provider: str, roles: dict[str, str]) -> None:
     """Seed the in-memory env reservations for *provider* from persisted rows."""
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         if roles:
             _env_key_min_roles[provider] = dict(roles)
         else:
@@ -489,7 +567,9 @@ def load_db_key_min_roles(provider: str, roles: dict[str, str]) -> None:
     stopped existing) has to disappear from the cache, or its reservation would
     outlive it.
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         declared = {k: v for k, v in roles.items() if v and v != DEFAULT_MIN_ROLE}
         if declared:
             _db_key_min_roles[provider] = declared
@@ -498,41 +578,301 @@ def load_db_key_min_roles(provider: str, roles: dict[str, str]) -> None:
         _apply_min_roles_locked(provider)
 
 
-def list_candidate_env_keys(provider: str) -> list[str]:
-    """Return raw keys that may be env-sourced and manageable for *provider*.
+def _evict_bound_db_keys_from_non_owners_locked(
+    provider: str,
+    bound_raw_keys: set[str] | frozenset[str] | tuple[str, ...],
+) -> int:
+    """Strip route-bound DB credentials from every non-owning live or draining pool."""
+    keys_to_evict = {k for k in bound_raw_keys if isinstance(k, str) and k}
+    if not keys_to_evict:
+        return 0
+    evicted = 0
+    sources = _adapter_key_sources.get(provider, {})
+    disabled_ids = _db_injection_disabled_adapter_ids.get(provider, set())
+    db_injected = _db_injected_keys.get(provider, set())
+    for adapter in _adapters_by_provider.get(provider, []):
+        owned = sources.get(id(adapter))
+        for raw_key in keys_to_evict:
+            if owned is not None:
+                if raw_key in owned.env or raw_key in owned.bound_db:
+                    continue
+            else:
+                if id(adapter) in disabled_ids:
+                    continue
+                if raw_key not in db_injected and raw_key in _gather_static_keys(adapter):
+                    continue
+            pool = getattr(adapter, "_key_pool", None)
+            if pool is None:
+                if raw_key not in _gather_static_keys(adapter):
+                    continue
+                ensure = getattr(adapter, "ensure_key_pool", None)
+                pool = ensure() if callable(ensure) else None
+                if pool is None:
+                    _refuse_without_key_locked(adapter)
+                    pool = getattr(adapter, "_key_pool", None)
+            if pool is not None and pool.remove_key(raw_key):
+                evicted += 1
+    if evicted:
+        _apply_min_roles_locked(provider)
+    return evicted
 
-    Union of (a) all keys currently in live pools and (b) the static
-    ``api_key`` / ``api_keys`` of adapters not yet promoted to a pool — so a
-    legacy single-``api_key`` route's env credential is surfaced for the admin
-    list and ``disable-env`` even though it has no pool yet. The caller filters
-    out DB-injected and already-disabled keys. Order is stable (deduped).
+
+def _reconcile_provider_pools_from_staged_locked(
+    provider: str,
+    *,
+    active_db_keys: frozenset[str],
+    shared_db_keys: frozenset[str],
+    disabled_env_hashes: frozenset[str] | None,
+    serves_without_key: bool | None = None,
+) -> None:
+    """Synchronously apply authoritative DB revocations and restorations to all pools."""
+    if disabled_env_hashes is not None:
+        _disabled_env_key_hashes[provider] = set(disabled_env_hashes)
+    cur_disabled = _disabled_env_key_hashes.get(provider, set())
+    injection_disabled = _db_injection_disabled_adapter_ids.get(provider, set())
+    keyless_tracked = set(_keyless_adapter_ids.get(provider, {}).keys())
+    sends_none = bool(serves_without_key) and not cur_disabled
+    sources_map = _adapter_key_sources.get(provider, {})
+    for adapter in _adapters_by_provider.get(provider, []):
+        sources = sources_map.get(id(adapter))
+        if sources is None:
+            continue
+        desired = {key for key in sources.env if env_key_hash(key) not in cur_disabled}
+        desired |= sources.bound_db & active_db_keys
+        if id(adapter) not in injection_disabled:
+            desired |= shared_db_keys
+        pool_obj = getattr(adapter, "_key_pool", None)
+        found_empty = pool_obj is not None and not pool_obj.snapshot_keys()
+        if pool_obj is None:
+            current = set(_gather_static_keys(adapter))
+            if current == desired:
+                if (
+                    not desired
+                    and id(adapter) in keyless_tracked
+                    and serves_without_key is not None
+                    and not sends_none
+                ):
+                    _refuse_without_key_locked(adapter)
+                continue
+            ensure = getattr(adapter, "ensure_key_pool", None)
+            pool_obj = ensure() if callable(ensure) else None
+            if pool_obj is None and desired:
+                for key in desired:
+                    _attach_key_to_adapter_locked(adapter, key, cur_disabled)
+                pool_obj = getattr(adapter, "_key_pool", None)
+            if pool_obj is None and not desired:
+                _refuse_without_key_locked(adapter)
+                pool_obj = getattr(adapter, "_key_pool", None)
+            if pool_obj is None:
+                continue
+        present = set(pool_obj.snapshot_keys())
+        for key in present - desired:
+            pool_obj.remove_key(key)
+        for key in sorted(desired - present):
+            pool_obj.add_key(key)
+        if (
+            found_empty
+            and not desired
+            and id(adapter) in keyless_tracked
+            and serves_without_key is True
+            and sends_none
+        ):
+            adapter._key_pool = None
+    _db_injected_keys[provider] = set(active_db_keys)
+    _apply_min_roles_locked(provider)
+
+
+def _stamp_is_stale_locked(epoch: str | None, provider_revision: int | None) -> bool:
+    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+        return False
+    if epoch in _retired_credential_epochs:
+        return True
+    if _provider_commit_stamp is None:
+        return False
+    committed_epoch, committed_rev = _provider_commit_stamp
+    return committed_epoch == epoch and provider_revision < committed_rev
+
+
+def _advance_commit_stamp_locked(epoch: str | None, provider_revision: int | None) -> None:
+    global _provider_commit_stamp
+    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+        return
+    if _provider_commit_stamp is None:
+        _provider_commit_stamp = (epoch, provider_revision)
+        return
+    committed_epoch, committed_rev = _provider_commit_stamp
+    if committed_epoch != epoch:
+        _retired_credential_epochs.add(committed_epoch)
+        _provider_commit_stamp = (epoch, provider_revision)
+    else:
+        _provider_commit_stamp = (epoch, max(committed_rev, provider_revision))
+
+
+def can_commit_staged_bundle_credentials(
+    *,
+    expected_mutation_mark: int | None = None,
+    epoch: str | None = None,
+    provider_revision: int = 0,
+) -> bool:
+    """Return whether staged bundle credentials can still commit under current version fences."""
+    with _lock:
+        if (
+            expected_mutation_mark is not None
+            and _credential_mutation_seq != expected_mutation_mark
+        ):
+            return False
+        return not _stamp_is_stale_locked(epoch, provider_revision)
+
+
+def commit_staged_bundle_credentials(
+    *,
+    staged_items: list[tuple[str, tuple[str, ...], dict[str, str] | None, dict[str, str] | None]],
+    adapter_registrations: list[tuple[str, object, bool, str | None, bool]],
+    known_providers: list[str],
+    adapter_owned_env_keys: dict[int, tuple[str, ...]] | None = None,
+    staged_bound_db_keys: dict[str, set[str]] | None = None,
+    staged_provider_snapshots: (
+        dict[
+            str,
+            tuple[
+                frozenset[str],
+                frozenset[str],
+                frozenset[str] | None,
+                bool | None,
+            ],
+        ]
+        | None
+    ) = None,
+    expected_mutation_mark: int | None = None,
+    epoch: str | None = None,
+    provider_revision: int = 0,
+) -> bool:
+    """Atomically validate version/sequence, apply staged tiers, and register bundle adapters."""
+    global _credential_mutation_seq
+    with _lock:
+        if not can_commit_staged_bundle_credentials(
+            expected_mutation_mark=expected_mutation_mark,
+            epoch=epoch,
+            provider_revision=provider_revision,
+        ):
+            return False
+        for prov, db_keys_to_mark, staged_env_tiers, staged_db_tiers in staged_items:
+            if db_keys_to_mark:
+                _db_injected_keys.setdefault(prov, set()).update(db_keys_to_mark)
+            if staged_env_tiers is not None:
+                if staged_env_tiers:
+                    _env_key_min_roles[prov] = dict(staged_env_tiers)
+                else:
+                    _env_key_min_roles.pop(prov, None)
+            if staged_db_tiers is not None:
+                declared = {k: v for k, v in staged_db_tiers.items() if v and v != DEFAULT_MIN_ROLE}
+                if declared:
+                    _db_key_min_roles[prov] = declared
+                else:
+                    _db_key_min_roles.pop(prov, None)
+            _apply_min_roles_locked(prov)
+        for prov in known_providers:
+            _known_providers.add(prov)
+        for prov, adapter, allow_inj, api_key_id, serves_without_key in adapter_registrations:
+            register_adapter_for_provider(
+                prov,
+                adapter,
+                allow_db_key_injection=allow_inj,
+                api_key_id=api_key_id,
+                serves_without_key=serves_without_key,
+                owned_env_keys=(
+                    adapter_owned_env_keys.get(id(adapter))
+                    if adapter_owned_env_keys is not None
+                    else None
+                ),
+            )
+        if staged_provider_snapshots:
+            for prov, (
+                active_db_keys,
+                shared_db_keys,
+                disabled_env_hashes,
+                prov_serves_without_key,
+            ) in staged_provider_snapshots.items():
+                _reconcile_provider_pools_from_staged_locked(
+                    prov,
+                    active_db_keys=active_db_keys,
+                    shared_db_keys=shared_db_keys,
+                    disabled_env_hashes=disabled_env_hashes,
+                    serves_without_key=prov_serves_without_key,
+                )
+        if staged_bound_db_keys:
+            for prov, bound_keys in staged_bound_db_keys.items():
+                if bound_keys:
+                    _evict_bound_db_keys_from_non_owners_locked(prov, bound_keys)
+        _advance_commit_stamp_locked(epoch, provider_revision)
+        _credential_mutation_seq += 1
+        return True
+
+
+def list_candidate_env_keys(provider: str) -> list[str]:
+    """Return raw keys that are env-sourced and manageable for *provider*.
+
+    Uses recorded adapter key provenance so DB-pinned and DB-injected
+    credentials registered on live adapters never leak into environment-key
+    discovery.
     """
     with _lock:
         out: list[str] = []
-        for pool in _pools_for_provider_locked(provider):
-            for k in pool.snapshot_keys():
-                if k not in out:
-                    out.append(k)
+        sources = _adapter_key_sources.get(provider, {})
+        db_injected = _db_injected_keys.get(provider, set())
+        disabled_hashes = _disabled_env_key_hashes.get(provider, set())
+        all_bound_db: set[str] = set()
+        for src in sources.values():
+            all_bound_db.update(src.bound_db)
         for adapter in _adapters_by_provider.get(provider, []):
-            if getattr(adapter, "_key_pool", None) is not None:
+            owned = sources.get(id(adapter))
+            pool = getattr(adapter, "_key_pool", None)
+            if owned is not None:
+                if pool is not None:
+                    for k in pool.snapshot_keys():
+                        if k in owned.env and k not in out:
+                            out.append(k)
+                else:
+                    for k in owned.env:
+                        if env_key_hash(k) not in disabled_hashes and k not in out:
+                            out.append(k)
                 continue
-            for k in _gather_static_keys(adapter):
-                if k not in out:
+            raw_keys = pool.snapshot_keys() if pool is not None else _gather_static_keys(adapter)
+            for k in raw_keys:
+                if (
+                    k not in db_injected
+                    and k not in all_bound_db
+                    and (pool is not None or env_key_hash(k) not in disabled_hashes)
+                    and k not in out
+                ):
                     out.append(k)
         return out
 
 
 def env_key_candidates(provider: str) -> list[str]:
-    """Return every env-sourced key of *provider*, in the order a default pool takes them.
-
-    Live pool keys first, then the base and numbered settings, then the static
-    keys of adapters not yet promoted to a pool — once each, blanks dropped.
-    This is the one definition of "the provider's env keys" that the admin key
-    list, the env-key actions and route key resolution all share, so a key that
-    is listed is a key that resolves. Callers apply their own DB-row and
-    disabled-key filters, which differ by purpose.
-    """
-    keys = [key for pool in get_pools_for_provider(provider) for key in pool.snapshot_keys()]
+    """Return every env-sourced key of *provider*, in the order a default pool takes them."""
+    with _lock:
+        sources = _adapter_key_sources.get(provider, {})
+        db_injected = set(_db_injected_keys.get(provider, set()))
+        all_bound_db: set[str] = set()
+        pool_owned_env: dict[int, frozenset[str]] = {}
+        for src in sources.values():
+            all_bound_db.update(src.bound_db)
+        for adapter in _adapters_by_provider.get(provider, []):
+            owned = sources.get(id(adapter))
+            pool = getattr(adapter, "_key_pool", None)
+            if owned is not None and pool is not None:
+                prev = pool_owned_env.get(id(pool), frozenset())
+                pool_owned_env[id(pool)] = prev | owned.env
+    keys: list[str] = []
+    for pool in get_pools_for_provider(provider):
+        owned_env = pool_owned_env.get(id(pool))
+        for k in pool.snapshot_keys():
+            if owned_env is not None:
+                if k in owned_env:
+                    keys.append(k)
+            elif k not in db_injected and k not in all_bound_db:
+                keys.append(k)
     keys.extend(configured_env_keys_for_provider(provider))
     keys.extend(list_candidate_env_keys(provider))
     return [key for key in dict.fromkeys(keys) if key.strip()]
@@ -661,7 +1001,9 @@ def disable_env_key_for_provider(provider: str, key: str, key_hash: str) -> int:
     otherwise the legacy single-key request path would keep serving the
     disabled key. Returns the number of pools the key was removed from.
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         _disabled_env_key_hashes.setdefault(provider, set()).add(key_hash)
         updated = 0
         for adapter in _adapters_by_provider.get(provider, []):
@@ -731,7 +1073,9 @@ def remove_key_from_pools(provider: str, key: str) -> int:
     truth for whether the key is enabled, so (unlike the env-key path) no hash
     tombstone is recorded here. Returns the number of pools the key left.
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         pools = _pools_for_provider_locked(provider)
         return sum(1 for pool in pools if pool.remove_key(key))
 
@@ -755,11 +1099,14 @@ def _find_env_key_by_hash_locked(provider: str, key_hash: str) -> str | None:
     """Recover a raw env-sourced key for *provider* whose hash matches.
 
     Env keys are not stored in the DB (only a tombstone hash + prefix), so to
-    re-enable one we recover the raw value from a registered adapter's static
-    config (``api_key`` / ``api_keys``).
+    re-enable one we recover the raw value from a registered adapter's recorded
+    env provenance (or static config when no provenance was recorded).
     """
+    sources = _adapter_key_sources.get(provider, {})
     for adapter in _adapters_by_provider.get(provider, []):
-        for raw in _gather_static_keys(adapter):
+        owned = sources.get(id(adapter))
+        candidates = owned.env if owned is not None else _gather_static_keys(adapter)
+        for raw in candidates:
             if env_key_hash(raw) == key_hash:
                 return raw
     return None
@@ -819,7 +1166,9 @@ def enable_env_key_for_provider(provider: str, key_hash: str) -> int:
     pools updated; 0 when the raw key can no longer be recovered (e.g. the env
     var was removed since it was disabled).
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         disabled = _disabled_env_key_hashes.get(provider)
         if disabled is not None:
             disabled.discard(key_hash)
@@ -871,7 +1220,9 @@ def add_key_to_provider(provider: str, key: str, min_role: str | None = None) ->
     to restores the route at once, as disabling took the key out of it at once,
     instead of at the next routing refresh (``reconcile_db_keys``).
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         if min_role is not None:
             _record_declaration_locked(_db_key_min_roles, provider, key, min_role)
         adapters = _adapters_by_provider.get(provider, [])
@@ -919,7 +1270,9 @@ def remove_key_from_provider(provider: str, key: str) -> int:
 
     Returns the number of pools that actually held the key.
     """
+    global _credential_mutation_seq
     with _lock:
+        _credential_mutation_seq += 1
         injected = _db_injected_keys.get(provider, set())
         if key not in injected:
             return 0
@@ -1176,41 +1529,36 @@ def _refuse_without_key_locked(adapter: object) -> bool:
     return True
 
 
-async def reconcile_db_keys(
-    operational_store: OperationalStore, *, keyless_registered_by: int | None = None
-) -> None:
-    """Publish a strict database snapshot, including revocations and empty sets.
+@dataclass(frozen=True)
+class DbKeysSnapshot:
+    """Consistent provider credential snapshot split into fast tightening and full commit."""
 
-    Read every provider before changing a pool. Failures propagate to the
-    routing synchronizer so an incomplete read is never acknowledged. Only
-    provider-wide DB keys enter unbound adapters; pinned DB keys stay with their
-    owning adapters, and environment keys stay with their configured owners.
+    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]]
+    judge_keyless: bool
+    serving_without_key: set[str]
+    unread: Exception | None
+    keyless_registered_by: int | None
+    epoch: str | None = None
+    provider_revision: int | None = None
+    emptied_adapter_ids: set[int] = field(default_factory=set)
+    bound_key_ids: frozenset[str] = frozenset()
 
-    A route registered as sending no key (``serves_without_key``) goes on
-    sending none only while its provider is recorded as taking none, is active
-    and has no disabled or removed environment key. Otherwise, holding no key,
-    it gets an empty pool and refuses every request until a key is added for
-    its provider: another process may have added a key and deleted or disabled
-    it between two passes, or a configuration restore cleared the record
-    without adding a key. Should the provider be recorded as taking none again
-    (a configuration restore), a pool this pass found empty is released and the
-    route sends none again; never one this pass emptied, of a key added after
-    the snapshot was read, which then refuses until the next pass instead.
 
-    The record is read once a pass, and only while such a route is registered.
-    *keyless_registered_by*, a :func:`keyless_registration_mark` taken before
-    the snapshot's first read, limits the routes judged to those registered by
-    then: one registered later may be of a provider the snapshot does not show
-    yet, and the next pass judges it. None judges every such route.
+def _is_stale_provider_snapshot_locked(snapshot: DbKeysSnapshot) -> bool:
+    return _stamp_is_stale_locked(snapshot.epoch, snapshot.provider_revision)
 
-    Should the record not be read, no provider is taken to serve without a key;
-    should a route not be stopped, it is named. Either failure propagates once
-    the rest of the snapshot is applied, so no provider misses a revocation in
-    it, and the pass is retried.
-    """
+
+async def read_db_keys_snapshot(
+    operational_store: OperationalStore,
+    *,
+    keyless_registered_by: int | None = None,
+    epoch: str | None = None,
+    provider_revision: int | None = None,
+) -> DbKeysSnapshot:
+    """Read every known provider's credential state from one consistent store view."""
     providers = sorted(get_known_providers())
     bound_ids = await _list_route_bound_db_key_ids(operational_store)
-    snapshots = {}
+    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]] = {}
     for provider in providers:
         active = set(await operational_store.list_provider_keys_full(provider))
         shared = set(
@@ -1230,21 +1578,102 @@ async def reconcile_db_keys(
             serving_without_key = await _providers_recorded_without_key(operational_store)
         except Exception as exc:
             unread = exc
+    return DbKeysSnapshot(
+        snapshots=snapshots,
+        judge_keyless=judge_keyless,
+        serving_without_key=serving_without_key,
+        unread=unread,
+        keyless_registered_by=keyless_registered_by,
+        epoch=epoch,
+        provider_revision=provider_revision,
+        bound_key_ids=frozenset(bound_ids),
+    )
 
+
+def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
+    """Immediately enforce revocations, disables, and stricter key tiers before slow builds.
+
+    Never adds new or re-enabled keys, lowers a min-role tier, or releases an
+    empty pool back to keyless mode; relaxations wait for :func:`commit_db_keys_snapshot`.
+    """
+    global _credential_mutation_seq
+    with _lock:
+        if _is_stale_provider_snapshot_locked(snapshot):
+            return
+        _credential_mutation_seq += 1
+        judged = (
+            _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
+        )
+        for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
+            if disabled:
+                _disabled_env_key_hashes.setdefault(provider, set()).update(disabled)
+            if env_roles:
+                env_bucket = _env_key_min_roles.setdefault(provider, {})
+                for key_hash, role in env_roles.items():
+                    if role and role != DEFAULT_MIN_ROLE:
+                        prev = env_bucket.get(key_hash, DEFAULT_MIN_ROLE)
+                        if ROLE_RANK.get(role, 0) > ROLE_RANK.get(prev, 0):
+                            env_bucket[key_hash] = role
+            if db_roles:
+                db_bucket = _db_key_min_roles.setdefault(provider, {})
+                for raw_key, role in db_roles.items():
+                    if role and role != DEFAULT_MIN_ROLE:
+                        prev = db_bucket.get(raw_key, DEFAULT_MIN_ROLE)
+                        if ROLE_RANK.get(role, 0) > ROLE_RANK.get(prev, 0):
+                            db_bucket[raw_key] = role
+
+            effective_disabled = _disabled_env_key_hashes.get(provider, set())
+            injection_disabled = _db_injection_disabled_adapter_ids.get(provider, set())
+            keyless = judged.get(provider, set())
+            sends_none = provider in snapshot.serving_without_key and not effective_disabled
+            for adapter in _adapters_by_provider.get(provider, []):
+                sources = _adapter_key_sources[provider][id(adapter)]
+                allowed = {
+                    key for key in sources.env if env_key_hash(key) not in effective_disabled
+                }
+                allowed |= sources.bound_db & active
+                if id(adapter) not in injection_disabled:
+                    allowed |= shared
+                pool = getattr(adapter, "_key_pool", None)
+                if pool is None:
+                    current = set(_gather_static_keys(adapter))
+                    if current - allowed:
+                        ensure = getattr(adapter, "ensure_key_pool", None)
+                        pool = ensure() if callable(ensure) else None
+                    elif not current and id(adapter) in keyless and not sends_none:
+                        _refuse_without_key_locked(adapter)
+                        continue
+                    if pool is None:
+                        continue
+                present = set(pool.snapshot_keys())
+                to_remove = present - allowed
+                if to_remove:
+                    for key in to_remove:
+                        pool.remove_key(key)
+                    if not pool.snapshot_keys():
+                        snapshot.emptied_adapter_ids.add(id(adapter))
+            _apply_min_roles_locked(provider)
+
+
+def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
+    """Publish the full credential snapshot (including additions and relaxations) after builds."""
+    global _credential_mutation_seq
     unstopped: set[str] = set()
     with _lock:
-        # Judged only when the record was read for this pass: a route
-        # registered while it was being read waits for the next one.
-        judged = _judged_keyless_locked(keyless_registered_by) if judge_keyless else {}
-        for provider, (active, shared, disabled, env_roles, db_roles) in snapshots.items():
-            _disabled_env_key_hashes[provider] = disabled
+        if _is_stale_provider_snapshot_locked(snapshot):
+            return
+        judged = (
+            _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
+        )
+        for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
+            _disabled_env_key_hashes[provider] = set(disabled)
             _env_key_min_roles[provider] = dict(env_roles)
             _db_key_min_roles[provider] = {
                 key: role for key, role in db_roles.items() if role and role != DEFAULT_MIN_ROLE
             }
             injection_disabled = _db_injection_disabled_adapter_ids.get(provider, set())
             keyless = judged.get(provider, set())
-            sends_none = provider in serving_without_key and not disabled
+            sends_none = provider in snapshot.serving_without_key and not disabled
             for adapter in _adapters_by_provider.get(provider, []):
                 sources = _adapter_key_sources[provider][id(adapter)]
                 desired = {key for key in sources.env if env_key_hash(key) not in disabled}
@@ -1277,19 +1706,45 @@ async def reconcile_db_keys(
                     pool.remove_key(key)
                 for key in sorted(desired - present):
                     pool.add_key(key)
-                if found_empty and not desired and id(adapter) in keyless and sends_none:
+                if (
+                    found_empty
+                    and id(adapter) not in snapshot.emptied_adapter_ids
+                    and not desired
+                    and id(adapter) in keyless
+                    and sends_none
+                ):
                     # Recorded as taking no key again, with none to hold: the
                     # empty pool goes, and the route sends none again.
                     adapter._key_pool = None
-            _db_injected_keys[provider] = active
+            _db_injected_keys[provider] = set(active)
             _apply_min_roles_locked(provider)
+        _advance_commit_stamp_locked(snapshot.epoch, snapshot.provider_revision)
+        _credential_mutation_seq += 1
     if unstopped:
         raise RuntimeError(
             "Provider adapter cannot stop sending requests without a key: "
             + ", ".join(sorted(unstopped))
-        ) from unread
-    if unread is not None:
+        ) from snapshot.unread
+    if snapshot.unread is not None:
         raise RuntimeError(
             "Could not read which providers serve without a key; their routes refuse "
             "requests until it can be read"
-        ) from unread
+        ) from snapshot.unread
+
+
+async def reconcile_db_keys(
+    operational_store: OperationalStore, *, keyless_registered_by: int | None = None
+) -> None:
+    """Publish a strict database snapshot, including revocations and empty sets.
+
+    Read every provider before changing a pool. Failures propagate to the
+    routing synchronizer so an incomplete read is never acknowledged. Only
+    provider-wide DB keys enter unbound adapters; pinned DB keys stay with their
+    owning adapters, and environment keys stay with their configured owners.
+    """
+    snapshot = await read_db_keys_snapshot(
+        operational_store,
+        keyless_registered_by=keyless_registered_by,
+    )
+    apply_db_keys_tightening(snapshot)
+    commit_db_keys_snapshot(snapshot)

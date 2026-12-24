@@ -5545,6 +5545,16 @@ class PostgresOperationalStore(
             )
         return [dict(r) for r in rows]
 
+    async def list_provider_route_states_for_model(self, model_id: str) -> list[Row]:
+        """Return stored route states for one model ordered by route."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT model_id, route_id, disabled, removed, updated_at, updated_by "
+                "FROM provider_route_states WHERE model_id = $1 ORDER BY route_id",
+                model_id,
+            )
+        return [dict(r) for r in rows]
+
     async def set_provider_route_state(
         self,
         model_id: str,

@@ -3143,6 +3143,8 @@ class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
             raise ValueError("model_id must not be blank")
         if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
             raise ValueError("model_id must not contain control characters")
+        if cleaned in {"@providers", "@routewise_defaults"}:
+            raise ValueError(f"model_id {cleaned!r} is reserved")
         return cleaned
 
     @field_validator("pricing")

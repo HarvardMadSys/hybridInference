@@ -33,6 +33,8 @@ from typing import Any
 
 import aiohttp
 
+from routing.routers import AllCircuitsOpenError
+from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -80,12 +82,29 @@ class FallbackEmbeddingAdapter:
             non-empty; the embeddings loader only wraps when there are 2+.
     """
 
-    def __init__(self, adapters: list[Any]) -> None:
+    def __init__(
+        self,
+        adapters: list[Any],
+        *,
+        dispatch_gate: Any | None = None,
+        model_id: str | None = None,
+    ) -> None:
         if not adapters:
             raise ValueError("FallbackEmbeddingAdapter requires at least one adapter")
         self._adapters = list(adapters)
         # Catalog/metadata reflect the primary route.
         self.config = self._adapters[0].config
+        self._dispatch_gate = dispatch_gate
+        self._model_id = model_id
+
+    @property
+    def dispatch_gate(self) -> Any | None:
+        """Outbound security gate checked before each embedding backend attempt."""
+        return self._dispatch_gate
+
+    @dispatch_gate.setter
+    def dispatch_gate(self, value: Any | None) -> None:
+        self._dispatch_gate = value
 
     @property
     def backends(self) -> tuple[Any, ...]:
@@ -106,8 +125,18 @@ class FallbackEmbeddingAdapter:
         """
         return _serving_config.get() or self.config
 
-    async def embeddings(self, input_data: str | list[str], **params: Any) -> dict[str, Any]:
+    async def embeddings(
+        self,
+        input_data: str | list[str],
+        *,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+        **params: Any,
+    ) -> dict[str, Any]:
         """Return embeddings from the first backend that succeeds.
+
+        The caller role and application reservation apply to every attempt and
+        send check. Only embedding parameters are forwarded to the providers.
 
         Tries each adapter in order; a failure is logged and falls through to
         the next, except a rejection of the request's input
@@ -124,12 +153,44 @@ class FallbackEmbeddingAdapter:
             # Until another backend is asked, this one's answer or error is the
             # request's, and a cancellation cuts this one off.
             _serving_config.set(config)
+            endpoint = getattr(config, "endpoint_id", None) or "unknown"
             try:
-                response = await adapter.embeddings(input_data, **params)
+                if self._dispatch_gate is not None:
+                    target_model = self._model_id or getattr(config, "id", "")
+                    self._dispatch_gate.check_attempt(
+                        model_id=target_model,
+                        endpoint_id=endpoint,
+                        adapter=adapter,
+                        caller_role=caller_role,
+                        model_role_exempt=model_role_exempt,
+                    )
+                    with req_ctx.push(
+                        **{
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None, tm=target_model, ep=endpoint: (
+                                self._dispatch_gate.check_attempt(
+                                    model_id=tm,
+                                    endpoint_id=ep,
+                                    adapter=a,
+                                    caller_role=caller_role,
+                                    model_role_exempt=model_role_exempt,
+                                    selected_api_key=k,
+                                )
+                            )
+                        }
+                    ):
+                        response = await adapter.embeddings(input_data, **params)
+                else:
+                    response = await adapter.embeddings(input_data, **params)
+            except AllCircuitsOpenError:
+                _serving_config.set(config)
+                raise
             except Exception as exc:
                 # BaseException such as cancellation is intentionally not caught.
                 last_exc = exc
-                endpoint = getattr(config, "endpoint_id", None) or "unknown"
+                # Until another backend answers, this one's error is the answer:
+                # recorded now, a walk that ends on it is attributed to this
+                # backend rather than to the primary.
+                _serving_config.set(config)
                 if rejects_the_input(exc):
                     logger.info(
                         "Embedding backend %s rejected the input (%s); not falling back",

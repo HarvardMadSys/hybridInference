@@ -11,7 +11,12 @@ if TYPE_CHECKING:
     from routing.dispatch import EndpointBinding
     from routing.routers import RoutingObservation
 
-__all__ = ["RouteTableRefreshable", "RouterProtocol", "RoutingRequestOptions"]
+__all__ = [
+    "OutboundDispatchGate",
+    "RouteTableRefreshable",
+    "RouterProtocol",
+    "RoutingRequestOptions",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +84,29 @@ class RoutingRequestOptions:
     required_modalities: frozenset[str] = frozenset()
     affinity: bool = True
     batch: bool = False
+    caller_role: str | None = None
+    model_role_exempt: bool = False
+
+
+@runtime_checkable
+class OutboundDispatchGate(Protocol):
+    """Pre-attempt security policy gate checked right before upstream I/O."""
+
+    def check_attempt(
+        self,
+        *,
+        model_id: str,
+        endpoint_id: str,
+        adapter: Any,
+        messages: Any = None,
+        params: Any = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+        selected_api_key: Any = None,
+        at_send_time: bool = False,
+    ) -> None:
+        """Raise a policy refusal exception if this outbound attempt is forbidden."""
+        ...
 
 
 @runtime_checkable

@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .snapshot import StoredModelRoutes
-
-ReconcileModelFn = Callable[[Any, Any, str, "StoredModelRoutes | None"], Awaitable[None]]
+    from collections.abc import Callable
 
 __all__ = [
     "EffectiveRouteRefreshState",
-    "ReconcileModelFn",
     "effective_refresh_state",
     "model_router_transition_lock",
     "reload_effective_route_resolvers",

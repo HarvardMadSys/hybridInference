@@ -119,8 +119,10 @@ async def test_without_a_key_id_every_active_key_is_used_once(keys):
     store = Store(disabled=[ENV_B], db_keys=[DB_C, ENV_A, ""])
 
     assert await _resolve(store) == (None, [POOL_P, ENV_A, DB_C])
-    assert keys["declared"] == ["zai"]  # tiers are known before the adapter registers
-    assert ("zai", DB_C) in keys["marked"]
+    # Pre-commit key resolution stays side-effect-free; RoutingReconciler commits
+    # tier declarations and DB-key provenance atomically upon publication.
+    assert keys["declared"] == []
+    assert keys["marked"] == []
 
 
 async def test_a_single_key_adapter_without_a_pool_supplies_its_key(keys):
@@ -317,11 +319,11 @@ async def test_a_disabled_settings_key_cannot_be_chosen_by_id(keys):
 # --- one Keys-tab row ------------------------------------------------------------------
 
 
-async def test_a_key_row_is_used_alone_and_marked_as_db_sourced(keys):
+async def test_a_key_row_is_used_alone_without_precommit_pool_mutation(keys):
     store = Store(rows={"row-1": ("zai", DB_C)}, db_keys=[DB_C])
 
     assert await _resolve(store, "row-1") == (None, [DB_C])
-    assert keys["marked"] == [("zai", DB_C)]
+    assert keys["marked"] == []
 
 
 async def test_a_disabled_key_row_is_not_key_material(keys):

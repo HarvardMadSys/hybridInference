@@ -649,6 +649,18 @@ class KeyPool:
         )
         return [i for _, i in candidates]
 
+    def is_key_usable_now(self, raw_key: str, *, role: str | None = None) -> bool:
+        """Return whether *raw_key* remains unrevoked, unmuted, and permitted for *role*."""
+        with self._lock:
+            now = time.monotonic()
+            return any(
+                not state.removed
+                and state.cooldown_until <= now
+                and state.key == raw_key
+                and _role_may_use(role, state)
+                for state in self._keys
+            )
+
     def _pick_first_available_locked(
         self, now: float, role: str | None = None, exclude: Collection[int] = ()
     ) -> int | None:

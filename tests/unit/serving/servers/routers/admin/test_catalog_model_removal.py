@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from routing.routers import FixedRouter
 from serving.config import app_config
 from serving.config.documents import encode, without_model
 from serving.config.model_visibility import ModelVisibilityResolver
+from serving.servers.deps import AppServices
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin.provider_routes import (
     BASELINE_ENTRIES_ATTR,
@@ -35,11 +34,10 @@ def _register(*models: dict) -> FixedRouter:
     return router
 
 
-def _namespace(router: FixedRouter) -> SimpleNamespace:
-    return SimpleNamespace(
+def _namespace(router: FixedRouter) -> AppServices:
+    return AppServices(
         router=router,
         model_router_registry=None,
-        model_router_transition_locks={},
         managed_routers=[],
     )
 
@@ -103,7 +101,7 @@ class _Store:
         return self.settings.get(key)
 
 
-def _with_store(router: FixedRouter, store) -> SimpleNamespace:
+def _with_store(router: FixedRouter, store) -> AppServices:
     services = _namespace(router)
     services.operational_store = store
     services.model_visibility_resolver = ModelVisibilityResolver(store)
