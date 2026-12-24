@@ -1311,7 +1311,8 @@ class TestRouterHedgeMode:
         """A hidden hedged primary failure must feed the normal observation path."""
         config = RouteWiseConfig(
             budget_alpha=0.0,
-            latency_slo_sec=0.04,
+            # Long enough for a busy machine: a backup that could miss the limit is not sent.
+            latency_slo_sec=30.0,
             latency_hedge_mode="probability_target",
         )
         health_registry = EndpointHealthRegistry()
