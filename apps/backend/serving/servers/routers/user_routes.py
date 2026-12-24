@@ -30,7 +30,6 @@ from serving.exceptions import (
     AccountKeysSuspendedError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
-    PreferencesTooLargeError,
     ProjectNotFoundError,
     UserNotFoundError,
     generic_message_for_status,
@@ -52,8 +51,6 @@ from serving.schemas_auth import (
     APIKeyUpdateResponse,
     ChangePasswordRequest,
     ChangePasswordResponse,
-    LLMProberLayoutResponse,
-    LLMProberLayoutState,
     LocalePreference,
     LocalePreferenceUpdate,
     QuotaInfo,
@@ -93,7 +90,7 @@ from serving.servers.deps import (
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage import account_rows, user_active_hours, user_activity
-from serving.storage.base import USER_PREFERENCES_MAX_BYTES, PasswordChangedError
+from serving.storage.base import PasswordChangedError
 from serving.storage.utils import coerce_json_object
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
@@ -109,7 +106,6 @@ from serving.utils.token_utils import optional_token_count
 
 router = APIRouter(prefix="/user", tags=["User Dashboard"])
 logger = get_logger(__name__)
-LLM_PROBER_LAYOUT_KEY = "llm_prober_layout"
 LOCALE_PREFERENCE_KEY = "locale"
 
 #: A safety ceiling on an account's active API keys, not a product limit: the
@@ -322,15 +318,6 @@ def _coerce_preferences(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _extract_llm_prober_layout(preferences: dict[str, Any]) -> LLMProberLayoutState:
-    """Parse the persisted llm-prober layout or fall back to defaults."""
-    raw_layout = preferences.get(LLM_PROBER_LAYOUT_KEY, {})
-    try:
-        return LLMProberLayoutState.model_validate(raw_layout)
-    except Exception:
-        return LLMProberLayoutState()
-
-
 def _extract_locale_preference(preferences: dict[str, Any]) -> LocalePreference | None:
     """Parse the stored interface language, or ``None`` when there is none to show.
 
@@ -505,74 +492,6 @@ async def get_user_models(
         model_visibility_resolver=model_visibility_resolver,
         user_ctx={**current_user, "disabled_models": disabled_models},
     )
-
-
-@router.get("/preferences/llm-prober-layout", response_model=LLMProberLayoutResponse)
-async def get_llm_prober_layout(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> LLMProberLayoutResponse:
-    """Return the current user's saved llm-prober layout."""
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    preferences = await op_store.get_user_preferences(current_user["user_id"])
-    if not preferences and not await op_store.get_user_by_id(current_user["user_id"]):
-        raise UserNotFoundError(current_user["user_id"])
-
-    return LLMProberLayoutResponse(layout=_extract_llm_prober_layout(preferences))
-
-
-@router.put("/preferences/llm-prober-layout", response_model=LLMProberLayoutResponse)
-async def update_llm_prober_layout(
-    body: LLMProberLayoutState,
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> LLMProberLayoutResponse:
-    """Persist the current user's preferred llm-prober layout.
-
-    Refused with 413, nothing stored, when it would take the account's saved
-    preferences over ``USER_PREFERENCES_MAX_BYTES``.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    try:
-        found = await op_store.set_user_preference(
-            current_user["user_id"],
-            LLM_PROBER_LAYOUT_KEY,
-            body.model_dump(),
-            max_total_bytes=USER_PREFERENCES_MAX_BYTES,
-        )
-    except PreferencesTooLargeError:
-        raise HTTPException(
-            status_code=413,
-            detail=(
-                "The layout is too large to save: an account's saved preferences "
-                f"may take at most {USER_PREFERENCES_MAX_BYTES} bytes"
-            ),
-        ) from None
-    if not found:
-        raise UserNotFoundError(current_user["user_id"])
-
-    logger.info("llm_prober_layout_updated user_id=%s", current_user["user_id"])
-    return LLMProberLayoutResponse(layout=body)
-
-
-@router.delete("/preferences/llm-prober-layout", response_model=LLMProberLayoutResponse)
-async def reset_llm_prober_layout(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> LLMProberLayoutResponse:
-    """Delete the saved llm-prober layout for the current user."""
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    if not await op_store.delete_user_preference(current_user["user_id"], LLM_PROBER_LAYOUT_KEY):
-        raise UserNotFoundError(current_user["user_id"])
-
-    logger.info("llm_prober_layout_reset user_id=%s", current_user["user_id"])
-    return LLMProberLayoutResponse(layout=LLMProberLayoutState())
 
 
 @router.put("/preferences/locale", response_model=LocalePreference)

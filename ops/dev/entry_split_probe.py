@@ -89,7 +89,6 @@ UNPUBLISHED_GATEWAY_PATHS = (
     "/openapi.json",
     "/health/deep",
     "/health/ready",
-    "/health/model-activity",
     "/internal/entry-split-probe",
     # The release's handoff calls (serving/servers/routers/handoff.py).
     "/internal/handoff",

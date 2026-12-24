@@ -1768,8 +1768,8 @@ async def update_user(
         disabled_models = [
             model_id for model_id in normalized_disabled_models if model_id in known_model_ids
         ]
-        # One key, written in the database: the user's own preferences (their
-        # language, their prober layout) may change while this request runs.
+        # One key, written in the database: the user's own preference (their
+        # language) may change while this request runs.
         await op_store.set_user_preference(user_id, DISABLED_MODELS_PREFERENCE_KEY, disabled_models)
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")

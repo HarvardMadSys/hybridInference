@@ -553,42 +553,6 @@ class UserProfileUpdate(BaseModel):
         return value
 
 
-#: Most models one section of a saved llm-prober layout may list (the same
-#: bound as a key's model allowlist).
-LLM_PROBER_LAYOUT_MAX_MODELS = 200
-#: Most providers a layout may pin for one model.
-LLM_PROBER_LAYOUT_MAX_PROVIDERS = 32
-#: Longest model or provider name a layout may hold.
-LLM_PROBER_LAYOUT_NAME_MAX_LENGTH = 256
-
-_LayoutName = Annotated[str, Field(max_length=LLM_PROBER_LAYOUT_NAME_MAX_LENGTH)]
-
-
-class LLMProberLayoutState(BaseModel):
-    """Persisted llm-prober layout for one user account.
-
-    Every list and name is bounded, and the saved document as a whole is
-    bounded by ``USER_PREFERENCES_MAX_BYTES`` when it is written.
-    """
-
-    direct_models: list[_LayoutName] = Field(
-        default_factory=list, max_length=LLM_PROBER_LAYOUT_MAX_MODELS
-    )
-    direct_providers: dict[
-        _LayoutName,
-        Annotated[list[_LayoutName], Field(max_length=LLM_PROBER_LAYOUT_MAX_PROVIDERS)],
-    ] = Field(default_factory=dict, max_length=LLM_PROBER_LAYOUT_MAX_MODELS)
-    e2e_models: list[_LayoutName] = Field(
-        default_factory=list, max_length=LLM_PROBER_LAYOUT_MAX_MODELS
-    )
-
-
-class LLMProberLayoutResponse(BaseModel):
-    """Current llm-prober layout response."""
-
-    layout: LLMProberLayoutState
-
-
 # API key schemas
 #: Longest label an owner may give a key.
 API_KEY_NAME_MAX_LENGTH = 64
