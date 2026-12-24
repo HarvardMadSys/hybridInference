@@ -57,6 +57,15 @@ async def test_invalid_reload_keeps_last_known_good_override():
     assert _overrides(resolver) == {"routewise_budget_alpha": 0.3}
 
 
+def test_a_local_override_takes_only_what_a_save_accepts():
+    resolver = RouteWiseSettingsResolver(AsyncMock(), None, _registry())
+
+    with pytest.raises(ValueError, match="expects a boolean value"):
+        resolver.set_override("model", "routewise_probe_enabled", 1)
+
+    assert _overrides(resolver) == {}
+
+
 @pytest.mark.asyncio
 async def test_newer_full_snapshot_fences_an_older_slow_reload():
     old_read_started = asyncio.Event()

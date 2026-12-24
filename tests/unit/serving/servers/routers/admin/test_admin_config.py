@@ -983,6 +983,16 @@ def test_a_restored_setting_that_does_not_read_is_refused_by_name(key, value, de
     assert (refused.value.status_code, refused.value.detail) == (400, detail)
 
 
+def test_a_restored_routewise_override_is_stored_as_the_admin_api_writes_it() -> None:
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    key = "model_routewise_setting:routewise_probe_enabled:chat"
+    restored = ConfigBackupSiteSetting(key=key, value="on", value_type="str")
+
+    assert _validate_site_setting(restored) == (key, "True", "bool")
+
+
 @pytest.mark.asyncio
 async def test_restore_replaces_the_signup_domain_allowlist_and_refreshes_resolvers(
     console_admin,

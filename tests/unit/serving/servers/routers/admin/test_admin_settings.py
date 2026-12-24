@@ -359,18 +359,25 @@ async def test_the_audit_record_names_the_value_that_was_in_force(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_a_setting_that_does_not_read_can_be_listed_and_repaired(admin_client):
-    client, op_store, _ = admin_client
+@pytest.mark.parametrize(
+    ("key", "value_type", "text"),
+    [("user_concurrency_free", "int", ""), ("user_daily_quota_free", "float", "nan")],
+)
+async def test_a_setting_that_does_not_read_can_be_listed_and_repaired(
+    admin_client, key, value_type, text
+):
+    client, op_store, log_action = admin_client
     headers = {"Authorization": "Bearer test-admin"}
-    key = "user_concurrency_free"
 
     async def stored(name):
-        return {"value": "", "value_type": "int"} if name == key else None
+        return {"value": text, "value_type": value_type} if name == key else None
 
     op_store.get_setting = AsyncMock(side_effect=stored)
 
     listed = await client.get("/admin/settings", headers=headers)
     assert listed.status_code == 200
-    assert {item["key"]: item["value"] for item in listed.json()["settings"]}[key] == ""
+    assert {item["key"]: item["value"] for item in listed.json()["settings"]}[key] == text
     repaired = await client.patch(f"/admin/settings/{key}", json={"value": 3}, headers=headers)
     assert repaired.status_code == 200
+    # As text: PostgreSQL refuses a NaN in the record's JSON.
+    assert log_action.await_args.kwargs["details"]["old_value"] == text

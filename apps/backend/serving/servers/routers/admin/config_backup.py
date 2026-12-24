@@ -299,10 +299,10 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
                 )
             routewise_key, _model_id = parsed
             try:
-                _coerce_setting_value(routewise_key, value)
+                typed = _coerce_setting_value(routewise_key, value)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
-            return key, value, str(RUNTIME_SETTINGS_REGISTRY[routewise_key]["type"])
+            return key, str(typed), str(RUNTIME_SETTINGS_REGISTRY[routewise_key]["type"])
         return key, value, value_type
 
     if key.startswith(MODEL_OFFLOAD_ROUTE_SETTING_PREFIX):

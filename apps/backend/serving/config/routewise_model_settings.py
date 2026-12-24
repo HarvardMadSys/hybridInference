@@ -8,7 +8,11 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.routewise.config import RouteWiseConfig
-from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, read_setting
+from serving.config.runtime_settings import (
+    RUNTIME_SETTINGS_REGISTRY,
+    check_setting,
+    read_setting,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -85,6 +89,8 @@ def _parse_model_setting_key(setting_key: str) -> tuple[str, str] | None:
 
 def _coerce_setting_value(key: str, raw: Any) -> bool | int | float:
     """Read an override as setting *key*; ``ValueError`` when it is not a value a save accepts."""
+    if not isinstance(raw, str):
+        check_setting(key, raw)
     return read_setting(key, str(raw))
 
 

@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 from fastapi import Request  # noqa: TC002 — required at runtime for FastAPI Depends
-from pydantic import TypeAdapter, ValidationError
+from pydantic import FiniteFloat, TypeAdapter, ValidationError
 
 from serving.utils.logging import get_logger
 
@@ -300,7 +300,7 @@ _SENTINEL = object()
 _PARSERS: dict[str, TypeAdapter[Any]] = {
     "bool": TypeAdapter(bool),
     "int": TypeAdapter(int),
-    "float": TypeAdapter(float),
+    "float": TypeAdapter(FiniteFloat),
 }
 
 _TYPES: dict[str, tuple[Any, str]] = {
@@ -314,7 +314,8 @@ _TYPES: dict[str, tuple[Any, str]] = {
 def decode_setting(raw: str, value_type: str) -> Any:
     """Read a setting's text: a ``site_settings`` row, a backup's or the environment's.
 
-    Parsed as ``Settings`` parses the variable. ``ValueError`` when it is not a *value_type*.
+    Parsed as ``Settings`` parses the variable, but NaN and infinity do not read.
+    ``ValueError`` when it is not a *value_type*.
     """
     parser = _PARSERS.get(value_type)
     return raw if parser is None else parser.validate_python(raw.strip())
