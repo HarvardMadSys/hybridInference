@@ -14,6 +14,7 @@ index, which keeps the Recent Requests and Batches → Request log totals index-
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -334,31 +335,40 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
         # Rows as wide as logged ones, half of them a batch's, in time order: a
         # narrow table read in timestamp order costs the planner little more
         # than its index, so it would have no reason to prefer either.
-        await conn.execute(
-            "INSERT INTO api_logs (request_id, model_id, provider, timestamp, prompt, "
-            "batch_job_id) "
+        rows = io.BytesIO()
+        await conn.copy_from_query(
             "SELECT md5(g::text), 'm', 'p', NOW() - g * interval '1 minute', "
             "repeat('x', 1500), "
             "CASE WHEN g % 2 = 1 THEN CASE WHEN g % 3 = 0 THEN 'batch_one' "
             "ELSE 'batch_two' END END "
-            "FROM generate_series(1, 2000) AS g"
+            "FROM generate_series(1, 2000) AS g",
+            output=rows,
         )
-    await perf_metrics_index.ensure_index(db)
+        # The plan needs an all-visible heap. Flushing WAL alone can't give us
+        # that: an older snapshot can hold back VACUUM. COPY FREEZE establishes
+        # it at load time on this test's private, freshly truncated table.
+        async with conn.transaction():
+            await conn.execute("TRUNCATE api_logs")
+            await conn.copy_to_table(
+                "api_logs",
+                columns=(
+                    "request_id",
+                    "model_id",
+                    "provider",
+                    "timestamp",
+                    "prompt",
+                    "batch_job_id",
+                ),
+                source=rows.getbuffer(),
+                freeze=True,
+            )
+    assert await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
-        # The planner prices an index-only scan by the pages VACUUM has marked
-        # all-visible, as autovacuum keeps them on a live table. It marks a page
-        # only once it may set the rows' commit hint bits, which under the test
-        # server's synchronous_commit=off waits for the WAL to be flushed past
-        # their commits: wait for that rather than vacuum too early.
-        written = await conn.fetchval("SELECT pg_current_wal_insert_lsn()")
-        for _ in range(250):
-            if await conn.fetchval("SELECT pg_current_wal_flush_lsn() >= $1", written):
-                break
-            await asyncio.sleep(0.02)
-        await conn.execute("VACUUM ANALYZE api_logs")
-        assert await conn.fetchval(
-            "SELECT relallvisible = relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
+        await conn.execute("ANALYZE api_logs")
+        visible, pages = await conn.fetchrow(
+            "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
+        assert visible == pages > 0
     clauses, params, _ = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
@@ -366,8 +376,12 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
     async with db.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL enable_seqscan = off")
         await conn.execute("SET LOCAL enable_bitmapscan = off")
-        plan = "\n".join(row[0] for row in await conn.fetch("EXPLAIN " + count_sql, *params))
+        plan = "\n".join(
+            row[0]
+            for row in await conn.fetch("EXPLAIN (ANALYZE, TIMING OFF) " + count_sql, *params)
+        )
     assert f"Index Only Scan using {perf_metrics_index.SOURCE_INDEX_NAME}" in plan, plan
+    assert "Heap Fetches: 0" in plan, plan
 
 
 # ---------------------------------------------------------------------------
