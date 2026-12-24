@@ -37,6 +37,7 @@ from serving.storage.batch_store import (
     BatchLimitExceeded,
     BatchOwnerUnavailable,
 )
+from tests.fixtures.event_loop import other_task
 from tests.fixtures.request_bodies import with_too_many_values
 
 MODEL = "glm-4.7"
@@ -235,6 +236,7 @@ class FakeBatchStore:
                 "custom_id": item["custom_id"],
                 "model_id": item["model_id"],
                 "request": item["request"],
+                "bytes": len(json.dumps(item["request"])),
             }
             for item in failed
             if (item.get("error") or {}).get("code") in codes
@@ -2044,6 +2046,31 @@ async def test_a_retry_checks_each_request_as_a_create_does(client, store, users
     assert response.status_code in (400, 404), response.text
     assert "custom_id 'only'" in _message(response)
     assert len(store.batches) == 1
+
+
+async def test_checking_long_requests_lets_other_tasks_run(client, store, monkeypatch):
+    messages = [{"role": "user", "content": "hello there"}] * 60
+    requests = [_request(f"r{n}", _chat(messages=messages)) for n in range(400)]  # 1.1 MB
+    async with other_task() as other:
+        seen = []
+
+        async def check(target, body, ctx):
+            seen.append(other.turns)
+            return MODEL, None
+
+        monkeypatch.setattr(batches, "check_item", check)
+        batch = await _create(client, body={"requests": requests})
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
+
+        seen.clear()
+        for item in store.items[batch["id"]]:
+            _fail(item)
+        _finish(store, batch)
+        response = await client.post(f"/v1/batches/{batch['id']}/retry-failed", headers=_auth())
+        assert response.status_code == 200, response.text
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
 
 
 async def test_a_retry_holds_no_more_requests_than_a_create_may(client, store, settings):

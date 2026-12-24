@@ -28,7 +28,6 @@ expired while it is validated ends ``cancelled``/``expired`` with nothing run.
 
 from __future__ import annotations
 
-import asyncio
 import codecs
 import hashlib
 import json
@@ -43,7 +42,13 @@ from serving.batch.admission import (
 )
 from serving.batch.profiles import PROFILES
 from serving.batch.schemas import MAX_CUSTOM_ID_LENGTH
-from serving.batch.targets import TARGET_URLS, AdmissionContext, ItemRejected, admit_item
+from serving.batch.targets import (
+    TARGET_URLS,
+    AdmissionContext,
+    ItemRejected,
+    admit_item,
+    check_pacer,
+)
 from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     StoredKeyOrganizationSuspended,
@@ -310,6 +315,7 @@ async def validate_file_batch(
     model: str | None = None
     pending: list[dict[str, Any]] = []
     count = 0
+    pacer = check_pacer()
 
     async def flush() -> bool:
         nonlocal pending
@@ -329,8 +335,7 @@ async def validate_file_batch(
         async for line_no, raw in iter_lines(
             file_store, upload["id"], max_line_bytes=cfg.max_line_bytes
         ):
-            if line_no % 500 == 0:
-                await asyncio.sleep(0)
+            await pacer.step(len(raw))
             try:
                 if target is None:
                     raise _Invalid(

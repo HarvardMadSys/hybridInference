@@ -85,7 +85,7 @@ from serving.batch.schemas import (
     BatchRetryFailed,
     BatchUsage,
 )
-from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
+from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item, check_pacer
 from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     enforce_daily_quota,
@@ -134,9 +134,6 @@ _UNAVAILABLE = "Batch inference is not available on this gateway"
 # A results cursor: the id of the last result of the previous page. Eighteen
 # digits keep it inside the BIGINT it is compared with.
 _RESULT_ID = re.compile(rf"{RESULT_ID_PREFIX}(\d{{1,18}})")
-
-# Requests validated between two yields to the event loop.
-_YIELD_EVERY = 1000
 
 #: The most stored JSON one page of results holds; a page always holds one
 #: result at least. A result may be megabytes (an embeddings list), and a page
@@ -468,6 +465,7 @@ def _unsupported_version(version: str) -> HTTPException:
 async def _validate_inline(
     payload: BatchCreateRequest,
     *,
+    body_bytes: int,
     config: BatchConfig,
     ctx: AdmissionContext,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
@@ -495,11 +493,11 @@ async def _validate_inline(
     seen: set[str] = set()
     items: list[dict[str, Any]] = []
     models: set[str] = set()
+    pacer = check_pacer()
+    # The requests were decoded together, so each counts as the average.
+    size = body_bytes // len(requests)
     for index, entry in enumerate(requests):
-        if index and index % _YIELD_EVERY == 0:
-            # Tens of thousands of validations are a few hundred milliseconds of
-            # CPU; let the event loop serve other requests in between.
-            await asyncio.sleep(0)
+        await pacer.step(size)
         label = _item_label(index, entry.custom_id)
         if entry.custom_id in seen:
             raise HTTPException(
@@ -615,7 +613,10 @@ async def create_batch(
         # batch under the key there is nothing to replay: refused before it
         # uploads the body, as without a key.
         raise _role_refusal(config)
-    payload = await _decode_create_body(await admission.read_body(request, config.max_body_bytes))
+    raw = await admission.read_body(request, config.max_body_bytes)
+    body_bytes = len(raw)
+    payload = await _decode_create_body(raw)
+    del raw  # tens of megabytes, perhaps, and not needed again
     file_mode = payload.input_file_id is not None
     surface = SURFACE_OPENAI_FILE if file_mode else SURFACE_OPENAI_INLINE
     version = _anthropic_version(request, payload)
@@ -682,7 +683,9 @@ async def create_batch(
             visibility_resolver=visibility_resolver,
             anthropic_version=version,
         )
-        url, items, model_ids = await _validate_inline(payload, config=config, ctx=ctx)
+        url, items, model_ids = await _validate_inline(
+            payload, body_bytes=body_bytes, config=config, ctx=ctx
+        )
         row = await admission.create(
             store,
             **common,
@@ -885,9 +888,9 @@ async def _check_retried(
         visibility_resolver=visibility_resolver,
         anthropic_version=version,
     )
-    for index, item in enumerate(items):
-        if index and index % _YIELD_EVERY == 0:
-            await asyncio.sleep(0)
+    pacer = check_pacer()
+    for item in items:
+        await pacer.step(item["bytes"])
         canonical, problem = await check_item(source["target"], item["request"], ctx)
         if problem is not None or canonical is None:
             raise HTTPException(
