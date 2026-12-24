@@ -477,7 +477,8 @@ active ([Settings that apply without a restart](configuration.md#settings-that-a
 platform's official HTTPS endpoint (`hooks.slack.com`, `hooks.slack-gov.com` or
 `qyapi.weixin.qq.com/cgi-bin/webhook/send`) so an admin session can't make the
 server call arbitrary addresses. A saved HTTPS URL may point elsewhere, such as
-a Slack-compatible Mattermost.
+a Slack-compatible Mattermost. A WeCom message holds at most 4,096 bytes; a
+longer card says how many of its lines were cut to fit.
 
 Rules and thresholds live in the `ALERT_RULES` document (**Advanced** in the
 same page); empty means built-in thresholds, and changes need a restart.
