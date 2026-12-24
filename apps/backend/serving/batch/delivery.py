@@ -62,8 +62,9 @@ logger = get_logger(__name__)
 PAGE = 200
 #: ... and the most of their stored JSON one page holds (one item at least).
 PAGE_BYTES = 16 * 1024 * 1024
-#: Rendering yields to the event loop after about this much JSON.
-_YIELD_BYTES = 1024 * 1024
+#: Rendering yields to the event loop after about this much JSON. Numbers take
+#: the longest: this much of an embeddings result is 1 to 3 ms of work.
+_YIELD_BYTES = 64 * 1024
 #: A download sends what it has rendered once it holds this much.
 _SEND_BYTES = 1024 * 1024
 #: How long a download's read lease lasts without renewal.
