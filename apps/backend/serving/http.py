@@ -21,6 +21,7 @@ import aiohttp
 # aiohttp's marker for "use the session default timeout". An explicit
 # timeout=None is NOT equivalent: aiohttp treats it as "no timeout at all".
 from aiohttp.helpers import sentinel as _aiohttp_sentinel
+from pydantic_core import to_json
 
 from serving.exceptions import (
     UpstreamModelQueued,
@@ -54,9 +55,6 @@ _UNDECODABLE_MEDIA_RE = re.compile(
 )
 
 
-_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-
-
 def tries(count: int) -> Iterator[tuple[int, list[BaseException]]]:
     """Number the tries of one request, with a list for the errors of those that failed.
 
@@ -72,18 +70,19 @@ def tries(count: int) -> Iterator[tuple[int, list[BaseException]]]:
         failed.clear()
 
 
-def _dump_json(payload: Any) -> str:
+def _dump_json(payload: Any) -> bytes:
     r"""Serialize *payload* as compact UTF-8 JSON for upstream HTTP requests.
 
     Keeps non-ASCII text (such as CJK prompts) as raw UTF-8 instead of
-    ``\uXXXX`` escapes and drops insignificant whitespace. Falls back to ASCII
-    escaping if *payload* carries a lone UTF-16 surrogate that UTF-8 cannot
-    encode.
+    ``\uXXXX`` escapes and drops insignificant whitespace. Pydantic's encoder
+    holds the event loop for a fraction of the time ``json.dumps`` takes for
+    such text. ``json.dumps`` encodes, with ASCII escapes, what it refuses: a
+    lone UTF-16 surrogate, which UTF-8 cannot encode, or nesting past 254 levels.
     """
-    text = jsonlib.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    if not text.isascii() and _LONE_SURROGATE_RE.search(text):
-        return jsonlib.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-    return text
+    try:
+        return to_json(payload)
+    except ValueError:
+        return jsonlib.dumps(payload, separators=(",", ":")).encode()
 
 
 #: The headers an adapter sends its provider key in.
@@ -654,7 +653,7 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     session = aiohttp.ClientSession(
         timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
         connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
-        json_serialize=_dump_json,
+        json_serialize_bytes=_dump_json,
         trace_configs=[_refusing_redirects()],
     )
     token = _PROBE_SESSION.set(session)
@@ -712,7 +711,7 @@ class AsyncHTTPClient:
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
-                json_serialize=_dump_json,
+                json_serialize_bytes=_dump_json,
                 # Nor is a redirect followed: it would carry the request and
                 # its key to wherever the upstream pointed.
                 trace_configs=[_refusing_redirects()],
