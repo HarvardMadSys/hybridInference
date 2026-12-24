@@ -1473,15 +1473,18 @@ msgstr "账号和 key：删除账号；移除其身份验证器、手机号或�
 
 #: ../operator/deployment.md:535
 msgid ""
-"Data: exporting request logs, reading batch prompts, downloading or "
-"restoring a configuration backup."
-msgstr "数据：导出请求日志，读取批处理提示词，下载或恢复配置备份。"
+"Data: exporting request logs, reading or downloading users' batch prompts"
+" or results, downloading or restoring a configuration backup."
+msgstr "数据：导出请求日志，读取或下载用户的批处理提示词或结果，下载或恢复配置备份。"
 
 #: ../operator/deployment.md:537
 msgid ""
-"Providers and models: provider key or definition changes, creating or "
-"removing a model, adding or retargeting a route."
-msgstr "provider 和模型：修改 provider key 或 provider 定义，创建或删除模型，添加路由或改变路由目标。"
+"Providers and models: adding or removing a provider key or changing which"
+" roles it serves, provider definition changes, creating or removing a "
+"model, adding or retargeting a route."
+msgstr ""
+"provider 和模型：添加或删除 provider key，或更改它服务哪些角色；修改 provider "
+"定义；创建或删除模型；添加路由或改变路由目标。"
 
 #: ../operator/deployment.md:539
 msgid ""
@@ -1504,9 +1507,14 @@ msgstr "实验：启动实验或扩大其范围，开启实验或提高上限。
 
 #: ../operator/deployment.md:545
 msgid ""
-"Settings: alert routing, sign-in and sign-up policy, client-address "
-"trust, and any secret."
-msgstr "设置项：告警去向、登录和注册策略、客户端地址信任，以及任何机密设置项。"
+"Settings: any change that [needs "
+"confirming](configuration.md#confirming-a-security-relevant-change), such"
+" as to a secret, the model catalog, a provider's address, sign-in or "
+"sign-up policy, client-address trust or alert routing; and changes to the"
+" signup allowlist."
+msgstr ""
+"设置项：任何[需要确认](configuration.md#confirming-a-security-relevant-"
+"change)的修改，例如机密设置项、模型目录、provider 地址、登录或注册策略、客户端地址信任或告警去向；以及对注册允许列表的修改。"
 
 #: ../operator/deployment.md:547
 msgid ""
