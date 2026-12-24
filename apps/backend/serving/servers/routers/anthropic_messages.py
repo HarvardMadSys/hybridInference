@@ -3742,6 +3742,7 @@ async def execute_messages(
     if adapter.native_format == "openai" and has_unreadable_document(body):
         # Before the claim, as the refusals below, so a streamed request gets a 400 too.
         unreadable = _unreadable_document_message(model_id)
+        _release_messages_bundle_lease()
         if carry is None:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,

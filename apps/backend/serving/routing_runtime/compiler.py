@@ -309,10 +309,17 @@ def _prior_matches_base_spec(
     return declared_capabilities_from_adapter(prior_adapter) == thaw_value(ep_spec.capabilities)
 
 
-def discard_unused_adapters(created: Sequence[tuple[Any, str]]) -> None:
+def discard_unused_adapters(
+    created: Sequence[tuple[Any, str]],
+    *,
+    live_table: LiveRoutingTable | None = None,
+) -> None:
     """Close and unregister adapters created during a discarded or failed compile."""
     for adapter, key_prov in created:
-        close_exclusive_adapter(adapter, key_prov or None)
+        if live_table is not None:
+            live_table.close_adapter(adapter, key_prov or None)
+        else:
+            close_exclusive_adapter(adapter, key_prov or None)
 
 
 def _existing_adapters_by_route_and_fp(
@@ -1362,6 +1369,7 @@ def _build_strategy_router_offline(
             prev_router = previous_bundle.router
             if (
                 isinstance(prev_router, RouteWiseRouter)
+                and not ctx.live_table.is_router_retired(prev_router)
                 and prev_router.config == _RWC(**validated_rw.model_dump())
                 and (
                     not ctx.validate_calibration
@@ -1397,6 +1405,8 @@ def _build_strategy_router_offline(
             prev_router = previous_bundle.router
             if (
                 isinstance(prev_router, NimbusRouter)
+                and not ctx.live_table.is_router_retired(prev_router)
+                and not ctx.live_table.is_router_retired(prev_router.cloud_routewise_router)
                 and prev_router.params == validated_np
                 and (not ctx.validate_calibration or getattr(prev_router, "_started", False))
             ):
@@ -1585,7 +1595,7 @@ async def compile_candidate_bundle_with_creds(
     try:
         return await _compile_candidate_bundle_inner(ctx)
     except BaseException:
-        discard_unused_adapters(ctx.newly_created)
+        discard_unused_adapters(ctx.newly_created, live_table=live_table)
         raise
 
 
@@ -1779,7 +1789,7 @@ async def compile_validation_table(
             openrouter_payload_fetcher=openrouter_payload_fetcher,
         )
     if unresolved and strict:
-        discard_unused_adapters(newly_created)
+        discard_unused_adapters(newly_created, live_table=live_table)
         raise RoutesNotResolvedError(snapshot.model_id, unresolved)
     if bundle is None:
         return None, newly_created
@@ -1861,4 +1871,4 @@ async def preflight_proposed_snapshot(
                     raise RoutingValidationError(str(problems[0]))
     finally:
         if newly_created:
-            discard_unused_adapters(newly_created)
+            discard_unused_adapters(newly_created, live_table=live_table)
