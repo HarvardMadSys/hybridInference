@@ -125,6 +125,10 @@ async def _audit(pool: Any, user_id: str) -> list[tuple[str, dict[str, Any] | No
     ]
 
 
+async def _audited_actions(pool: Any, user_id: str) -> set[str]:
+    return {action for action, _details in await _audit(pool, user_id)}
+
+
 async def test_the_admin_token_cannot_take_an_administrator_away_or_give_one_back(gateway):
     client, _browser, store, pool = gateway
     active = await _account(store, role="admin")
@@ -154,7 +158,7 @@ async def test_the_admin_token_cannot_take_an_administrator_away_or_give_one_bac
     assert await _row(pool, deleted["id"]) == {"role": "admin", "status": "deleted"}
     assert await _row(pool, pending["id"]) == {"role": "admin", "status": "pending_approval"}
     for account in (active, suspended, deleted, pending):
-        assert await _audit(pool, account["id"]) == []
+        assert await _audited_actions(pool, account["id"]) == {"confirmation.refused"}
 
 
 async def test_the_admin_token_cannot_give_an_account_its_role_back(gateway, monkeypatch):
@@ -184,7 +188,7 @@ async def test_the_admin_token_cannot_give_an_account_its_role_back(gateway, mon
     assert await _row(pool, pending["id"]) == {"role": "internal", "status": "pending_approval"}
     assert await _row(pool, listed["id"]) == {"role": "free", "status": "suspended"}
     for account in (deleted, suspended, pending, listed):
-        assert await _audit(pool, account["id"]) == []
+        assert await _audited_actions(pool, account["id"]) == {"confirmation.refused"}
     # The owner of the deleted account it tried to resume is still refused at sign-in.
     async with browser() as c:
         refused = await c.post(
@@ -337,6 +341,14 @@ async def test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_
     colleague = await _account(store)
     target = f"/admin/users/{colleague['id']}"
 
+    refused = await client.patch(target, headers=console, json={"role": "admin", "password": "no"})
+    assert refused.status_code == 400, refused.text
+    assert await _audit(pool, colleague["id"]) == [
+        (
+            "confirmation.refused",
+            {"action": f"Giving {colleague['email']} the admin role", "status": 400},
+        )
+    ]
     for body in (
         {"role": "admin", "admin_note": "on call this week"},
         {"role": "pro", "admin_note": "moved teams"},
@@ -350,8 +362,8 @@ async def test_erasing_an_account_keeps_who_gave_it_the_admin_role_and_who_took_
 
     kept = await _audit(pool, colleague["id"])
 
-    # The rest went with the account: its deletion, and what the role rows said
-    # besides the role (the notes about it).
+    # The rest went with the account: its deletion, the refused confirmation that
+    # named it, and what the role rows said besides the role (the notes about it).
     assert kept[:-1] == [
         (
             "update_user",

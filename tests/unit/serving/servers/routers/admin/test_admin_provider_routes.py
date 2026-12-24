@@ -5809,6 +5809,7 @@ def _refused_confirmations(status_code: int) -> list[dict[str, Any]]:
         assert row["action"] == "routing.provider_routes.verify"
         assert row["success"] is False
         assert row["details"]["error"] == f"the confirmation was refused (HTTP {status_code})"
+        assert row["details"]["confirmation_refused"] is True
         assert row["details"]["base_url"] == NEW_HOST_URL
         assert row["details"]["api_key_id"] == "db-openrouter"
     return rows
@@ -5816,7 +5817,9 @@ def _refused_confirmations(status_code: int) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("save", SAVES)
-async def test_the_admin_token_cannot_send_a_providers_keys_to_a_new_host(admin_client, save):
+async def test_the_admin_token_cannot_send_a_providers_keys_to_a_new_host(
+    admin_client, refused_confirmations, save
+):
     client, op_store, _route_executor, _fake_routewise, verify_mock = admin_client
     await _prepare_save(client, op_store, save)
 
@@ -5834,6 +5837,7 @@ async def test_the_admin_token_cannot_send_a_providers_keys_to_a_new_host(admin_
     refused = _refused_confirmations(403)
     assert len(refused) == 2
     assert WRONG_PASSWORD not in repr(refused)
+    refused_confirmations.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -9216,7 +9220,7 @@ async def _down_to_its_last_catalog_route(client, op_store, route_executor):
 
 
 @pytest.mark.asyncio
-async def test_the_admin_token_cannot_remove_a_catalog_model(admin_client):
+async def test_the_admin_token_cannot_remove_a_catalog_model(admin_client, refused_confirmations):
     """Its last route takes the model out of MODEL_CATALOG, with its required role."""
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     document, store = await _down_to_its_last_catalog_route(client, op_store, route_executor)
@@ -9237,6 +9241,7 @@ async def test_the_admin_token_cannot_remove_a_catalog_model(admin_client):
         "source": "config",
         "error": "the confirmation was refused (HTTP 403)",
     }
+    refused_confirmations.assert_not_awaited()
 
 
 @pytest.mark.asyncio

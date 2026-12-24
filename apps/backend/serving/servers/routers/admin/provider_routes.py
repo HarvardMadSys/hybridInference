@@ -3025,8 +3025,13 @@ async def _audit_check(
     route_id: str | None,
     prepared: PreparedRouteUpdate | PreparedRouteCandidate,
     error: str | None = None,
+    confirmation_refused: bool = False,
 ) -> None:
-    """Record one upstream check of *prepared*, or its refusal, and where it points."""
+    """Record one upstream check of *prepared*, or its refusal, and where it points.
+
+    *confirmation_refused* marks the refusal of the administrator's confirmation,
+    which the hourly report of dangerous actions lists.
+    """
     details: dict[str, Any] = {
         "model_id": model_id,
         "route_id": route_id,
@@ -3034,6 +3039,8 @@ async def _audit_check(
         "base_url": prepared.base_url,
         "api_key_id": prepared.api_key_id,
     }
+    if confirmation_refused:
+        details["confirmation_refused"] = True
     await log_admin_action(
         op_store,
         action="routing.provider_routes.verify",
@@ -3206,7 +3213,9 @@ async def _verify_for_save(
         if password is None and get_admin_user_id(request) is not None:
             raise AdminConfirmationRequiredError(action)
         try:
-            await confirm_administrator(request, op_store, password or None, action=action)
+            await confirm_administrator(
+                request, op_store, password or None, action=action, record_refusal=False
+            )
         except HTTPException as exc:
             # The admin token, a wrong password, too many attempts: nothing was
             # sent or saved, but the attempt is on record.
@@ -3219,6 +3228,7 @@ async def _verify_for_save(
                     route_id=route_id,
                     prepared=prepared,
                     error=error,
+                    confirmation_refused=True,
                 )
             if also_confirm is not None:
                 await log_admin_action(
@@ -6934,7 +6944,7 @@ async def _remove_config_model_locked(
 
     try:
         await ask_then_confirm_administrator(
-            request, op_store, password, action=_CATALOG_MODEL_REMOVAL
+            request, op_store, password, action=_CATALOG_MODEL_REMOVAL, record_refusal=False
         )
     except HTTPException as exc:
         await log_admin_action(

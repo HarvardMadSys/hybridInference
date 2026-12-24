@@ -1514,6 +1514,12 @@ msgid ""
 "sign-on, email or mobile changes."
 msgstr "管理员自己的登录方式：修改身份验证器、恢复码、单点登录、邮箱或手机号。"
 
+#: ../operator/deployment.md:549
+msgid ""
+"Any change that needs confirming, when the confirmation is refused: a "
+"wrong password, too many attempts, or `ADMIN_TOKEN`, which can't confirm."
+msgstr "任何需要确认的更改，在确认被拒绝时：密码错误、尝试次数过多，或使用了无法确认的 `ADMIN_TOKEN`。"
+
 #: ../operator/deployment.md:550
 msgid ""
 "An address is an IPv4 address or an IPv6 /64. A card lists up to 20 "

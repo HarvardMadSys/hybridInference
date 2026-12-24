@@ -610,7 +610,9 @@ def signed_in_admin(admin_client, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["pro", "admin"])
-async def test_the_admin_token_cannot_raise_an_accounts_role(admin_client, role):
+async def test_the_admin_token_cannot_raise_an_accounts_role(
+    admin_client, refused_confirmations, role
+):
     """An account whose password the caller knows, raised, would outlast the token."""
     client, op_store, _log_store, mock_log = admin_client
     op_store.get_user_by_id.return_value = _user_row(role="free")
@@ -623,6 +625,7 @@ async def test_the_admin_token_cannot_raise_an_accounts_role(admin_client, role)
     assert "admin token cannot confirm" in response.json()["detail"]
     op_store.update_user_fields.assert_not_awaited()
     mock_log.assert_not_awaited()
+    assert refused_confirmations.await_args.kwargs["target"] == AuditTarget.user("u1")
 
 
 @pytest.mark.asyncio
@@ -2425,6 +2428,40 @@ async def test_the_admin_token_cannot_act_against_an_administrator(
     getattr(op_store, write).assert_not_awaited()
     log_store.hard_delete_user_data.assert_not_awaited()
     log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "body", "status"),
+    [pytest.param(*case.values[:4], id=case.id) for case in AGAINST_AN_ADMINISTRATOR]
+    + [
+        pytest.param("post", path, body, "active", id=path.rsplit("/", 1)[-1])
+        for path, body in (
+            ("/admin/api-keys", {"user_id": "u1"}),
+            ("/admin/service-accounts/u1/rotate-key", {}),
+            ("/admin/users/u1/sso-identities/ident-1/unlink", {}),
+            ("/admin/users/u1/two-factor/reset", {}),
+            ("/admin/users/u1/phone/remove", {}),
+        )
+    ],
+)
+async def test_a_refusal_that_names_an_account_is_recorded_against_it(
+    admin_client, refused_confirmations, method, path, body, status
+):
+    """Permanently deleting an account erases the audit rows whose target it is."""
+    client, op_store, _log_store, _log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status=status, role="admin") | {
+        "is_service_account": True,
+        "phone": "+15550100",
+    }
+    op_store.list_user_identities.return_value = [{"id": "ident-1"}]
+
+    response = await client.request(method, path, headers=AUTH, json=body)
+
+    assert response.status_code == 403, response.text
+    [refused] = [call.kwargs for call in refused_confirmations.await_args_list]
+    assert refused["action"] == "confirmation.refused"
+    assert refused["target"] == AuditTarget.user("u1")
 
 
 @pytest.mark.asyncio

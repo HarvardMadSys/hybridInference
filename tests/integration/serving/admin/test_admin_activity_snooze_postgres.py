@@ -320,12 +320,14 @@ async def test_a_weeks_snooze_by_the_admin_token_does_not_hold_the_monitor(env):
     # Every other alert is held by the snooze...
     assert await alert_slack(AlertSeverity.ERROR, "Provider down", {}, dedupe_key="x:y") is False
     assert len(env.cards()) == 1
-    # ...but the next hourly run delivers the monitor's cards, the snooze in them.
-    assert await env.run(at(0, 11, 7)) == {"admin_new_address": 1, "admin_dangerous_action": 3}
+    # ...but the next hourly run delivers the monitor's cards, the refused mute and
+    # the snooze in them.
+    assert await env.run(at(0, 11, 7)) == {"admin_new_address": 1, "admin_dangerous_action": 4}
     new_address, dangerous = env.cards()[1:]
-    assert f"ADMIN_TOKEN from {ATTACKER}: 3 actions" in new_address
+    assert f"ADMIN_TOKEN from {ATTACKER}: 4 actions" in new_address
     assert "alerts.snooze" in new_address
     for text in (
+        "ADMIN_TOKEN tried a guarded change: Muting dangerous administrator actions, refused, from",
         "ADMIN_TOKEN snoozed all alerts",
         "ADMIN_TOKEN lifted an auth-failure block",
         "ADMIN_TOKEN purged sign-in records",
@@ -339,6 +341,7 @@ async def test_a_weeks_snooze_by_the_admin_token_does_not_hold_the_monitor(env):
     attack = await env.attack_rows()
     windows = await env.delivered_windows()
     assert [row["action"] for row in attack] == [
+        "confirmation.refused",
         "alerts.snooze",
         "auth_blocks.clear",
         "login_events.purge",
