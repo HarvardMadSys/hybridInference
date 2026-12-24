@@ -15,6 +15,7 @@ import errno
 import ipaddress
 import os
 import socket
+import threading
 from typing import TYPE_CHECKING, Any
 
 from tiktoken import load as tiktoken_load
@@ -24,7 +25,9 @@ from tests.fixtures import postgres
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-_blocking = False
+#: How many have lifted the rule at the moment. Before ``install()`` it counts as lifted once.
+_lifts = 1
+_lifts_lock = threading.Lock()
 _in_reach = {"", "localhost"}
 _proxies: dict[str, str] = {}
 _getaddrinfo = socket.getaddrinfo
@@ -32,7 +35,7 @@ _getaddrinfo = socket.getaddrinfo
 
 def install() -> None:
     """Block what would leave this machine, for the rest of the process."""
-    global _blocking
+    global _lifts
     # A setting that cannot be used ends the run in ``pytest_sessionstart``.
     with contextlib.suppress(postgres.TestDatabaseConfigError, OSError):
         database = postgres.target().host
@@ -46,22 +49,25 @@ def install() -> None:
     for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
         setattr(socket, name, _guarded_lookup(getattr(socket, name)))
     tiktoken_load.read_file = lifted()(tiktoken_load.read_file)
-    _blocking = True
+    _lifts = 0
 
 
 @contextlib.contextmanager
 def lifted() -> Iterator[None]:
     """Let this process reach the network, through its proxy if it has one."""
-    global _blocking
-    before, _blocking = _blocking, False
-    os.environ.update(_proxies)
+    global _lifts
+    # Counted: tiktoken may load in a thread, beside a test marked external.
+    with _lifts_lock:
+        _lifts += 1
+        os.environ.update(_proxies)
     try:
         yield
     finally:
-        _blocking = before
-        if before:
-            for name in _proxies:
-                os.environ.pop(name, None)
+        with _lifts_lock:
+            _lifts -= 1
+            if not _lifts:
+                for name in _proxies:
+                    os.environ.pop(name, None)
 
 
 def stays_here(host: str | bytes | None) -> bool:
@@ -86,7 +92,7 @@ def _text(host: str | bytes | None) -> str:
 
 def _guarded_connection(real: Callable[..., Any]) -> Callable[..., Any]:
     def connection(sock: socket.socket, *args: Any) -> Any:
-        if _blocking and sock.family in (socket.AF_INET, socket.AF_INET6):
+        if not _lifts and sock.family in (socket.AF_INET, socket.AF_INET6):
             host, port = args[-1][:2]
             if not stays_here(host):
                 raise OSError(errno.ENETUNREACH, _blocked(f"connection to {host}:{port}"))
@@ -100,7 +106,7 @@ def _guarded_lookup(real: Callable[..., Any]) -> Callable[..., Any]:
     asks_for_a_name = real is socket.gethostbyaddr
 
     def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
-        if _blocking and not stays_here(host) and (asks_for_a_name or _address(host) is None):
+        if not _lifts and not stays_here(host) and (asks_for_a_name or _address(host) is None):
             raise socket.gaierror(socket.EAI_AGAIN, _blocked(f"lookup of {_text(host)}"))
         return real(host, *args, **kwargs)
 

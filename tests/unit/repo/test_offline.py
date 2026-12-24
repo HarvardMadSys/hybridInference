@@ -72,7 +72,7 @@ def test_what_the_c_library_answers_without_asking_is_left_to_it():
         socket.getaddrinfo("a..b", 443)
 
 
-# In the two tests below, the kernel itself refuses a TCP connection to 255.255.255.255,
+# In the three tests below, the kernel itself refuses a TCP connection to 255.255.255.255,
 # without sending a packet. Its error tells that the rule let the connection through.
 
 
@@ -106,6 +106,24 @@ def test_tiktoken_may_download_its_file(monkeypatch):
     with pytest.raises(OSError) as refused:
         load.read_file("http://255.255.255.255:9/")
     assert "this machine" not in str(refused.value)
+
+
+def test_the_rule_is_back_once_the_last_one_that_lifted_it_is_done():
+    """tiktoken may load in a thread that outlasts a test marked external."""
+
+    def refusal() -> str:
+        with socket.socket() as sock, pytest.raises(OSError) as raised:
+            sock.connect(("255.255.255.255", 9))
+        return str(raised.value)
+
+    first, second = offline.lifted(), offline.lifted()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    in_between = refusal()
+    second.__exit__(None, None, None)
+    assert "this machine" not in in_between
+    assert "this machine" in refusal()
 
 
 def test_a_proxy_is_no_way_out_and_the_test_database_stays_in_reach():
