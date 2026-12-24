@@ -49,7 +49,7 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s, idle_bounded
+from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
 from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
@@ -254,6 +254,7 @@ class ClaudeAdapter(BaseAdapter):
 
         accumulator = ToolCallAccumulator()
         saw_output = False
+        saw_end = False
         # What thinking this stream leaves out may cost: the max_tokens sent.
         output_cap = dispatched_output_cap(
             payload, "max_tokens", route_limit=self.config.max_output_length
@@ -291,6 +292,7 @@ class ClaudeAdapter(BaseAdapter):
                 # Accept either a raw JSON line or an SSE 'data: ' prefixed one.
                 raw = line.removeprefix("data: ")
                 if raw.strip() == "[DONE]":
+                    saw_end = True
                     break
                 try:
                     chunk_data = json.loads(raw)
@@ -426,9 +428,15 @@ class ClaudeAdapter(BaseAdapter):
 
                 if result.finish_reason:
                     finish_reason = result.finish_reason
+                    saw_end = True
 
                 if result.is_done:
+                    saw_end = True
                     break
+            if not saw_end:
+                # A clean close is no proof the generation finished: report it,
+                # as openai_compat does, rather than end a cut-off answer as stop.
+                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
             # Loop ran to completion or broke on ``is_done``: the upstream
             # answered, so the concurrency level it was asked to hold was fine.
             upstream_outcome = 200
@@ -454,11 +462,6 @@ class ClaudeAdapter(BaseAdapter):
             # disconnect that closes this generator mid-stream.
             slot.release(status_code=upstream_outcome)
 
-        # Always emit collected tool calls, the final usage chunk, and [DONE]
-        # after the upstream closes -- even if message_stop was never received
-        # (truncated upstream). Otherwise the client sees a stream that ends
-        # with no finish_reason/usage and the DB logs zero usage (mirrors
-        # anthropic.py).
         completed_tools = accumulator.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)

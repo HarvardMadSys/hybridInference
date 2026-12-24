@@ -58,7 +58,7 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s, idle_bounded
+from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
 from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 logger = get_logger(__name__)
@@ -1121,6 +1121,7 @@ class AnthropicAdapter(BaseAdapter):
         cache_read_reported = False
         finish_reason = "stop"
         saw_output = False
+        saw_end = False
 
         # The slot is chained onto the response context manager so it is held for
         # the whole body iteration below — a generation in flight, not just an
@@ -1140,6 +1141,9 @@ class AnthropicAdapter(BaseAdapter):
                     _sse_events(resp.content.iter_any()), self.config
                 ):
                     for payload in _data_lines(message):
+                        if payload == "[DONE]":
+                            saw_end = True
+                            continue
                         try:
                             evt = json.loads(payload)
                         except json.JSONDecodeError:
@@ -1173,9 +1177,14 @@ class AnthropicAdapter(BaseAdapter):
 
                         if result.finish_reason:
                             finish_reason = result.finish_reason
+                        if result.finish_reason or result.is_done:
+                            saw_end = True
 
-        # Always emit final usage chunk and [DONE] after upstream closes,
-        # even if message_stop was never received (truncated upstream).
+                if not saw_end:
+                    # A clean close is no proof the generation finished: report it,
+                    # as openai_compat does, rather than end a cut-off answer as stop.
+                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+
         completed_tools = accum.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)

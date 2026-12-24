@@ -33,7 +33,7 @@ class Upstream:
         self.requests: list[dict[str, Any]] = []
         self.reply: Any = {}
         self.status = 200
-        self.sse: list[dict[str, Any]] | None = None
+        self.sse: list[dict[str, Any] | str] | None = None
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.requests.append(
@@ -43,7 +43,10 @@ class Upstream:
             return web.Response(status=self.status, text=json.dumps(self.reply))
         if self.sse is not None:
             body = "".join(
-                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in self.sse
+                f"data: {event}\n\n"
+                if isinstance(event, str)
+                else f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                for event in self.sse
             )
             return web.Response(text=body, content_type="text/event-stream")
         return web.json_response(self.reply)
@@ -592,10 +595,9 @@ def _tool_events(stop_reason: str | None, partial_json: str = "{}") -> list[dict
     ("stop_reason", "finish_reason"),
     [
         ("end_turn", "tool_calls"),
-        (None, "tool_calls"),  # the upstream closed before saying why
         ("max_tokens", "length"),  # a truncated call must not look complete
     ],
-    ids=["end-turn", "no-stop-reason", "max-tokens"],
+    ids=["end-turn", "max-tokens"],
 )
 async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reason, finish_reason):
     upstream.sse = _tool_events(stop_reason)
@@ -607,8 +609,8 @@ async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reaso
 
 @pytest.mark.parametrize(
     ("stop_reason", "arguments"),
-    [("tool_use", "{}"), (None, "{}"), ("max_tokens", "")],
-    ids=["tool-use", "no-stop-reason", "max-tokens"],
+    [("tool_use", "{}"), ("max_tokens", "")],
+    ids=["tool-use", "max-tokens"],
 )
 async def test_a_streamed_call_without_arguments_carries_an_empty_object(
     upstream, stop_reason, arguments
@@ -624,6 +626,48 @@ async def test_a_streamed_call_without_arguments_carries_an_empty_object(
         for call in chunk["choices"][0]["delta"].get("tool_calls") or []
     ]
     assert call["function"] == {"name": "weather", "arguments": arguments}
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize(
+    ("events", "relayed"),
+    [
+        (_text_events()[:1], []),
+        (_text_events("Partial ans")[:3], ["Partial ans"]),
+        (_tool_events(None), []),
+    ],
+    ids=["no-output", "text", "tool-call"],
+)
+async def test_a_stream_that_closes_before_its_answer_ended_fails(upstream, kind, events, relayed):
+    """The router falls back from an error, and the client is not told ``stop``."""
+    upstream.sse = events
+    chunks = []
+
+    with pytest.raises(aiohttp.ClientError, match="without a terminal finish_reason"):
+        async for chunk in _adapter(kind, upstream).stream_chat_completion(USER):
+            chunks.append(chunk)
+
+    assert [chunk["choices"][0]["delta"].get("content") for chunk in chunks] == relayed
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize(
+    "end",
+    [
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+        "[DONE]",
+    ],
+    ids=["stop-reason", "message-stop", "done"],
+)
+async def test_any_one_sign_of_the_end_completes_a_stream(upstream, kind, end):
+    """A compatible server may send only one of them."""
+    upstream.sse = [*_text_events("Whole answer")[:4], end]
+
+    chunks = [c async for c in _adapter(kind, upstream).stream_chat_completion(USER)]
+
+    assert _data_chunks(chunks)[-1]["choices"][0]["finish_reason"] == "stop"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])
