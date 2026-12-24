@@ -1,4 +1,4 @@
-"""Unit and negative tests for PR 1 benchmark foundation (RunSpec, CPU plan, engine, reports, compare)."""
+"""Unit and negative tests for benchmark foundation (RunSpec, CPU plan, engine, reports, compare)."""
 
 from __future__ import annotations
 
@@ -193,8 +193,8 @@ def test_cpu_plan_validation_and_negative_cases(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_run_spec_conflicts_and_pr1_boundaries(tmp_path: Path) -> None:
-    """Conflicting CLI flags, invalid DB names, existing outputs, and deferred PR features fail fast."""
+def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
+    """Conflicting CLI flags, invalid DB names, existing outputs, and unsupported modes fail fast."""
     with pytest.raises(ConfigError, match="not both"):
         parse_args_to_run_spec(["--suite", "smoke", "--scenario", "streaming"])
 
@@ -211,35 +211,35 @@ def test_run_spec_conflicts_and_pr1_boundaries(tmp_path: Path) -> None:
             ["--scenario", "throughput", "--mode", "local", "--accounting", "shared"]
         )
 
-    # Deferred PR 3/4/5/6 features are cleanly gated in PR 1.
+    # Unimplemented execution modes are cleanly rejected during preflight validation.
     for bad_spec, match in [
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="mixed"),
                 deployment=DeploymentSpec(workers=1),
             ),
-            "PR 4",
+            "not supported yet",
         ),
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="streaming"),
                 deployment=DeploymentSpec(workers=2),
             ),
-            "PR 3",
+            "only workers=1",
         ),
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="streaming"),
                 routing=RoutingSpec(router="routewise"),
             ),
-            "PR 6",
+            "only router='fixed'",
         ),
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="streaming"),
                 traffic=TrafficSpec(protocol="messages"),
             ),
-            "PR 5",
+            "only protocol='chat'",
         ),
         (
             RunSpec(
@@ -576,8 +576,8 @@ def test_build_execution_plan_for_both_scenarios() -> None:
 
 
 @pytest.mark.unit
-def test_p1_compare_rejects_slo_cpu_engine_warm_and_runtime_drift(tmp_path: Path) -> None:
-    """P1-1: Identical latencies with looser slo_ms (or different CPU/engine/warm/analytics) must not compare."""
+def test_compare_rejects_slo_cpu_engine_warm_and_runtime_drift(tmp_path: Path) -> None:
+    """Identical latencies with looser slo_ms (or different CPU/engine/warm/analytics) must not compare."""
     eng_a = _fake_engine_info()
     spec_150 = RunSpec(
         experiment=ExperimentSpec(scenario="throughput", warm_sec=1.0, duration_sec=3.0),
@@ -719,10 +719,10 @@ def test_p1_compare_rejects_slo_cpu_engine_warm_and_runtime_drift(tmp_path: Path
 
 
 @pytest.mark.unit
-def test_p1_streaming_config_fidelity_and_unsupported_flags(
+def test_streaming_config_fidelity_and_unsupported_flags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """P1-2: Streaming rejects unsupported PR 1 flags and faithfully passes request_pool, accounts, interval=0."""
+    """Streaming rejects unsupported flags and faithfully passes request_pool, accounts, interval=0."""
     for argv, match in [
         (["--scenario", "streaming", "--accounting", "shared", "--plan-only"], "shared accounting"),
         (["--scenario", "streaming", "--prefill", "1000000", "--plan-only"], "--prefill"),
@@ -805,10 +805,10 @@ def test_p1_streaming_config_fidelity_and_unsupported_flags(
 
 
 @pytest.mark.unit
-def test_p1_validity_catches_bad_calibration_window_drift_and_missing_timings(
+def test_validity_catches_bad_calibration_window_drift_and_missing_timings(
     tmp_path: Path,
 ) -> None:
-    """P1-3: Invalid direct baseline, window drift (60s vs 90s), and partial timing pairs fail valid."""
+    """Invalid direct baseline, window drift (60s vs 90s), and partial timing pairs fail valid."""
     spec = preset_run_spec("smoke")
     alloc = validate_run_spec(spec)
     eng = _fake_engine_info()
@@ -893,10 +893,10 @@ def test_p1_validity_catches_bad_calibration_window_drift_and_missing_timings(
 
 
 @pytest.mark.unit
-def test_p2_reproduce_cmd_plan_only_bounds_duplicate_rungs_and_startup_cleanup(
+def test_reproduce_cmd_plan_only_bounds_duplicate_rungs_and_startup_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """P2-1..4: Lossless reproduce command, Go engine bounds, no duplicate rungs, startup timeout cleanup."""
+    """Lossless reproduce command, Go engine bounds, no duplicate rungs, startup timeout cleanup."""
     custom_spec, _ = parse_args_to_run_spec(
         [
             "--suite",
@@ -1045,8 +1045,8 @@ def test_throughput_private_db_uses_managed_database_without_mutating_globals(
 
 
 @pytest.mark.unit
-def test_r2_p1_streaming_ttft_pairing_never_skipped_on_single_503() -> None:
-    """R2 P1-1: One HTTP 503 must never bypass client_ttft_ms vs added_ttft_ms pairing checks."""
+def test_streaming_ttft_pairing_never_skipped_on_single_503() -> None:
+    """One HTTP 503 must never bypass client_ttft_ms vs added_ttft_ms pairing checks."""
     # Exact counterexample: 3000 requests, 2999 ok, 1 HTTP 503 (0.033%), 2999 client TTFTs, only 1 paired TTFT.
     broken = _sample_streaming_load(conc=128, avg_active=126.0, fps=5040.0, duration_sec=60.0)
     broken.update(
@@ -1115,10 +1115,10 @@ def test_r2_p1_streaming_ttft_pairing_never_skipped_on_single_503() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_r2_p1_throughput_telemetry_and_rss_separated_from_drain(
+async def test_throughput_telemetry_and_rss_separated_from_drain(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """R2 P1-2: Throughput captures steady-state CPU/RSS before drain and rejects drain-diluted wall_sec."""
+    """Throughput captures steady-state CPU/RSS before drain and rejects drain-diluted wall_sec."""
     # 1. Report/Compare guard against the exact 3s window + 3s drain -> fake 25% CPU counterexample.
     spec = preset_run_spec("throughput-smoke")
     alloc = validate_run_spec(spec)
@@ -1404,8 +1404,8 @@ async def test_r2_p1_throughput_telemetry_and_rss_separated_from_drain(
 
 
 @pytest.mark.unit
-def test_r2_p2_reproduce_command_full_roundtrip_and_compare_compatible(tmp_path: Path) -> None:
-    """R2 P2-3: Both throughput custom ttft/interval and default --suite smoke round-trip and pass compare."""
+def test_reproduce_command_full_roundtrip_and_compare_compatible(tmp_path: Path) -> None:
+    """Both throughput custom ttft/interval and default --suite smoke round-trip and pass compare."""
     eng = _fake_engine_info()
 
     # 1. Throughput custom --ttft-ms 360 --frame-interval-ms 75 round-trips verbatim and passes compare.
@@ -1498,8 +1498,8 @@ def test_r2_p2_reproduce_command_full_roundtrip_and_compare_compatible(tmp_path:
 
 
 @pytest.mark.unit
-def test_r2_p2_direct_calibration_validation_and_skip_direct_guard(tmp_path: Path) -> None:
-    """R2 P2-4: Degraded Direct baseline fails valid; --skip-direct marks uncalibrated and blocks mixed compare."""
+def test_direct_calibration_validation_and_skip_direct_guard(tmp_path: Path) -> None:
+    """Degraded Direct baseline fails valid; --skip-direct marks uncalibrated and blocks mixed compare."""
     spec_cal = preset_run_spec("smoke")
     alloc_cal = validate_run_spec(spec_cal)
     eng = _fake_engine_info()

@@ -72,7 +72,7 @@ Each run directory contains:
 - `summary.md` — human-readable summary table linked to each trial.
 
 `accounted` is `true` only when full reconciliation passes; unverified runs
-(including PR 1 streaming runs and throughput `no-log` mode) record `null`.
+(including streaming runs without per-request reconciliation and throughput `no-log` mode) record `null`.
 
 ## Streaming capacity (legacy entrypoint)
 

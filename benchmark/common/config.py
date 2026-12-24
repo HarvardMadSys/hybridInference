@@ -164,7 +164,7 @@ class DataSpec:
 
 @dataclass(frozen=True)
 class RoutingSpec:
-    """Router strategy selection (fixed only in PR 1)."""
+    """Router strategy selection (currently supports fixed routing)."""
 
     router: str = "fixed"
     config_version: str = "v1"
@@ -455,7 +455,7 @@ def validate_run_spec(
     if exp.scenario not in _VALID_SCENARIOS:
         raise ConfigError(f"unsupported scenario {exp.scenario!r}")
     if exp.scenario == "mixed":
-        raise ConfigError("scenario 'mixed' is scheduled for PR 4 and not enabled in PR 1")
+        raise ConfigError("scenario 'mixed' is not supported yet")
     if exp.check_mode not in _VALID_CHECK_MODES:
         raise ConfigError(f"unsupported check mode {exp.check_mode!r}")
     if exp.repeats < 1:
@@ -471,14 +471,14 @@ def validate_run_spec(
         raise ConfigError("workers must be >= 1")
     if dep.workers > 1:
         raise ConfigError(
-            f"multi-worker execution (workers={dep.workers}) is scheduled for PR 3; "
-            "PR 1 supports workers=1"
+            f"multi-worker execution (workers={dep.workers}) is not supported yet; "
+            "only workers=1 is currently supported"
         )
     if dep.topology not in _VALID_TOPOLOGIES:
         raise ConfigError(f"unsupported topology {dep.topology!r}")
     if dep.topology != "single":
         raise ConfigError(
-            f"topology {dep.topology!r} is scheduled for PR 3+; PR 1 supports topology='single'"
+            f"topology {dep.topology!r} is not supported yet; only topology='single' is supported"
         )
     if dep.loop not in _VALID_LOOPS:
         raise ConfigError(f"unsupported loop {dep.loop!r}")
@@ -491,11 +491,11 @@ def validate_run_spec(
 
     if rout.router != "fixed":
         raise ConfigError(
-            f"router {rout.router!r} is scheduled for PR 6; PR 1 supports router='fixed'"
+            f"router {rout.router!r} is not supported yet; only router='fixed' is supported"
         )
     if traf.protocol != "chat":
         raise ConfigError(
-            f"protocol {traf.protocol!r} is scheduled for PR 5; PR 1 supports protocol='chat'"
+            f"protocol {traf.protocol!r} is not supported yet; only protocol='chat' is supported"
         )
 
     if data.db_mode not in _VALID_DB_MODES:
@@ -540,17 +540,16 @@ def validate_run_spec(
             raise ConfigError("prompt_bytes must be >= 1")
         if data.accounting_mode != "local":
             raise ConfigError(
-                "streaming shared accounting is not supported in PR 1; "
-                "use --accounting local (shared accounting verification is scheduled for PR 2+)"
+                "streaming shared accounting is not supported yet; use --accounting local"
             )
         if data.prefill_rows != 0:
-            raise ConfigError("streaming does not support --prefill in PR 1")
+            raise ConfigError("streaming does not support --prefill yet")
         if data.analytics:
-            raise ConfigError("streaming does not support --analytics in PR 1")
+            raise ConfigError("streaming does not support --analytics yet")
         if data.cases:
-            raise ConfigError("streaming does not support --cases in PR 1")
+            raise ConfigError("streaming does not support --cases yet")
         if obs.request_probe is not None:
-            raise ConfigError("streaming does not support --request-probe in PR 1")
+            raise ConfigError("streaming does not support --request-probe yet")
     elif exp.scenario == "throughput":
         if not traf.rates or any(r <= 0 for r in traf.rates):
             raise ConfigError("rates must be non-empty positive integers")

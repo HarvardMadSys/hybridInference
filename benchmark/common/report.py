@@ -300,8 +300,8 @@ def _evaluate_streaming_verdict(
         reasons.append(f"log_write_failures={log_failed}")
 
     delivery_pass = valid and (len(reasons) == 0)
-    # Per PR 1 scope (Section 8.1 & PR 2 plan): streaming does not yet perform per-request
-    # billing/log reconciliation, so accounted MUST be None (never defaulted to True).
+    # Streaming does not yet perform per-request billing/log reconciliation, so accounted
+    # must stay None rather than defaulting to True.
     accounted: bool | None = None
 
     target_pass: bool | None = None
@@ -376,7 +376,7 @@ def build_streaming_trial_record(
     cpu_pct = float((telemetry.get("rusage") or {}).get("cpu_percent", 0.0))
     lag_p99 = float((telemetry.get("event_loop_lag_ms") or {}).get("p99", 0.0))
     missing_reasons = list(memory["missing_reasons"])
-    missing_reasons.append("streaming_reconciliation_deferred_to_pr2")
+    missing_reasons.append("streaming_reconciliation_not_enabled")
     return {
         "schema_version": SCHEMA_VERSION,
         "trial_id": trial_id,
@@ -420,7 +420,7 @@ def build_streaming_trial_record(
         ],
         "audit": {
             "accounted": None,
-            "reason": "reconciliation_not_enabled_in_pr1_streaming",
+            "reason": "streaming_reconciliation_not_enabled",
         },
         "verdict": verdict,
         "sample_counts": {
