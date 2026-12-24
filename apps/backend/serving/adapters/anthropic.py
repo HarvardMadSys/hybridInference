@@ -474,6 +474,9 @@ _FREE_BETA = re.compile(
 #: A ``cache_control`` key there is data, not a marker, so :func:`_objects`
 #: does not read them.
 _DATA_KEYS = frozenset({"input_schema", "input_examples"})
+#: And in a chat-completions request: a function's schema, and a call's
+#: arguments when a client sends them as an object.
+_CHAT_DATA_KEYS = _DATA_KEYS | {"parameters", "arguments"}
 #: A name a refusal shows as sent: letters, digits, ``_`` and ``-`` only, as in
 #: every field, key and beta the API names, and short. Any other text of the
 #: caller's is shown escaped and cut (:func:`echoed_value`).
@@ -488,13 +491,15 @@ _Path = tuple[Any, str | int]
 
 
 class ServerToolRefused(aiohttp.ClientResponseError):
-    """A native request for provider-side work the gateway cannot bill.
+    """A request for provider-side work the gateway cannot bill.
 
     A server tool, or an option the provider bills outside or above the token
-    counts billing reads (:func:`refuse_unbilled_work`). A 400 raised before
-    anything is sent upstream: a ``ClientResponseError`` so ``/v1/messages``
-    answers ``invalid_request_error`` with its message, and the endpoint's
-    breaker exempts it as the caller's request, as for any 4xx.
+    counts billing reads (:func:`refuse_unbilled_work`; of a chat request, a
+    cache lifetime: :func:`refuse_long_chat_cache_lifetime`). A 400 raised
+    before anything is sent upstream: a ``ClientResponseError`` so
+    ``/v1/messages`` answers ``invalid_request_error`` with its message, the
+    chat surfaces 400 with it, and the endpoint's breaker exempts it as the
+    caller's request, as for any 4xx.
     """
 
     def __init__(self, message: str) -> None:
@@ -622,17 +627,18 @@ def _dotted(path: _Path | None) -> str:
     return f"{dotted[:kept]}…{dotted[-kept:]}"
 
 
-def _objects(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
+def _objects(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> Iterator[tuple[_Path, dict[str, Any]]]:
     """Yield ``(path, object)`` for every JSON object in ``system``, ``tools`` and ``messages``.
 
     Every object at any depth, in the order the request lists them: a system
     block, a tool, a message and its content blocks, and whatever a block holds
     -- a tool result's or search result's content, a web fetch result and its
     document, a document's source, the tool a ``tool_addition`` adds. What a
-    tool holds of the caller's own (:data:`_DATA_KEYS`) and a tool call's
-    ``input`` are not read. Walked with a stack, and each path links to its
-    parent's, so neither the depth nor the size of a request makes the walk
-    more than linear.
+    tool holds of the caller's own (*data_keys*) and a tool call's ``input``
+    are not read. Walked with a stack, and each path links to its parent's, so
+    neither the depth nor the size of a request makes the walk more than linear.
     """
     pending: list[tuple[_Path, Any]] = [
         ((None, field), body[field])
@@ -649,7 +655,7 @@ def _objects(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
                 ((path, key), item)
                 for key, item in value.items()
                 if isinstance(item, (dict, list))
-                and key not in _DATA_KEYS
+                and key not in data_keys
                 and not (calls_a_tool and key == "input")
             ]
         else:
@@ -703,19 +709,23 @@ def _tool_definitions(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, A
         )
 
 
-def _cache_markers(body: dict[str, Any]) -> Iterator[tuple[_Path, Any]]:
+def _cache_markers(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> Iterator[tuple[_Path, Any]]:
     """Yield ``(path, cache_control)`` for every cache marker *body* carries, in order.
 
     The top-level marker, then each one on an object :func:`_objects` walks.
     """
     if body.get("cache_control") is not None:
         yield (None, "cache_control"), body["cache_control"]
-    for path, found in _objects(body):
+    for path, found in _objects(body, data_keys):
         if found.get("cache_control") is not None:
             yield (path, "cache_control"), found["cache_control"]
 
 
-def long_cache_lifetime(body: dict[str, Any]) -> tuple[str, Any] | None:
+def long_cache_lifetime(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> tuple[str, Any] | None:
     """The first cache marker in *body* asking for a lifetime other than five minutes.
 
     Returned as ``(path, ttl)``, the path naming the marker as a refusal does
@@ -723,11 +733,34 @@ def long_cache_lifetime(body: dict[str, Any]) -> tuple[str, Any] | None:
     marker keeps the default five minutes, the only lifetime
     ``input_cache_writes`` prices.
     """
-    for path, marker in _cache_markers(body):
+    for path, marker in _cache_markers(body, data_keys):
         ttl = marker.get("ttl") if isinstance(marker, dict) else None
         if ttl is not None and ttl != _PRICED_CACHE_TTL:
             return _dotted(path), ttl
     return None
+
+
+def _lifetime_refused(where: str, ttl: Any) -> ServerToolRefused:
+    """A refusal of *ttl*, the lifetime the cache marker at the path *where* asks for."""
+    return ServerToolRefused(
+        f"`{where}.ttl` {echoed_value(ttl)} is not available through this gateway, "
+        "which bills cache writes at the five-minute rate only. Leave `ttl` out for "
+        "the default five minutes."
+    )
+
+
+def refuse_long_chat_cache_lifetime(sent: dict[str, Any], asked: dict[str, Any]) -> None:
+    """Raise :class:`ServerToolRefused` for a chat request's marker of another lifetime.
+
+    What :func:`_refuse_cache_markers` does for a Messages request, for a route
+    that sends a chat request's ``messages`` and ``tools`` on, and for the
+    lifetime alone: the rest of a marker is the provider's to read. *sent* is
+    what goes upstream, without the markers the route drops. *asked* is the
+    request as the caller sent it, where the refusal says the marker is.
+    """
+    found = long_cache_lifetime(sent, _CHAT_DATA_KEYS)
+    if found is not None:
+        raise _lifetime_refused(*(long_cache_lifetime(asked, _CHAT_DATA_KEYS) or found))
 
 
 def _refuse_cache_markers(body: dict[str, Any]) -> None:
@@ -755,11 +788,7 @@ def _refuse_cache_markers(body: dict[str, Any]) -> None:
             )
         ttl = marker.get("ttl")
         if ttl is not None and ttl != _PRICED_CACHE_TTL:
-            raise ServerToolRefused(
-                f"`{where}.ttl` {echoed_value(ttl)} is not available through this gateway, "
-                "which bills cache writes at the five-minute rate only. Leave `ttl` out for "
-                "the default five minutes."
-            )
+            raise _lifetime_refused(where, ttl)
         scope = marker.get("scope")
         if scope is not None and scope != _CACHE_SCOPE:
             raise ServerToolRefused(

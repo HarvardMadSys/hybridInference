@@ -1025,6 +1025,29 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         return [self._clean_message(msg) for msg in messages]
 
+    def _refuse_long_cache_lifetime(
+        self,
+        messages: list[dict[str, Any]],
+        cleaned: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> None:
+        """Refuse a cache marker this request would send with a ``ttl`` no price covers.
+
+        ``input_cache_writes`` is the price of a five-minute write, whichever
+        API asked for it, so the rule is the one ``/v1/messages`` applies.
+
+        Raises:
+            ServerToolRefused: A marker in the *cleaned* messages or the tools
+                asks for another lifetime (400), before any I/O.
+        """
+        # Imported here: that module imports this one.
+        from .anthropic import refuse_long_chat_cache_lifetime
+
+        tools = params.get("tools") if self.config.supports_tools else None
+        refuse_long_chat_cache_lifetime(
+            {"messages": cleaned, "tools": tools}, {"messages": messages, "tools": tools}
+        )
+
     def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
         """Normalize tool definitions for the active provider profile."""
         return normalize_tools_for_profile(self._usage_profile, tools)
@@ -1887,6 +1910,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         # Build request payload
         payload = {
@@ -1962,6 +1986,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         payload = {
             **self.config.extra_body,
