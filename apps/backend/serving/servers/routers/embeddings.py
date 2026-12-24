@@ -297,6 +297,9 @@ async def execute_embeddings(
         {
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": derive_affinity_key(auth_key_hash, ip_info),
+            # Whose request it is, as the chat surface publishes it: the key pool
+            # tells callers apart by account, not by key (``req_ctx.caller``).
+            "user_id": user_ctx.get("user_id") or "anonymous",
             # Trusted-probe verdict for downstream readers that never see
             # user_ctx: RequestLogMiddleware demotes probe request lines to
             # DEBUG from this, mirroring the chat-completions publish.

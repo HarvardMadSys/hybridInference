@@ -804,7 +804,7 @@ class OpenAICompatAdapter(BaseAdapter):
         pool = self._key_pool
         if pool is None:
             return True
-        return pool.can_serve_role(role)
+        return pool.can_serve_role(role, caller=req_ctx.caller())
 
     def ensure_key_pool(self) -> KeyPool | None:
         """Create a pool from the adapter's static keys if it has none yet.
@@ -1141,12 +1141,13 @@ class OpenAICompatAdapter(BaseAdapter):
         active_pool = pool if pool is not None else self._key_pool
         if active_pool is None:
             raise KeyPoolEmpty.for_provider(self._key_pool_provider_label)
+        caller = req_ctx.caller()
         picked = active_pool.acquire_with(
-            affinity_key, self._try_upstream_slot, role=role, exclude=tried
+            affinity_key, self._try_upstream_slot, role=role, exclude=tried, caller=caller
         )
         if picked is not None:
             return picked
-        api_key, lease = active_pool.acquire(affinity_key, role=role, exclude=tried)
+        api_key, lease = active_pool.acquire(affinity_key, role=role, exclude=tried, caller=caller)
         return api_key, lease, None
 
     async def _post_with_pool(

@@ -358,6 +358,94 @@ def test_release_mutes_once_every_key_has_been_tried(monkeypatch):
     assert pool._keys[1].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
+def _refused(pool: KeyPool, caller: str, status_code: int) -> ReleaseOutcome:
+    """Walk one request of *caller* that every key refuses, as the adapter's loop does."""
+    tried: set[int] = set()
+    outcome = ReleaseOutcome.ROTATED
+    while outcome is ReleaseOutcome.ROTATED:
+        _, lease = pool.acquire(caller, exclude=tried, caller=caller)
+        tried.add(lease.key_index)
+        outcome = pool.release(lease, status_code=status_code, tried=tried)
+    return outcome
+
+
+@pytest.mark.parametrize("keys", [["k0"], ["k0", "k1"]], ids=["one-key", "two-keys"])
+@pytest.mark.parametrize("status_code", [402, 403])
+def test_refusals_only_one_caller_has_met_mute_the_keys_for_it_alone(
+    monkeypatch, status_code, keys
+):
+    """Its requests may be at fault, so everyone else keeps the keys.
+
+    The keys may be at fault too, so it leaves them after as many requests as for a
+    rate limit.
+    """
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+    pool = KeyPool(keys=keys, provider_label="test")
+    limited = KeyPool(keys=keys, provider_label="test")
+
+    while limited.can_serve_role(caller="alice"):
+        assert pool.can_serve_role(caller="alice")
+        assert _refused(pool, "alice", status_code) is _refused(limited, "alice", 429)
+    assert not pool.can_serve_role(caller="alice")
+    with pytest.raises(KeyPoolExhausted):
+        pool.acquire("alice", caller="alice")
+
+    assert all(pool.is_key_usable_now(key) for key in keys)
+    pool.acquire("bob", caller="bob")
+
+    fake_now[0] += MUTE
+    assert pool.can_serve_role(caller="alice")
+
+
+def test_a_key_that_serves_someone_is_open_again_to_the_caller_it_refused():
+    """Then the refusals were about that caller's requests, and its next one may be fine."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    while pool.can_serve_role(caller="alice"):
+        _refused(pool, "alice", 403)
+
+    _, lease = pool.acquire("bob", caller="bob")
+    pool.release(lease, status_code=200)
+
+    assert pool.can_serve_role(caller="alice")
+
+
+@pytest.mark.parametrize("status_code", [402, 403])
+def test_a_second_callers_refusal_mutes_the_keys(status_code):
+    """Then the keys are at fault, and every further refusal counts, whoever meets it."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    _refused(pool, "alice", status_code)
+    assert pool.is_key_usable_now("k1")
+    assert _refused(pool, "bob", status_code) is ReleaseOutcome.MUTED
+    assert not pool.is_key_usable_now("k1")
+
+    # k0 is the last one left, so it has its free passes first.
+    outcomes = []
+    while pool.is_key_usable_now("k0"):
+        _, lease = pool.acquire("alice", caller="alice")
+        outcomes.append(pool.release(lease, status_code=status_code, tried={0}))
+    assert outcomes == [ReleaseOutcome.PROPAGATE, ReleaseOutcome.MUTED]
+
+
+def test_a_served_request_forgets_who_was_refused():
+    """Two callers refused far apart, each for its own request, say nothing about the key."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+
+    for caller in ("alice", "bob"):
+        _refused(pool, caller, 403)
+        assert pool._keys[0].consecutive_failures == 0
+        _, lease = pool.acquire("carol", caller="carol")
+        pool.release(lease, status_code=200)
+
+
+@pytest.mark.parametrize("status_code", [401, 429])
+def test_a_rejected_or_rate_limited_key_is_muted_whoever_meets_it(status_code):
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    assert _refused(pool, "alice", status_code) is ReleaseOutcome.MUTED
+
+
 def test_acquire_skips_tried_keys(monkeypatch):
     """``exclude`` advances a rotation loop past keys that are usable but spent."""
     pool = KeyPool(keys=["k0", "k1", "k2"], provider_label="test")

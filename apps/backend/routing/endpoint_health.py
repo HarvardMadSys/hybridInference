@@ -176,7 +176,7 @@ _ACCOUNT_LIMIT_STATUSES = frozenset({429})
 # (or an explicit ownership flag) through ``record_failure`` at every router,
 # RouteWise, and hedging call site — new plumbing on the failure path to widen an
 # escalation whose absence is tolerated: 402 and 403 are key-specific for
-# ``KeyPool``, so an endpoint answering either to everything mutes its keys and
+# ``KeyPool``, so an endpoint answering either to everyone mutes its keys and
 # then fails with ``KeyPoolExhausted`` — a local precondition refusal (nothing
 # was sent) that endpoint health never counts (see ``record_failure``). The
 # mutes keep the account quiet while they last, every upstream status lands in

@@ -123,6 +123,18 @@ async def test_embeddings_callers_do_not_share_an_affinity_key():
     assert [c["affinity_key"] for c in adapter.contexts] == ["hash-a", "hash-b"]
 
 
+async def test_embeddings_publish_the_account_whichever_key_it_sends():
+    """The key pool counts refusals per account (``req_ctx.caller``)."""
+    adapter = _CapturingEmbeddingAdapter()
+
+    for key_hash in ("hash-a", "hash-b"):
+        await _embed_as(
+            adapter, {"user_id": "u-1", "authenticated": True, "auth_key_hash": key_hash}
+        )
+
+    assert [c["user_id"] for c in adapter.contexts] == ["u-1", "u-1"]
+
+
 # --- /v1/messages ----------------------------------------------------------
 
 
