@@ -911,7 +911,8 @@ def env_key_id(key: str) -> str:
 
 def normalize_key_provider(provider: str) -> str:
     """Return the provider name used for shared API-key management."""
-    return _KEY_PROVIDER_ALIASES.get(provider, current_provider_name(provider))
+    current = current_provider_name(provider)
+    return _KEY_PROVIDER_ALIASES.get(provider, _KEY_PROVIDER_ALIASES.get(current, current))
 
 
 def aliased_key_providers() -> frozenset[str]:

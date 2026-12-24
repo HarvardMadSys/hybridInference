@@ -5069,8 +5069,11 @@ class PostgresOperationalStore(
                 "SELECT provider, updated_at, updated_by FROM disabled_providers ORDER BY provider"
             )
         by_provider: dict[str, Row] = {}
-        for row in map(_with_current_provider, rows):
-            by_provider.setdefault(row["provider"], row)
+        for stored in rows:
+            row = _with_current_provider(stored)
+            # Of two rows, the one under the current name says who switched it off last.
+            if row["provider"] == stored["provider"] or row["provider"] not in by_provider:
+                by_provider[row["provider"]] = row
         return [by_provider[provider] for provider in sorted(by_provider)]
 
     async def set_provider_disabled(self, provider: str, updated_by: str | None) -> None:

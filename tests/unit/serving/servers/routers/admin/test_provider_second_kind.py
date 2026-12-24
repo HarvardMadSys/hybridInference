@@ -206,6 +206,8 @@ def test_another_route_may_not_borrow_the_kind_as_its_label():
 
     with pytest.raises(registry.RegistryConfigError, match="reserved"):
         registry._check_provider_label({}, route, "vllm", "vllm", "here")
+    with pytest.raises(ValueError, match="reserved"):
+        registry.parse_route_provider_label(route, "vllm", MODEL)
 
 
 def test_a_route_type_policy_naming_the_kind_limits_the_provider(monkeypatch):

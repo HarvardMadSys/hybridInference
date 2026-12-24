@@ -47,8 +47,13 @@ async def test_a_provider_switched_off_as_the_kind_stays_off_until_switched_on(s
     assert await disabled() == [provider]
 
     # Switched off again under its current name: two rows, one provider.
-    await store.set_provider_disabled(provider, "admin")
+    await store.set_provider_disabled(provider, "second-admin")
     assert await disabled() == [provider]
+    assert [
+        row["updated_by"]
+        for row in await store.list_disabled_providers()
+        if row["provider"] == provider
+    ] == ["second-admin"]
 
     assert await store.clear_provider_disabled(provider) is True
     assert await disabled() == []

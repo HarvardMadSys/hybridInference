@@ -1154,14 +1154,14 @@ def parse_route_provider_label(
             f"lowercase letters, numbers, dashes, or underscores (max 64 chars)"
         )
     # A label written while the kind was a provider of its own.
-    raw_label = current_provider_name(raw_label)
-    if raw_label != canonical_provider and raw_label in RESERVED_PROVIDER_LABELS:
+    label = current_provider_name(raw_label)
+    if label != canonical_provider and raw_label in RESERVED_PROVIDER_LABELS:
         raise ValueError(
             f"Route provider label {raw_label!r} for model {model_id!r} is reserved "
             f"by a built-in provider; pick a distinct label such as "
             f"{canonical_provider}-1"
         )
-    return (raw_label, display_name)
+    return (label, display_name)
 
 
 def _dynamic_key_provider_name(kind: str, adapter_cfg: dict[str, Any]) -> str:
