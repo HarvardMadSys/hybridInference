@@ -118,8 +118,10 @@ async def main(email: str, model: str | None, limit: int, max_chars: int, as_jso
     print(f"USER: {email}{scope}  —  {len(samples)} sampled request(s)\n")
     for s in samples:
         print("=" * 78)
+        # The client chose both names, so they are escaped like its prompts:
+        # a terminal acts on control characters.
         print(
-            f"{s['timestamp']}  {s['model_id']} ({s['provider']})  http={s['status_code']}  ua={s['user_agent']}"
+            f"{s['timestamp']}  {s['model_id']!r} ({s['provider']})  http={s['status_code']}  ua={s['user_agent']!r}"
         )
         print(f"  request_id={s['request_id']}")
         if s["system_opener"]:
