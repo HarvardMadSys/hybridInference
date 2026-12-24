@@ -1328,8 +1328,8 @@ class AnthropicAdapter(BaseAdapter):
                         yield chunk
                 # Clean EOF with the last event left unterminated: complete it for
                 # usage extraction, or this request's output tokens go uncounted.
-                # Only our accounting needs this -- the client already received
-                # those bytes above, so nothing is added to the wire.
+                # Only our accounting needs this -- the caller already has those
+                # bytes, so nothing is added to the wire.
                 read(parser.flush())
                 if held := key_mask.flush():
                     yield held

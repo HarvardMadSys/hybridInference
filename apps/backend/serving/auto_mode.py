@@ -599,79 +599,39 @@ class AnthropicStreamModelRenamer:
     """Rename the model in an Anthropic event stream's ``message_start``.
 
     The stream is forwarded as the upstream sends it, and its ``message_start``
-    event names the model that serves the request. This holds back the bytes up
-    to the end of that event, rewrites its ``message.model``, and passes every
-    later byte through untouched. Only the opening of the stream is ever held.
+    event names the model that serves the request. This rewrites that event's
+    ``message.model`` and passes everything else through untouched.
     """
-
-    #: Give up and pass the stream through if no message_start ends this early.
-    _MAX_HELD = 65536
 
     def __init__(self, model: str):
         """Rename to ``model``."""
         self._model = model
-        self._held = b""
         self._done = False
 
-    def feed(self, data: bytes) -> bytes:
-        """Return the bytes of ``data`` that can be sent now."""
+    def feed(self, events: bytes) -> bytes:
+        """Return ``events``, the next whole events of the stream, renamed."""
         if self._done:
-            return data
-        self._held += data
-        out = b""
-        while not self._done:
-            end = _event_end(self._held)
-            if end is None:
-                if len(self._held) > self._MAX_HELD:
-                    self._done = True
-                break
-            event, self._held = self._held[:end], self._held[end:]
-            renamed = self._rename(event)
-            if renamed is not None:
-                event = renamed
-                self._done = True
-            out += event
-        if self._done:
-            out, self._held = out + self._held, b""
-        return out
-
-    def flush(self) -> bytes:
-        """Return whatever is still held, as it came; the stream has ended."""
-        held, self._held, self._done = self._held, b"", True
-        return held
-
-    def _rename(self, event: bytes) -> bytes | None:
-        """Return ``event`` with its model renamed, or ``None`` if it is not message_start."""
-        lines = event.split(b"\n")
+            return events
+        lines = events.split(b"\n")
         for index, line in enumerate(lines):
             if not line.startswith(b"data:"):
                 continue
-            payload = line[5:].strip()
             try:
-                data = json.loads(payload)
+                data = json.loads(line[5:])
             except ValueError:
-                return None
+                continue
             if not isinstance(data, dict) or data.get("type") != "message_start":
-                return None
+                continue
             message = data.get("message")
             if not isinstance(message, dict):
-                return None
+                continue
             message["model"] = self._model
             lines[index] = (
                 b"data: " + json.dumps(data).encode() + (b"\r" if line.endswith(b"\r") else b"")
             )
+            self._done = True
             return b"\n".join(lines)
-        return None
-
-
-def _event_end(buffer: bytes) -> int | None:
-    """Return the index just past the first complete SSE event in ``buffer``, if any."""
-    ends = [
-        index + len(delimiter)
-        for delimiter in (b"\n\n", b"\r\n\r\n")
-        if (index := buffer.find(delimiter)) >= 0
-    ]
-    return min(ends) if ends else None
+        return events
 
 
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")

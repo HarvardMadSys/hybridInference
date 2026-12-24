@@ -14,6 +14,11 @@ from typing import Literal
 #: every byte it sends for as long as the stream stays open.
 MAX_FRAME_CHARS = 16 * 1024 * 1024
 
+#: The most bytes :class:`WholeEvents` holds of a body before its first blank
+#: line. The first event of a stream is far shorter; what goes on without a
+#: blank line is no event stream.
+_MAX_OPENING_BYTES = 64 * 1024
+
 
 class SSEFrameTooLarge(ValueError):
     """An upstream frame grew past the parser's limit without ending."""
@@ -296,3 +301,52 @@ class SSEParser:
         else:
             data = ""
         return SSEMessage(data=data, event=event, id=msg_id)
+
+
+class WholeEvents:
+    """Hand an SSE byte stream on in whole events, every byte as it came.
+
+    For a relay that also sends events of its own, which must not land inside
+    one of the upstream's. An event ends with a blank line, in every form that
+    :class:`SSEParser` reads.
+
+    A body that opens without a blank line, or an event longer than
+    :data:`MAX_FRAME_CHARS`, is not held to its end: until the next blank line
+    its bytes are handed on as they come.
+    """
+
+    __slots__ = ("_held", "_limit")
+
+    def __init__(self) -> None:
+        # Grows in place: an event in many reads is not copied on each of them.
+        self._held = bytearray()
+        self._limit = _MAX_OPENING_BYTES
+
+    def feed(self, chunk: bytes) -> bytes:
+        """Return what has come up to the last blank line, and hold the rest."""
+        held = self._held
+        # A blank line is two line ends in a row, which two reads may share.
+        start = max(0, len(held) - 2)
+        held += chunk
+        # A CR that comes last may be the first half of a CRLF.
+        stop = len(held) - held.endswith(b"\r")
+        blank = max(held.rfind(ends, start, stop) for ends in (b"\n\n", b"\n\r", b"\r\r"))
+        if blank >= 0:
+            end = blank + 2
+            if held[end - 1 : end + 1] == b"\r\n":
+                end += 1
+            self._limit = MAX_FRAME_CHARS
+        elif len(held) > self._limit:
+            end = len(held)
+            self._limit = 0
+        else:
+            return b""
+        whole = bytes(held[:end])
+        del held[:end]
+        return whole
+
+    def flush(self) -> bytes:
+        """Return what is still held, as it came."""
+        rest = bytes(self._held)
+        self._held.clear()
+        return rest
