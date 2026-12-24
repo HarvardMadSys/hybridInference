@@ -81,7 +81,7 @@ code gets one exchange attempt, successful or not.
 | 403 | `access_denied` | The account may no longer create keys, for example because it or its [organization](../operator/organizations.md) was suspended |
 | 404 | `not_configured` | This gateway does not offer API key authorization |
 | 409 | `key_limit_reached` | The account already has as many active API keys as it may |
-| 429 | `rate_limited` | Too many failed exchanges came from this address. Wait as long as `Retry-After` says |
+| 429 | `rate_limited` | Too many exchanges from this address have failed, this one included. A valid code still works, so start again from the consent page |
 
 ## Use a reserved model
 
@@ -145,7 +145,8 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
   has passed (`PATCH /admin/api-keys/{user_id}`), neither flow issues a key,
   and new keys never outlive that expiry.
 - Failed exchanges, and requests with a wrong secret, are rate-limited per
-  client address.
+  client address, each with its own count. The limit never refuses a valid
+  code.
 - The gateway can't tell which program your server is calling for: if your
   application relays whatever its users run, they reach your reserved models.
 - If your application may have accounts made, its secret can create one for

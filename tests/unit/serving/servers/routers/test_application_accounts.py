@@ -23,7 +23,11 @@ from serving.exceptions import (
 from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
 from serving.servers.deps import get_operational_store
 from serving.servers.middleware.error import install_error_handlers
-from serving.servers.routers import application_accounts as router_module, user_routes
+from serving.servers.routers import (
+    application_accounts as router_module,
+    key_authorization,
+    user_routes,
+)
 from serving.utils import key_exchange_rate_limit
 from serving.utils.application_accounts import (
     DEFAULT_ACCOUNTS_PER_HOUR,
@@ -35,6 +39,7 @@ from serving.utils.application_accounts import (
     valid_handle,
     validate_account_applications_setting,
 )
+from serving.utils.key_authorization import ENV_CALLBACKS
 from serving.utils.request_ip import ClientIpInfo
 
 APP = "agents.example.org"
@@ -541,6 +546,19 @@ def test_wrong_secrets_are_limited_per_address(client, store, monkeypatch) -> No
 
     # Refused before anything was looked at: the application works from elsewhere.
     _from(monkeypatch, "198.51.100.9")
+    assert _ask(client).status_code == 200
+
+
+def test_failed_key_exchanges_do_not_refuse_the_application(client, monkeypatch) -> None:
+    """Its users' failed exchanges come from the same address, and are counted apart."""
+    monkeypatch.setattr(key_exchange_rate_limit, "FAILURES_PER_HOUR", 1)
+    monkeypatch.setenv(ENV_CALLBACKS, f"https://{APP}/callback")
+    client.app.include_router(key_authorization.router)
+    _from(monkeypatch, "203.0.113.7")
+    monkeypatch.setattr(key_authorization, "get_client_ip_info", router_module.get_client_ip_info)
+    for status_code in (400, 429):
+        assert client.post("/v1/auth/keys", json={}).status_code == status_code
+
     assert _ask(client).status_code == 200
 
 

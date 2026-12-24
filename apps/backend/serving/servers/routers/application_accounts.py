@@ -9,8 +9,8 @@ account is, live in :mod:`serving.utils.application_accounts`.
 It answers in OAuth's error shape (``{"error": ..., "error_description":
 ...}``), as the key exchange does, for the same kind of caller. Every message
 is static. A request that names an application not allowed here, or the wrong
-secret, gets one answer, counted against the client address as a failed key
-exchange (:mod:`serving.utils.key_exchange_rate_limit`).
+secret, gets one answer, counted against the client address
+(:mod:`serving.utils.key_exchange_rate_limit`).
 """
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ async def application_account_key(
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
 
     client = get_client_ip_info(request)
-    if await exchange_refused(client):
+    if await exchange_refused(client, "account"):
         raise _error(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "rate_limited",
@@ -131,7 +131,7 @@ async def application_account_key(
     if application not in allowed or not application_secret_matches(
         application, request.headers.get(SECRET_HEADER)
     ):
-        await record_exchange_failure(client)
+        await record_exchange_failure(client, "account")
         raise _error(status.HTTP_401_UNAUTHORIZED, "invalid_client", _INVALID_CLIENT)
     if not valid_handle(body.handle):
         raise _error(status.HTTP_400_BAD_REQUEST, "invalid_request", _INVALID_REQUEST)
