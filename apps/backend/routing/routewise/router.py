@@ -2683,7 +2683,11 @@ class RouteWiseRouter:
                 list((context or {}).get("messages") or ()),
                 (context or {}).get("params") or {},
             )
-        except (TargetUnavailableError, AllCircuitsOpenError, KeyPoolEmpty):
+        except KeyPoolEmpty as refusal:
+            # Logged, never charged, as when a primary is chosen.
+            self._on_failure(backup.endpoint_id, exc=refusal)
+            return None
+        except (TargetUnavailableError, AllCircuitsOpenError):
             return None
         reservation = self._commit_candidate(backup)
         if reservation is None:
@@ -3073,7 +3077,11 @@ class RouteWiseRouter:
                     list(context.get("messages") or ()),
                     context.get("params") or {},
                 )
-            except (TargetUnavailableError, KeyPoolEmpty):
+            except (TargetUnavailableError, KeyPoolEmpty) as refusal:
+                if isinstance(refusal, KeyPoolEmpty):
+                    # Logged, never charged. No attempt follows that would log
+                    # it, and the key-pool exhaustion burst rule counts these.
+                    self._on_failure(selected.endpoint_id, exc=refusal)
                 admission_refused.add(selected.endpoint_id)
                 candidates = [c for c in candidates if c.endpoint_id != selected.endpoint_id]
                 if not candidates:

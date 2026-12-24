@@ -56,7 +56,9 @@ class HedgedAdapter(BaseAdapter):
     to produce a result wins; the loser is cancelled.
 
     Per-provider outcomes are recorded directly in the ``event_sink`` endpoint
-    health registry so circuit breakers see individual provider results.
+    health registry so circuit breakers see individual provider results. A leg
+    refused before anything was sent is recorded like any other: the registry
+    charges no endpoint for it, and logs it under the name alerts count.
 
     Attributes:
         primary: The primary adapter (launched immediately).
@@ -439,12 +441,11 @@ class HedgedAdapter(BaseAdapter):
                     exc = task.exception()
                     if exc is not None:
                         if task is primary_task:
-                            if not getattr(exc, "uncharged_policy_refusal", False):
-                                self.event_sink.record_failure(
-                                    primary_endpoint,
-                                    reason=exc.__class__.__name__,
-                                    exc=exc,
-                                )
+                            self.event_sink.record_failure(
+                                primary_endpoint,
+                                reason=exc.__class__.__name__,
+                                exc=exc,
+                            )
                             self._record_leg_failure(self.primary, primary_endpoint, exc)
                             primary_error = exc
                             # The primary's call is over; a backup may still be
@@ -467,12 +468,11 @@ class HedgedAdapter(BaseAdapter):
                         else:
                             if not isinstance(exc, HedgeBackupUnavailable):
                                 backup_endpoint = _endpoint_id_from_adapter(self.backup)
-                                if not getattr(exc, "uncharged_policy_refusal", False):
-                                    self.event_sink.record_failure(
-                                        backup_endpoint,
-                                        reason=exc.__class__.__name__,
-                                        exc=exc,
-                                    )
+                                self.event_sink.record_failure(
+                                    backup_endpoint,
+                                    reason=exc.__class__.__name__,
+                                    exc=exc,
+                                )
                                 self._record_leg_failure(self.backup, backup_endpoint, exc)
                     else:
                         # Winner found -- cancel the loser.
@@ -775,12 +775,9 @@ class HedgedAdapter(BaseAdapter):
                         primary_next_task = None
                         # Its answer, if any, will not be relayed.
                         dispatch_watch.report_attempt_ended(primary_leg)
-                        if not (
-                            not primary_buffer and getattr(e, "uncharged_policy_refusal", False)
-                        ):
-                            self.event_sink.record_failure(
-                                primary_endpoint, reason=e.__class__.__name__, exc=e
-                            )
+                        self.event_sink.record_failure(
+                            primary_endpoint, reason=e.__class__.__name__, exc=e
+                        )
                         self._record_leg_failure(self.primary, primary_endpoint, e)
                         # The primary's stream raised, so it has stopped; a
                         # backup may carry the request on its own capacity.
@@ -829,12 +826,9 @@ class HedgedAdapter(BaseAdapter):
                         )
                         if not isinstance(e, HedgeBackupUnavailable):
                             endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                            if not (
-                                not backup_buffer and getattr(e, "uncharged_policy_refusal", False)
-                            ):
-                                self.event_sink.record_failure(
-                                    endpoint, reason=e.__class__.__name__, exc=e
-                                )
+                            self.event_sink.record_failure(
+                                endpoint, reason=e.__class__.__name__, exc=e
+                            )
                             self._record_leg_failure(self.backup, endpoint, e)
                         backup_next_task = None
 
