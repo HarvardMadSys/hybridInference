@@ -11,7 +11,7 @@ import { gatewayValidationFields } from '@/lib/api/detail';
 import { loginHref, rememberAuthNext } from '@/lib/utils/authNext';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { internalPathOr } from '@/lib/utils/navigation';
-import { useConsentCopy } from '@/site-ui/terms-sections';
+import { useConsentCopy } from '@/components/providers/useConsentCopy';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';

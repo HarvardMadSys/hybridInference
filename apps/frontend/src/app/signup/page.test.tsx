@@ -38,6 +38,11 @@ const RESEARCH_CONSENT_CHECKBOXES = [
 const RESEARCH_CONFIG = {
   consentTerms,
   ...buildTimeSiteConfig,
+  branding: {
+    ...buildTimeSiteConfig.branding,
+    appName: 'Study Lab',
+    contactEmail: 'team@example.org',
+  },
   features: { ...buildTimeSiteConfig.features, researchConsent: true },
 };
 
@@ -142,7 +147,9 @@ describe('SignupPage', () => {
       expect(screen.getByText(/please review the extra items for/i)).toBeInTheDocument();
       const terms = screen.getByRole('region', { name: 'Terms of Service' });
       expect(terms).toHaveTextContent(/is an example service/i);
+      expect(terms).toHaveTextContent('Study Lab data use. Questions go to team@example.org.');
       expect(terms).toHaveTextContent(/Example publication policy/i);
+      expect(screen.getByText('Contact team@example.org.')).toBeInTheDocument();
     });
 
     it('links back to sign-in exactly once', () => {

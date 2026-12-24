@@ -307,6 +307,7 @@ export const AUTH_MESSAGE_KEYS = [
   'auth.consent.terms_scroll_hint',
   'auth.consent.terms_title',
   'auth.consent.title',
+  'auth.consent.unavailable',
   'auth.forgot.back_to_login',
   'auth.forgot.email_label',
   'auth.forgot.kicker',
@@ -562,7 +563,8 @@ export type SiteUiClientModule = SiteUiClientExports & (ConsoleLegalText | Modul
 /**
  * A module that publishes no legal text of its own. `/terms` shows the
  * console's terms in the console's container, and the sign-up consent step
- * shows the same terms with the console's four confirmations.
+ * shows the same terms with the age and terms confirmations plus any
+ * confirmations supplied by the deployment policy.
  */
 export interface ConsoleLegalText {
   TermsFrame?: null;

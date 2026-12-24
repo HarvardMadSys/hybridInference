@@ -1,7 +1,7 @@
 'use client';
 
-import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
-import { useLocaleState } from '@/components/providers/LocaleProvider';
+import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useConsentCopy } from '@/components/providers/useConsentCopy';
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';
 
@@ -25,12 +25,6 @@ import { fill } from '@/lib/utils/interpolate';
  * A deployment may supply its overview and data-use paragraphs at runtime.
  * Both the signup checklist and this page read the same validated text.
  */
-export function useConsentCopy() {
-  const { features, consentTerms } = useSiteConfig();
-  const { locale } = useLocaleState();
-  return features.researchConsent ? (consentTerms?.[locale] ?? consentTerms?.en) : undefined;
-}
-
 function useTermsSections(): { title: string; body: string[] }[] {
   const branding = useBranding();
   const copy = useConsentCopy();
@@ -59,14 +53,14 @@ function useTermsSections(): { title: string; body: string[] }[] {
     {
       title: t('terms.s1.title', '1. Service Overview'),
       body: [
-        fill(
-          copy?.overview ??
+        copy?.overview ??
+          fill(
             t(
               'terms.s1.body_1',
               '{app_name} provides access to hosted and routed large language model inference.',
             ),
-          { app_name: branding.appName },
-        ),
+            { app_name: branding.appName },
+          ),
         t(
           'terms.s1.body_2',
           'The service may route requests across local inference servers and remote model providers. Available models, providers, limits, features, latency, throughput, output quality, and routing behavior may change without notice, and there is no performance guarantee.',

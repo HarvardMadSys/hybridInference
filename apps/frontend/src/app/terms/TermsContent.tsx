@@ -4,7 +4,8 @@ import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigPro
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';
 import { TERMS_SECTION_ANCHOR } from '@/site-ui/contract';
-import { TermsSections, useConsentCopy } from '@/site-ui/terms-sections';
+import { TermsSections } from '@/site-ui/terms-sections';
+import { useConsentCopy } from '@/components/providers/useConsentCopy';
 
 /**
  * The console's own terms page body: a card inside the console container.
@@ -39,14 +40,14 @@ export function TermsContent(): JSX.Element {
           {t('terms.header.title', 'Terms of Service')}
         </h1>
         <p className="mt-4 text-sm leading-6 text-gray-600">
-          {fill(
-            copy?.header ??
+          {copy?.header ??
+            fill(
               t(
                 'terms.header.intro',
                 'Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
               ),
-            { app_name: branding.appName },
-          )}
+              { app_name: branding.appName },
+            )}
         </p>
       </div>
 

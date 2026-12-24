@@ -5,7 +5,10 @@ export const consentTerms: { en: ConsentCopy } = {
   en: {
     header: 'Updated today for {app_name}.',
     overview: '{app_name} is an example service.',
-    data_use: ['Example data use.', 'Example publication policy.'],
+    data_use: [
+      '{app_name} data use. Questions go to {contact_email}.',
+      'Example publication policy.',
+    ],
     signup_intro: 'Please review the extra items for {app_name}.',
     gate_title: 'Account terms',
     gate_intro: 'Accept the terms to continue.',

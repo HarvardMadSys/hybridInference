@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import clsx from 'clsx';
 import { useUsageStats } from '@/lib/hooks';
-import { useConsentCopy } from '@/site-ui/terms-sections';
+import { useConsentCopy } from '@/components/providers/useConsentCopy';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useDataPolicyNotice } from '@/components/providers/useDataPolicyNotice';
 import { useT } from '@/components/providers/useT';

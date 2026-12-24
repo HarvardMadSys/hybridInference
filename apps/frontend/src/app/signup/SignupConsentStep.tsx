@@ -9,8 +9,8 @@ import type { ConsentItems } from '@/site-ui/contract';
 import { SITE_UI_CLIENT } from '@/site-ui/module';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
 import { fill } from '@/lib/utils/interpolate';
-import type { ConsentCopy } from '@/config/site-config-document.server';
-import { TermsSections, useConsentCopy } from '@/site-ui/terms-sections';
+import { useConsentCopy, type ResolvedConsentCopy } from '@/components/providers/useConsentCopy';
+import { TermsSections } from '@/site-ui/terms-sections';
 import { CheckIcon, SignupSteps } from './SignupSteps';
 
 /**
@@ -68,7 +68,7 @@ export const NO_CONSENT: ConsentProgress = { accepted: new Set(), termsRead: fal
 export function givesResearchConsent(
   progress: ConsentProgress,
   research: boolean,
-  copy?: ConsentCopy,
+  copy?: ResolvedConsentCopy,
 ): boolean {
   if (!research) return false;
   const items = SITE_UI_CLIENT.legalText?.consentItems ?? copy?.items;
@@ -125,7 +125,6 @@ export function SignupConsentStep({
 }): JSX.Element {
   const t = useT();
   const skin = useAuthAppearance();
-  const branding = useBranding();
   const legal = SITE_UI_CLIENT.legalText;
   const research = useSiteConfig().features.researchConsent;
   const copy = useConsentCopy();
@@ -136,11 +135,10 @@ export function SignupConsentStep({
       wide
       kicker={t('auth.consent.kicker', 'BEFORE YOU START')}
       title={t('auth.consent.title', 'Before you create an account')}
-      subtitle={fill(
+      subtitle={
         (!legal && copy?.signup_intro) ||
-          t('auth.consent.intro', 'Please read the terms and confirm each item below.'),
-        { app_name: branding.appName },
-      )}
+        t('auth.consent.intro', 'Please read the terms and confirm each item below.')
+      }
       // The step renders inside `AuthPageFrame` like the form after it, so the
       // cross-link is the frame's to place: the default card puts it after the
       // confirmations, a module frame wherever its design does. The step draws
@@ -188,8 +186,8 @@ export function SignupConsentStep({
  * that has not consented.
  *
  * The confirmations are the module's `consentItems` when it publishes its own
- * legal text, and otherwise the console's: age and the terms, with research
- * participation and data sharing when *research* is set.
+ * legal text. Otherwise the console asks for age and the terms, followed by
+ * any confirmations the active deployment policy requires.
  */
 export function ConsentChecklist({
   progress,
@@ -460,12 +458,10 @@ function ConsoleConfirmations({
   terms: React.ReactNode;
   termsRead: boolean;
   confirm: Confirm;
-  items: ConsentCopy['items'];
+  items: ResolvedConsentCopy['items'];
 }): JSX.Element {
   const t = useT();
   const branding = useBranding();
-  const format = (text: string) =>
-    fill(text, { app_name: branding.appName, contact_email: branding.contactEmail || '' });
   return (
     <>
       <ConsentBlock
@@ -532,25 +528,19 @@ function ConsoleConfirmations({
               return (
                 <ul key={n} className="list-disc space-y-0.5 pl-5">
                   {block.map((line, i) => (
-                    <li key={i}>{format(line)}</li>
+                    <li key={i}>{line}</li>
                   ))}
                 </ul>
               );
             }
-            const text =
-              typeof block === 'string'
-                ? block
-                : branding.contactEmail
-                  ? block.contact
-                  : block.fallback;
-            return <p key={n}>{format(text)}</p>;
+            return <p key={n}>{block}</p>;
           })}
           <label
             className={confirmationClassName(confirm(item.id).checked, true)}
             data-auth="consent"
           >
             <input type="checkbox" className={checkboxClassName} {...confirm(item.id)} />
-            <span>{format(item.label)}</span>
+            <span>{item.label}</span>
           </label>
         </ConsentBlock>
       ))}
