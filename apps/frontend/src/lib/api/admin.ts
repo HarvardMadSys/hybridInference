@@ -953,12 +953,6 @@ export async function getRequestMetrics(
 // Performance metrics — prompt/response length, TTFT, Throughput distributions
 // ----------------------------------------------------------------------------
 
-export interface AdminHistogramBucket {
-  lower_bound: number;
-  upper_bound: number | null;
-  count: number;
-}
-
 export interface AdminMetricDistribution {
   count: number;
   mean: number | null;
@@ -968,7 +962,6 @@ export interface AdminMetricDistribution {
   p90: number | null;
   p95: number | null;
   p99: number | null;
-  histogram: AdminHistogramBucket[];
 }
 
 export interface AdminPerformanceMetricsWindow {
