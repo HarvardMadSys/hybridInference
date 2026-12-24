@@ -16,11 +16,13 @@ from __future__ import annotations
 import asyncio
 import json
 
+import aiohttp
 import pytest
 
 from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.servers.routers import anthropic_messages as amod
+from serving.servers.sse import SSEParser
 
 NATIVE_MODEL = "claude-opus-4.7"
 
@@ -170,7 +172,8 @@ async def test_truncated_residue_is_neither_credited_nor_terminated(
     out = await _drain(anthropic_test_client)
     await asyncio.sleep(0)
 
-    assert out == body_bytes
+    # Its line is ended, for the error event that follows. The event itself is not.
+    assert out.startswith(body_bytes + b"\nevent: error\n")
     assert calls == []
 
 
@@ -334,7 +337,8 @@ async def test_truncated_utf8_at_eof_is_neither_credited_nor_terminated(
     out = await _drain(anthropic_test_client)
     await asyncio.sleep(0)
 
-    assert out == body_bytes
+    # Its line is ended, for the error event that follows. The event itself is not.
+    assert out.startswith(body_bytes + b"\nevent: error\n")
     assert calls == []
 
 
@@ -380,3 +384,127 @@ async def test_deeply_nested_large_split_frame_does_not_abort_stream_or_logging(
     assert captured_log["status_code"] == 200
     assert captured_log["usage"]["output_tokens"] == 7
     assert captured_log["response"]["content"][1]["input"] == deep_json
+
+
+# --- a body that closes before the message has ended --------------------------
+
+_BLOCK_STOP = b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+_STOP_REASON = _UNTERMINATED_MESSAGE_DELTA + b"\n"
+_MESSAGE_STOP = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+_DONE = b"data: [DONE]\n\n"
+_TEXT = _MESSAGE_START + _TEXT_DELTA
+_CUT_INSIDE_A_LINE = _TEXT + b'event: content_block_delta\ndata: {"type":"content_bl'
+
+
+@pytest.fixture
+def outcomes(anthropic_compat_router, monkeypatch) -> list[str]:
+    """What the endpoint's health record is told, in order."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    told: list[str] = []
+    monkeypatch.setattr(registry, "record_success", lambda _endpoint_id: told.append("success"))
+    monkeypatch.setattr(registry, "record_failure", lambda _endpoint_id, **_kw: told.append("fail"))
+    return told
+
+
+@pytest.fixture
+def relay(anthropic_test_client, monkeypatch, quiet_alerts):
+    """Stream one request whose upstream sends *body*, then closes it or raises *exc*."""
+    from serving.http import AsyncHTTPClient
+
+    async def _relay(body: bytes, exc: Exception | None = None) -> bytes:
+        async def _iter():
+            yield body
+            if exc is not None:
+                raise exc
+
+        monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+        out = await _drain(anthropic_test_client)
+        await asyncio.sleep(0)
+        return out
+
+    return _relay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(_MESSAGE_START, id="no-content"),
+        pytest.param(_TEXT, id="text"),
+        pytest.param(_TEXT + _BLOCK_STOP, id="whole-block"),
+        pytest.param(_TEXT + _STOP_REASON.replace(b'"end_turn"', b"null"), id="no-stop-reason"),
+        pytest.param(_TEXT + b"event: message_delta\n", id="inside-an-event"),
+    ],
+)
+async def test_a_body_that_closes_before_the_message_has_ended_is_a_failed_stream(
+    relay, captured_log, outcomes, body
+):
+    """The client gets an error event, the endpoint a failure, and nothing is charged."""
+    out = await relay(body)
+
+    assert out.startswith(body)
+    *_, error = SSEParser().feed(out)
+    assert error.event == "error"
+    assert json.loads(error.data)["error"]["type"] == "api_error"
+    assert captured_log["status_code"] == 502
+    assert captured_log["error"]
+    assert "ended without" in captured_log["operator_error"]
+    assert captured_log["charge"] is False
+    # The row's cost is computed from its usage.
+    assert not any(captured_log["usage"].values())
+    assert outcomes.count("fail") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [None, aiohttp.ClientPayloadError("cut")], ids=["closes", "breaks"])
+async def test_the_error_after_a_body_cut_inside_a_line_is_not_read_as_part_of_it(
+    relay, captured_log, outcomes, exc
+):
+    """The client is told of the error, and never handed the line that was cut."""
+    out = await relay(_CUT_INSIDE_A_LINE, exc)
+
+    assert out.startswith(_CUT_INSIDE_A_LINE)
+    events = [message.event for message in SSEParser().feed(out)]
+    assert events == ["message_start", "content_block_start", "content_block_delta", "error"]
+    assert captured_log["status_code"] == 502
+    assert outcomes == ["success", "fail"]
+
+
+@pytest.mark.asyncio
+async def test_a_last_delta_without_its_blank_line_reaches_the_client_before_the_error(
+    relay, captured_log, outcomes
+):
+    out = await relay(_TEXT.rstrip(b"\n"))
+
+    *_, delta, error = SSEParser().feed(out)
+    assert json.loads(delta.data)["delta"]["text"] == "hi"
+    assert (error.event, json.loads(error.data)["type"]) == ("error", "error")
+    assert outcomes == ["success", "fail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    [
+        pytest.param(_DONE, id="done"),
+        pytest.param(_DONE.rstrip(b"\n"), id="done-no-blank-line"),
+        pytest.param(_MESSAGE_STOP, id="message-stop"),
+        pytest.param(_MESSAGE_STOP.rstrip(b"\n"), id="message-stop-no-blank-line"),
+        pytest.param(b'data: {"type":"message_stop"}\n\n', id="message-stop-no-event-line"),
+        pytest.param(_MESSAGE_STOP[:-1] + _DONE, id="message-stop-and-done-in-one-event"),
+        pytest.param(_STOP_REASON, id="stop-reason"),
+        pytest.param(_STOP_REASON.replace(b"end_turn", b"pause_turn"), id="pause-turn"),
+        pytest.param(_STOP_REASON.replace(b"end_turn", b"refusal"), id="refusal"),
+    ],
+)
+async def test_each_sign_that_the_message_has_ended_is_enough_alone(
+    relay, captured_log, outcomes, ending
+):
+    out = await relay(_TEXT + ending)
+
+    assert out.rstrip(b"\n") == (_TEXT + ending).rstrip(b"\n")
+    assert captured_log["status_code"] == 200
+    assert captured_log["charge"] is True
+    assert captured_log["usage"]["input_tokens"] == 4
+    assert outcomes == ["success"]

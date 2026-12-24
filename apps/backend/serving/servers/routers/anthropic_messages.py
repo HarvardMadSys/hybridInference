@@ -75,6 +75,7 @@ from serving.adapters.dispatch_watch import (
 )
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
+from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     effort_contract,
@@ -1840,6 +1841,20 @@ def _is_content_delta(event_type: str, payload: Any) -> bool:
     if not isinstance(delta, dict):
         return False
     return any(delta.get(key) for key in ("text", "thinking", "partial_json"))
+
+
+def _is_message_end(event_type: str, payload: Any) -> bool:
+    """Return whether one Anthropic SSE event's parsed ``data`` says that the message is complete.
+
+    ``message_stop`` does, and so does a stop reason: a compatible server may
+    close the body after it.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if "message_stop" in (event_type, payload.get("type")):
+        return True
+    delta = payload.get("delta")
+    return isinstance(delta, dict) and bool(delta.get("stop_reason"))
 
 
 # --- Anthropic SSE accumulator ---------------------------------------------
@@ -4066,6 +4081,10 @@ async def execute_messages(
             # Whether the upstream's own output count reached the stream: the
             # terminal message_delta's usage, which a cut-off stream lacks.
             usage_reported = False
+            # Whether the upstream has said that its message is complete.
+            message_ended = False
+            # Whether the bytes sent so far stop inside a line.
+            inside_line = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -4134,6 +4153,7 @@ async def execute_messages(
                     was delivered.
                     """
                     nonlocal response_acc, health_success_recorded, usage_reported
+                    nonlocal message_ended
                     nonlocal stream_failed, stream_exception, stream_status_code
                     nonlocal stream_error_message, stream_error_operator
                     well_formed = bool(events)
@@ -4146,7 +4166,10 @@ async def execute_messages(
                             payload = json.loads(data)
                         except (json.JSONDecodeError, ValueError, RecursionError):
                             well_formed = False
+                            # Not JSON, but an end: some compatible servers send it.
+                            message_ended = message_ended or "[DONE]" in data.split("\n")
                             continue
+                        message_ended = message_ended or _is_message_end(event_type, payload)
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
                         if (
                             event_type == "message_delta"
@@ -4314,7 +4337,15 @@ async def execute_messages(
                             if _account_events(sse_parser.flush()):
                                 tail = renamer.feed(b"\n\n") if renamer is not None else b"\n\n"
                                 if tail:
+                                    inside_line = False
                                     yield tail
+                            if not (message_ended or stream_failed or reader_task.cancelled()):
+                                # A clean close is no proof that the message is
+                                # complete: a failure, as in the adapters that
+                                # translate their upstream's stream. A
+                                # cancellation from inside the upstream ends
+                                # here too (``pump_stream``), and is none.
+                                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
                             if renamer is not None and (held := renamer.flush()):
                                 yield held
                             break
@@ -4350,6 +4381,7 @@ async def execute_messages(
                                 chunk += renamer.flush()
                         if chunk:
                             sent_frames = True
+                            inside_line = not chunk.endswith(b"\n")
                             yield chunk
                         if stream_failed:
                             # The error event ends the message. Reading on could
@@ -4474,7 +4506,10 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                yield _error_frame("api_error", stream_error_message)
+                # A body cut inside a line: end the line, or the event is read
+                # as the rest of it.
+                line_end = b"\n" if inside_line else b""
+                yield line_end + _error_frame("api_error", stream_error_message)
             except (asyncio.CancelledError, GeneratorExit):
                 if stream_failed:
                     # Failed before the client left: it keeps that status.
@@ -4543,7 +4578,12 @@ async def execute_messages(
                                 exc_info=True,
                             )
                     try:
-                        if stream_failed or not upstream_dispatch.sent:
+                        if stream_failed:
+                            # Not billed, so its row gets no usage, which its
+                            # cost is computed from: an adapter whose upstream
+                            # closed the body has reported what it read.
+                            resolved_usage, usage_estimated = {}, False
+                        elif not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False
                         else:
                             withheld_text = upstream_dispatch.withheld_output
