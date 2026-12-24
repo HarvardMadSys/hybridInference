@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -335,6 +334,7 @@ describe('the members of the organization', () => {
   });
 
   it('searches once the typing pauses, from the first page', async () => {
+    vi.useFakeTimers();
     answer({ total: 120, members: [LEI] });
 
     render(<MembersView />);
@@ -347,7 +347,8 @@ describe('the members of the organization', () => {
     // Not on each key.
     expect(asked()).toMatchObject({ search: undefined });
 
-    await waitFor(() => expect(asked()).toMatchObject({ search: 'wang', offset: 0 }));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(asked()).toMatchObject({ search: 'wang', offset: 0 });
   });
 
   it('keeps the page when the text changes and the search does not', async () => {

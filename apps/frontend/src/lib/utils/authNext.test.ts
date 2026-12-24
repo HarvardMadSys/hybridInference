@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -11,16 +10,34 @@ import {
   signupHref,
 } from './authNext';
 
+class FakeStorage {
+  private readonly store = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.store.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.store.set(key, String(value));
+  }
+  removeItem(key: string): void {
+    this.store.delete(key);
+  }
+  clear(): void {
+    this.store.clear();
+  }
+}
+
 const CONSENT = '/authorize/key?callback_url=https%3A%2F%2Fagent.example.org%2Fcb&code_challenge=x';
 
 beforeEach(() => {
-  window.localStorage.clear();
+  const localStorage = new FakeStorage();
+  vi.stubGlobal('Storage', FakeStorage);
+  vi.stubGlobal('window', { localStorage });
 });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  window.localStorage.clear();
+  vi.unstubAllGlobals();
 });
 
 describe('remembering where a sign-up leads', () => {

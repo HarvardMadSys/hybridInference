@@ -1,10 +1,25 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { setAccessToken } from '../client';
 import { exportOpenInfra, getOpenInfraDashboard, getOpenInfraHistory } from '../openinfra';
 
 const fetchMock = vi.fn();
+
+function makeStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'clear'> {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+}
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -35,6 +50,7 @@ const HISTORY = { generated_at: 1_790_000_000_000, grain_ms: 60_000, gpu: [], sg
 beforeEach(() => {
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('sessionStorage', makeStorage());
 });
 
 afterEach(() => {

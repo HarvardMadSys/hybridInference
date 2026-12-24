@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { exportRequests, listRecentRequests } from '../admin';
@@ -21,17 +20,73 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-let clicked: HTMLAnchorElement[];
+interface FakeAnchor {
+  href: string;
+  download?: string;
+  rel: string;
+  click: () => void;
+  getAttribute: (name: string) => string | null;
+  hasAttribute: (name: string) => boolean;
+}
+
+let clicked: FakeAnchor[];
 
 beforeEach(() => {
   fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
+  const store = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  });
   setAccessToken(makeFakeToken());
   clicked = [];
-  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
-    this: HTMLAnchorElement,
-  ) {
-    clicked.push(this);
+  const children = new Set<FakeAnchor>();
+  vi.stubGlobal('document', {
+    createElement: (tag: string) => {
+      if (tag !== 'a') throw new Error(`unexpected tag ${tag}`);
+      const anchor: FakeAnchor = {
+        href: '',
+        rel: '',
+        click() {
+          clicked.push(anchor);
+        },
+        getAttribute(name: string) {
+          if (name === 'href') return anchor.href;
+          if (name === 'download') return anchor.download ?? null;
+          if (name === 'rel') return anchor.rel;
+          return null;
+        },
+        hasAttribute(name: string) {
+          return name === 'download' ? anchor.download !== undefined : false;
+        },
+      };
+      return anchor;
+    },
+    body: {
+      appendChild: (node: FakeAnchor) => {
+        children.add(node);
+        return node;
+      },
+      removeChild: (node: FakeAnchor) => {
+        children.delete(node);
+        return node;
+      },
+    },
+    querySelector: (selector: string) => {
+      if (selector === 'a[download]') {
+        return [...children].find((node) => node.hasAttribute('download')) ?? null;
+      }
+      return null;
+    },
   });
 });
 

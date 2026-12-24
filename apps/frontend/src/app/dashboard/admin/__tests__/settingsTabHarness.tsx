@@ -1,5 +1,5 @@
 import type { ComponentProps } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import type { ConfigResponse } from '@/lib/api/config';
@@ -20,7 +20,12 @@ export const EMPTY_CONFIG: ConfigResponse = {
 
 /** Open a tab of Admin → Settings by its name, once the page shows it. */
 export async function openSettingsTab(name: string | RegExp) {
-  fireEvent.click(await screen.findByRole('tab', { name }));
+  const tab = await waitFor(() => {
+    const tablist = document.querySelector<HTMLElement>('[role="tablist"]');
+    if (!tablist) throw new Error('Settings tablist is not mounted');
+    return within(tablist).getByRole('tab', { name });
+  });
+  fireEvent.click(tab);
 }
 
 /** Render Admin → Settings, then open the tab named `tab`, if any. */

@@ -466,7 +466,7 @@ function check(options) {
   );
 }
 
-function main(argv) {
+export function main(argv) {
   const { command, options } = parseArgs(argv);
   switch (command) {
     case 'prepare':

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { chooseOption } from '@/test-utils/select';
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';

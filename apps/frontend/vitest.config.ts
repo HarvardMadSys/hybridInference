@@ -1,5 +1,6 @@
-import { defineConfig } from 'vitest/config';
-import { resolve } from 'node:path';
+import { configDefaults, defineConfig } from 'vitest/config';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 
 // The generated stub is written by the same resolver the Next config calls, so
@@ -16,9 +17,75 @@ const { prepareSiteUi, vitestAlias } = require_('./src/site-ui/resolve.js') as {
 const frontendDir = __dirname;
 const siteUi = prepareSiteUi(frontendDir);
 
+// Pure mock-free `.test.ts` files under `src/` (excluding `src/site-ui/`,
+// which exercises module resolution and filesystem bridges) can safely share a
+// Node worker context (`isolate: false`). Any file that introduces mocks,
+// spies, timers, global/env mutations, or a custom environment pragma
+// automatically runs in the isolated `node` project instead.
+const ISOLATION_REQUIRED =
+  /\b(?:vi\.(?:mock|doMock|resetModules|stubGlobal|stubEnv|spyOn|useFakeTimers)|process\.env|Object\.defineProperty|setAccessToken)\b|@vitest-environment/;
+
+function collectPureNodeTests(dir: string, acc: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'node_modules' || full === join(frontendDir, 'src', 'site-ui')) continue;
+      collectPureNodeTests(full, acc);
+    } else if (entry.name.endsWith('.test.ts')) {
+      const content = readFileSync(full, 'utf8');
+      if (!ISOLATION_REQUIRED.test(content)) {
+        acc.push(relative(frontendDir, full).replace(/\\/g, '/'));
+      }
+    }
+  }
+  return acc;
+}
+
+const pureNodeTests = collectPureNodeTests(join(frontendDir, 'src'));
+
 export default defineConfig({
   test: {
     setupFiles: ['./vitest.setup.ts'],
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'dom',
+          environment: 'happy-dom',
+          environmentOptions: {
+            happyDOM: {
+              settings: {
+                navigation: {
+                  disableMainFrameNavigation: true,
+                  disableFallbackToSetURL: true,
+                },
+              },
+            },
+          },
+          include: ['**/*.test.tsx'],
+          exclude: [...configDefaults.exclude],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'node-pure',
+          environment: 'node',
+          isolate: false,
+          include: pureNodeTests,
+          exclude: [...configDefaults.exclude],
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'node',
+          environment: 'node',
+          include: ['**/*.test.ts'],
+          exclude: [...configDefaults.exclude, ...pureNodeTests],
+        },
+      },
+    ],
   },
   resolve: {
     alias: {

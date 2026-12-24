@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BatchConsoleError, type BatchDetail, type ConsoleSubmission } from '@/lib/api/batches';
@@ -14,6 +13,33 @@ import {
   type SubmitIntent,
 } from './submitIntent';
 import { fakeIndexedDb } from './__tests__/fakeIndexedDb';
+
+function makeStorage() {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+}
+
+const fakeWindow = { localStorage: makeStorage() };
+
+beforeEach(() => {
+  fakeWindow.localStorage.clear();
+  vi.stubGlobal('window', fakeWindow);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const BODY: ConsoleSubmission = {
   source_file_id: 'file-1',

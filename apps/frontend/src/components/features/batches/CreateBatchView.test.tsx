@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -189,6 +189,19 @@ async function uploadAFile() {
   fireEvent.change(input, { target: { files: [file] } });
 }
 
+/**
+ * Wait for a recovered submission banner to settle after create-context loads.
+ * `CreateBatchView` runs recovery on mount and restarts it once
+ * `context.limits.submission_replay_seconds` arrives, briefly unmounting the
+ * first-pass banner in between; flushing effects between two `waitFor` checks
+ * ensures callers never assert on or click the transient first-pass DOM node.
+ */
+async function waitForRecoveredText(pattern: RegExp) {
+  await waitFor(() => expect(screen.getByText(pattern)).toBeInTheDocument());
+  await act(async () => {});
+  await waitFor(() => expect(screen.getByText(pattern)).toBeInTheDocument());
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   currentUser = 'alice';
@@ -316,7 +329,7 @@ describe('CreateBatchView', () => {
       JSON.stringify(intent('alice', 2 * 86_400_000)),
     );
     render(<CreateBatchView copyFrom={null} />);
-    expect(await screen.findByText(/too old to send again safely/)).toBeInTheDocument();
+    await waitForRecoveredText(/too old to send again safely/);
     expect(createConsoleBatch).not.toHaveBeenCalled();
     expect(window.localStorage.getItem('batch-submit:alice')).not.toBeNull();
 
@@ -334,7 +347,8 @@ describe('CreateBatchView', () => {
       JSON.stringify(intent('alice', 2 * 86_400_000)),
     );
     render(<CreateBatchView copyFrom={null} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Forget it' }));
+    await waitForRecoveredText(/too old to send again safely/);
+    fireEvent.click(screen.getByRole('button', { name: 'Forget it' }));
     await waitFor(() => expect(window.localStorage.getItem('batch-submit:alice')).toBeNull());
     expect(createConsoleBatch).not.toHaveBeenCalled();
   });
@@ -353,7 +367,7 @@ describe('CreateBatchView', () => {
     window.localStorage.setItem('batch-submit:alice', JSON.stringify(intent('alice', 60_000)));
     vi.mocked(findSubmission).mockResolvedValue({ state: 'deleted', batch: null });
     render(<CreateBatchView copyFrom={null} />);
-    expect(await screen.findByText(/has since been deleted/)).toBeInTheDocument();
+    await waitForRecoveredText(/has since been deleted/);
     expect(createConsoleBatch).not.toHaveBeenCalled();
   });
 
@@ -656,7 +670,7 @@ describe('CreateBatchView: a stale submission acted on in two tabs', () => {
         const tab = await seed();
         vi.mocked(createConsoleBatch).mockResolvedValue(created('batch_k2'));
         render(<CreateBatchView copyFrom={null} />);
-        expect(await screen.findByText(/too old to send again safely/)).toBeInTheDocument();
+        await waitForRecoveredText(/too old to send again safely/);
         // Tab 1 already chose "submit again" (K2), and its answer was lost.
         await tab.replace();
         fireEvent.click(screen.getByRole('button', { name: action }));
