@@ -250,6 +250,87 @@ def test_a_plain_text_responses_input_is_within_the_limits():
     assert responses_limit_problem({"model": "m", "input": "x" * 100_000}) is None
 
 
+# --- the JSON text of tool calls -------------------------------------------------------------
+#
+# One string each to the body's count below, and decoded again for the provider.
+
+
+def _chat_calls(*arguments) -> dict:
+    """A chat request that calls a tool with each of *arguments*."""
+    calls = [{**_CALL, "function": {"name": "f", "arguments": text}} for text in arguments]
+    return _chat(messages=[{"role": "assistant", "content": None, "tool_calls": calls}])
+
+
+def _tool_uses(*inputs) -> dict:
+    """The same as a Messages request, whose ``input`` a client may send as text."""
+    blocks = [{"type": "tool_use", "id": "t", "name": "f", "input": text} for text in inputs]
+    return _chat(messages=[{"role": "assistant", "content": blocks}])
+
+
+def _zeros(count: int) -> str:
+    """An object of one list of *count* numbers. It counts 12 and 2 for each number."""
+    return '{"a": [' + ",".join(["0"] * count) + "]}"
+
+
+_TOOL_CALLS = pytest.mark.parametrize(
+    ("check", "request_of"),
+    [(chat_limit_problem, _chat_calls), (messages_limit_problem, _tool_uses)],
+    ids=["chat", "messages"],
+)
+
+
+@_TOOL_CALLS
+@pytest.mark.parametrize("calls", [1, 40])
+def test_tool_calls_of_too_many_values_are_refused_together(check, request_of, calls):
+    numbers = request_limits.MAX_BODY_VALUES // 2 // calls
+    body = request_of(*[_zeros(numbers)] * calls)
+
+    assert _values_problem(_compact(body)) is None
+    problem = check(body)
+
+    assert isinstance(problem, request_limits.TooManyValues)
+    counted = request_limits.too_many_values(
+        "The JSON text of the request's tool calls", calls * (12 + 2 * numbers)
+    )
+    assert problem == f"{counted}. {request_limits.VALUES_ADVICE}."
+
+
+@_TOOL_CALLS
+def test_tool_calls_at_the_bound_are_within_it(check, request_of):
+    numbers = (request_limits.MAX_BODY_VALUES // 2 - 12) // 2
+
+    assert check(request_of(_zeros(numbers), _zeros(numbers))) is None
+    assert check(request_of(_zeros(numbers), _zeros(numbers + 1))) is not None
+
+
+@_TOOL_CALLS
+def test_a_text_inside_a_tool_call_costs_nothing(check, request_of):
+    """An agent's file writes: whatever a file holds, it decodes into one string."""
+    lockfile = _mib_of(_lockfile(), 1)
+    write = json.dumps({"path": "package-lock.json", "content": lockfile})
+    assert _counted_with_text(write.encode()) * 8 > request_limits.MAX_BODY_VALUES
+
+    assert check(request_of(*[write] * 8)) is None
+
+
+@_TOOL_CALLS
+def test_a_cut_off_tool_call_does_not_change_how_the_next_is_read(check, request_of):
+    """Each call is read from its own beginning, not from inside the string before it."""
+    cut_off = '{"content": "cut o'
+    text = json.dumps({"content": "[0]," * (request_limits.MAX_BODY_VALUES // 4)})
+
+    assert check(request_of(cut_off, text)) is None
+    assert check(request_of(cut_off, _zeros(request_limits.MAX_BODY_VALUES))) is not None
+
+
+@_TOOL_CALLS
+def test_what_a_tool_call_holds_besides_json_text_is_left_to_others(check, request_of):
+    """An object is part of the body's count, and text that begins no list or object is not decoded."""
+    commas = "," * request_limits.MAX_BODY_VALUES
+    for value in (None, 1, {"a": 1}, [commas], "", commas, f'"{commas}"'):
+        assert check(request_of(value)) is None
+
+
 # --- the raw body ----------------------------------------------------------------------------
 #
 # Counted before the body is decoded, which builds every value it holds.

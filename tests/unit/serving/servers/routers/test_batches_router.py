@@ -40,7 +40,7 @@ from serving.storage.batch_store import (
     _dump_json,
 )
 from tests.fixtures.event_loop import other_task
-from tests.fixtures.request_bodies import with_too_many_values
+from tests.fixtures.request_bodies import text_of_too_many_values, with_too_many_values
 
 MODEL = "glm-4.7"
 ADMIN_MODEL = "admin-model"
@@ -1883,6 +1883,29 @@ async def test_admission_checks_online_element_limits(client, store, monkeypatch
     )
     assert response.status_code == 400, response.text
     assert "Too many" in _message(response)
+    assert not store.created
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_admission_counts_the_values_inside_tool_calls(client, store, target):
+    """Refused when the batch is created, not when the request runs."""
+    text = text_of_too_many_values()
+    url, headers, body = "/v1/chat/completions", _auth(), _chat()
+    if target == "chat":
+        call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": text}}
+        body["messages"].append({"role": "assistant", "content": None, "tool_calls": [call]})
+    elif target == "messages":
+        url, headers, body = "/v1/messages", _versioned("2023-06-01"), _messages()
+        use = {"type": "tool_use", "id": "t", "name": "f", "input": text}
+        body["messages"].append({"role": "assistant", "content": [use]})
+    else:
+        call = {"type": "function_call", "call_id": "c", "name": "f", "arguments": text}
+        url, body = "/v1/responses", {"model": MODEL, "input": [call]}
+    response = await client.post(
+        "/v1/batches", json={"requests": [_request("bad", body, url=url)]}, headers=headers
+    )
+    assert response.status_code == 400, response.text
+    assert "tool calls holds too many JSON values" in _message(response)
     assert not store.created
 
 

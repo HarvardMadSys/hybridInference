@@ -129,7 +129,7 @@ from serving.protocols.reasoning import (
     ReasoningIntent,
     parse_reasoning,
 )
-from serving.protocols.request_limits import messages_limit_problem
+from serving.protocols.request_limits import TooManyValues, messages_limit_problem
 from serving.protocols.text_completions import (
     NOT_A_CHAT_MODEL,
     NotAChatModel,
@@ -3150,7 +3150,9 @@ async def execute_messages(
     # Element counts before anything walks the messages (serving/protocols/request_limits.py).
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
-        return _messages_error(400, limit_problem)
+        return _messages_error(
+            413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
+        )
     shape_error = _shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
@@ -5133,7 +5135,9 @@ async def anthropic_count_tokens(
         return _anthropic_error(400, "Missing required field: messages")
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
-        return _anthropic_error(400, limit_problem)
+        return _anthropic_error(
+            413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
+        )
     shape_error = _shape_error(body)
     if shape_error is not None:
         return _anthropic_error(400, shape_error)
