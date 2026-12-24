@@ -85,7 +85,7 @@ async def decode_json_body(request: Request) -> Any:
             # Reads text that is mostly ASCII in less time than json.loads. What
             # it refuses (a lone surrogate, deep nesting, a body that is not JSON)
             # json.loads reads or refuses below, with its own error.
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(ValueError):
                 request._json = from_json(raw, cache_strings="keys")
                 return request._json
             try:

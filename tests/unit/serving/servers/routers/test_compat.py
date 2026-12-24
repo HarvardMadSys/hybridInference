@@ -166,7 +166,7 @@ async def test_a_body_that_is_not_json_is_decoded_once_by_the_gate_and_the_route
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
     assert resp.json()["error"]["message"].startswith("Request body is not valid JSON")
-    assert decoded == [path]
+    assert decoded == ["from_json", "Request.json"]
 
 
 _HI = [{"role": "user", "content": "hi"}]
