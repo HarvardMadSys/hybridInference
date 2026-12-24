@@ -9,7 +9,7 @@ import pytest
 from yarl import URL
 
 from serving.adapters import OpenCodeGoAdapter, dynamic_keys
-from serving.adapters.opencode_go import OPENCODE_GO_USER_AGENT, opencode_session
+from serving.adapters.opencode_go import OPENCODE_GO_USER_AGENT, is_opencode_url, opencode_session
 from serving.routing_runtime.provider_specs import PROVIDER_TARGETS
 from serving.servers.registry import _make_adapter
 from serving.servers.routers.admin import provider_routes
@@ -122,6 +122,38 @@ async def test_route_user_agent_wins() -> None:
     headers = upstream.sent[0]["headers"]
     assert headers["user-agent"] == "my-agent/2.0"
     assert "User-Agent" not in headers
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        (_BASE_URL, True),
+        ("https://OpenCode.ai/zen/go/v1/", True),
+        ("https://opencode.ai.example.com/v1", False),
+        ("https://proxy.example.com/opencode.ai/v1", False),
+        ("https://[broken/v1", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_opencode_is_told_by_its_host(base_url: str | None, expected: bool) -> None:
+    assert is_opencode_url(base_url) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_custom_provider_at_opencode_sends_the_session(stream: bool) -> None:
+    upstream = _Upstream()
+    cfg = {"id": "glm", "name": "GLM", "provider": "my-go", "api_key": "go-key"}
+    adapter = _make_adapter("openai_compat", {**cfg, "base_url": _BASE_URL})
+    adapter.http = upstream
+    await _send(adapter, stream=stream)
+    [sent] = upstream.sent
+    assert sent["headers"]["x-opencode-session"].startswith("ses_")
+    assert sent["headers"]["User-Agent"] == OPENCODE_GO_USER_AGENT
+
+    elsewhere = _make_adapter("openai_compat", {**cfg, "base_url": "https://api.example.com/v1"})
+    assert not isinstance(elsewhere, OpenCodeGoAdapter)
 
 
 def _session(messages: list[dict[str, Any]], **context: Any) -> str:

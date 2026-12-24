@@ -1856,6 +1856,10 @@ msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themse
 msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。"
 
 #: ../operator/adding-models.md
+msgid "It sends both to any OpenAI-compatible route on `opencode.ai`, so Go also works as a custom provider added in **Admin → Routing → Providers**. A custom provider has no quota card."
+msgstr "网关会向 `opencode.ai` 上的任何 OpenAI 兼容路由发送这两者，因此 Go 也可以作为在 **Admin → Routing → Providers** 中添加的自定义 provider 使用。自定义 provider 没有配额卡片。"
+
+#: ../operator/adding-models.md
 msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that."
 msgstr "Go 按 5 小时、每周和每月限制用量。达到上限时它会拒绝请求：请求回退到该模型的其他路由，熔断告警会把它视为套餐用尽。如果你的 OpenCode 账户开启了 **Use balance**，Go 会改为从余额扣费，而网关看不到这一点。"
 

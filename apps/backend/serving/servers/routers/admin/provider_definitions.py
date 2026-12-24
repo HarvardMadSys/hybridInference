@@ -15,6 +15,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.openai_compat import extract_reasoning_text
+from serving.adapters.opencode_go import (
+    OPENCODE_GO_USER_AGENT,
+    OPENCODE_SESSION_HEADER,
+    is_opencode_url,
+    opencode_session,
+)
 from serving.audit import AuditActor, AuditTarget
 from serving.config import nimbus_routes
 from serving.config.provider_labels import (
@@ -513,6 +519,14 @@ async def _probe_openai_compat(
         "temperature": 0,
         "max_tokens": 64,
     }
+    headers = {
+        **_upstream_headers(key, accept="text/event-stream"),
+        "Content-Type": "application/json",
+    }
+    if is_opencode_url(cleaned_base_url):
+        # What the adapter sends there. No messages: each probe is a session of its own.
+        headers["User-Agent"] = OPENCODE_GO_USER_AGENT
+        headers[OPENCODE_SESSION_HEADER] = opencode_session([])
     started = time.perf_counter()
     first_event_ttft_ms: float | None = None
     first_content_ttft_ms: float | None = None
@@ -530,10 +544,7 @@ async def _probe_openai_compat(
             ) as session,
             session.post(
                 _chat_completions_url(cleaned_base_url),
-                headers={
-                    **_upstream_headers(key, accept="text/event-stream"),
-                    "Content-Type": "application/json",
-                },
+                headers=headers,
                 json=payload,
                 # A validated public host must not be able to 302 the probe to
                 # an internal address, bypassing _validate_base_url's IP checks.

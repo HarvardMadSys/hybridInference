@@ -702,6 +702,10 @@ The gateway also sends:
 - `User-Agent: hybridinference/1.0`, because Go asks clients to name
   themselves.
 
+It sends both to any OpenAI-compatible route on `opencode.ai`, so Go also works
+as a custom provider added in **Admin → Routing → Providers**. A custom provider
+has no quota card.
+
 Go limits usage per 5 hours, week and month. At a limit it refuses requests:
 they fall back to the model's other routes, and the circuit alert treats it as a
 spent plan. If **Use balance** is on in your OpenCode account, Go charges your
