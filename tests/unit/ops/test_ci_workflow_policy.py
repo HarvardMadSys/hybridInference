@@ -1,6 +1,7 @@
 """Regression tests for CI filtering and CD trigger safety."""
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -619,6 +620,86 @@ def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() ->
     assert "PYTEST_FILE_DURATIONS_OUTPUT" in units["env"]
 
 
+def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
+    """One solve loads both run-scoped images; only tutorial scopes are written."""
+    job = _workflow("ci.yml")["jobs"]["tutorial-e2e"]
+    assert job["runs-on"] == "ubuntu-24.04-arm"
+    assert job["permissions"] == {"contents": "read", "packages": "read"}
+    assert (
+        job["env"]["COMPOSE_PROJECT_NAME"]
+        == "hi-tutorial-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+
+    build = next(step for step in job["steps"] if step.get("id") == "tutorial-build")
+    assert build["uses"].startswith("docker/bake-action@")
+    assert build["with"] == {
+        "source": ".",
+        "github-token": "",
+        "files": "ops/ci/tutorial-bake.json",
+        "push": False,
+        "load": True,
+    }
+    bake = json.loads((ROOT / build["with"]["files"]).read_text(encoding="utf-8"))
+    assert bake["variable"] == {"COMPOSE_PROJECT_NAME": {"default": None}}
+    assert bake["group"]["default"]["targets"] == ["backend", "frontend"]
+    for image in ("backend", "frontend"):
+        target: dict = {
+            "context": ".",
+            "dockerfile": f"deploy/docker/Dockerfile.{image}",
+            "tags": [f"${{COMPOSE_PROJECT_NAME}}-{image}"],
+            "cache-from": [f"type=gha,scope={image}", f"type=gha,scope=tutorial-e2e-{image}"],
+            "cache-to": [f"type=gha,mode=min,scope=tutorial-e2e-{image}"],
+        }
+        if image == "frontend":
+            target["args"] = {
+                "NEXT_PUBLIC_API_BASE": "",
+                "BACKEND_INTERNAL_URL": "http://backend:8080",
+            }
+        assert bake["target"][image] == target
+
+
+def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
+    """Only the first failure is tolerated. Cancellation and a failed retry stop the run."""
+    steps = _workflow("ci.yml")["jobs"]["tutorial-e2e"]["steps"]
+    setup, fresh = [s for s in steps if "docker/setup-buildx-action@" in s.get("uses", "")]
+    build, retry = [s for s in steps if "docker/bake-action@" in s.get("uses", "")]
+    check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
+    start = next(s for s in steps if s.get("id") == "tutorial-up")
+    order = [steps.index(s) for s in (setup, build, fresh, retry, check, start)]
+    assert order == sorted(order)
+    assert any("BUILDX_CONFIG=${RUNNER_TEMP}/buildx" in s.get("run", "") for s in steps[: order[0]])
+    assert build["continue-on-error"] is True
+    assert fresh["if"] == retry["if"] == f"steps.{build['id']}.outcome == 'failure'"
+    assert retry["uses"] == build["uses"]
+    assert retry["with"] == build["with"]
+    for step in (setup, build, check, start):
+        assert "if" not in step  # GitHub's implicit success() gate.
+    for step in (setup, fresh, retry, check, start):
+        assert not step.get("continue-on-error")
+
+
+@pytest.mark.parametrize("missing", ["", "backend", "frontend"])
+def test_tutorial_rejects_a_partial_load_before_compose(missing: str) -> None:
+    """Compose would silently build a missing tag, invalidating the later ID comparisons."""
+    steps = _workflow("ci.yml")["jobs"]["tutorial-e2e"]["steps"]
+    check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
+    recorder = r"""
+docker() {
+  [[ "$1 $2" == "image inspect" ]] || return 2
+  shift 2
+  for tag; do
+    if [[ "$tag" == "hi-tutorial-42-2-${MISSING}" ]]; then return 1; fi
+  done
+}
+"""
+    result = subprocess.run(
+        ["bash", "-ec", recorder + check["run"]],
+        env={"COMPOSE_PROJECT_NAME": "hi-tutorial-42-2", "MISSING": missing},
+        check=False,
+    )
+    assert result.returncode == (1 if missing else 0)
+
+
 def test_tutorial_e2e_is_isolated_cleans_up_and_reaches_the_gate() -> None:
     """The run names its own containers and ports, and its teardown leaves nothing behind.
 
@@ -786,8 +867,8 @@ def test_every_buildx_use_sets_buildx_up_first() -> None:
         steps = job.get("steps") or []
         for index, step in enumerate(steps):
             run = str(step.get("run", ""))
-            if re.search(r"\bdocker buildx\b", run) or "docker/build-push-action@" in str(
-                step.get("uses", "")
+            if re.search(r"\bdocker buildx\b", run) or re.search(
+                r"docker/(?:build-push|bake)-action@", str(step.get("uses", ""))
             ):
                 uses_buildx += 1
                 assert any(

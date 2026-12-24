@@ -994,77 +994,34 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build exact tutorial backend image
-        id: tutorial-backend-build
+      # Bake solves both independent targets together. The action supplies the
+      # runtime credentials for type=gha without exporting them to later steps.
+      - name: Build tutorial backend and same-origin frontend together
+        id: tutorial-build
         continue-on-error: true
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.backend
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with: &tutorial-bake
+          source: .
+          github-token: ""
+          files: ops/ci/tutorial-bake.json
           push: false
           load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-backend
-          cache-from: |
-            type=gha,scope=backend
-            type=gha,scope=tutorial-e2e-backend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-backend
 
-      - name: Set up Docker Buildx for backend retry
-        if: steps.tutorial-backend-build.outcome == 'failure'
+      # A failed solve can cancel its sibling. Retry both once on a fresh builder.
+      - name: Set up Docker Buildx for tutorial retry
+        if: steps.tutorial-build.outcome == 'failure'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build exact tutorial backend image (retry)
-        if: steps.tutorial-backend-build.outcome == 'failure'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.backend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-backend
-          cache-from: |
-            type=gha,scope=backend
-            type=gha,scope=tutorial-e2e-backend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-backend
+      - name: Build both tutorial images (retry)
+        if: steps.tutorial-build.outcome == 'failure'
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with: *tutorial-bake
 
-      - name: Build exact same-origin tutorial frontend image
-        id: tutorial-frontend-build
-        continue-on-error: true
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.frontend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-frontend
-          build-args: |
-            NEXT_PUBLIC_API_BASE=
-            BACKEND_INTERNAL_URL=http://backend:8080
-          cache-from: |
-            type=gha,scope=frontend
-            type=gha,scope=tutorial-e2e-frontend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-frontend
-
-      - name: Set up Docker Buildx for frontend retry
-        if: steps.tutorial-frontend-build.outcome == 'failure'
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Build exact same-origin tutorial frontend image (retry)
-        if: steps.tutorial-frontend-build.outcome == 'failure'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.frontend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-frontend
-          build-args: |
-            NEXT_PUBLIC_API_BASE=
-            BACKEND_INTERNAL_URL=http://backend:8080
-          cache-from: |
-            type=gha,scope=frontend
-            type=gha,scope=tutorial-e2e-frontend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-frontend
+      # Compose could otherwise build a missing tag before the image ID checks.
+      - name: Require both loaded tutorial images
+        run: |
+          docker image inspect "${COMPOSE_PROJECT_NAME}-backend" \
+            "${COMPOSE_PROJECT_NAME}-frontend" >/dev/null
 
       - name: Start tutorial Stage 1
         id: tutorial-up
