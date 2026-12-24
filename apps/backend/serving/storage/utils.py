@@ -6,6 +6,7 @@ without constructing storage clients.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -356,20 +357,33 @@ def _message_text(content: Any) -> str | None:
     return None
 
 
-def _shannon_entropy(text: str) -> float:
+#: Characters counted between two turns of the event loop: a few milliseconds.
+_COUNT_SLICE_CHARS = 64 * 1024
+
+
+async def _shannon_entropy(text: str) -> float:
     """Return the Shannon entropy (bits per character) of ``text``.
 
     ``0.0`` for empty text. A single repeated character is ``0.0``; varied
     natural-language text runs ~4 bits/char, so a low value flags structured or
     repetitive machine-generated content.
+
+    Counting takes some 40 ms per million characters and holds the GIL, so a
+    thread would not free the event loop either. The text is counted in slices,
+    and the loop gets a turn between them.
     """
     if not text:
         return 0.0
     n = len(text)
-    return -sum((c / n) * math.log2(c / n) for c in Counter(text).values())
+    counts: Counter[str] = Counter()
+    for start in range(0, n, _COUNT_SLICE_CHARS):
+        if start:
+            await asyncio.sleep(0)
+        counts.update(text[start : start + _COUNT_SLICE_CHARS])
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
-def user_message_stats(
+async def user_message_stats(
     prompt: list[dict[str, Any]] | str | None,
 ) -> tuple[int | None, float | None, int | None]:
     """Derive ``(chars, entropy, hash)`` for the latest user message in a prompt.
@@ -400,7 +414,8 @@ def user_message_stats(
     if not normalized:
         return None, None, None
     digest = hashlib.blake2b(normalized.encode("utf-8", "ignore"), digest_size=8).digest()
-    return len(normalized), _shannon_entropy(normalized), int.from_bytes(digest, "big", signed=True)
+    entropy = await _shannon_entropy(normalized)
+    return len(normalized), entropy, int.from_bytes(digest, "big", signed=True)
 
 
 def _first_sentence(text: str) -> str:
