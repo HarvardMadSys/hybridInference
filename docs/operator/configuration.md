@@ -322,7 +322,9 @@ and override, without secrets; **Backup with secrets** includes them after
 another confirmation. Restore previews security-relevant changes and applies
 the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
-documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
+documents and `CATALOG_SECRET_*` credentials, which you reset yourself. The
+[ledger currency](accounting.md) belongs to the database: the bundle names it,
+and a restore never changes it.
 
 This isn't a database backup. It leaves out accounts, sessions, request history
 and [user tags](user-tags.md) with their limits; for those, run

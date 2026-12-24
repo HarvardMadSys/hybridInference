@@ -16,6 +16,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from serving import organizations
+from serving.accounting import MIGRATION_KEY, POLICY_KEY
 from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.upstream_limiter import (
     infer_deployment_type,
@@ -153,6 +154,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["admin"])
 
 _EXCLUDED_SITE_SETTING_KEYS: frozenset[str] = frozenset({SETUP_MARKER_KEY, SETUP_CODE_KEY})
+
+#: The ledger's currency, which only the offline ``ops/accounting_currency.py``
+#: writes: the amounts in this database are in it, and the database refuses any
+#: other. A backup names it, since an earlier release deletes the rows that the
+#: file it restores does not hold; a restore passes over it.
+_LEDGER_SITE_SETTING_KEYS: frozenset[str] = frozenset({POLICY_KEY, MIGRATION_KEY})
+
+#: What a restore leaves as this deployment has it.
+_KEPT_SITE_SETTING_KEYS: frozenset[str] = _EXCLUDED_SITE_SETTING_KEYS | _LEDGER_SITE_SETTING_KEYS
 
 #: The one secret ``site_settings`` row; its own admin API shows only a hint.
 _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
@@ -423,15 +433,17 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
 
 
 def _restorable_site_settings(payload: ConfigBackupPayload) -> list[ConfigBackupSiteSetting]:
-    """Return the backup's site settings less those of retired RouteWise settings.
+    """Return the backup's site settings less the ledger's currency and retired settings.
 
-    Nothing reads such a row any more, so a restore drops it rather than
-    refusing a backup taken while the setting existed.
+    The ledger keeps its own currency, and nothing reads the row of a retired
+    RouteWise setting any more. A restore drops both rather than refusing a
+    backup taken while it held them.
     """
     return [
         item
         for item in payload.site_settings
-        if not is_retired_routewise_setting_row(item.key.strip())
+        if item.key.strip() not in _LEDGER_SITE_SETTING_KEYS
+        and not is_retired_routewise_setting_row(item.key.strip())
     ]
 
 
@@ -1444,7 +1456,7 @@ async def _apply_operational_and_batch_stores(
 ) -> None:
     """Replace operational and batch store configuration domains to match ``payload``."""
     if op_store is not None:
-        # 1. site_settings (preserve setup_completed_at and setup_code)
+        # 1. site_settings (preserve _KEPT_SITE_SETTING_KEYS)
         current_settings = await _call_store(op_store, "list_settings", default=[])
         # A retired RouteWise setting's stored row is not in the target either,
         # so a restore also clears one left behind.
@@ -1477,7 +1489,7 @@ async def _apply_operational_and_batch_stores(
         deferred_nimbus_routes = target_settings.pop(nimbus_routes.SETTING_KEY, None)
         for row in current_settings:
             existing_key = str(row["key"])
-            if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
+            if existing_key in _KEPT_SITE_SETTING_KEYS:
                 continue
             if existing_key not in target_settings:
                 await _call_store(op_store, "delete_setting", existing_key)
