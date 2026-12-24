@@ -1469,6 +1469,42 @@ async def test_a_database_key_serves_beside_its_disabled_env_copy(store):
 
 
 @pytest.mark.asyncio
+async def test_a_disabled_database_key_is_not_kept_by_the_next_added_key(client):
+    """A route with a single ``api_key`` gets its pool, with that key in it, from the next one."""
+    http, store = client
+    raw, other = "shared-zai-ended-mmmmmmmmmmmm", "sk-zai-ended-nnnnnnnnnnnn"
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="single-key-model",
+            name="single-key-model",
+            provider="zai",
+            base_url="https://api.example.com",
+            api_key=raw,
+        )
+    )
+    dynamic_keys.register_adapter_for_provider("zai", adapter)
+    await store.disable_provider_env_key(
+        provider="zai",
+        key_hash=dynamic_keys.env_key_hash(raw),
+        key_prefix="shared-z...mmmm",
+        disabled_by=None,
+    )
+    key_id = await store.add_provider_key(
+        provider="zai", api_key=raw, label=None, created_by="admin"
+    )
+    await dynamic_keys.reconcile_db_keys(store)
+    assert adapter._key_pool is None
+
+    disabled = await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    added = await http.post(
+        "/admin/provider-keys", json={"provider": "zai", "api_key": other}, headers=AUTH
+    )
+
+    assert (disabled.status_code, added.status_code) == (200, 201)
+    assert adapter._key_pool.snapshot_keys() == [other]
+
+
+@pytest.mark.asyncio
 async def test_add_reports_zero_pools_when_no_capable_adapter(client):
     """A provider with no pool-capable adapter reports pools_updated == 0.
 

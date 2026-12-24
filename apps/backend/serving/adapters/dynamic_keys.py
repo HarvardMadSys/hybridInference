@@ -1078,6 +1078,8 @@ def remove_key_from_pools(provider: str, key: str) -> int:
     global _credential_mutation_seq
     with _lock:
         _credential_mutation_seq += 1
+        # Or the next added key would keep its disabled env copy (``add_key_to_provider``).
+        _db_injected_keys.get(provider, set()).discard(key)
         pools = _pools_for_provider_locked(provider)
         return sum(1 for pool in pools if pool.remove_key(key))
 
