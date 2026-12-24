@@ -66,6 +66,8 @@ USER_AGENT = "hybridinference-batch-webhooks/1.0"
 CONCURRENCY = 8
 #: A failed delivery that took this long is a receiver timing out ...
 SLOW_FAILURE_SECONDS = REQUEST_TIMEOUT_SECONDS * 0.9
+#: ... as is one whose name nobody answered for, which the resolver gives up on sooner ...
+LOOKUP_TIMED_OUT = "The webhook host did not resolve in time."
 #: ... and after this many of those in a row its owner's events wait, first
 #: this long, then twice as long each time, up to the cap.
 SLOW_STREAK = 3
@@ -228,6 +230,8 @@ def delivery_failure(exc: BaseException) -> str:
     if isinstance(exc, aiohttp.ClientSSLError):
         return "The TLS handshake with the receiver failed."
     if isinstance(exc, aiohttp.ClientConnectorDNSError):
+        if exc.os_error.errno == errno.ETIMEDOUT:
+            return LOOKUP_TIMED_OUT
         return "The webhook host does not resolve."
     if isinstance(exc, aiohttp.ClientConnectorError):
         refused = getattr(exc.os_error, "errno", None) == errno.EACCES
@@ -326,11 +330,11 @@ class _SlowReceivers:
     """The users whose webhook receiver keeps failing slowly, held back for a while.
 
     Kept per process. A delivery that fails after about the whole request
-    timeout counts against its receiver; :data:`SLOW_STREAK` of them in a row
-    hold the owner's events back for :data:`SLOW_HOLD_SECONDS`, doubling with
-    each further slow failure up to :data:`SLOW_HOLD_CAP_SECONDS`. Their events
-    stay due and are sent once the hold ends; any delivery that is not a slow
-    failure clears the record.
+    timeout, or because the lookup of its host timed out, counts against its
+    receiver; :data:`SLOW_STREAK` of them in a row hold the owner's events back
+    for :data:`SLOW_HOLD_SECONDS`, doubling with each further slow failure up
+    to :data:`SLOW_HOLD_CAP_SECONDS`. Their events stay due and are sent once
+    the hold ends; any delivery that is not a slow failure clears the record.
     """
 
     def __init__(self) -> None:
@@ -497,7 +501,8 @@ async def _send_event(
     finished = time.monotonic()
     receivers.record(
         str(event["user_id"]),
-        slow_failure=not delivered and finished - started >= SLOW_FAILURE_SECONDS,
+        slow_failure=not delivered
+        and (error == LOOKUP_TIMED_OUT or finished - started >= SLOW_FAILURE_SECONDS),
         now=finished,
     )
     if delivered:
