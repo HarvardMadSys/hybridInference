@@ -539,6 +539,28 @@ def _truncate_utf8(text: str, limit: int = _WECOM_CONTENT_LIMIT_BYTES) -> str:
     return encoded[:budget].decode("utf-8", errors="ignore") + _WECOM_ELLIPSIS
 
 
+def _fit_wecom_card(message: str) -> str:
+    """Return ``message`` within WeCom's limit, saying how many of its lines are cut.
+
+    The last detail, which counts what a long card does not list, and the server
+    block stay: the lines before them are cut, from the end. A message whose
+    last detail is itself long is cut at its end.
+    """
+    if len(message.encode("utf-8")) <= _WECOM_CONTENT_LIMIT_BYTES:
+        return message
+    details, _, server = message.rpartition("\n\n")
+    details, _, last = details.rpartition("\n")
+
+    def card(start: str) -> str:
+        cut = details.count("\n") - start.count("\n") + 1
+        return f"{start}\n• {_wecom_bold('Lines Cut To Fit:')} {cut}\n{last}\n\n{server}"
+
+    room = _WECOM_CONTENT_LIMIT_BYTES - len(card("").encode("utf-8"))
+    if room < _WECOM_CONTENT_LIMIT_BYTES // 2:
+        return _truncate_utf8(message)
+    return card(_truncate_utf8(details, room))
+
+
 async def _post_to_wecom(webhook_url: str, message: str, *, dedupe_key: str = "") -> bool:
     """Post a WeCom group-bot markdown message. Returns True only on success.
 
@@ -547,7 +569,7 @@ async def _post_to_wecom(webhook_url: str, message: str, *, dedupe_key: str = ""
     is a 2xx whose JSON ``errcode`` is non-zero. The request half is shared with
     the Slack sender; only the body check below is WeCom's own.
     """
-    payload = {"msgtype": "markdown", "markdown": {"content": _truncate_utf8(message)}}
+    payload = {"msgtype": "markdown", "markdown": {"content": _fit_wecom_card(message)}}
     resp, failure_key, redaction = await _post_json(
         webhook_url,
         payload,
