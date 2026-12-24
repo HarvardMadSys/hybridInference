@@ -134,7 +134,7 @@ from serving.utils.token_utils import (
     sanitize_usage,
     usage_count,
 )
-from serving.utils.tokens import estimate_prompt_tokens_bounded
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -597,7 +597,8 @@ def _finalize_cancelled_reply(
                 with contextlib.suppress(TypeError, ValueError):
                     tool_texts = (json.dumps(tools),)
             prompt_tokens = estimate_prompt_tokens_bounded(
-                calls.pending_messages, extra_texts=tool_texts
+                calls.pending_messages,
+                extra_texts=(*tool_texts, *tool_and_reasoning_texts(calls.pending_messages)),
             )
             usages.append(
                 {

@@ -185,6 +185,7 @@ from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
     run_tokenization,
+    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -2056,7 +2057,9 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
             tool_texts = (json.dumps(tools),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
-    return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
+    return estimate_prompt_tokens_bounded(
+        est_messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
+    )
 
 
 def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:

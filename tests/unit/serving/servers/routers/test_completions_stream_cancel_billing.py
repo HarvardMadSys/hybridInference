@@ -40,6 +40,7 @@ from serving.storage.utils import calculate_cost
 from serving.utils import context as req_ctx
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
 )
 
 if TYPE_CHECKING:
@@ -318,6 +319,28 @@ async def test_generator_close_is_billed_like_a_cancellation():
 
     assert len(await harness.charged()) == 1
     assert harness.row()["metadata"]["usage_estimated"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_closed_stream_is_billed_for_tool_calls_and_reasoning():
+    """They are input as the messages' text is, and most of a coding agent's prompt."""
+    text = "The parser reads one token at a time. " * 200
+    call = {"id": "c1", "type": "function", "function": {"name": "edit", "arguments": text}}
+    harness = _Harness()
+    harness.session._messages = [
+        *MESSAGES,
+        {"role": "assistant", "content": None, "reasoning_content": text, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    await harness.run_then_close(
+        [_routing_chunk(), _delta_chunk({"content": "partial answer"})], "partial answer"
+    )
+
+    usage = harness.row()["usage"]
+    assert usage["prompt_tokens"] >= 2 * estimate_text_tokens(text)
+    assert [charge[1] for charge in await harness.charged()] == [
+        pytest.approx(calculate_cost(usage, PRICING))
+    ]
 
 
 @pytest.mark.asyncio

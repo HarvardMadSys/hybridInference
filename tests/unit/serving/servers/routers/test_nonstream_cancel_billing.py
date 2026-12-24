@@ -202,6 +202,28 @@ async def test_a_client_that_leaves_after_dispatch_is_billed_and_logged_as_499(
     )
 
 
+async def test_a_request_cut_off_is_billed_for_its_tool_calls(monkeypatch, mock_log_store):
+    """A tool call's arguments are input as the messages' text is."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, store, tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    call = {"id": "c1", "type": "function", "function": {"name": "edit", "arguments": PROMPT}}
+    messages = [
+        {"role": "user", "content": "Shorten the notes."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        response = await client.post("/v1/chat/completions", json=_chat(messages=messages))
+
+    assert response.status_code == 504
+    row = await _logged_row(mock_log_store)
+    assert row["usage"]["prompt_tokens"] == pytest.approx(estimate_text_tokens(PROMPT), rel=0.05)
+    assert await _charged(store, tracker._background_tasks) == pytest.approx(
+        calculate_cost(row["usage"], row["pricing"])
+    )
+
+
 async def test_a_responses_request_the_deadline_cuts_off_after_dispatch_is_billed(
     monkeypatch, mock_log_store
 ):
