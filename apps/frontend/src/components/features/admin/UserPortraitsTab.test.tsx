@@ -10,6 +10,17 @@ vi.mock('@/lib/api/admin', () => ({
   runUserPortraits: vi.fn(),
 }));
 
+const markdown = vi.hoisted(() => ({ parsed: 0 }));
+vi.mock('react-markdown', async (importOriginal) => {
+  const { default: Markdown } = await importOriginal<typeof import('react-markdown')>();
+  return {
+    default: (props: Parameters<typeof Markdown>[0]) => {
+      markdown.parsed += 1;
+      return Markdown(props);
+    },
+  };
+});
+
 import {
   getUserPortraitDay,
   getUserPortraitSettings,
@@ -153,6 +164,17 @@ describe('UserPortraitsTab', () => {
     fireEvent.change(screen.getByLabelText('Search portraits'), { target: { value: 'compilers' } });
     expect(screen.getByText('ada@example.edu')).toBeVisible();
     expect(screen.queryByText('bot@example.com')).toBeNull();
+  });
+
+  it('does not parse the portraits again for each letter of a search', async () => {
+    render(<UserPortraitsTab />);
+    await screen.findByText('ada@example.edu');
+    const parsed = markdown.parsed;
+    expect(parsed).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByLabelText('Search portraits'), { target: { value: 'example' } });
+    expect(screen.getByText('ada@example.edu')).toBeInTheDocument();
+    expect(markdown.parsed).toBe(parsed);
   });
 
   it('portrays the chosen day on request', async () => {
