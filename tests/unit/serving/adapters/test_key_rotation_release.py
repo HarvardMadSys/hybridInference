@@ -17,9 +17,13 @@ from typing import TYPE_CHECKING, Any, NoReturn
 import aiohttp
 import pytest
 
+from routing.backends import LeafBackend
+from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters.base import ModelConfig
+from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.routing_runtime.fence import RoutingSecurityGate
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator
@@ -78,14 +82,7 @@ async def _no_free_slot() -> NoReturn:
         raise UpstreamSaturated("no slot") from None
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("no_collector")
-@pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
-@pytest.mark.parametrize("second_serves", [True, False], ids=["second_serves", "every_key_fails"])
-@pytest.mark.parametrize("first", ["limited", "saturated"])
-async def test_a_request_that_changed_keys_releases_its_prompt(
-    monkeypatch: pytest.MonkeyPatch, first: str, second_serves: bool, streaming: bool
-) -> None:
+def _adapter(upstream: Any) -> OpenAICompatAdapter:
     adapter = OpenAICompatAdapter(
         ModelConfig(
             id="m",
@@ -95,8 +92,41 @@ async def test_a_request_that_changed_keys_releases_its_prompt(
             api_keys=["first", "second"],
         )
     )
+    adapter.http = upstream
+    return adapter
+
+
+async def _request(
+    adapter: OpenAICompatAdapter | LeafBackend, streaming: bool
+) -> tuple[type[Exception] | None, weakref.ref[_Prompt]]:
+    """Send one request; return what it failed with, and what is left of its prompt."""
+    prompt = _Prompt("hi")
+    messages = [{"role": "user", "content": prompt}]
+    failure = None
+    try:
+        if streaming:
+            async for _ in adapter.stream_chat_completion(messages):
+                pass
+        else:
+            await adapter.chat_completion(messages)
+    except Exception as exc:
+        failure = type(exc)
+    # The event loop closes unfinished async generators a few turns later.
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return failure, weakref.ref(prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("second_serves", [True, False], ids=["second_serves", "every_key_fails"])
+@pytest.mark.parametrize("first", ["limited", "saturated"])
+async def test_a_request_that_changed_keys_releases_its_prompt(
+    monkeypatch: pytest.MonkeyPatch, first: str, second_serves: bool, streaming: bool
+) -> None:
     upstream = _Upstream({"first"} if second_serves else {"first", "second"})
-    adapter.http = upstream  # type: ignore[assignment]
+    adapter = _adapter(upstream)
     if first == "saturated":
         take_slot = adapter._acquire_upstream_slot
 
@@ -107,26 +137,52 @@ async def test_a_request_that_changed_keys_releases_its_prompt(
         monkeypatch.setattr(adapter, "_try_upstream_slot", lambda _key: None)
         monkeypatch.setattr(adapter, "_acquire_upstream_slot", slot_for)
 
-    async def request() -> weakref.ref[_Prompt]:
-        prompt = _Prompt("hi")
-        messages = [{"role": "user", "content": prompt}]
-        try:
-            if streaming:
-                async for _ in adapter.stream_chat_completion(messages):
-                    pass
-            else:
-                await adapter.chat_completion(messages)
-        except aiohttp.ClientResponseError as exc:
-            assert exc.status == 429
-            assert not second_serves
-        else:
-            assert second_serves
-        return weakref.ref(prompt)
-
-    prompt = await request()
-    # The event loop closes unfinished async generators a few turns later.
-    for _ in range(20):
-        await asyncio.sleep(0)
+    failure, prompt = await _request(adapter, streaming)
 
     assert upstream.keys == (["first", "second"] if first == "limited" else ["second"])
+    assert failure is (None if second_serves else aiohttp.ClientResponseError)
+    assert prompt() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("second_serves", [True, False], ids=["second_serves", "second_fails"])
+async def test_a_request_whose_first_key_got_no_connection_releases_its_prompt(
+    second_serves: bool,
+) -> None:
+    class _FirstUnreachable(_Upstream):
+        def _admit(self, headers: dict[str, str]) -> None:
+            super()._admit(headers)
+            if self.keys == ["first"]:
+                # As the HTTP library does, keep the error in the frame that raises it.
+                refused = aiohttp.ClientConnectionError("connection refused")
+                raise refused
+
+    upstream = _FirstUnreachable(set() if second_serves else {"second"})
+
+    failure, prompt = await _request(_adapter(upstream), streaming=False)
+
+    assert upstream.keys == ["first", "second"]
+    assert failure is (None if second_serves else aiohttp.ClientResponseError)
+    assert prompt() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_collector")
+@pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("gated", [False, True], ids=["adapter", "gate"])
+async def test_a_request_without_a_key_releases_its_prompt(gated: bool, streaming: bool) -> None:
+    adapter = _adapter(_Upstream(set()))
+    for key in ("first", "second"):
+        assert adapter._key_pool is not None
+        adapter._key_pool.remove_key(key)
+    # The gateway asks its gate first, which refuses the route before the adapter can.
+    gate = RoutingSecurityGate() if gated else None
+    route = LeafBackend(
+        adapter, endpoint_id=endpoint_id_for_adapter(adapter), model_id="m", dispatch_gate=gate
+    )
+
+    failure, prompt = await _request(route, streaming)
+
+    assert failure is KeyPoolEmpty
     assert prompt() is None

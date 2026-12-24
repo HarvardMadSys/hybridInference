@@ -864,7 +864,11 @@ class RoutingSecurityGate:
                 )
                 empty_exc = KeyPoolEmpty.for_provider(str(provider_label))
                 empty_exc.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise empty_exc
+                try:
+                    raise empty_exc
+                finally:
+                    # The local would keep the request too (see ``serving.http.tries``).
+                    del empty_exc
 
         if policy is not None and policy.nimbus_active:
             cfg = getattr(adapter, "config", None)

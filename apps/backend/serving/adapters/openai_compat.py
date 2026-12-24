@@ -777,8 +777,12 @@ class OpenAICompatAdapter(BaseAdapter):
         role: str | None,
         *,
         pool: KeyPool | None = None,
+        sent: bool = False,
     ) -> KeyPoolExhausted:
-        """Build the pre-flight "no key for this caller" error, typed by cause.
+        """Build the "no key for this caller" error, typed by cause.
+
+        Raise it as it is returned: a local that kept it would keep the request too
+        (see ``serving.http.tries``). ``sent`` says that another key was already used.
 
         Must classify the same way ``KeyPool.acquire`` does, because the surfaces
         and the health logs tell the errors apart. A pool holding no key at all
@@ -790,15 +794,21 @@ class OpenAICompatAdapter(BaseAdapter):
         muted (an endpoint problem) as a tier problem.
         """
         target_pool = pool if pool is not None else self._key_pool
+        error: KeyPoolExhausted
         if target_pool is None or target_pool.size() <= 0:
-            return KeyPoolEmpty.for_provider(provider)
-        message = (
-            f"No active API keys for provider {provider!r} available to "
-            f"role={role or 'unrestricted'}"
-        )
-        if role is not None and target_pool.can_serve_role(None, caller=req_ctx.caller()):
-            return KeyPoolRoleRestricted(message)
-        return KeyPoolExhausted(message)
+            error = KeyPoolEmpty.for_provider(provider)
+        else:
+            message = (
+                f"No active API keys for provider {provider!r} available to "
+                f"role={role or 'unrestricted'}"
+            )
+            if role is not None and target_pool.can_serve_role(None, caller=req_ctx.caller()):
+                error = KeyPoolRoleRestricted(message)
+            else:
+                error = KeyPoolExhausted(message)
+        if not sent:
+            error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+        return error
 
     def has_capacity_for_role(self, role: str | None) -> bool:
         """Whether this adapter can serve *role* right now.
@@ -1244,9 +1254,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if max_attempts <= 0:
                 if self._key_pool is not lease_pool:
                     continue
-                err = self._no_usable_key_error(provider, role, pool=lease_pool)
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise err
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
             refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
@@ -1344,6 +1352,13 @@ class OpenAICompatAdapter(BaseAdapter):
                             if refused:
                                 policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
+                    if refused:
+                        # Whatever this key brings replaces them. The HTTP library keeps the
+                        # error of a connection it could not open, and its traceback would
+                        # keep the request.
+                        from routing.routers import release_errors
+
+                        release_errors(refused)
                     try:
                         sent_any_upstream = True
                         response = await self.http.json_post(
@@ -1409,14 +1424,9 @@ class OpenAICompatAdapter(BaseAdapter):
                 if not sent_any_upstream:
                     refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise refused[-1]
-            err = self._no_usable_key_error(provider, role, pool=lease_pool)
-            if not sent_any_upstream:
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-            raise err
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        err = self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
-        err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-        raise err
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     async def _open_stream_with_pool(
         self,
@@ -1515,9 +1525,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if max_attempts <= 0:
                 if self._key_pool is not lease_pool:
                     continue
-                err = self._no_usable_key_error(provider, role, pool=lease_pool)
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise err
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
             refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
@@ -1700,14 +1708,9 @@ class OpenAICompatAdapter(BaseAdapter):
                 if not sent_any_upstream:
                     refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise refused[-1]
-            err = self._no_usable_key_error(provider, role, pool=lease_pool)
-            if not sent_any_upstream:
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-            raise err
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        err = self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
-        err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-        raise err
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     def _build_url(self) -> str:
         """Build full endpoint URL (standard OpenAI path)."""
