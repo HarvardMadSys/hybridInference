@@ -1650,6 +1650,14 @@ msgid "MiniMax API (MiniMax usage profile)"
 msgstr "MiniMax API（MiniMax 用量 profile）"
 
 #: ../operator/adding-models.md
+msgid "`opencode_go`"
+msgstr "`opencode_go`"
+
+#: ../operator/adding-models.md
+msgid "OpenCode Go, OpenCode's subscription, for your own use only. See [OpenCode Go routes](#opencode-go-routes)"
+msgstr "OpenCode Go，即 OpenCode 的订阅，仅供自己使用。见 [OpenCode Go 路由](#opencode-go-routes)"
+
+#: ../operator/adding-models.md
 msgid "`openrouter`"
 msgstr "`openrouter`"
 
@@ -1792,6 +1800,42 @@ msgstr "402 和 403 本身不计入熔断，但在 `api_keys:` 池中会轮换�
 #: ../operator/adding-models.md:649
 msgid "403 doesn't page, because providers also use it to refuse single requests."
 msgstr "403 不触发告警，因为 provider 也会用它拒绝单个请求。"
+
+#: ../operator/adding-models.md
+msgid "OpenCode Go routes"
+msgstr "OpenCode Go 路由"
+
+#: ../operator/adding-models.md
+msgid "[OpenCode Go](https://opencode.ai/docs/go/) is a subscription you call with an API key. Its [terms](https://opencode.ai/legal/terms-of-service) allow only your own internal use, not use for a third party or resale. Use it on a gateway you run for yourself, never on one that serves other people. `required_role: admin` keeps its models to administrators."
+msgstr "[OpenCode Go](https://opencode.ai/docs/go/) 是一种用 API key 调用的订阅。它的[条款](https://opencode.ai/legal/terms-of-service)只允许你自己内部使用，不允许供第三方使用或转售。只在为自己运行的网关上使用它，不要用在为他人服务的网关上。`required_role: admin` 会让它的模型只对管理员开放。"
+
+#: ../operator/adding-models.md
+msgid "Add the key as `OPENCODE_GO_API_KEY` in **Admin → Settings** and run `make restart s=backend`. **OpenCode Go** then appears as a provider in **Admin → Routing**."
+msgstr "在 **Admin → Settings** 中把 key 添加为 `OPENCODE_GO_API_KEY`，然后运行 `make restart s=backend`。之后 **OpenCode Go** 会作为 provider 出现在 **Admin → Routing** 中。"
+
+#: ../operator/adding-models.md
+msgid "In **Create model**, choose it, keep the base URL and set the provider model id to one that `https://opencode.ai/inference/go/v1/models` lists."
+msgstr "在 **Create model** 中选择它，保留 base URL，并把上游模型 id 设为 `https://opencode.ai/inference/go/v1/models` 列出的一个。"
+
+#: ../operator/adding-models.md
+msgid "In `MODEL_CATALOG`, the same route is:"
+msgstr "在 `MODEL_CATALOG` 中，同一条路由写作："
+
+#: ../operator/adding-models.md
+msgid "The gateway also sends:"
+msgstr "网关还会发送："
+
+#: ../operator/adding-models.md
+msgid "`x-opencode-session`, which Go requires. It stays the same for a whole conversation: a digest of the caller and the session the client declared or, without one, of the conversation's opening. The client's own session id isn't sent."
+msgstr "`x-opencode-session`，Go 要求提供它。它在整个对话中保持不变：由调用方和客户端声明的会话算出的摘要；客户端没有声明会话时，改用对话的开头。客户端自己的会话 id 不会被发送。"
+
+#: ../operator/adding-models.md
+msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves. A `User-Agent` in the route's `extra_headers` replaces it."
+msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。路由的 `extra_headers` 中的 `User-Agent` 会替换它。"
+
+#: ../operator/adding-models.md
+msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that. RouteWise can't read what is left of the plan unless a [backend extension](../developer/backend-extensions.md) registers a quota source for it."
+msgstr "Go 按 5 小时、每周和每月限制用量。达到上限时它会拒绝请求：请求回退到该模型的其他路由，熔断告警会把它视为套餐用尽。如果你的 OpenCode 账户开启了 **Use balance**，Go 会改为从余额扣费，而网关看不到这一点。除非有[后端扩展](../developer/backend-extensions.md)为它注册配额来源，否则 RouteWise 无法读取套餐的剩余用量。"
 
 #: ../operator/adding-models.md:651
 msgid "Troubleshooting"

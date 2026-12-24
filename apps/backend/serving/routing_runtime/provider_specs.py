@@ -35,6 +35,7 @@ __all__ = [
     "warn_of_custom_providers_under_reserved_names",
 ]
 
+_OPENCODE_GO_API_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 _ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
 _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
@@ -44,6 +45,7 @@ _PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "kimi": "https://api.moonshot.ai/v1",
     "minimax": "https://api.minimax.io/v1",
     "ollama": "https://ollama.com/v1",
+    "opencode_go": _OPENCODE_GO_API_BASE_URL,
     "openrouter": OPENROUTER_API_BASE_URL,
     "sglang": "http://host.docker.internal:8001/v1",
     "vllm": "http://host.docker.internal:8002/v1",
@@ -130,6 +132,13 @@ _BUILT_IN_TARGETS: dict[str, ProviderTarget] = {
         kind="minimax",
         key_provider="minimax",
         default_base_url=_BASE_URL_SETTINGS["minimax"][1],
+    ),
+    "opencode_go": ProviderTarget(
+        provider="opencode_go",
+        label="OpenCode Go",
+        kind="opencode_go",
+        key_provider="opencode_go",
+        default_base_url=_OPENCODE_GO_API_BASE_URL,
     ),
     "openrouter": ProviderTarget(
         provider="openrouter",

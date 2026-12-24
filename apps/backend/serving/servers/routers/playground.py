@@ -143,6 +143,7 @@ _PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "sglang": "SGLang",
     "deepseek": "DeepSeek",
     "minimax": "Minimax",
+    "opencode_go": "OpenCode Go",
 }
 
 
@@ -152,6 +153,7 @@ _BASE_URL_DISPLAY_NAMES: dict[str, str] = {
     "api.featherless.ai": "Featherless AI",
     "ollama.com": "Ollama",
     "api.z.ai": "ZAI",
+    "opencode.ai": "OpenCode",
     "api.together.ai": "Together AI",
 }
 

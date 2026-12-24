@@ -29,6 +29,7 @@ from serving.adapters import (
     GeminiAdapter,
     ModelConfig,
     OpenAICompatAdapter,
+    OpenCodeGoAdapter,
     OpenRouterAdapter,
 )
 from serving.adapters.base import (
@@ -298,6 +299,7 @@ RESERVED_PROVIDER_LABELS = {
     "ollama",
     "openai",
     "openai_compat",
+    "opencode_go",
     "openrouter",
     "router",
     "sglang",
@@ -374,7 +376,9 @@ def parse_openrouter_kind(kind: str) -> tuple[str, str | None]:
 # ``include_usage_in_stream`` explicitly, true or false, and that value wins.
 # The set is a statement about the protocol each kind speaks, never about who
 # owns the endpoint -- a provider label in the catalog says nothing about it.
-_STREAM_USAGE_DEFAULT_KINDS = frozenset({"deepseek", "zai", "kimi", "minimax", "sglang", "vllm"})
+_STREAM_USAGE_DEFAULT_KINDS = frozenset(
+    {"deepseek", "zai", "kimi", "minimax", "opencode_go", "sglang", "vllm"}
+)
 
 #: Why a route that hides its reasoning must ask for stream usage: the catalog
 #: refuses the declaration with it, and Admin's route editor a route it would
@@ -991,7 +995,7 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
     Args:
         kind: Adapter kind (``"vllm"``, ``"sglang"``, ``"claude"``, ``"deepseek"``, ``"gemini"``, ``"zai"``,
               ``"kimi"``, ``"minimax"``, ``"chutes"``, ``"featherless"``, ``"ollama"``,
-              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
+              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"opencode_go"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
         cfg: ``ModelConfig`` keyword arguments.
 
     Returns:
@@ -1069,6 +1073,8 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
 
     if kind == "openrouter":
         return OpenRouterAdapter(model_cfg)
+    if kind == "opencode_go":
+        return OpenCodeGoAdapter(model_cfg)
 
     if kind == "claude":
         return ClaudeAdapter(model_cfg)
