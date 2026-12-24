@@ -1798,8 +1798,12 @@ class PostgresOrganizationsMixin:
             f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
         )
         async with self._pool.acquire() as conn:
-            total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
-            rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
+            async with conn.transaction():
+                # The joins of these sums are estimated at billions of rows, so
+                # compiling them would take longer than running them.
+                await conn.execute(user_usage_rollup.NO_JIT_SQL)
+                total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
+                rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
             if not with_period:
                 for row in rows:
                     row["period_figures"] = False

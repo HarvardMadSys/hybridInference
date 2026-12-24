@@ -19,7 +19,8 @@ from serving.storage import organizations as orgs, sso as sso_store
 from serving.storage.base import CostIncrement
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
-from tests.fixtures import organizations_store as fixtures
+from serving.storage.postgres_operational import PostgresOperationalStore
+from tests.fixtures import organizations_store as fixtures, postgres
 from tests.fixtures.organizations_store import (
     ORG_ADMIN,
     PLATFORM,
@@ -601,6 +602,33 @@ async def test_the_members_are_ordered_by_the_share_of_the_limit_that_the_month_
     assert smallest_first == [quarter, nearly, zero, unlimited]
     # 500 of 1,000 is between 90% and 25%.
     assert with_a_default == [zero, nearly, unlimited, quarter]
+
+
+async def test_the_member_list_is_read_without_compiling_its_queries(store):
+    """From about 200 members on, compiling the page's query took longer than running it."""
+    op_store, _pool = store
+    await _organization(op_store, "ab", ("itest-ab-campus", [await _account(op_store, "ab1")]))
+    today = datetime.now(UTC).date()
+    sent: list[str] = []
+
+    async def _record(conn) -> None:
+        conn.add_query_logger(lambda query: sent.append(query.query))
+
+    recorded = await postgres.create_pool(min_size=1, max_size=1, init=_record)
+    try:
+        total, _rows = await PostgresOperationalStore(recorded).list_organization_members(
+            "o-itest-ab", first_day=today, last_day=today
+        )
+    finally:
+        await recorded.close()
+
+    assert total == 1
+    # The setting ends with its transaction, so both reads have to be in it.
+    setting = sent.index("SET LOCAL jit = off")
+    begin, _setting, count, page, commit = sent[setting - 1 : setting + 4]
+    assert (begin, commit) == ("BEGIN;", "COMMIT;")
+    assert "SELECT COUNT(*) FROM scope" in count
+    assert "LIMIT $" in page
 
 
 async def test_the_limits_are_set_cleared_and_audited(store):
