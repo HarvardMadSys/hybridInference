@@ -232,6 +232,112 @@ def format_sse_frame(chunk: Any) -> Any:
     return chunk
 
 
+class ReusableTimeout:
+    """Reusable per-await deadline using lazy ``TimerHandle`` re-arming.
+
+    Enter with a synchronous ``with timer.arm(delay):`` around each ``await``
+    in a streaming loop and call :meth:`close` in ``finally``. Avoids
+    allocating an ``asyncio.Timeout`` object and inserting/cancelling a
+    ``TimerHandle`` in the event loop on every frame, while preserving exact
+    per-await timeout, backpressure pause (clock dormant while yielded), and
+    external-cancellation semantics.
+    """
+
+    __slots__ = (
+        "_cancelling",
+        "_deadline",
+        "_expired",
+        "_handle",
+        "_handle_when",
+        "_loop",
+        "_task",
+    )
+
+    def __init__(self) -> None:
+        """Bind to the running event loop; no timer is armed until :meth:`arm`."""
+        self._loop = asyncio.get_running_loop()
+        self._task: asyncio.Task[Any] | None = None
+        self._handle: asyncio.Handle | None = None
+        self._handle_when = 0.0
+        self._deadline: float | None = None
+        self._cancelling = 0
+        self._expired = False
+
+    def arm(self, delay: float) -> ReusableTimeout:
+        """Arm the deadline for *delay* seconds from now and return *self*."""
+        loop = self._loop
+        task = asyncio.current_task(loop)
+        if task is None:
+            raise RuntimeError("ReusableTimeout must be used inside an asyncio Task")
+        now = loop.time()
+        deadline = now + delay
+        self._task = task
+        self._deadline = deadline
+        self._expired = False
+        self._cancelling = task.cancelling()
+        handle = self._handle
+        if handle is None or delay <= 0 or deadline < self._handle_when:
+            if handle is not None:
+                handle.cancel()
+            if delay <= 0:
+                self._handle = loop.call_soon(self._on_timeout)
+                self._handle_when = now
+            else:
+                self._handle = loop.call_at(deadline, self._on_timeout)
+                self._handle_when = deadline
+        return self
+
+    def __enter__(self) -> ReusableTimeout:
+        """Enter the armed timeout window."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> None:
+        """Disarm the active await without cancelling the underlying handle."""
+        task = self._task
+        self._deadline = None
+        self._task = None
+        if self._expired:
+            self._expired = False
+            if (
+                task is not None
+                and task.uncancel() <= self._cancelling
+                and exc_type is not None
+                and issubclass(exc_type, asyncio.CancelledError)
+            ):
+                raise TimeoutError from exc_val
+
+    def _on_timeout(self) -> None:
+        self._handle = None
+        deadline = self._deadline
+        if deadline is None:
+            return
+        if deadline > self._handle_when:
+            now = self._loop.time()
+            if now < deadline:
+                self._handle = self._loop.call_at(deadline, self._on_timeout)
+                self._handle_when = deadline
+                return
+        self._deadline = None
+        task = self._task
+        if task is not None:
+            self._expired = True
+            task.cancel()
+
+    def close(self) -> None:
+        """Cancel any pending timer handle; safe to call multiple times."""
+        self._deadline = None
+        self._task = None
+        handle = self._handle
+        if handle is not None:
+            handle.cancel()
+            self._handle = None
+
+
 async def pump_stream(source: AsyncIterator[Any], queue: asyncio.Queue, *, end: object) -> None:
     """Read *source* into *queue*: each chunk, an exception as an item, then *end*.
 
