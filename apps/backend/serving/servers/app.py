@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from ..config.settings import get_settings
 from ..utils.logging import attach_quiet_access_filter
 from ..utils.tokens import start_encoding_loader, stop_encoding_loader
-from . import allocator, bootstrap, restart
+from . import allocator, bootstrap, gc_tuning, restart
 from .handoff import HandoffMiddleware
 from .idle_connection import install_idle_connection_timeout
 from .middleware.body_limit import RequestBodyLimitMiddleware
@@ -112,7 +112,8 @@ async def lifespan(app: FastAPI):
         async with rag.docs_mcp_transport(app):
             # Again for any route added during startup; costs nothing without one.
             _compile_routes(app)
-            yield
+            with gc_tuning.serving_gc():
+                yield
     finally:
         try:
             await bootstrap.shutdown(services)
