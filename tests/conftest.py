@@ -375,7 +375,7 @@ def _reset_unresolved_hosts():
     """Let each test's route rebuilds look up every host afresh.
 
     A rebuild that could not resolve a route's host refuses it again without a
-    lookup for a minute (``serving.servers.routers.admin.provider_routes``), in
+    lookup for a minute (``serving.routing_runtime.specs``), in
     a process-wide table: without this, a name one test's stand-in resolver
     failed would stay unresolved for the next test in that worker. The table
     is empty until the module is imported, so a test that never imports it
@@ -383,12 +383,9 @@ def _reset_unresolved_hosts():
     """
 
     def forget() -> None:
-        specs_module = sys.modules.get("serving.routing_runtime.specs")
-        if specs_module is not None:
-            specs_module.reset_unresolved_host_state()
-        module = sys.modules.get("serving.servers.routers.admin.provider_routes")
+        module = sys.modules.get("serving.routing_runtime.specs")
         if module is not None:
-            module.reset_unresolved_host_state()
+            module._reset_unresolved_host_state()
 
     forget()
     yield

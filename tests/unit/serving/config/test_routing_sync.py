@@ -203,6 +203,42 @@ async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     assert sync.state == "failed" and sync.version is None
 
 
+async def test_housekeeping_retries_late_removals_and_catalog_retirement():
+    """Late removals wait for route states that were read, and run once they succeed."""
+    states = SimpleNamespace(
+        ready=False, load_all=AsyncMock(side_effect=[RuntimeError("database unavailable"), True])
+    )
+    removals = AsyncMock(side_effect=[RuntimeError("route table busy"), None])
+    retire = AsyncMock(side_effect=[RuntimeError("catalog unreadable"), None, None, None])
+    services = SimpleNamespace(route_state_resolver=states)
+    sync = RoutingSynchronizer(
+        services, None, late_route_removals=removals, retire_catalog_models=retire
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    removals.assert_not_awaited()  # never on a guessed (empty) snapshot
+
+    for _ in range(3):
+        states.ready = True
+        await sync._run_periodic_housekeeping(changed=False)
+
+    assert removals.await_count == 2  # the failed pass is retried, a completed one is not
+    assert [call.args for call in retire.await_args_list] == [(services,)] * 4
+
+
+async def test_housekeeping_reports_zeroed_routes_only_after_a_change():
+    router, report = object(), Mock()
+    sync = RoutingSynchronizer(
+        SimpleNamespace(router=router), None, report_weight_divergence=report
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    report.assert_not_called()
+
+    await sync._run_periodic_housekeeping(changed=True)
+    report.assert_called_once_with(router)
+
+
 async def test_unconfigured_reconciler_fails_explicitly_without_delaying_revocation(monkeypatch):
     conn = _snapshot_connection({"one": 2})
     pool = SimpleNamespace(acquire=lambda: Context(conn))

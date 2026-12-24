@@ -261,16 +261,6 @@ async def _remove_provider_from_catalog_with_models(
     return removed_routes, removed_models, dropped_ids
 
 
-async def _remove_provider_from_catalog(
-    provider_slug: str, *, updated_by: str | None
-) -> tuple[int, int]:
-    """Drop one provider's routes from the stored model catalog."""
-    removed_routes, removed_models, _dropped = await _remove_provider_from_catalog_with_models(
-        provider_slug, updated_by=updated_by
-    )
-    return removed_routes, removed_models
-
-
 def _strip_chat_completions(base_url: str) -> None:
     lowered = base_url.rstrip("/").lower()
     if lowered.endswith("/chat/completions"):

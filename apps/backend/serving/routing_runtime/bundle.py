@@ -1140,7 +1140,6 @@ class LiveRoutingTable:
             registry._cache[bundle.model_id] = cached_router
             for alias in bundle.aliases:
                 registry._cache[alias] = cached_router
-            registry._bump_router_revision(bundle.model_id)
 
         managed = getattr(services, "managed_routers", None)
         if isinstance(managed, list):

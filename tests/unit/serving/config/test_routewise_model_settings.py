@@ -169,13 +169,8 @@ async def test_apply_replaces_all_four_fields_and_reconciles_probe_task():
     assert isinstance(router, RouteWiseRouter)
     await router.start()
 
-    await apply_routewise_settings_to_router(
-        resolver,
-        registry,
-        "model",
-        router,
-        refresh_probe_task=True,
-    )
+    await apply_routewise_settings_to_router(resolver, registry, "model", router)
+    await router.refresh_probe_task()
 
     assert router.config.budget_alpha == 0.25
     assert router.config.latency_slo_sec == 1.5

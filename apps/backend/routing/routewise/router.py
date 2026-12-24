@@ -1436,10 +1436,6 @@ class RouteWiseRouter:
         self._bundle_lease_source = source
         self._inflight_bundle_lease_fork = inflight_fork_source or source
 
-    def _fork_inflight_bundle_lease(self) -> Any:
-        source = self._inflight_bundle_lease_fork
-        return source() if callable(source) else None
-
     async def _probe_endpoint(
         self,
         endpoint_id: str,

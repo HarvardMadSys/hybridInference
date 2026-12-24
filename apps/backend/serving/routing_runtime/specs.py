@@ -75,8 +75,6 @@ __all__ = [
     "preserved_catalog_route_metadata",
     "refuse_openrouter_pin_elsewhere",
     "refuse_query_or_fragment",
-    "relabelled_analytics_label",
-    "reset_unresolved_host_state",
     "resolve_base_url_host",
     "resolve_openrouter_endpoint_pricing_with_status",
     "route_type_policy",
@@ -224,7 +222,7 @@ def _capability_config_fields(
     }
 
 
-def relabelled_analytics_label(config: Any) -> str | None:
+def _relabelled_analytics_label(config: Any) -> str | None:
     """Return a catalog route's custom ``config.provider`` analytics label, if relabelled."""
     label = str(getattr(config, "provider", "") or "")
     meta = getattr(config, "route_metadata", None) or {}
@@ -248,7 +246,7 @@ def preserved_catalog_route_metadata(config: Any) -> dict[str, Any] | None:
         for key in ("explicit_endpoint_id", "local_quota_fallback"):
             if key in meta and meta[key] is not None:
                 kept[key] = thaw_value(meta[key])
-    analytics_label = relabelled_analytics_label(config)
+    analytics_label = _relabelled_analytics_label(config)
     if analytics_label is not None:
         kept["_analytics_label"] = analytics_label
     return kept or None
@@ -954,7 +952,7 @@ def origin_text(origin: _UrlOrigin) -> str:
     return f"{scheme}://{shown}" if port == _DEFAULT_PORTS[scheme] else f"{scheme}://{shown}:{port}"
 
 
-def reset_unresolved_host_state() -> None:
+def _reset_unresolved_host_state() -> None:
     """Clear the negative DNS cache used during background rebuilds (for tests)."""
     _UNRESOLVED_HOSTS.clear()
 
@@ -1330,7 +1328,7 @@ def compile_endpoint(
     if analytics_label is None and spec.origin in ("catalog", "catalog_override"):
         if template_config is not None:
             if spec.extra_route_metadata is None:
-                analytics_label = relabelled_analytics_label(template_config)
+                analytics_label = _relabelled_analytics_label(template_config)
         elif spec.origin == "catalog" and spec.route_provider:
             try:
                 base_up, _pin = parse_openrouter_kind(spec.upstream_provider)

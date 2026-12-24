@@ -28,8 +28,8 @@ from serving.routing_runtime import (
     specs as runtime_specs,
 )
 from serving.routing_runtime.errors import BaseUrlNotResolvedError
+from serving.routing_runtime.refresh import _reload_effective_route_state
 from serving.servers import bootstrap
-from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
     nimbus,
@@ -962,9 +962,9 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
     started, done = asyncio.Event(), asyncio.Event()
     poll = None
 
-    async def tick(action, **kwargs):
+    async def reload():
         started.set()
-        await action()
+        await resolver.load_all()
 
     async def load():
         nonlocal poll
@@ -974,7 +974,7 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
             await done.wait()
         elif not started.is_set():
             if overlap == "poll":
-                poll = asyncio.create_task(bootstrap._refresh_offload_route_snapshots(resolver))
+                poll = asyncio.create_task(reload())
                 await asyncio.wait_for(started.wait(), timeout=5)
             else:
                 # An unrelated write can fence the in-flight reload, even with a poll lock.
@@ -982,7 +982,6 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
                 started.set()
         return rows
 
-    monkeypatch.setattr(bootstrap, "_run_periodic_refresh", tick)
     monkeypatch.setattr(store, "list_settings", load)
     try:
         applied = await observer.routing_sync.refresh()
@@ -1355,12 +1354,14 @@ async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, mo
             default_base_url="",
             model_ids=frozenset(["catalog-model"]),
         )
-        remove = AsyncMock(return_value=(1, 1))
         monkeypatch.setattr(
             provider_definitions, "_configured_provider_specs", lambda: {"sglang": spec}
         )
         monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
-        monkeypatch.setattr(provider_definitions, "_remove_provider_from_catalog", remove)
+        remove = AsyncMock(return_value=(1, 1, []))
+        monkeypatch.setattr(
+            provider_definitions, "_remove_provider_from_catalog_with_models", remove
+        )
         refused = await client.delete("/admin/provider-definitions/sglang")
         assert refused.status_code == 409, refused.text
         remove.assert_not_awaited()

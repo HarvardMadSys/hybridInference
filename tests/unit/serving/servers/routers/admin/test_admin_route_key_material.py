@@ -1,6 +1,6 @@
 """Which key a route install uses, and what an admin sees when verification fails.
 
-``_resolve_key_material`` picks the key material for every route, candidate and
+``_resolve_credentials_http`` picks the key material for every route, candidate and
 model install: all of the provider's active keys, one settings ("env") key by
 id, or one row from the Keys tab. A disabled key must not be selectable, by id
 or otherwise, a row belonging to another provider must not be borrowed, and a
@@ -99,9 +99,10 @@ def _unique(values: list[str]) -> list[str]:
 
 
 async def _resolve(store, api_key_id=None, provider="zai"):
-    return await provider_routes._resolve_key_material(
+    credentials = await provider_routes._resolve_credentials_http(
         store, key_provider=provider, api_key_id=api_key_id
     )
+    return credentials.api_key, credentials.api_keys
 
 
 async def _status(store, api_key_id=None) -> tuple[int, str]:

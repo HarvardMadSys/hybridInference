@@ -12,7 +12,6 @@ import asyncio
 import contextlib
 import datetime as dt
 import functools
-import random
 from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
@@ -52,12 +51,6 @@ from serving.http import AsyncHTTPClient
 from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
-from serving.routing_runtime.refresh import (
-    EffectiveRouteRefreshState as _EffectiveRouteRefreshState,
-    effective_refresh_state as _effective_refresh_state,
-    reload_effective_route_resolvers as _runtime_reload_effective_route_resolvers,
-    reload_effective_route_state as _runtime_reload_effective_route_state,
-)
 from serving.servers.routewise_compat import (
     ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
@@ -96,7 +89,6 @@ from .registry import (
     ModelRegistrationInfo,
     register_from_models_document,
 )
-from .routewise_rebuild import rebuild_cached_routewise_routers
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -132,28 +124,6 @@ def _describe_exc(exc: BaseException) -> str:
 
 class _RouteWiseRouterTypeError(TypeError):
     """Signal that a declared RouteWise strategy returned the wrong type."""
-
-
-async def _reload_effective_route_state(
-    resolver: Any,
-    model_router_registry: ModelRouterRegistry | None,
-    refresh_state: _EffectiveRouteRefreshState | None = None,
-) -> bool:
-    """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
-    return await _runtime_reload_effective_route_state(
-        resolver,
-        model_router_registry,
-        refresh_state,
-        rebuild_fn=rebuild_cached_routewise_routers,
-    )
-
-
-async def reload_effective_route_resolvers(services: Any) -> None:
-    """Apply committed weights and exclusions before publishing new route tables."""
-    await _runtime_reload_effective_route_resolvers(
-        services,
-        rebuild_fn=rebuild_cached_routewise_routers,
-    )
 
 
 def _collect_routewise_routers(
@@ -233,7 +203,7 @@ def _report_route_weight_divergence(router: Any | None) -> None:
     """Announce routes whose runtime weight no longer matches their config.
 
     Never lets a diagnostic abort the caller: this runs in bootstrap and inside
-    the refresh loops, and losing route weights over a logging fault would be a
+    the routing refresh, and losing route weights over a logging fault would be a
     strictly worse outcome than losing the log line.
     """
     if router is None or not hasattr(router, "log_route_weight_divergence"):
@@ -277,151 +247,6 @@ async def _run_periodic_refresh(
             await action()
         except Exception:
             logger.warning(failure_message, exc_info=True)
-
-
-async def _run_effective_route_refresh(
-    resolver: Any,
-    model_router_registry: ModelRouterRegistry | None,
-    *,
-    interval_seconds: float,
-    rebuild_pending: bool,
-    router: Any | None,
-    failure_message: str,
-) -> None:
-    """Periodically reload an effective-route resolver and report weight divergence."""
-    refresh_state = _effective_refresh_state(resolver)
-    if rebuild_pending:
-        refresh_state.rebuild_pending = True
-
-    async def _step() -> None:
-        changed = await _reload_effective_route_state(
-            resolver,
-            model_router_registry,
-            refresh_state,
-        )
-        if changed:
-            # The report itself is deduplicated on the divergence set, so a
-            # reload that changed a model this router does not serve costs
-            # one walk of the route table and no log line.
-            _report_route_weight_divergence(router)
-
-    await _run_periodic_refresh(
-        _step,
-        interval_seconds=interval_seconds,
-        failure_message=failure_message,
-    )
-
-
-async def _refresh_weight_override_snapshots(
-    resolver: WeightOverrideResolver,
-    model_router_registry: ModelRouterRegistry | None = None,
-    *,
-    interval_seconds: float = 10.0,
-    rebuild_pending: bool = False,
-    router: Any | None = None,
-) -> None:
-    """Periodically reload route weight overrides so workers converge after admin edits."""
-    await _run_effective_route_refresh(
-        resolver,
-        model_router_registry,
-        interval_seconds=interval_seconds,
-        rebuild_pending=rebuild_pending,
-        router=router,
-        failure_message="Route weight override snapshot refresh failed",
-    )
-
-
-async def _refresh_disabled_provider_snapshots(
-    resolver: DisabledProviderResolver,
-    model_router_registry: ModelRouterRegistry | None = None,
-    *,
-    interval_seconds: float = 10.0,
-    rebuild_pending: bool = False,
-    router: Any | None = None,
-) -> None:
-    """Periodically reload the disabled-provider set so workers converge after admin edits."""
-    await _run_effective_route_refresh(
-        resolver,
-        model_router_registry,
-        interval_seconds=interval_seconds,
-        rebuild_pending=rebuild_pending,
-        router=router,
-        failure_message="Disabled provider snapshot refresh failed",
-    )
-
-
-async def _apply_and_refresh_routes(
-    resolver: WeightOverrideResolver | DisabledProviderResolver,
-    model_router_registry: ModelRouterRegistry,
-    router: Any,
-    refresh: Callable[..., Awaitable[None]],
-) -> asyncio.Task[Any]:
-    """Load *resolver*, already attached to the shared router, and start its *refresh* loop.
-
-    The loop starts even when the first load fails, and retries it: otherwise
-    one failed read would leave this process ignoring what administrators set
-    until a restart. RouteWise routers were constructed before the operational
-    store, so they are rebuilt to ingest the effective weights.
-    """
-    rebuild_pending = False
-    try:
-        await resolver.load_all()
-        rebuild_cached_routewise_routers(model_router_registry)
-    except Exception:
-        rebuild_pending = True
-        logger.warning(
-            "%s was not applied at boot; retrying in the background",
-            type(resolver).__name__,
-            exc_info=True,
-        )
-    return _spawn_background_task(
-        refresh(resolver, model_router_registry, rebuild_pending=rebuild_pending, router=router)
-    )
-
-
-async def _refresh_route_state_snapshots(
-    resolver: RouteStateResolver,
-    model_router_registry: ModelRouterRegistry | None = None,
-    *,
-    interval_seconds: float = 10.0,
-    router: Any | None = None,
-    apply_removals: Callable[[], Awaitable[None]] | None = None,
-    services: Any | None = None,
-) -> None:
-    """Periodically reload disabled/removed routes so workers converge after admin edits.
-
-    ``apply_removals`` is what boot could not do: take deleted config routes
-    out of the route table. It runs once, after the first reload that
-    succeeds, and again on the next one if it fails. ``services`` lets the
-    same pass drop a config model the stored catalog no longer lists, which
-    is how a model removed on another process leaves this one.
-    """
-    refresh_state = _effective_refresh_state(resolver)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            changed = await _reload_effective_route_state(
-                resolver,
-                model_router_registry,
-                refresh_state,
-            )
-            if apply_removals is not None:
-                await apply_removals()
-                apply_removals = None
-            if services is not None:
-                # Its own try: a catalog read must not skip route-state reloads.
-                try:
-                    from serving.servers.routers.admin.provider_routes import (
-                        retire_models_removed_from_catalog,
-                    )
-
-                    await retire_models_removed_from_catalog(services)
-                except Exception:
-                    logger.warning("Catalog model retirement failed", exc_info=True)
-            if changed:
-                _report_route_weight_divergence(router)
-        except Exception:
-            logger.warning("Route state snapshot refresh failed", exc_info=True)
 
 
 async def _attach_route_states(router: Any, store: Any) -> RouteStateResolver:
@@ -525,23 +350,6 @@ async def _attach_batch_routes(
     return resolver
 
 
-async def _refresh_offload_route_snapshots(
-    resolver: OffloadRouteResolver,
-    *,
-    interval_seconds: float = 10.0,
-) -> None:
-    """Periodically reload offload routes so workers converge after admin edits.
-
-    No RouteWise rebuild follows a change: offload is a FixedRouter behavior,
-    read from the resolver on each request, and RouteWise ignores it.
-    """
-    await _run_periodic_refresh(
-        resolver.load_all,
-        interval_seconds=interval_seconds,
-        failure_message="Offload route snapshot refresh failed",
-    )
-
-
 async def _refresh_experiment_snapshots(
     resolver: ExperimentResolver,
     *,
@@ -586,8 +394,6 @@ async def _apply_cached_routewise_model_settings(
     resolver: RouteWiseSettingsResolver,
     registry: ModelRouterRegistry,
     transition_locks: dict[str, asyncio.Lock],
-    *,
-    refresh_probe_task: bool,
 ) -> None:
     """Apply effective settings to each cached canonical RouteWise router."""
     seen_models: set[str] = set()
@@ -608,12 +414,11 @@ async def _apply_cached_routewise_model_settings(
                     registry,
                     canonical_model_id,
                     router_obj,
-                    refresh_probe_task=refresh_probe_task,
                 )
         except Exception as exc:
             # One unhealthy router must not prevent other models from
-            # converging. Re-raise after the batch so callers still know the
-            # refresh was incomplete and the polling loop retries it.
+            # converging. Re-raise after the batch so the caller still knows
+            # that not every router has its settings.
             if first_error is None:
                 first_error = exc
             logger.warning(
@@ -623,36 +428,6 @@ async def _apply_cached_routewise_model_settings(
             )
     if first_error is not None:
         raise first_error
-
-
-async def _refresh_routewise_model_settings(
-    resolver: RouteWiseSettingsResolver,
-    registry: ModelRouterRegistry,
-    transition_locks: dict[str, asyncio.Lock],
-    *,
-    interval_seconds: float = 10.0,
-) -> None:
-    """Poll scoped settings so all workers converge after one admin write."""
-    # Workers typically boot together. Stagger the first read so they do not
-    # all scan site_settings in the same instant; later reads retain the fixed
-    # upper-bound convergence interval.
-    poll_interval = max(0.1, float(interval_seconds))
-    await asyncio.sleep(random.uniform(0.0, poll_interval))
-    while True:
-        try:
-            await resolver.load_all()
-            # Re-apply even when the DB snapshot is unchanged. This is cheap
-            # for unchanged routers and retries a prior transient live-apply
-            # failure that happened after the resolver had accepted a snapshot.
-            await _apply_cached_routewise_model_settings(
-                resolver,
-                registry,
-                transition_locks,
-                refresh_probe_task=True,
-            )
-        except Exception:
-            logger.warning("Per-model RouteWise settings refresh failed", exc_info=True)
-        await asyncio.sleep(poll_interval)
 
 
 async def _bootstrap_routewise_from_logs(
@@ -1876,16 +1651,11 @@ async def initialize() -> AppServices:
     model_visibility_resolver = None
     model_concurrency_resolver = None
     routewise_settings_resolver = None
-    routewise_settings_refresh_task = None
     weight_override_resolver = None
-    weight_override_refresh_task = None
     disabled_provider_resolver = None
-    disabled_provider_refresh_task = None
-    route_state_refresh_task = None
     offload_route_resolver = None
     batch_route_resolver: BatchRouteResolver | None = None
     lab_machine_resolver: LabMachineResolver | None = None
-    offload_route_refresh_task = None
     experiment_resolver: ExperimentResolver | None = None
     experiment_refresh_task = None
     lab_machine_refresh_task = None
@@ -1927,7 +1697,7 @@ async def initialize() -> AppServices:
             # attached to the shared FixedRouter. Cross-worker convergence now
             # runs through the unified RoutingSynchronizer loop.
             try:
-                rebuild_cached_routewise_routers(model_router_registry)
+                model_router_registry.refresh_route_tables()
             except Exception:
                 logger.warning(
                     "Initial RouteWise weight snapshot rebuild failed; RoutingSynchronizer will retry",
@@ -1948,7 +1718,7 @@ async def initialize() -> AppServices:
                 )
             security_gate.commit_disabled_providers(disabled_provider_resolver._disabled)
             try:
-                rebuild_cached_routewise_routers(model_router_registry)
+                model_router_registry.refresh_route_tables()
             except Exception:
                 logger.warning(
                     "Initial RouteWise disabled-provider rebuild failed; RoutingSynchronizer will retry",
@@ -2100,11 +1870,6 @@ async def initialize() -> AppServices:
         batch_webhook_store=(
             BatchWebhookStore(batch_store.pool) if batch_store is not None else None
         ),
-        routewise_settings_refresh_task=routewise_settings_refresh_task,
-        weight_override_refresh_task=weight_override_refresh_task,
-        disabled_provider_refresh_task=disabled_provider_refresh_task,
-        route_state_refresh_task=route_state_refresh_task,
-        offload_route_refresh_task=offload_route_refresh_task,
         experiment_refresh_task=experiment_refresh_task,
         lab_machine_refresh_task=lab_machine_refresh_task,
         batch_route_refresh_task=batch_route_refresh_task,
@@ -2199,7 +1964,6 @@ async def initialize() -> AppServices:
                 routewise_settings_resolver,
                 model_router_registry,
                 model_router_transition_locks,
-                refresh_probe_task=False,
             )
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings application failed: {exc}")
@@ -2273,7 +2037,6 @@ async def initialize() -> AppServices:
         services.routing_sync = RoutingSynchronizer(
             services,
             pool,
-            reload_exclusions=reload_effective_route_resolvers,
             late_route_removals=late_route_removals,
             retire_catalog_models=retire_models_removed_from_catalog,
             report_weight_divergence=_report_route_weight_divergence,
@@ -2418,12 +2181,7 @@ async def _stop_refresh_tasks(services: AppServices) -> None:
     tasks = {
         task
         for task in (
-            services.routewise_settings_refresh_task,
             services.nimbus_refresh_task,
-            services.weight_override_refresh_task,
-            services.disabled_provider_refresh_task,
-            services.route_state_refresh_task,
-            services.offload_route_refresh_task,
             services.experiment_refresh_task,
             services.lab_machine_refresh_task,
             services.batch_route_refresh_task,

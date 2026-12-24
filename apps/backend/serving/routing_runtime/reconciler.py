@@ -298,31 +298,6 @@ class RoutingReconciler:
             compile_bundle_fn=self._compile_candidate_bundle_with_creds,
         )
 
-    async def compile_candidate_bundle(
-        self,
-        snapshot: RoutingModelSnapshot,
-        *,
-        op_store: Any,
-        strict: bool = False,
-        validate_calibration: bool = True,
-        openrouter_payload_fetcher: Any | None = None,
-    ) -> tuple[PublishedModelBundle | None, list[tuple[str, Any]], list[tuple[Any, str]]]:
-        """Compile a complete ``PublishedModelBundle`` offline without mutating live state."""
-        (
-            bundle,
-            unresolved,
-            created,
-            _staged_creds,
-            _empty_pool_on_commit,
-        ) = await self._compile_candidate_bundle_with_creds(
-            snapshot,
-            op_store=op_store,
-            strict=strict,
-            validate_calibration=validate_calibration,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
-        return bundle, unresolved, created
-
     async def preflight_proposed_snapshot(
         self,
         snapshot: RoutingModelSnapshot,
@@ -557,9 +532,6 @@ class RoutingReconciler:
             registry = getattr(self.services, "model_router_registry", None)
             if registry is not None and hasattr(registry, "unregister_model"):
                 registry.unregister_model(canonical_id)
-                bump_fn = getattr(registry, "_bump_router_revision", None)
-                if callable(bump_fn):
-                    bump_fn(canonical_id)
         self.security_gate.mark_model_retired(canonical_id, aliases=aliases)
         retired = self.live_table.retire(canonical_id, services=self.services)
         if drop_catalog_seed and seed is not None:

@@ -106,8 +106,6 @@ from serving.routing_runtime.specs import (
     preserved_catalog_route_metadata as _preserved_catalog_route_metadata,
     refuse_openrouter_pin_elsewhere as _runtime_refuse_openrouter_pin_elsewhere,
     refuse_query_or_fragment as _runtime_refuse_query_or_fragment,
-    relabelled_analytics_label as _runtime_relabelled_analytics_label,
-    reset_unresolved_host_state as _runtime_reset_unresolved_host_state,
     resolve_base_url_host as _runtime_resolve_base_url_host,
     resolve_openrouter_endpoint_pricing_with_status as _runtime_resolve_openrouter_pricing,
     route_type_policy as _route_type_policy,
@@ -191,13 +189,10 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/admin")
 logger = get_logger(__name__)
 VERIFY_TIMEOUT_SEC = 20.0
-MANAGED_ROUTER_STOP_TIMEOUT_SEC = 10.0
 BASE_URL_DNS_TIMEOUT_SEC = 5.0
 # How long a rebuild waits before it looks up again a host it could not
 # resolve (_resolve_base_url_host).
 UNRESOLVED_HOST_RETRY_SEC = 60.0
-OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
-OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
 BASELINE_ENTRIES_ATTR = "_provider_route_baseline_entries"
 # Route attribute holding its model's admin capability overrides by route id, as
 # last read from the store. It lives on the route so every path that installs
@@ -207,16 +202,7 @@ CAPABILITY_OVERRIDES_ATTR = "_provider_route_capability_overrides"
 # serving when it was deleted. Its endpoint id is where the route's saved edit
 # puts it back, so it stays reserved along with the route's models.yaml ids.
 REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
-# Adapter attribute holding the stored override row a config route's adapter
-# was built from (see _override_row_key). The adapter does not say which key
-# row it uses, so this is how a reconcile tells that it already serves the row.
-OVERRIDE_ROW_ATTR = "_provider_route_override_row"
-DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
-OPENROUTER_MODEL_ID_RE = re.compile(
-    r"^[A-Za-z0-9_.:-]*[A-Za-z0-9][A-Za-z0-9_.:-]*/"
-    r"[A-Za-z0-9_.:-]*[A-Za-z0-9][A-Za-z0-9_.:-]*$"
-)
 _T = TypeVar("_T")
 
 
@@ -1214,9 +1200,6 @@ class _PrivateUpstreamRefused(HTTPException):
     """HTTP-facing wrapper for private/loopback upstream refusal."""
 
 
-_RoutesNotResolved = RoutesNotResolvedError
-
-
 async def _committed_view(
     services: AppServices, op_store, model_id: str
 ) -> tuple[AppServices, str | None, StrategySnapshot | None]:
@@ -1277,11 +1260,6 @@ async def _check_route_delete(
         if only_route == bool(others):
             raise HTTPException(409, "The model's routes changed. Reload before deleting one.")
     return snapshot
-
-
-def reset_unresolved_host_state() -> None:
-    """Clear the process-wide negative DNS cache used during background rebuilds."""
-    _runtime_reset_unresolved_host_state()
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1441,32 +1419,6 @@ async def _resolve_credentials_http(
         _raise_http(exc)
 
 
-async def _resolve_key_material(
-    op_store,
-    *,
-    key_provider: str,
-    api_key_id: str | None,
-    restoring: bool = False,
-) -> tuple[str | None, list[str] | None]:
-    creds = await _resolve_credentials_http(
-        op_store,
-        key_provider=key_provider,
-        api_key_id=api_key_id,
-        restoring=restoring,
-    )
-    if (
-        api_key_id is None
-        and creds.api_key is None
-        and creds.api_keys == []
-        and not creds.serves_without_key
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=f"No API keys configured for provider {key_provider!r}",
-        )
-    return creds.api_key, creds.api_keys
-
-
 async def _api_key_ref(
     op_store,
     *,
@@ -1580,10 +1532,6 @@ def _resolve_provider_model_id(
     )
 
 
-def _relabelled_analytics_label(adapter) -> str | None:
-    return _runtime_relabelled_analytics_label(getattr(adapter, "config", None))
-
-
 def _quota_limit_for_adapter(adapter) -> int | None:
     if _route_type(adapter) != "quota":
         return None
@@ -1631,7 +1579,6 @@ def _validate_positive_weight(weight: float) -> float:
 
 _DECLARED_CAPABILITIES = "declared_capabilities"
 _CAPABILITY_BASELINE = "capability_baseline"
-_BASELINE_TOKEN_LIMITS_DECLARED = "capability_baseline_token_limits_declared"
 
 
 def _config_capabilities(config) -> dict[str, Any]:
