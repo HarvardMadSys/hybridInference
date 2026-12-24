@@ -56,7 +56,8 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import msgspec
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 
 from serving.batch import admission
@@ -79,8 +80,6 @@ from serving.batch.schemas import (
     BatchList,
     BatchObject,
     BatchRequestCounts,
-    BatchResult,
-    BatchResultResponse,
     BatchResultsPage,
     BatchRetryFailed,
     BatchUsage,
@@ -118,7 +117,7 @@ from serving.storage.batch_store import (
     TARGET_MESSAGES,
     TERMINAL_BATCH_STATUSES,
     BatchDeleteInProgress,
-    load_response,
+    raw_response,
 )
 from serving.utils.logging import get_logger
 
@@ -137,10 +136,11 @@ _RESULT_ID = re.compile(rf"{RESULT_ID_PREFIX}(\d{{1,18}})")
 
 #: The most stored JSON one page of results holds; a page always holds one
 #: result at least. A result may be megabytes (an embeddings list), and a page
-#: is decoded and answered whole, so ``limit`` alone could make one answer
+#: is read and answered whole, so ``limit`` alone could make one answer
 #: gigabytes. A page cut short still says ``has_more``.
 RESULTS_PAGE_BYTES = 8 * 1024 * 1024
-#: Results decoded between two yields to the event loop, by stored size.
+#: Results prepared between two yields to the event loop, by stored size. Most
+#: responses are passed on as stored; one in the store's envelope is decoded.
 _RESULTS_YIELD_BYTES = 1024 * 1024
 
 
@@ -253,22 +253,27 @@ def batch_object(row: dict[str, Any]) -> BatchObject:
     )
 
 
-def _result(row: dict[str, Any]) -> BatchResult:
-    """Map a stored request to a result, shaped like an OpenAI batch output line."""
+def _result(row: dict[str, Any]) -> dict[str, Any]:
+    """Map a stored request to a result, shaped like an OpenAI batch output line.
+
+    The fields of a ``BatchResult``, for msgspec to encode: the model would need
+    the response decoded, only for it to be encoded again.
+    """
     response = None
-    if row.get("response") is not None:
-        response = BatchResultResponse(
-            status_code=row.get("status_code"),
-            request_id=row.get("request_id"),
-            body=row["response"],
-        )
-    return BatchResult(
-        id=f"{RESULT_ID_PREFIX}{row['id']}",
-        custom_id=row["custom_id"],
-        status=row["status"],
-        response=response,
-        error=row.get("error"),
-    )
+    body = raw_response(row)
+    if body is not None:
+        response = {
+            "status_code": row.get("status_code"),
+            "request_id": row.get("request_id"),
+            "body": body,
+        }
+    return {
+        "id": f"{RESULT_ID_PREFIX}{row['id']}",
+        "custom_id": row["custom_id"],
+        "status": row["status"],
+        "response": response,
+        "error": row.get("error"),
+    }
 
 
 def _results_cursor(after: str | None) -> int | None:
@@ -941,7 +946,7 @@ async def list_batch_results(
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
     op_store=Depends(get_operational_store),
-) -> BatchResultsPage:
+) -> Response:
     """Page through a batch's requests in submission order, with their outcomes.
 
     A page holds up to ``limit`` results and no more than
@@ -959,7 +964,7 @@ async def list_batch_results(
     page = []
     decoded = 0
     for row in rows:
-        page.append(_result(load_response(row)))
+        page.append(_result(row))
         decoded += int(row.get("bytes") or 0)
         if decoded >= _RESULTS_YIELD_BYTES:
             decoded = 0
@@ -976,17 +981,19 @@ async def list_batch_results(
             details={
                 "batch_id": batch_id,
                 "after": after,
-                "first_id": page[0].id,
-                "last_id": page[-1].id,
+                "first_id": page[0]["id"],
+                "last_id": page[-1]["id"],
                 "results": len(page),
             },
         )
-    return BatchResultsPage(
-        data=page,
-        has_more=more,
-        first_id=page[0].id if page else None,
-        last_id=page[-1].id if page else None,
-    )
+    answer = {
+        "object": "list",
+        "data": page,
+        "has_more": more,
+        "first_id": page[0]["id"] if page else None,
+        "last_id": page[-1]["id"] if page else None,
+    }
+    return Response(msgspec.json.encode(answer), media_type="application/json")
 
 
 def results_final(row: dict[str, Any]) -> bool:

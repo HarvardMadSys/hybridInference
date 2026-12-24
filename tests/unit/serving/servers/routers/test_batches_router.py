@@ -26,6 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
+from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
 from serving.servers.deps import AppServices, get_operational_store
@@ -36,6 +37,7 @@ from serving.storage.batch_store import (
     BatchDeleteInProgress,
     BatchLimitExceeded,
     BatchOwnerUnavailable,
+    _dump_json,
 )
 from tests.fixtures.event_loop import other_task
 from tests.fixtures.request_bodies import with_too_many_values
@@ -1801,6 +1803,30 @@ async def test_a_result_larger_than_the_budget_still_comes_alone(client, store, 
     assert [r["custom_id"] for r in page["data"]] == ["req-0"]
     assert page["data"][0]["response"]["body"] == {"text": "x" * 100}
     assert page["has_more"] is True
+
+
+async def test_a_page_passes_stored_responses_on_as_they_are(client, store):
+    """Decoding each response and encoding it again was most of what a page cost the event loop."""
+    batch = await _create(client, body=_body(4))
+    plain, enveloped, failed, _queued = store.items[batch["id"]]
+    plain.update(status="completed", status_code=200, response={"text": "é", "n": [0.5, 1e-07]})
+    # The one kind of response that must be decoded: it holds what JSONB cannot.
+    stored = json.loads(_dump_json({"text": "\x00"}))
+    enveloped.update(status="completed", status_code=200, response=stored)
+    failed.update(status="failed", status_code=504, error={"code": "timeout", "message": "slow"})
+
+    answer = await client.get(f"/v1/batches/{batch['id']}/results", headers=_auth())
+
+    assert json.dumps(plain["response"]) in answer.text
+    page = answer.json()
+    assert [r["response"] and r["response"]["body"] for r in page["data"]] == [
+        plain["response"],
+        {"text": "\x00"},
+        None,
+        None,
+    ]
+    # It is encoded without the documented model, and must still be one.
+    assert BatchResultsPage.model_validate(page).model_dump() == page
 
 
 @pytest.mark.parametrize("after", ["req_12", "batch_req_x", "batch_req_" + "9" * 19])
