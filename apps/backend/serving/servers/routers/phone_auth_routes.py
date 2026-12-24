@@ -123,6 +123,15 @@ async def _require_signup() -> None:
         )
 
 
+def _sign_in_account(user: dict | None) -> str | None:
+    """The account a login code for *user*'s number is for.
+
+    None when the account is deleted, as for a number without one: the two are
+    counted and answered alike, so an answer does not tell them apart.
+    """
+    return user["id"] if user and user["status"] != "deleted" else None
+
+
 async def verify_phone_code(
     request: Request, body: PhoneVerifyRequest, purpose: str, op_store, user_id=None
 ) -> None:
@@ -183,8 +192,8 @@ async def send_phone_code(
         # Any other number's allowance is not this account's to use.
         await _wait_like_a_send()
         return answer
-    if body.purpose == "login" and existing_user:
-        user_id = existing_user["id"]
+    if body.purpose == "login":
+        user_id = _sign_in_account(existing_user)
     code = f"{secrets.randbelow(1_000_000):06d}"
     challenge_id = generate_ulid()
     # A resolved client has its own address quota. Unresolved ones share a
@@ -223,7 +232,7 @@ async def send_phone_code(
 
     eligible = True
     if body.purpose == "login":
-        eligible = bool(existing_user)
+        eligible = user_id is not None
     elif body.purpose == "signup":
         eligible = existing_user is None
     elif existing_user and existing_user["id"] != user_id:
@@ -359,7 +368,7 @@ async def phone_login(
             logger.warning("Phone login event could not be recorded (outcome=%s).", outcome)
 
     try:
-        await verify_phone_code(request, body, "login", op_store, user["id"] if user else None)
+        await verify_phone_code(request, body, "login", op_store, _sign_in_account(user))
     except HTTPException as exc:
         if exc.status_code != 429:
             await record("failure", "invalid_code")

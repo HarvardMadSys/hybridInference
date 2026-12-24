@@ -334,6 +334,33 @@ async def test_unknown_login_and_existing_signup_do_not_send(enabled, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_deleted_accounts_number_is_answered_as_one_without_an_account(
+    enabled, monkeypatch
+):
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes, "run_in_threadpool", sender)
+
+    async def answers(row):
+        store = Store(row)
+        # Asked about a deleted account, the store refuses before it counts.
+        store.reserve_phone_code.side_effect = lambda **kw: 86400 if kw["user_id"] else 0
+        store.consume_phone_code.side_effect = lambda **kw: (
+            "invalid" if kw["user_id"] else "rate_limited"
+        )
+        sent = await routes.send_phone_code(
+            request(), PhoneCodeRequest(phone=PHONE, purpose="login"), store
+        )
+        with pytest.raises(HTTPException) as exc:
+            await routes.phone_login(
+                request(), Response(), PhoneVerifyRequest(phone=PHONE, code="123456"), store
+            )
+        return sent, exc.value.status_code, exc.value.detail, exc.value.headers
+
+    assert await answers(user(status="deleted")) == await answers(None)
+    sender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_code_quotas_count_an_ipv6_client_by_its_slash_64(enabled, monkeypatch):
     """Counted by the raw address, rotating through a /64 escaped every quota."""
     monkeypatch.setattr(routes, "run_in_threadpool", AsyncMock(return_value=True))
