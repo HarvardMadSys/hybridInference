@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import time
 from decimal import Decimal
 from types import SimpleNamespace
@@ -569,18 +570,30 @@ async def _holding(keys: list[tuple[int, int]]):
 
 @pytest.fixture
 def short_budget(monkeypatch):
-    """A half-second admission budget, so a bounded wait is short to watch."""
-    monkeypatch.setattr(shared_ledger, "ADMISSION_BUDGET_SECONDS", 0.5)
-    return 0.5
+    """A context in which an admission gets half a second, so a bounded wait is short to watch.
+
+    Start only attempts that must give up in it. One that must be admitted needs
+    the ordinary budget: on a busy machine its round trips can take longer.
+    """
+    # The first refusal in a process loads this module; that is not part of its wait.
+    importlib.import_module("serving.observability.alerts")
+
+    @contextlib.contextmanager
+    def shortened(seconds: float = 0.5):
+        with monkeypatch.context() as patch:
+            patch.setattr(shared_ledger, "ADMISSION_BUDGET_SECONDS", seconds)
+            yield seconds
+
+    return shortened
 
 
-async def _bounded(awaitables, budget: float, *, started: float | None = None) -> None:
+async def _bounded(awaitables, budget: float) -> None:
     """Every one of *awaitables* fails as a 503 (``DatabaseBusyError``) within *budget*.
 
     ``SpendAdmissionUnavailable`` is the ledger's own deadline or a database
     error; a pool that had no connection in time raises its base class.
     """
-    started = time.monotonic() if started is None else started
+    started = time.monotonic()
     results = await asyncio.wait_for(
         asyncio.gather(*awaitables, return_exceptions=True), budget + 5
     )
@@ -596,16 +609,18 @@ async def test_a_locked_scope_fails_in_bounded_time_and_other_scopes_proceed(
     project, other_project = PROJECT + "hot", PROJECT + "cold"
 
     async with _holding(_account_lock(hot)):
-        await _bounded([db.a.admit(limits(db.a, hot), 0.30)], short_budget)
+        with short_budget() as budget:
+            await _bounded([db.a.admit(limits(db.a, hot), 0.30)], budget)
         # Another account proceeds while hot's lock is held.
         assert (await db.b.admit(limits(db.b, cold), 0.30))[0].amount == D("0.3")
 
     async with _holding(_project_lock(project)):
         # Any account of the locked project waits, and gives up in time ...
-        await _bounded(
-            [db.b.admit(limits(db.b, hot, project_id=project, project_daily=1.0), 0.30)],
-            short_budget,
-        )
+        with short_budget() as budget:
+            await _bounded(
+                [db.b.admit(limits(db.b, hot, project_id=project, project_daily=1.0), 0.30)],
+                budget,
+            )
         # ... while the same account in another project, or with no project
         # budget, is admitted.
         reservation, _ = await db.b.admit(
@@ -727,14 +742,17 @@ async def test_a_hot_account_holds_one_request_connection_and_others_still_get_o
     ledger = small_pools.ledger
     hot, cold = PREFIX + "pool-hot", PREFIX + "pool-cold"
     async with _holding(_account_lock(hot)):
-        started = time.monotonic()
-        waiting = [asyncio.create_task(ledger.admit(limits(ledger, hot), 0.30)) for _ in range(8)]
-        await _until(lambda: _waiting(db.pool))
+        # Two seconds, so that the eight still wait when the questions below are asked.
+        with short_budget(2.0) as budget:
+            waiting = [ledger.admit(limits(ledger, hot), 0.30) for _ in range(8)]
+            gave_up = asyncio.create_task(_bounded(waiting, budget))
+            await _until(lambda: _waiting(db.pool))
         # Eight admissions of the hot account, one waiting in the database:
         # the rest wait in this process, so the pool's second connection is free.
+        assert small_pools.request.get_idle_size() == 1
         assert await _advisory_waiters(db.pool) == 1
         assert (await ledger.admit(limits(ledger, cold), 0.30))[0].amount == D("0.3")
-        await _bounded(waiting, short_budget, started=started)
+        await gave_up
     assert await _rows(db.pool, hot) == []
     assert ledger.holdings()["abandoned"] == 0
 
@@ -747,7 +765,8 @@ async def test_an_exhausted_request_pool_refuses_in_bounded_time_and_writes_noth
     async with contextlib.AsyncExitStack() as stack:
         for _ in range(2):
             await stack.enter_async_context(small_pools.request.acquire())
-        await _bounded([ledger.admit(limits(ledger, user), 0.30)], short_budget)
+        with short_budget() as budget:
+            await _bounded([ledger.admit(limits(ledger, user), 0.30)], budget)
     assert await _rows(db.pool, user) == []
     assert ledger.holdings()["abandoned"] == 0
     assert (await ledger.admit(limits(ledger, user), 0.30))[0].amount == D("0.3")
@@ -767,7 +786,8 @@ async def test_a_read_only_database_refuses_admission_and_keeps_settlements_queu
             SharedSpendStore(read_only, fence_secret=postgres.FENCE_SECRET),
             instance_id="inst-ro",
         )
-        with pytest.raises(SpendAdmissionUnavailable):  # its INSERT refused, read-only
+        with short_budget(), pytest.raises(SpendAdmissionUnavailable):
+            # Its INSERT is refused, read-only.
             await refused.admit(limits(refused, user), 0.30)
         assert await refused.flush(5)  # the attempt is known aborted: nothing to release
         assert refused.fully_settled()
