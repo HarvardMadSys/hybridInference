@@ -78,7 +78,8 @@ class TextCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     model_config = ConfigDict(extra="ignore")
 
     model: str
-    prompt: str | list[str] | list[list[int]] | list[int]
+    # Token ids before the other lists: a type tried in vain reports an error per id.
+    prompt: str | list[int] | list[str] | list[list[int]]
     suffix: str | None = None
     max_tokens: int | None = Field(default=None, ge=0)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)

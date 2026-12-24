@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
+from pydantic import TypeAdapter
 
 from serving.protocols.text_completions import (
     MAX_PROMPT_TOKEN_IDS,
     TextCompletion,
+    TextCompletionRequest,
     TextCompletionRequestError,
     chat_chunk_from_engine,
     chat_refusal,
@@ -96,6 +99,24 @@ def test_logprob_token_ids_turn_on_chats_logprobs_so_its_refusal_applies():
 def test_a_prompt_longer_than_any_context_window_is_refused_before_it_is_validated():
     with pytest.raises(TextCompletionRequestError, match="at most"):
         chat_request({"model": "base", "prompt": [1] * (MAX_PROMPT_TOKEN_IDS + 1)})
+
+
+@pytest.mark.unit
+def test_a_prompt_of_token_ids_is_not_first_read_as_every_other_kind(untraced):
+    """A type tried before the right one builds an error for every id."""
+    ids = list(range(100_000))
+    as_ids = TypeAdapter(list[int])
+
+    def cost(read) -> float:
+        times = []
+        for _ in range(3):
+            started = time.thread_time()
+            read()
+            times.append(time.thread_time() - started)
+        return min(times)
+
+    request = cost(lambda: TextCompletionRequest(model="m", prompt=ids))
+    assert request < 10 * cost(lambda: as_ids.validate_python(ids))
 
 
 @pytest.mark.unit
