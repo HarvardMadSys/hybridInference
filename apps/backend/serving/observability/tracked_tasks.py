@@ -49,24 +49,69 @@ def tracked_task(coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
         except Exception as e:
             with contextlib.suppress(Exception):
                 # Never let logging itself escape.
-                log.warning(
-                    "tracked_task_completed",
-                    extra={
-                        "event": "tracked_task_completed",
-                        "task_name": name,
-                        "success": False,
-                        "duration_ms": int((time.monotonic() - start) * 1000),
-                        "error": str(e)[:200],
-                        "error_type": type(e).__name__,
-                    },
-                    exc_info=False,
-                )
+                _log_failure(name, start, e)
 
     task = asyncio.ensure_future(_runner())
     _TRACKED_TASKS.add(task)
     _NAMES[task] = name
     task.add_done_callback(_forget)
     return task
+
+
+def tracked_batch_task(coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
+    """Schedule a batched coroutine in ``_TRACKED_TASKS`` without a batch-level completion event.
+
+    Per-item ``tracked_task_completed`` records are emitted by *coro* via
+    :func:`record_tracked_task_outcome`, while :func:`pending_tracked_tasks`
+    still reports the running batch task under *name*. Non-cancellation
+    exceptions are caught as a last-resort guard so a background worker loop
+    cannot be crashed by an unhandled error.
+    """
+
+    async def _runner() -> None:
+        start = time.monotonic()
+        try:
+            await coro
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                _log_failure(name, start, e)
+
+    task = asyncio.ensure_future(_runner())
+    _TRACKED_TASKS.add(task)
+    _NAMES[task] = name
+    task.add_done_callback(_forget)
+    return task
+
+
+def record_tracked_task_outcome(name: str, *, start: float, error: Exception | None = None) -> None:
+    """Emit one ``tracked_task_completed`` event for an item inside a batched task.
+
+    Batched background writers execute one ``asyncio.Task`` for many items
+    while keeping per-item failure-rate accounting in
+    ``TrackedTaskFailureRateRule``. Call inside each item's own
+    ``contextvars.Context`` so request attribution and shadow-run filtering
+    match a single-item :func:`tracked_task`.
+    """
+    with contextlib.suppress(Exception):
+        if error is None:
+            _log_success(name, start)
+        else:
+            _log_failure(name, start, error)
+
+
+def _log_failure(name: str, start: float, exc: Exception) -> None:
+    log.warning(
+        "tracked_task_completed",
+        extra={
+            "event": "tracked_task_completed",
+            "task_name": name,
+            "success": False,
+            "duration_ms": int((time.monotonic() - start) * 1000),
+            "error": str(exc)[:200],
+            "error_type": type(exc).__name__,
+        },
+        exc_info=False,
+    )
 
 
 def _log_success(name: str, start: float) -> None:

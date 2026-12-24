@@ -57,6 +57,7 @@ def install(app, detail, skip_log):
         time_async(PostgresOperationalStore, "increment_user_costs", "local_batch")
         time_async(SharedSpendStore, "settle", "shared_batch")
         time_async(PostgresLogStore, "log_request", "log_write")
+        time_async(PostgresLogStore, "log_requests", "log_write")
         original_charge = CostTracker.charge
 
         @wraps(original_charge)
@@ -81,6 +82,20 @@ def install(app, detail, skip_log):
             return result
 
         PostgresLogStore.log_request = persist
+        write_many = PostgresLogStore.log_requests
+
+        async def persist_many(self, rows):
+            result = await write_many(self, rows)
+            committed_us = time_ns() // 1000
+            committed_ns = perf_counter_ns()
+            for data in rows:
+                uid = data["request_id"]
+                writes[uid] = committed_us
+                if uid in enqueued:
+                    samples["enqueue_to_commit"].append((committed_ns - enqueued.pop(uid)) // 1000)
+            return result
+
+        PostgresLogStore.log_requests = persist_many
 
     schedule = CompletionsLogger.schedule_log
 

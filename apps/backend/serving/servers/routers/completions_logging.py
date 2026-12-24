@@ -25,11 +25,17 @@ import concurrent.futures
 import contextlib
 import contextvars
 import enum
+import logging
 import time
 from typing import TYPE_CHECKING, Any
 
 from routing.routers import RoutingObservation
-from serving.observability.tracked_tasks import tracked_task
+from serving.experiments import isolation
+from serving.observability.tracked_tasks import (
+    record_tracked_task_outcome,
+    tracked_batch_task,
+    tracked_task,
+)
 from serving.servers.routers.routing_info import RoutingInfo, merge_strategy_metadata
 from serving.storage.bounded_log import bound_log_payload
 from serving.utils import context as req_ctx
@@ -50,6 +56,13 @@ _LOG_QUEUE_MAXSIZE = 1024
 # unbounded task factory. Four workers remove the single-writer throughput
 # ceiling while leaving the bounded queue as the source of admission control.
 _LOG_WORKERS = 4
+# Batch bounds when the backing store supports atomic multi-row writes
+# (``PostgresLogStore.batch_log_requests``). One collector coalesces queued
+# rows for up to ``_LOG_BATCH_WINDOW_S`` (skipped immediately when a full
+# batch arrives or ``stop()`` starts) before handing the batch to PostgreSQL.
+_LOG_BATCH_MAX_SIZE = 64
+_LOG_BATCH_WINDOW_S = 0.010
+_UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
 _LOG_DRAIN_TIMEOUT_S = 10.0
 _LOG_DROP_WARN_EVERY = 100
 # Even when the cumulative count never reaches the next multiple of
@@ -175,6 +188,9 @@ class CompletionsLogger:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._queue: asyncio.Queue[tuple[str, dict[str, Any], contextvars.Context]] | None = None
         self._queue_loop: asyncio.AbstractEventLoop | None = None
+        self._batch_lock: asyncio.Lock | None = None
+        self._batch_wake: asyncio.Event | None = None
+        self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE
         self._workers: tuple[asyncio.Task[None], ...] | None = None
         self._in_flight = 0
         self._stop_done: concurrent.futures.Future[None] | None = None
@@ -301,6 +317,8 @@ class CompletionsLogger:
             # a tracked-task window.
             self._queue = asyncio.Queue(maxsize=_LOG_QUEUE_MAXSIZE)
             self._queue_loop = loop
+            self._batch_lock = asyncio.Lock()
+            self._batch_wake = asyncio.Event()
             self._workers = self._start_workers()
 
         # The producer's context, as a per-request task would have copied it:
@@ -336,6 +354,8 @@ class CompletionsLogger:
                             "queue_maxsize": _LOG_QUEUE_MAXSIZE,
                         },
                     )
+        if self._batch_wake is not None and self._queue.qsize() >= self._batch_wake_threshold:
+            self._batch_wake.set()
 
     def _start_workers(self) -> tuple[asyncio.Task[None], ...]:
         """Start the fixed worker pool on the current loop."""
@@ -370,35 +390,101 @@ class CompletionsLogger:
         return tuple(replaced)
 
     async def _drain_loop(self) -> None:
-        """Drain queued payloads into ``log_store.log_request`` (issue #133).
+        """Drain queued payloads into ``log_store`` (issue #133).
 
-        Each row write runs as its own ``tracked_task`` so the
-        ``tracked_task_completed`` success/failure events consumed by
-        ``TrackedTaskFailureRateRule`` keep flowing exactly as before the
-        queue existed. A fixed set of these loops may run concurrently; the
-        bounded queue, not worker count, remains the admission bound.
+        Each write runs as a ``tracked_task`` so the ``tracked_task_completed``
+        success/failure events consumed by ``TrackedTaskFailureRateRule`` keep
+        flowing. When the store advertises ``batch_log_requests = True``
+        (:class:`~serving.storage.postgres_log.PostgresLogStore`), one collector
+        coalesces bursts into multi-row transactions while up to
+        ``_LOG_WORKERS`` batches can write concurrently.
         """
         queue = self._queue
         if queue is None:  # pragma: no cover - schedule_log always creates it first
             return
+        use_batch = getattr(self._log_store, "batch_log_requests", False) is True
+        if not use_batch:
+            while True:
+                request_id, log_data, context = await queue.get()
+                self._in_flight += 1
+                try:
+                    # Created inside the row's context, the write task runs in a
+                    # copy of it: its log lines and ``tracked_task_completed``
+                    # event carry this row's request, and nothing it sets reaches
+                    # the producer or the next row.
+                    write = context.run(
+                        tracked_task, self._log_to_db(request_id, log_data), name="request_log"
+                    )
+                    await write
+                finally:
+                    self._in_flight -= 1
+                    queue.task_done()
+        batch_lock = self._batch_lock
+        batch_wake = self._batch_wake
+        if batch_lock is None or batch_wake is None:  # pragma: no cover
+            batch_lock = asyncio.Lock()
+            batch_wake = asyncio.Event()
         while True:
-            request_id, log_data, context = await queue.get()
-            self._in_flight += 1
+            batch: list[tuple[str, dict[str, Any], contextvars.Context]] = []
             try:
-                # Created inside the row's context, the write task runs in a
-                # copy of it: its log lines and ``tracked_task_completed``
-                # event carry this row's request, and nothing it sets reaches
-                # the producer or the next row.
-                write = context.run(
-                    tracked_task, self._log_to_db(request_id, log_data), name="request_log"
-                )
+                async with batch_lock:
+                    first = await queue.get()
+                    batch.append(first)
+                    self._in_flight += 1
+                    self._drain_ready_items(queue, batch)
+                    if (
+                        len(batch) < _LOG_BATCH_MAX_SIZE
+                        and self._lifecycle is _Lifecycle.RUNNING
+                        and _LOG_BATCH_WINDOW_S > 0
+                    ):
+                        if (
+                            queue.qsize() < _LOG_BATCH_MAX_SIZE - len(batch)
+                            and self._lifecycle is _Lifecycle.RUNNING
+                        ):
+                            self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE - len(batch)
+                            batch_wake.clear()
+                            try:
+                                await asyncio.wait_for(
+                                    batch_wake.wait(), timeout=_LOG_BATCH_WINDOW_S
+                                )
+                            except TimeoutError:
+                                pass
+                            finally:
+                                self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE
+                        self._drain_ready_items(queue, batch)
+                if len(batch) == 1:
+                    req_id, log_data, ctx = batch[0]
+                    write = ctx.run(
+                        tracked_task, self._log_to_db(req_id, log_data), name="request_log"
+                    )
+                else:
+                    write = contextvars.Context().run(
+                        tracked_batch_task, self._log_batch_to_db(batch), name="request_log"
+                    )
                 await write
             finally:
-                self._in_flight -= 1
-                queue.task_done()
+                if batch:
+                    count = len(batch)
+                    self._in_flight -= count
+                    for _ in range(count):
+                        queue.task_done()
+
+    def _drain_ready_items(
+        self,
+        queue: asyncio.Queue[tuple[str, dict[str, Any], contextvars.Context]],
+        batch: list[tuple[str, dict[str, Any], contextvars.Context]],
+    ) -> None:
+        while len(batch) < _LOG_BATCH_MAX_SIZE:
+            try:
+                batch.append(queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+            self._in_flight += 1
 
     async def _log_to_db(self, request_id: str, log_data: dict[str, Any]) -> None:
         try:
+            if isolation.breach(isolation.API_LOG):
+                return
             # In the row's own context (see _drain_loop): the request's
             # reservation, and what was charged to it by now.
             await self._log_store.log_request(**_with_spend_reservation(log_data))
@@ -410,6 +496,95 @@ class CompletionsLogger:
                 exc_info=True,
             )
             raise  # let tracked_task record the failure
+
+    async def _log_batch_to_db(
+        self, batch: list[tuple[str, dict[str, Any], contextvars.Context]]
+    ) -> None:
+        start = time.monotonic()
+        debug_on = logger.isEnabledFor(logging.DEBUG)
+        eligible: list[tuple[str, dict[str, Any], contextvars.Context]] = []
+        payloads: list[dict[str, Any]] = []
+        for item in batch:
+            request_id, log_data, ctx = item
+            try:
+                if ctx.run(isolation.breach, isolation.API_LOG):
+                    ctx.run(record_tracked_task_outcome, "request_log", start=start)
+                    continue
+                payload = ctx.run(_with_spend_reservation, log_data)
+            except Exception as prep_exc:
+                self._failed_count += 1
+                ctx.run(
+                    logger.error,
+                    f"Background DB logging failed for request {request_id}: {prep_exc}",
+                    exc_info=prep_exc,
+                )
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=start,
+                    error=prep_exc,
+                )
+                continue
+            eligible.append(item)
+            payloads.append(payload)
+        if not eligible:
+            return
+        try:
+            await self._log_store.log_requests(payloads)
+        except Exception as exc:
+            if _store_unavailable(exc):
+                self._failed_count += len(eligible)
+                for request_id, _, ctx in eligible:
+                    ctx.run(
+                        logger.error,
+                        f"Background DB logging failed for request {request_id}: {exc}",
+                        exc_info=exc,
+                    )
+                    ctx.run(
+                        record_tracked_task_outcome,
+                        "request_log",
+                        start=start,
+                        error=exc,
+                    )
+                return
+        else:
+            for request_id, _, ctx in eligible:
+                if debug_on:
+                    ctx.run(
+                        logger.debug,
+                        f"Background DB logging completed for request {request_id}",
+                    )
+                ctx.run(record_tracked_task_outcome, "request_log", start=start)
+            return
+
+        # A data/constraint error on one row must not discard valid siblings in
+        # the same batch: replay one by one so only the bad row(s) fail.
+        for (request_id, _, ctx), payload in zip(eligible, payloads, strict=True):
+            row_start = time.monotonic()
+            try:
+                await asyncio.create_task(
+                    self._log_store.log_request(**payload), context=ctx.copy()
+                )
+            except Exception as row_exc:
+                self._failed_count += 1
+                ctx.run(
+                    logger.error,
+                    f"Background DB logging failed for request {request_id}: {row_exc}",
+                    exc_info=row_exc,
+                )
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=row_start,
+                    error=row_exc,
+                )
+            else:
+                if debug_on:
+                    ctx.run(
+                        logger.debug,
+                        f"Background DB logging completed for request {request_id}",
+                    )
+                ctx.run(record_tracked_task_outcome, "request_log", start=row_start)
 
     def pending(self) -> dict[str, Any]:
         """Rows still to be written, for the release handoff (:mod:`serving.servers.handoff`).
@@ -462,6 +637,8 @@ class CompletionsLogger:
             return
 
         self._lifecycle = _Lifecycle.STOPPING
+        if self._batch_wake is not None:
+            self._batch_wake.set()
         done: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._stop_done = done
         workers, queue = self._workers, self._queue
@@ -711,6 +888,17 @@ def _extract_failed_attempt_keys(
 
 def _string_or_none(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _store_unavailable(exc: Exception) -> bool:
+    """Whether *exc* indicates the database or pool itself failed rather than one row."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    sqlstate_class = sqlstate[:2] if isinstance(sqlstate, str) else ""
+    return (
+        isinstance(exc, OSError | TimeoutError)
+        or sqlstate_class in _UNAVAILABLE_SQLSTATE_CLASSES
+        or type(exc).__name__ in {"DatabaseBusyError", "PoolClosedError", "InterfaceError"}
+    )
 
 
 def _status_or_none(value: Any) -> int | None:
