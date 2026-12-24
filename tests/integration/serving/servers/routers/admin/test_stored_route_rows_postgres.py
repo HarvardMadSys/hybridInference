@@ -194,7 +194,7 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
     assert await gateway.stored_urls() == [lab_url]
     assert await gateway.revision() == saved_revision
     # The refresh meets the same fault and raises, so it tries again next time.
-    with pytest.raises(provider_routes._RoutesNotResolved):
+    with pytest.raises(provider_routes.RoutesNotResolvedError):
         await _refresh(services, gateway.model_id)
     assert _served_url(services, gateway.model_id) == CATALOG_URL
 

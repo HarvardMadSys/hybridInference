@@ -164,11 +164,6 @@ class AppServices:
     # Batch input/output files and webhooks, over the batch store's pool.
     batch_file_store: BatchFileStore | None = None
     batch_webhook_store: BatchWebhookStore | None = None
-    weight_override_refresh_task: Any | None = None
-    routewise_settings_refresh_task: Any | None = None
-    disabled_provider_refresh_task: Any | None = None
-    route_state_refresh_task: Any | None = None
-    offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
     lab_machine_refresh_task: Any | None = None
     batch_route_refresh_task: Any | None = None

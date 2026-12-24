@@ -15,8 +15,8 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from routing.protocols import RouteTableRefreshable
 from routing.routers import ManagedRouter
@@ -24,10 +24,7 @@ from routing.strategies import build_router, validate_router_config
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from routing.dependencies import RouterBuildDependencies
-    from routing.nimbus import NimbusRouter
     from routing.protocols import RouterProtocol
     from routing.routers import FixedRouter
 
@@ -70,24 +67,6 @@ class HybridRouterFactory(Protocol):
     ) -> RouterProtocol | None:
         """Return the hybrid router for ``model_id``, or None to keep the shared one."""
         ...
-
-
-class StaleRouterStrategyChangeError(RuntimeError):
-    """Raised when a prepared router change no longer matches registry state."""
-
-
-@dataclass(frozen=True, slots=True)
-class RouterStrategyChange:
-    """Prepared router strategy transition that has not changed live state yet."""
-
-    canonical_model_id: str
-    strategy: str
-    target_override: str | None
-    previous_override: str | None
-    previous_router: RouterProtocol
-    router: RouterProtocol
-    revision: int
-    _registry_identity: object = field(repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,8 +113,6 @@ class ModelRouterRegistry:
         self._alias_to_model = dict(alias_to_model or {})
         self._router_overrides: dict[str, str] = {}
         self._nimbus_overrides: dict[str, dict[str, Any]] = {}
-        self._router_revisions: dict[str, int] = {}
-        self._registry_identity = object()
         self._dependencies = dependencies
         self._shared_fixed: FixedRouter | None = None
         if shared_fixed_router is not None:
@@ -321,113 +298,14 @@ class ModelRouterRegistry:
     def clear_router_override(self, model_id: str) -> None:
         """Remove an override and cached router without constructing a fallback.
 
-        This compatibility operation is also used while deleting runtime models,
-        where constructing and caching the configured fallback would resurrect a
-        route that no longer exists. Live transitions back to configuration should
-        use ``prepare_router_strategy_change(model_id, None)`` and commit it.
+        For a model being retired: constructing and caching the configured
+        fallback would resurrect a route that no longer exists. A change of
+        strategy is published as a bundle instead (``LiveRoutingTable.publish``).
         """
         canonical_model_id = self.canonical_model_id(model_id)
         self._router_overrides.pop(canonical_model_id, None)
         self._nimbus_overrides.pop(canonical_model_id, None)
         self._invalidate_router_cache(canonical_model_id)
-        self._bump_router_revision(canonical_model_id)
-
-    def prepare_router_strategy_change(
-        self,
-        model_id: str,
-        strategy: str | None,
-        *,
-        nimbus_params: dict[str, Any] | None = None,
-    ) -> RouterStrategyChange:
-        """Build a candidate router without changing the active registry state.
-
-        Passing ``None`` restores the catalog, including its original parameters.
-        Selecting Nimbus without parameters keeps any active Nimbus override.
-        The returned frozen token can be committed only while the canonical
-        model's override revision and previous override still match.
-        """
-        canonical_model_id = self.canonical_model_id(model_id)
-        cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
-        configured_strategy = str(cfg.get("router") or self._default)
-        target_override = None if strategy is None or strategy == configured_strategy else strategy
-        effective_strategy = configured_strategy if target_override is None else target_override
-        previous_override = self._router_overrides.get(canonical_model_id)
-        previous_router = self.get_router(canonical_model_id)
-        previous_strategy = self.get_router_name(canonical_model_id)
-
-        params = (
-            (cfg.get("router_params") or {}) if effective_strategy == configured_strategy else {}
-        )
-        unchanged = effective_strategy == previous_strategy
-        if effective_strategy == "nimbus":
-            catalog_params = self.get_catalog_nimbus_params(model_id)
-            if strategy is None:
-                params = catalog_params
-            elif nimbus_params is None:
-                params = self._nimbus_overrides.get(canonical_model_id, catalog_params)
-            else:
-                params = nimbus_params
-            validated = validate_router_config("nimbus", params, dependencies=self._dependencies)
-            params = validated.model_dump()
-            unchanged = unchanged and cast("NimbusRouter", previous_router).params == validated
-            target_override = None if params == catalog_params else "nimbus"
-
-        if unchanged:
-            router = previous_router
-        else:
-            router = self._build_router_for_spec(
-                canonical_model_id=canonical_model_id,
-                requested_model_id=model_id,
-                name=effective_strategy,
-                params=dict(params),
-            )
-
-        return RouterStrategyChange(
-            canonical_model_id=canonical_model_id,
-            strategy=effective_strategy,
-            target_override=target_override,
-            previous_override=previous_override,
-            previous_router=previous_router,
-            router=router,
-            revision=self._router_revisions.get(canonical_model_id, 0),
-            _registry_identity=self._registry_identity,
-        )
-
-    def commit_router_strategy_change(
-        self,
-        change: RouterStrategyChange,
-        *,
-        before_publish: Callable[[], None] | None = None,
-    ) -> RouterProtocol:
-        """Publish a validated change after its synchronous route-table swap succeeds."""
-        if change._registry_identity is not self._registry_identity:
-            raise ValueError("router strategy change belongs to a different registry")
-
-        canonical_model_id = change.canonical_model_id
-        current_revision = self._router_revisions.get(canonical_model_id, 0)
-        current_override = self._router_overrides.get(canonical_model_id)
-        if current_revision != change.revision or current_override != change.previous_override:
-            raise StaleRouterStrategyChangeError(
-                f"router strategy change is stale for model {canonical_model_id!r}"
-            )
-
-        if before_publish is not None:
-            before_publish()
-
-        if change.target_override is None:
-            self._router_overrides.pop(canonical_model_id, None)
-        else:
-            self._router_overrides[canonical_model_id] = change.target_override
-        if change.target_override == "nimbus":
-            self._nimbus_overrides[canonical_model_id] = cast(
-                "NimbusRouter", change.router
-            ).params.model_dump()
-        else:
-            self._nimbus_overrides.pop(canonical_model_id, None)
-        self._invalidate_router_cache(canonical_model_id)
-        self._cache[canonical_model_id] = change.router
-        self._bump_router_revision(canonical_model_id)
-        return change.router
 
     def runtime_override_for_router(
         self,
@@ -468,17 +346,10 @@ class ModelRouterRegistry:
         self._configs.pop(canonical_model_id, None)
         self._router_overrides.pop(canonical_model_id, None)
         self._nimbus_overrides.pop(canonical_model_id, None)
-        self._router_revisions.pop(canonical_model_id, None)
         for alias, target in list(self._alias_to_model.items()):
             if target == canonical_model_id:
                 self._configs.pop(alias, None)
                 self._alias_to_model.pop(alias, None)
-
-    def _bump_router_revision(self, canonical_model_id: str) -> None:
-        """Fence any router strategy changes prepared against older state."""
-        self._router_revisions[canonical_model_id] = (
-            self._router_revisions.get(canonical_model_id, 0) + 1
-        )
 
     def canonical_model_id(self, model_id: str) -> str:
         """Return the canonical id used for router and setting ownership."""
@@ -574,10 +445,6 @@ class ModelRouterRegistry:
     def registered_models(self) -> dict[str, str]:
         """Return ``{model_id: router_class_name}`` for every cached entry."""
         return {mid: type(r).__name__ for mid, r in self._cache.items()}
-
-    def cached_routers(self) -> list[RouterProtocol]:
-        """Return cached router instances."""
-        return list(self._cache.values())
 
     def refresh_route_tables(self) -> None:
         """Refresh each unique cached router that exposes the capability.

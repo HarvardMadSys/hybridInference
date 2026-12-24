@@ -55,14 +55,14 @@ def _clean_registries(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     monkeypatch.delenv("API_KEY", raising=False)
     get_settings.cache_clear()
-    runtime_specs.reset_unresolved_host_state()
+    runtime_specs._reset_unresolved_host_state()
     monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
     dynamic_keys.reset()
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)
     monkeypatch.setattr(app_config, "attached_store", lambda: None)
     yield
-    runtime_specs.reset_unresolved_host_state()
+    runtime_specs._reset_unresolved_host_state()
     dynamic_keys.reset()
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)

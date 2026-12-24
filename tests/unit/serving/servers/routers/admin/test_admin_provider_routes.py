@@ -4432,7 +4432,7 @@ async def test_real_routewise_quota_only_runtime_model_rolls_back_without_leaks(
     assert model_id not in route_executor.routes
     assert registry.get_router_name(model_id) == "fixed"
     assert registry.get_router(model_id) is route_executor
-    assert all(not isinstance(router, RouteWiseRouter) for router in registry.cached_routers())
+    assert not isinstance(registry.get_cached_router(model_id), RouteWiseRouter)
     assert services.managed_routers == []
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     op_store.set_setting.assert_not_awaited()
@@ -5081,13 +5081,13 @@ async def test_deleting_the_key_a_keyless_provider_was_given_stops_its_routes(
     response = await _gpu_server_route(client, "create-model")
     assert response.status_code == 400, response.text
     assert response.json()["detail"] == "No API keys configured for provider 'gpu-box'"
-    # A restart rebuilds its stored routes the same way: refused, never key-less.
+    # A restart rebuilds its stored routes with an empty key pool, never key-less.
     dynamic_keys.reset()
-    with pytest.raises(HTTPException) as caught:
-        await provider_routes._resolve_key_material(
-            op_store, key_provider="gpu-box", api_key_id=None, restoring=True
-        )
-    assert caught.value.status_code == 400
+    restored = await provider_routes._resolve_credentials_http(
+        op_store, key_provider="gpu-box", api_key_id=None, restoring=True
+    )
+    assert (restored.api_key, restored.api_keys) == (None, [])
+    assert not restored.serves_without_key
 
 
 @pytest.mark.asyncio
@@ -7350,14 +7350,18 @@ def test_openrouter_pin_is_not_mistaken_for_an_analytics_label():
     """A pinned route stores `openrouter[parasail]` against an `openrouter`
     provider. Reading that divergence as a label would freeze the provider on
     every later retarget."""
-    from serving.routing_runtime.specs import EndpointSpec, compile_endpoint
+    from serving.routing_runtime.specs import (
+        EndpointSpec,
+        _relabelled_analytics_label,
+        compile_endpoint,
+    )
 
     adapter = _openrouter_deepinfra_adapter()
     adapter.config.route_metadata = {
         **(adapter.config.route_metadata or {}),
         "upstream_provider": "openrouter[parasail]",
     }
-    assert provider_routes._relabelled_analytics_label(adapter) is None
+    assert _relabelled_analytics_label(adapter.config) is None
 
     compiled = compile_endpoint(
         EndpointSpec(
@@ -9594,7 +9598,7 @@ async def test_delete_route_capabilities_returns_the_route_to_its_baseline(admin
     assert provider_routes._CAPABILITY_BASELINE not in adapter.config.route_metadata
     # Back to ModelConfig's defaults, which nobody declared for the route.
     assert adapter.config.token_limits_declared is False
-    assert provider_routes._BASELINE_TOKEN_LIMITS_DECLARED not in adapter.config.route_metadata
+    assert "capability_baseline_token_limits_declared" not in adapter.config.route_metadata
 
 
 @pytest.mark.asyncio

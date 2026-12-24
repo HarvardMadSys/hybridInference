@@ -1913,9 +1913,9 @@ class FixedRouter:
         table rather than having to query the operational store to discover that
         a model with six configured routes has one live one.
 
-        Self-deduplicating on the divergence set: the refresh loops call this
-        every time a reload reports a change, and a weight that has been zero
-        for 71 days must not print a line per reload.
+        Self-deduplicating on the divergence set: the routing refresh calls this
+        every time it applied a change, and a weight that has been zero for 71
+        days must not print a line per change.
         """
         # A route the registry itself weights at zero is configuration, not
         # divergence, so it is reported by ``get_route_exclusions`` but never

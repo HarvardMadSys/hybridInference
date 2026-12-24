@@ -23,6 +23,10 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.config.model_visibility import ModelVisibilityResolver
+from serving.routing_runtime.refresh import (
+    _reload_effective_route_state,
+    reload_effective_route_resolvers,
+)
 from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.registry import ModelRegistrationInfo
@@ -179,7 +183,6 @@ class TestBootstrapInitialization:
                 resolver,
                 registry,
                 {},
-                refresh_probe_task=True,
             )
 
         assert [call.args[2] for call in apply_settings.await_args_list] == [
@@ -188,42 +191,22 @@ class TestBootstrapInitialization:
         ]
 
     @pytest.mark.asyncio
-    async def test_reload_effective_route_state_retries_failed_rebuild(self, monkeypatch):
+    async def test_reload_effective_route_state_retries_failed_rebuild(self):
         resolver = SimpleNamespace(load_all=AsyncMock(side_effect=[True, False]))
         registry = MagicMock()
-        rebuild = MagicMock(side_effect=[RuntimeError("rebuild failed"), None])
-        refresh_state = bootstrap._EffectiveRouteRefreshState()
-        monkeypatch.setattr(bootstrap, "rebuild_cached_routewise_routers", rebuild)
+        registry.refresh_route_tables.side_effect = [RuntimeError("rebuild failed"), None]
 
         with pytest.raises(RuntimeError, match="rebuild failed"):
-            await bootstrap._reload_effective_route_state(
-                resolver,
-                registry,
-                refresh_state,
-            )
+            await _reload_effective_route_state(resolver, registry)
 
-        assert refresh_state.rebuild_pending is True
-        assert (
-            await bootstrap._reload_effective_route_state(
-                resolver,
-                registry,
-                refresh_state,
-            )
-            is True
-        )
-        assert refresh_state.rebuild_pending is False
-        assert rebuild.call_count == 2
+        assert await _reload_effective_route_state(resolver, registry) is True
+        assert registry.refresh_route_tables.call_count == 2
 
     @pytest.mark.parametrize(
-        ("attr", "refresh"),
-        [
-            ("weight_override_resolver", bootstrap._refresh_weight_override_snapshots),
-            ("route_state_resolver", bootstrap._refresh_route_state_snapshots),
-            ("disabled_provider_resolver", bootstrap._refresh_disabled_provider_snapshots),
-        ],
+        "attr", ["weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"]
     )
-    async def test_admin_reload_waits_for_background_rebuild(self, monkeypatch, attr, refresh):
-        """Validation must read after an in-flight poll has published its snapshot."""
+    async def test_admin_reload_waits_for_a_reload_in_flight(self, attr):
+        """Validation must read after an in-flight refresh has published its snapshot."""
         started, release = asyncio.Event(), asyncio.Event()
         events = []
 
@@ -233,22 +216,17 @@ class TestBootstrapInitialization:
             await release.wait()
             return True
 
-        resolver = SimpleNamespace(load_all=load_all)
-        services = SimpleNamespace(**{attr: resolver})
-        monkeypatch.setattr(
-            bootstrap, "rebuild_cached_routewise_routers", lambda _: events.append("rebuild")
+        registry = SimpleNamespace(refresh_route_tables=lambda: events.append("rebuild"))
+        services = SimpleNamespace(
+            model_router_registry=registry, **{attr: SimpleNamespace(load_all=load_all)}
         )
-        poll = asyncio.create_task(refresh(resolver, interval_seconds=0))
-        try:
-            await asyncio.wait_for(started.wait(), timeout=5)
-            # Release the poll only after the admin path has attempted to reload.
-            asyncio.get_running_loop().call_soon(release.set)
-            await bootstrap.reload_effective_route_resolvers(services)
-            assert events == ["read", "rebuild", "read", "rebuild"]
-        finally:
-            poll.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await poll
+        refresh = asyncio.create_task(reload_effective_route_resolvers(services))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        # Release the refresh only after the admin path has attempted to reload.
+        asyncio.get_running_loop().call_soon(release.set)
+        await reload_effective_route_resolvers(services)
+        await refresh
+        assert events == ["read", "rebuild", "read", "rebuild"]
 
     @pytest.mark.asyncio
     async def test_initialize_with_database(self, mock_env, monkeypatch):
@@ -1075,8 +1053,6 @@ models:
             await bootstrap.initialize()
 
         registry.runtime_override_for_router.assert_called_once_with(managed_router)
-        registry.prepare_router_strategy_change.assert_not_called()
-        registry.commit_router_strategy_change.assert_not_called()
         mock_logger.error.assert_called_once_with(
             "Runtime RouteWise override failed envelope calibration for "
             "model=%s; refusing unsafe fallback to strategy=%s",
@@ -1242,12 +1218,6 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     resolver = services.route_state_resolver
     assert resolver is not None
     assert services.router.route_state_resolver is resolver
-    # Unified polling spawns none of the five legacy per-resolver tasks.
-    assert services.route_state_refresh_task is None
-    assert services.weight_override_refresh_task is None
-    assert services.disabled_provider_refresh_task is None
-    assert services.offload_route_refresh_task is None
-    assert services.routewise_settings_refresh_task is None
     # Writes wait for a snapshot they can trust; routing reads the empty one.
     assert resolver.ready is False
     assert services.routing_sync is not None
@@ -1312,13 +1282,8 @@ async def test_initialize_keeps_admin_routing_choices_when_their_first_load_fail
         resolver = getattr(services, attr)
         assert resolver is not None
         assert getattr(services.router, attr) is resolver
-        # Unified polling owns reload retries instead of spawning per-resolver tasks.
-        assert getattr(services, attr.replace("resolver", "refresh_task")) is None
-        assert services.routing_sync is not None
-        assert services.routing_sync.reload_exclusions is not None
-
         setattr(store, read, AsyncMock(return_value=rows))
-        await services.routing_sync.reload_exclusions(services)
+        await reload_effective_route_resolvers(services)
         if attr == "disabled_provider_resolver":
             assert resolver.is_disabled("zai") is True
         else:

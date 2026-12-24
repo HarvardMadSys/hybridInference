@@ -336,8 +336,6 @@ async def apply_routewise_settings_to_router(
     registry: ModelRouterRegistry,
     model_id: str,
     router: RouteWiseRouter,
-    *,
-    refresh_probe_task: bool = False,
 ) -> dict[str, ResolvedRouteWiseSetting]:
     """Atomically replace the four effective settings on one RouteWise router."""
     canonical_model_id = registry.canonical_model_id(model_id)
@@ -345,8 +343,6 @@ async def apply_routewise_settings_to_router(
     router.apply_runtime_overrides(
         **{field_name: resolved[key].value for key, field_name in ROUTEWISE_SETTING_FIELDS.items()}
     )
-    if refresh_probe_task:
-        await router.refresh_probe_task()
     return resolved
 
 

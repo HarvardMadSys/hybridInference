@@ -28,6 +28,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
+from tests.fixtures.router_strategy import publish_strategy
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -272,9 +273,7 @@ async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         request = tasks.create_task(_post(anthropic_test_client, stream=stream))
         await waiting.wait()
-        registry.commit_router_strategy_change(
-            registry.prepare_router_strategy_change(MODEL, "fixed")
-        )
+        publish_strategy(registry, MODEL, "fixed")
         assert isinstance(registry.get_router(MODEL), FixedRouter)
         release.set()
 
