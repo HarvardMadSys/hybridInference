@@ -405,6 +405,12 @@ class RoutingSecurityGate:
             canonical = self._resolve_canonical_locked(model_id)
             return self._effective_policy_locked(canonical)
 
+    def has_stored_policy(self, model_id: str) -> bool:
+        """Return whether *model_id* published what the store holds, not only its catalog seed."""
+        with self._lock:
+            policy = self._published_policies.get(self._resolve_canonical_locked(model_id))
+            return policy is not None and policy.epoch is not None
+
     @property
     def disabled_providers(self) -> frozenset[str]:
         """Return the currently enforced disabled provider set."""

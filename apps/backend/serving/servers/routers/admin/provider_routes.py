@@ -54,6 +54,7 @@ from serving.routing_runtime import snapshot as _runtime_snapshot
 from serving.routing_runtime.compiler import (
     preserved_openrouter_pricing_from_prior as _runtime_preserved_openrouter_pricing,
     runtime_route_ids_for_target as _runtime_route_ids_for_target_core,
+    without_unusable_strategy,
 )
 from serving.routing_runtime.credentials import (
     ResolvedCredentials,
@@ -1231,7 +1232,7 @@ async def _committed_view(
         if services.routing_sync is not None:
             raise HTTPException(503, "Could not verify the current routing policy. Retry.")
         return services, None, None
-    snapshot = await StrategySnapshot.read(store, op_store, model_id)
+    snapshot = await read_strategy_snapshot(services, store, op_store, model_id)
     view, created = await _strategy_view(services, op_store, snapshot, strict=False)
     if created:
         services.routing_reconciler._discard_unused_adapters(created)
@@ -1242,6 +1243,15 @@ async def _committed_view(
         snapshot.settings.get(_model_strategy_setting_key(model_id)),
     )
     return view, strategy, snapshot
+
+
+async def read_strategy_snapshot(
+    services: AppServices, store: Any, op_store: Any, model_id: str
+) -> StrategySnapshot:
+    """Read the stored rows of *model_id* as routing applies them, for a check before a write."""
+    snapshot = await StrategySnapshot.read(store, op_store, model_id)
+    seeds = services.routing_reconciler.catalog_seeds
+    return without_unusable_strategy(snapshot, seeds.get(model_id))
 
 
 async def _check_route_delete(
@@ -3839,8 +3849,10 @@ async def _read_write_snapshot(
     model_id: str,
 ) -> RoutingModelSnapshot:
     """Read a consistent routing snapshot for preflight and optimistic write fencing."""
+    reconciler = services.routing_reconciler
     try:
-        return await services.routing_reconciler.read_snapshot(model_id, op_store=op_store)
+        snapshot = await reconciler.read_snapshot(model_id, op_store=op_store)
+        return without_unusable_strategy(snapshot, reconciler.catalog_seeds.get(snapshot.model_id))
     except RoutingRuntimeError as exc:
         _raise_http(exc)
 
@@ -4345,7 +4357,11 @@ async def update_provider_route_strategy(
         raise HTTPException(status_code=500, detail="Database not configured")
 
     store = app_config.attached_store()
-    snapshot = await StrategySnapshot.read(store, op_store, model_id) if store is not None else None
+    snapshot = (
+        await read_strategy_snapshot(services, store, op_store, model_id)
+        if store is not None
+        else None
+    )
     if snapshot and model_id in nimbus_routes.decode(
         snapshot.settings.get(nimbus_routes.SETTING_KEY)
     ):

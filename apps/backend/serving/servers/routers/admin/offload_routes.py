@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -56,7 +56,9 @@ from serving.servers.routers.admin._common import (
     is_canonical_model,
     raw_route_entries as _raw_route_entries,
 )
-from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
+
+if TYPE_CHECKING:
+    from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 
 router = APIRouter(prefix="/admin")
 
@@ -277,7 +279,9 @@ async def set_offload_route(
             raise HTTPException(503, "Could not verify the current routing policy. Retry.")
         snapshot = None
         if store is not None:
-            snapshot = await StrategySnapshot.read(store, op_store, model_id)
+            snapshot = await provider_routes.read_strategy_snapshot(
+                services, store, op_store, model_id
+            )
             # Active Nimbus also stores a cloud-only strategy for older workers.
             strategy = provider_routes.committed_model_strategy(
                 services,

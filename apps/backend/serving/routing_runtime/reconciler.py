@@ -27,6 +27,7 @@ from .compiler import (
     compile_validation_table,
     discard_unused_adapters,
     preflight_proposed_snapshot,
+    without_unusable_strategy,
 )
 from .credentials import (
     ResolvedCredentials,
@@ -832,6 +833,7 @@ class RoutingReconciler:
                 op_store=operational,
             )
             baseline_model = self._catalog_seeds.get(canonical_id)
+            snapshot = without_unusable_strategy(snapshot, baseline_model)
             target_policy = self.security_gate.observe_snapshot(snapshot, baseline_model)
 
             (
@@ -1187,10 +1189,12 @@ class RoutingReconciler:
             pending = getattr(self.services, "routing_retry_models", None)
             if isinstance(pending, set):
                 pending.update(failed)
+            # A model that published serves under its stored policy. What failed is a
+            # route whose host does not resolve, and the next pass tries it again.
             fenced_models = (
                 sorted(set(self._catalog_seeds) | set(self.live_table.all_bundles()))
                 if PROVIDERS_SCOPE in failed
-                else sorted(mid for mid in failed if mid != PROVIDERS_SCOPE)
+                else sorted(mid for mid in failed if not self.security_gate.has_stored_policy(mid))
             )
             if fenced_models:
                 self.security_gate.install_startup_fence(tuple(fenced_models))
