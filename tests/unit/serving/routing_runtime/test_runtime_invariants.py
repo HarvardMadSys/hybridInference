@@ -31,6 +31,7 @@ from serving.routing_runtime.snapshot import PROVIDERS_SCOPE
 from serving.schemas_admin import UpdateProviderRouteStateRequest
 from serving.servers.routers.admin import provider_routes
 from serving.servers.routers.completions import ChatStream
+from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.routing_runtime import (
     CHAT_PATH,
     KEY,
@@ -369,9 +370,10 @@ async def test_admin_can_edit_a_model_whose_stored_strategy_does_not_apply(
     services.route_state_resolver = RouteStateResolver(store)
     await services.route_state_resolver.load_all()
     monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+    config_store = RoutingConfigStore(store)
+    monkeypatch.setattr(app_config, "attached_store", lambda: config_store)
 
-    # A gateway always has a configuration store: Admin reads the stored routes from it.
-    snapshot = await provider_routes.StrategySnapshot.read(FakeConfigStore(db), store, MODEL_ID)
+    snapshot = await provider_routes.StrategySnapshot.read(config_store, store, MODEL_ID)
     assert snapshot.settings[f"model_router_strategy:{MODEL_ID}"] == "fixed"
     view, created = await provider_routes._strategy_view(services, store, snapshot)
     rec._discard_unused_adapters(created)
@@ -1234,6 +1236,8 @@ async def test_pr3_preflight_failure_performs_zero_db_writes(
     before_bundle = rec.live_table.resolve(MODEL_ID)
     before_rev = db.revisions.get(MODEL_ID, 0)
     monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+    config_store = RoutingConfigStore(store)
+    monkeypatch.setattr(app_config, "attached_store", lambda: config_store)
 
     def fail_calibration(_self: Any) -> None:
         raise EnvelopeNotCalibratedError("envelope not calibrated")
@@ -1366,6 +1370,8 @@ async def test_pr3_post_commit_refresh_failure_queues_retry_and_converges_withou
         db.bump(MODEL_ID)
 
     monkeypatch.setattr(store, "set_setting", fake_set_setting, raising=False)
+    config_store = RoutingConfigStore(store)
+    monkeypatch.setattr(app_config, "attached_store", lambda: config_store)
 
     async def fail_reconcile(*_args: Any, **_kwargs: Any) -> None:
         raise RuntimeError("transient post-commit refresh failure")

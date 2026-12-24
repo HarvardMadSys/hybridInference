@@ -20,7 +20,7 @@ from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
-from serving.config import live, revisions
+from serving.config import app_config, live, revisions
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.route_states import RouteState, RouteStateResolver
@@ -174,7 +174,7 @@ async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore
     reconcile = AsyncMock()
     services = SimpleNamespace(
         router=SimpleNamespace(routes={"one": object(), "removed": object()}),
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        operational_store=Store(Database()),
         model_router_transition_locks={},
         routing_reconciler=_stub_reconciler(reconcile),
     )
@@ -382,7 +382,7 @@ class Store:
     async def list_weight_overrides_for_model(self, _model_id):
         return []
 
-    async def list_all_provider_route_states(self):
+    async def list_provider_route_states_for_model(self, _model_id):
         return []
 
     async def list_disabled_providers(self):
@@ -459,19 +459,30 @@ class Connection:
     async def fetchrow(self, _sql, _source):
         return {"epoch": "epoch", "revision": self.db.revision, "contracts": {}}
 
-    async def fetch(self, _sql):
-        return [{"model_id": key, "revision": value} for key, value in self.db.revisions.items()]
+    async def fetch(self, sql, wanted=None):
+        if "site_settings" in sql:
+            settings = self.db.settings.items()
+            return [{"key": key, "value": value} for key, value in settings if key in wanted]
+        return [
+            {"model_id": key, "revision": value}
+            for key, value in self.db.revisions.items()
+            if wanted is None or key in wanted
+        ]
 
     async def fetchval(self, _sql, model_id):
         return self.db.ahead.get(model_id, self.db.revisions.get(model_id))
 
 
 class Pool:
+    """The database's connections, for the refresh and, as a config store, for a model's read."""
+
     def __init__(self, db: Database) -> None:
         self.db = db
 
     def acquire(self):
         return Context(Connection(self.db))
+
+    connection = acquire
 
 
 @pytest.fixture
@@ -483,6 +494,7 @@ async def world(monkeypatch):
     monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     db = Database()
+    app_config.attach(Pool(db))
     router = FixedRouter()
     dynamic_keys.register_known_provider("chutes")
     for model_id, port in CATALOG:

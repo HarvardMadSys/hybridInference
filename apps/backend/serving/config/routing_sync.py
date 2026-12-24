@@ -32,7 +32,6 @@ from serving.routing_runtime.refresh import reload_effective_route_resolvers
 from serving.routing_runtime.snapshot import (
     PROVIDERS_SCOPE,
     ROUTEWISE_DEFAULTS_SCOPE,
-    has_async_store_method,
 )
 from serving.utils.logging import get_logger
 
@@ -364,49 +363,45 @@ class RoutingSynchronizer:
             self.undefined_providers |= undefined
 
             provider_rev = observed.get(PROVIDERS, 0)
-            if has_async_store_method(bound_store, "list_disabled_providers"):
-                try:
-                    raw_disabled = await bound_store.list_disabled_providers()
-                    disabled_set = frozenset(
-                        str(
-                            item["provider"]
-                            if isinstance(item, dict)
-                            or (hasattr(item, "__getitem__") and not isinstance(item, str))
-                            else item
-                        )
-                        for item in raw_disabled
+            try:
+                raw_disabled = await bound_store.list_disabled_providers()
+                disabled_set = frozenset(
+                    str(
+                        item["provider"]
+                        if isinstance(item, dict)
+                        or (hasattr(item, "__getitem__") and not isinstance(item, str))
+                        else item
                     )
-                    reconciler.security_gate.observe_disabled_providers(disabled_set)
-                    reconciler.security_gate.commit_disabled_providers(
-                        disabled_set,
-                        epoch=epoch,
-                        provider_revision=provider_rev,
-                        read_fence_mark=read_fence_mark,
-                    )
-                except Exception:
-                    failed.add(PROVIDERS)
-                    logger.warning("Disabled providers refresh failed; retrying", exc_info=True)
+                    for item in raw_disabled
+                )
+                reconciler.security_gate.observe_disabled_providers(disabled_set)
+                reconciler.security_gate.commit_disabled_providers(
+                    disabled_set,
+                    epoch=epoch,
+                    provider_revision=provider_rev,
+                    read_fence_mark=read_fence_mark,
+                )
+            except Exception:
+                failed.add(PROVIDERS)
+                logger.warning("Disabled providers refresh failed; retrying", exc_info=True)
 
-            if has_async_store_method(bound_store, "list_provider_keys_full"):
-                try:
-                    db_keys_snap = await dynamic_keys.read_db_keys_snapshot(
-                        bound_store,
-                        keyless_registered_by=keyless_registered_by,
-                        epoch=epoch,
-                        provider_revision=provider_rev,
-                    )
-                    cache_bound = getattr(reconciler, "cache_bound_db_keys", None)
-                    if callable(cache_bound):
-                        cache_bound(epoch, provider_rev, db_keys_snap.bound_key_ids)
-                    # Enforce revocations, disables, and stricter key tiers immediately
-                    # before slow out-of-transaction model builds begin.
-                    dynamic_keys.apply_db_keys_tightening(db_keys_snap)
-                except Exception:
-                    failed.add(PROVIDERS)
-                    db_keys_snap = None
-                    logger.warning(
-                        "Provider key tightening snapshot failed; retrying", exc_info=True
-                    )
+            try:
+                db_keys_snap = await dynamic_keys.read_db_keys_snapshot(
+                    bound_store,
+                    keyless_registered_by=keyless_registered_by,
+                    epoch=epoch,
+                    provider_revision=provider_rev,
+                )
+                cache_bound = getattr(reconciler, "cache_bound_db_keys", None)
+                if callable(cache_bound):
+                    cache_bound(epoch, provider_rev, db_keys_snap.bound_key_ids)
+                # Enforce revocations, disables, and stricter key tiers immediately
+                # before slow out-of-transaction model builds begin.
+                dynamic_keys.apply_db_keys_tightening(db_keys_snap)
+            except Exception:
+                failed.add(PROVIDERS)
+                db_keys_snap = None
+                logger.warning("Provider key tightening snapshot failed; retrying", exc_info=True)
         return failed, undefined, db_keys_snap
 
     async def _apply_with_reconciler(

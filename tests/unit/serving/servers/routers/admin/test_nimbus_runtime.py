@@ -1,7 +1,7 @@
 """Nimbus runtime tables and the compatibility view for older workers."""
 
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -9,10 +9,11 @@ from fastapi import HTTPException
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys
-from serving.config import nimbus_routes
+from serving.config import app_config, nimbus_routes
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_routes as routes
 from tests.fixtures.admin_routes import _compat_adapter
+from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.nimbus import nimbus_backup_setting
 
 
@@ -32,6 +33,7 @@ async def worker():
         models_config={"chat": {"router": "fixed"}}, shared_fixed_router=router
     )
     op_store = AsyncMock()
+    op_store.on_connection = MagicMock(return_value=op_store)
     op_store.list_provider_route_candidates_for_model.return_value = []
     op_store.list_provider_route_configs_for_model.return_value = []
     op_store.list_all_provider_route_candidates.return_value = []
@@ -39,7 +41,7 @@ async def worker():
     op_store.list_route_capability_overrides_for_model.return_value = []
     op_store.list_all_route_capability_overrides.return_value = []
     op_store.list_weight_overrides_for_model.return_value = []
-    op_store.list_all_provider_route_states.return_value = []
+    op_store.list_provider_route_states_for_model.return_value = []
     op_store.list_disabled_providers.return_value = []
     op_store.list_provider_definitions.return_value = []
     op_store.list_provider_keys_full.return_value = []
@@ -51,6 +53,7 @@ async def worker():
     op_store.get_model_visibility_override.return_value = None
     op_store.get_setting.return_value = None
     op_store.list_settings.return_value = []
+    app_config.attach(RoutingConfigStore(op_store, catalog_models=["chat"]))
     services = AppServices(
         router=router, model_router_registry=registry, operational_store=op_store
     )

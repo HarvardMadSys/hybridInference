@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,6 +22,11 @@ from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import FakeAppConfigStore
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+from tests.fixtures.routing_runtime import (
+    FakeConfigStore,
+    FakeOperationalStore,
+    InMemoryVersionedRoutingDB,
+)
 
 
 def _catalog():
@@ -195,20 +199,14 @@ def test_external_to_managed_preserves_admin_exclusions(state, explicit):
 
 
 async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
-    from serving.config import nimbus_instances
     from serving.servers.deps import AppServices
 
     router = FixedRouter()
     register_from_models_document(router, _catalog())
-    store = SimpleNamespace(
-        get_setting=AsyncMock(
-            side_effect=lambda key: (
-                {"value": json.dumps(_document(8002))}
-                if key == nimbus_instances.SETTING_KEY
-                else None
-            )
-        ),
-    )
+    db = InMemoryVersionedRoutingDB()
+    db.settings[SETTING_KEY] = json.dumps(_document(8002))
+    store = FakeOperationalStore(db)
+    app_config.attach(FakeConfigStore(db))
     services = AppServices(router=router, model_router_registry=None, operational_store=store)
     original = router.routes["demo"].adapters[0][0]
     with pytest.raises(HTTPException) as exc:

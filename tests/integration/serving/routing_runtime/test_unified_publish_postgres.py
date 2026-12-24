@@ -152,7 +152,9 @@ async def test_cold_start_admin_commit_and_two_worker_sync_converge(
             bundle_b1 = worker_b.live_routing_table.resolve(MODEL_A)
             assert bundle_a1 is not None and bundle_b1 is not None
             assert bundle_a1.stamp == bundle_b1.stamp
-            assert bundle_a1.stamp.epoch != "in-memory"
+            async with cfg_store.connection() as conn:
+                stored, _contracts = await revisions.read_version(conn, source="routing")
+            assert stored is not None and bundle_a1.stamp.epoch == stored.epoch
             assert {ep.spec.route_id for ep in bundle_a1.endpoints} == {f"{MODEL_A}:r1"}
 
             # Admin commits a second candidate and tightens role on Worker A.

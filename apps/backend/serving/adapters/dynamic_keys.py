@@ -684,7 +684,7 @@ def _reconcile_provider_pools_from_staged_locked(
 
 
 def _stamp_is_stale_locked(epoch: str | None, provider_revision: int | None) -> bool:
-    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+    if epoch is None or epoch == "boot" or provider_revision is None:
         return False
     if epoch in _retired_credential_epochs:
         return True
@@ -696,7 +696,7 @@ def _stamp_is_stale_locked(epoch: str | None, provider_revision: int | None) -> 
 
 def _advance_commit_stamp_locked(epoch: str | None, provider_revision: int | None) -> None:
     global _provider_commit_stamp
-    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+    if epoch is None or epoch == "boot" or provider_revision is None:
         return
     if _provider_commit_stamp is None:
         _provider_commit_stamp = (epoch, provider_revision)

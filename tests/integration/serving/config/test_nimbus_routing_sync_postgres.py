@@ -16,7 +16,7 @@ from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config import app_config, live, nimbus_routes, revisions
-from serving.config.app_config_store import AppConfigStore
+from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.offload_routes import OffloadRouteResolver, offload_route_setting_key
 from serving.config.routing_sync import RoutingSynchronizer
@@ -669,16 +669,16 @@ CANARY = f"{MODEL}:canary"
 OFFLOAD = '{"route_id":"qwen3-8b:canary","wait_seconds":1}'
 
 
-async def _add_canary(store, weight=1 / 99, api_key_id=None):
+async def _add_canary(store, weight=1 / 99, api_key_id=None, model_id=MODEL):
     await store.upsert_provider_route_candidate(
-        MODEL,
-        CANARY,
+        model_id,
+        f"{model_id}:canary",
         "on_demand",
         PROVIDER,
         None,
         "https://canary.example/v1",
         api_key_id,
-        MODEL,
+        model_id,
         None,
         None,
         weight,
@@ -1502,6 +1502,63 @@ async def test_a_model_is_not_removed_with_a_route_another_worker_joined(
     assert refused.status_code == 409, refused.text
     assert MODEL in reader.router.routes
     assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+async def test_a_model_is_not_removed_with_a_stored_route_this_process_could_not_build(
+    workers, missing_hosts
+):
+    """The route left out for its unresolved host is only seen in the write's own read."""
+    (_, reader), store, _ = workers
+    missing_hosts.add("canary.example")
+    await _add_canary(store, weight=1)
+    await reader.routing_sync.refresh()
+    entries = reader.router.routes[MODEL].adapters
+    assert [adapter.config.endpoint_id for adapter, _ in entries] == [f"{MODEL}:local-9001"]
+    async with _client(reader, provider_routes.router) as client:
+        path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
+        refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+async def test_a_catalog_model_stays_with_a_stored_route_this_process_could_not_build(
+    workers, missing_hosts, monkeypatch
+):
+    """The catalog is edited in the same transaction, so the refusal keeps the model there too."""
+    (_, reader), store, pool = workers
+    monkeypatch.setattr(provider_routes, "ask_then_confirm_administrator", AsyncMock())
+    model_id, endpoint_id = "catalog-model", "catalog-model:one"
+    base_url = "https://one.example/v1"
+    catalog = json.dumps(
+        {
+            "models": [
+                {"id": listed, "provider": "openai_compat", "base_url": base_url}
+                for listed in (model_id, "another-model")
+            ]
+        }
+    )
+    config = AppConfigStore(pool)
+    await config.write([ConfigRow("MODEL_CATALOG", catalog)])
+    await app_config.load(config, bootstrap=False)
+    app_config.attach(config)
+    adapter = _compat_adapter(
+        model_id=model_id,
+        provider="chutes",
+        endpoint_id=endpoint_id,
+        base_url=base_url,
+        provider_model_id="example",
+    )
+    reader.router.register_route(model_id, [(adapter, 1.0)])
+    reader.route_state_resolver = await bootstrap._attach_route_states(reader.router, store)
+    missing_hosts.add("canary.example")
+    await _add_canary(store, model_id=model_id)
+    async with _client(reader, provider_routes.router) as client:
+        path = f"/admin/routing/provider-route-removals/{model_id}/{endpoint_id}"
+        refused = await client.post(path)
+    assert refused.status_code == 409, refused.text
+    assert "another persisted route" in refused.text
+    assert model_id in reader.router.routes
+    assert (await config.fetch_all())["MODEL_CATALOG"].value == catalog
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
