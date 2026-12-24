@@ -1183,7 +1183,8 @@ async def _reserve_env_copy(
 
     Called before the row is disabled or deleted, which ends its reservation while
     the copy stays in service or can be enabled. Only an administrator's confirmed
-    change opens a reserved key to more roles. Returns the tier if it was written.
+    change opens a reserved key to more roles, so the copy is reserved first: if the
+    next write fails, the key stays reserved. Returns the tier if it was written.
     """
     min_role = await op_store.get_provider_key_min_role(key_id) or "free"
     if min_role == "free":
@@ -1339,9 +1340,9 @@ async def disable_provider_key(
         active_after = set()
     shared = raw_key in active_after or dynamic_keys.is_active_env_static_key(provider, raw_key)
     pools_updated = 0 if shared else dynamic_keys.remove_key_from_pools(provider, raw_key)
-    # The pool keeps one entry per raw value, so this row's reservation outlives
-    # it when another source shares the value — re-derive the tier from what is
-    # left instead of stranding a restriction nobody owns any more.
+    # The pool keeps one entry per raw value, so it still has this row's tier when
+    # another source shares the value. Derive it again from the sources that are
+    # left: an env copy has taken the reservation over by now.
     # Drop this row's tier declaration either way: a stale one would re-apply if the
     # same credential is added back later. Only report it when the value survives
     # through another source, where the resolved tier is what the pool now enforces.
@@ -1535,8 +1536,10 @@ async def delete_provider_key(
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
 
-    env_copy_min_role = await _reserve_env_copy(op_store, provider, key_id, raw_key, admin_id)
     try:
+        # The deletion checks this again; asked first, a refusal changes no reservation.
+        await nimbus_routes.refuse_pinned_key(op_store, key_id)
+        env_copy_min_role = await _reserve_env_copy(op_store, provider, key_id, raw_key, admin_id)
         deleted = await op_store.delete_provider_key(key_id)
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -1558,7 +1561,7 @@ async def delete_provider_key(
     # When shared, leave both the pool entry and the ``_db_injected_keys``
     # bookkeeping intact: the surviving source still owns the value, and a later
     # delete of *that* row re-runs this same guard. The tier is re-derived from
-    # the surviving sources, so this row's reservation leaves with the row.
+    # the surviving sources; an env copy has taken over this row's reservation.
     pools_updated = 0 if shared else dynamic_keys.remove_key_from_provider(provider, raw_key)
     # Drop this row's tier declaration either way: a stale one would re-apply if the
     # same credential is added back later. Only report it when the value survives

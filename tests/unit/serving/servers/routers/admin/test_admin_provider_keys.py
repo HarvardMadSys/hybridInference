@@ -28,7 +28,7 @@ from serving.admin.provider_key_probe import (
     probe_error_detail,
     probe_error_reason,
 )
-from serving.config import app_config
+from serving.config import app_config, nimbus_routes
 from serving.config.app_config import ConfigUpdateError
 from serving.config.app_config_store import ConfigRow
 from serving.config.settings import ROLE_RANK
@@ -41,6 +41,7 @@ from serving.servers.registry import (
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_keys as provider_keys_routes
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
+from tests.fixtures.nimbus import nimbus_backup_setting
 
 pytestmark = pytest.mark.unit
 
@@ -105,6 +106,7 @@ class _StubStore:
         self.route_configs: list[dict] = []
         self.route_candidates: list[dict] = []
         self.audit: list[dict] = []
+        self.site_settings: dict[str, str] = {}
         self.fail_full_for: set[str] = set()
         self.fail_min_roles_for: set[str] = set()
         self.fail_disabled_for: set[str] = set()
@@ -208,7 +210,12 @@ class _StubStore:
                     return (provider, raw)
         return None
 
+    async def get_setting(self, key: str) -> dict | None:
+        value = self.site_settings.get(key)
+        return None if value is None else {"key": key, "value": value}
+
     async def delete_provider_key(self, key_id: str) -> bool:
+        await nimbus_routes.refuse_pinned_key(self, key_id)
         row = self.rows.pop(key_id, None)
         if row is None:
             return False
@@ -2501,6 +2508,23 @@ async def test_a_reserved_row_never_relaxes_its_env_copy(client, confirmed_admin
     await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
     assert pool.snapshot_min_roles()[shared] == "internal"
     assert store.audit[-1]["details"]["env_copy_min_role"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_does_not_reserve_the_env_copy(client):
+    """A key that a Nimbus engine uses cannot be deleted, and the refusal changes nothing."""
+    http, store = client
+    shared = "env-zai-dup-qqqqqqqqqqqq"
+    _pool, key_id = await _reserved_duplicate(http, shared)
+    models = json.loads(nimbus_backup_setting()["value"])
+    models["chat"]["engines"][0]["api_key_id"] = key_id
+    store.site_settings[nimbus_routes.SETTING_KEY] = json.dumps(models)
+
+    refused = await http.delete(f"/admin/provider-keys/{key_id}", headers=AUTH)
+
+    assert refused.status_code == 409, refused.text
+    assert key_id in store.rows
+    assert store.env_min_roles == {}
 
 
 @pytest.mark.asyncio

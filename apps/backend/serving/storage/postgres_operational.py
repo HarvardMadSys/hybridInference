@@ -6933,12 +6933,7 @@ class PostgresOperationalStore(
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(CONFIG_WRITE_LOCK_SQL)
-            if key_id in nimbus_routes.pinned_keys(
-                await nimbus_routes.load(self.on_connection(conn))
-            ):
-                raise nimbus_routes.NimbusRouteConflict(
-                    "Unbind the API key from its Nimbus engine first"
-                )
+            await nimbus_routes.refuse_pinned_key(self.on_connection(conn), key_id)
             tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE id = $1",
                 key_id,
