@@ -1326,7 +1326,7 @@ class TestAuthenticationEdgeCases:
         from serving.utils.jwt import create_access_token
 
         # Create an expired token
-        expired_token, _ = create_access_token(
+        expired_token = create_access_token(
             user_id=test_user["id"],
             email=test_user["email"],
             expires_delta=timedelta(seconds=-1),  # Already expired

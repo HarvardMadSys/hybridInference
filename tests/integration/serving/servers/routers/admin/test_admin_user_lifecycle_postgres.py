@@ -170,8 +170,6 @@ async def test_suspending_a_user_signs_out_every_session(gateway, test_user, aut
         await store.create_session(
             session_id=f"s-{uuid4()}",
             user_id=test_user["id"],
-            refresh_token_hash=f"h-{uuid4()}",
-            jti=str(uuid4()),
             sid=str(uuid4()),
             expires_at=datetime.now(UTC) + timedelta(days=1),
         )
@@ -205,8 +203,6 @@ async def test_a_suspension_that_fails_part_way_commits_nothing(gateway, test_us
     await store.create_session(
         session_id=f"s-{uuid4()}",
         user_id=user["id"],
-        refresh_token_hash=f"h-{uuid4()}",
-        jti=str(uuid4()),
         sid=str(uuid4()),
         expires_at=datetime.now(UTC) + timedelta(days=1),
     )

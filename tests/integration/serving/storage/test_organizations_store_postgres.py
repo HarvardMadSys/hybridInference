@@ -394,8 +394,6 @@ async def test_removing_a_member_suspends_the_account_and_restoring_undoes_only_
     await op_store.create_session(
         session_id=f"s-{secrets.token_hex(6)}",
         user_id=member,
-        refresh_token_hash=secrets.token_hex(16),
-        jti=secrets.token_hex(8),
         sid=secrets.token_hex(8),
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )

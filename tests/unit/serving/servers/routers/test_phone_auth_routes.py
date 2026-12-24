@@ -130,7 +130,7 @@ class Store:
         self.mark_verification_used = AsyncMock()
         self.delete_user_reset_tokens = AsyncMock()
         self.record_phone_login_event = AsyncMock()
-        self.rotate_session = AsyncMock()
+        self.touch_session = AsyncMock()
         self.browser_sessions = browser_sessions.install(self)
 
 
@@ -468,7 +468,7 @@ async def test_a_confirmation_code_for_another_number_is_answered_but_not_counte
     monkeypatch.setattr(routes, "_wait_like_a_send", wait)
     store = Store(user())
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="existing-user", email=None)
+    token = create_access_token(user_id="existing-user", email=None)
 
     async def ask(holder):
         store.get_user_by_phone.return_value = holder
@@ -681,7 +681,7 @@ async def test_phone_only_unverified_identity_refused_even_when_email_gate_disab
     store = Store(user(phone_verified=False))
     # A session the token names is live; only the identity check refuses it.
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="existing-user", email=None)
+    token = create_access_token(user_id="existing-user", email=None)
     with pytest.raises(HTTPException) as exc:
         await get_current_user("Bearer " + token, store)
     assert exc.value.status_code == 403

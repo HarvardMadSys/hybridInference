@@ -1391,8 +1391,6 @@ class OperationalStore(ABC):
         *,
         session_id: str,
         user_id: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         password_hash: str | None = None,
@@ -1419,14 +1417,8 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def rotate_session(
-        self,
-        session_id: str,
-        *,
-        new_refresh_token_hash: str,
-        new_jti: str,
-    ) -> None:
-        """Update the session with a new refresh token hash and JTI."""
+    async def touch_session(self, session_id: str) -> None:
+        """Record that the session was used now."""
 
     @abstractmethod
     async def revoke_session(self, session_id: str) -> str | None:

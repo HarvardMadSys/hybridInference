@@ -15,7 +15,6 @@ from serving.auth import research_consent
 from serving.auth.browser_sessions import (
     complete_sign_in,
     email_verification_required,
-    hash_refresh_token,
     identity_unverified,
     login_response,
     prepare_sign_in,
@@ -56,7 +55,6 @@ from serving.utils.email import (
 )
 from serving.utils.jwt import (
     create_access_token,
-    create_refresh_token,
     generate_session_id,
     generate_ulid,
     get_refresh_token_expire_days,
@@ -411,7 +409,7 @@ async def phone_login(
         raise
     user_role = user.get("role") or "free"
     sid = generate_session_id()
-    token, jti = create_access_token(
+    token = create_access_token(
         user_id=user["id"],
         email=user.get("email"),
         session_id=sid,
@@ -425,9 +423,6 @@ async def phone_login(
         phone=body.phone,
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        # The browser's cookie names its browser session, never this one.
-        refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        jti=jti,
         sid=sid,
         expires_at=datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()),
     )

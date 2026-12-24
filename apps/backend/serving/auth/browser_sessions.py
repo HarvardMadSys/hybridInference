@@ -463,20 +463,14 @@ async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[s
         email_verified=account.get("email_verified"),
         trigger="token",
     )
-    access_token, jti = create_access_token(
+    access_token = create_access_token(
         user_id=account["user_id"],
         email=account["email"],
         session_id=account["sid"],
         is_admin=user_role == "admin",
         role=user_role,
     )
-    # Its refresh_token_hash is never sent to a browser any more; rotating it
-    # keeps last_used_at and the jti current, as a refresh always has.
-    await op_store.rotate_session(
-        account["auth_session_id"],
-        new_refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        new_jti=jti,
-    )
+    await op_store.touch_session(account["auth_session_id"])
     return access_token, user_role
 
 

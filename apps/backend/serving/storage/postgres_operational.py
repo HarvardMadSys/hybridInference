@@ -73,7 +73,7 @@ from serving.storage.organizations import (
     signs_in_through_sso_only,
     suspended_for,
 )
-from serving.storage.phone_auth import PostgresPhoneAuthMixin
+from serving.storage.phone_auth import INSERT_SESSION_SQL, PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
@@ -3711,8 +3711,6 @@ class PostgresOperationalStore(
         *,
         session_id: str,
         user_id: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         password_hash: str | None = None,
@@ -3740,18 +3738,7 @@ class PostgresOperationalStore(
                     or await signs_in_through_sso_only(conn, user_id)
                 ):
                     return False
-            await conn.execute(
-                "INSERT INTO auth_sessions "
-                "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                session_id,
-                user_id,
-                refresh_token_hash,
-                jti,
-                sid,
-                expires_at,
-                False,
-            )
+            await conn.execute(INSERT_SESSION_SQL, session_id, user_id, sid, expires_at)
         return True
 
     async def session_is_live(self, user_id: str, sid: str) -> bool:
@@ -3771,22 +3758,11 @@ class PostgresOperationalStore(
                 )
             )
 
-    async def rotate_session(
-        self,
-        session_id: str,
-        *,
-        new_refresh_token_hash: str,
-        new_jti: str,
-    ) -> None:
-        """Update the session with a new refresh token hash and JTI."""
+    async def touch_session(self, session_id: str) -> None:
+        """Set ``last_used_at = NOW()`` on the session."""
         async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE auth_sessions "
-                "SET last_used_at = NOW(), jti = $1, refresh_token_hash = $2 "
-                "WHERE id = $3",
-                new_jti,
-                new_refresh_token_hash,
-                session_id,
+                "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = $1", session_id
             )
 
     async def revoke_session(self, session_id: str) -> str | None:
