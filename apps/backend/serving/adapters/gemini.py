@@ -57,23 +57,28 @@ class _SchemaRefs:
         keeps only its type and description, and an object becomes a string:
         Gemini refuses a nested object without properties.
         """
+        schema = dict(schema)
         while True:
             if isinstance(ref := schema.get("$ref"), str):
+                del schema["$ref"]
                 target = self._target(ref)
-                rest = {k: v for k, v in schema.items() if k != "$ref"}
                 if not self._affords(ref, target, open_refs):
                     target = {k: target[k] for k in ("type", "description") if k in target}
                     if target.get("type") == "object":
                         target["type"] = "string"
-                open_refs = (*open_refs, ref)
+                if len(open_refs) < _MAX_REF_DEPTH:  # at the limit no ref is followed any more
+                    open_refs = (*open_refs, ref)
             elif "type" not in schema and (union := schema.get("anyOf") or schema.get("oneOf")):
+                schema.pop("anyOf", None)
+                schema.pop("oneOf", None)
                 target = next(
                     (b for b in union if isinstance(b, dict) and b.get("type") != "null"), {}
                 )
-                rest = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}
             else:
                 return schema, open_refs
-            schema = {**target, **rest}
+            # In place: a new dict would copy every keyword again for each nested union.
+            for keyword, value in target.items():
+                schema.setdefault(keyword, value)
 
     def _target(self, ref: str) -> dict[str, Any]:
         """Return the schema a local ``$ref`` such as ``#/$defs/Filter`` names, or an empty one."""
@@ -292,14 +297,9 @@ class GeminiAdapter(BaseAdapter):
                 # Gemini refuses a function-response content with fewer parts
                 # than the turn had calls, so a result following another joins
                 # its content rather than starting one of its own.
-                previous = contents[-1] if contents else None
-                if (
-                    previous is not None
-                    and previous["role"] == "user"
-                    and previous["parts"]
-                    and all("functionResponse" in p for p in previous["parts"])
-                ):
-                    previous["parts"].append(part)
+                # Only this branch writes such parts, so the last one speaks for all.
+                if contents and "functionResponse" in contents[-1]["parts"][-1]:
+                    contents[-1]["parts"].append(part)
                 else:
                     contents.append({"role": "user", "parts": [part]})
                 continue

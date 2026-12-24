@@ -168,6 +168,9 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
     # sent but is no message: the translator skips it, so it neither ends the
     # leading run nor stands between a system message and its user turn.
     previous = -1
+    # Index in `kept` of the user message last replaced by a copy, which further
+    # reminders extend.
+    copied = -1
     for message in messages:
         if not isinstance(message, dict):
             kept.append(message)
@@ -187,8 +190,11 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
             hoisted.extend(blocks)
         elif blocks:
             reminders = [_as_system_reminder(b) for b in blocks]
-            if kept[previous].get("role") == "user":
+            if copied == previous:
+                kept[previous]["content"].extend(reminders)
+            elif kept[previous].get("role") == "user":
                 kept[previous] = _with_reminders(kept[previous], reminders, at_end=True)
+                copied = previous
             else:
                 pending.extend(reminders)
     if pending:
