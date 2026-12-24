@@ -6,9 +6,9 @@ import { catalogTranslator, type Catalog, type Translate } from './translate';
 import zhCN from './messages/zh-CN.json';
 
 /**
- * Each language's catalog, compiled into the image like the rest of the copy.
- * Imported only here, on the server: a client receives the one catalog its
- * request is in, as a prop, rather than every language in its bundle.
+ * Each language's catalog, compiled into the image like the rest of the copy,
+ * for what the server itself translates. The browser loads the one its request
+ * is in as a static file: see `catalogs.ts`.
  */
 const CATALOGS: Readonly<Partial<Record<Locale, Catalog>>> = {
   'zh-CN': zhCN as Catalog,
