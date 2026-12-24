@@ -697,7 +697,7 @@ The gateway also sends:
   without one, of the conversation's opening. The client's own session id isn't
   sent.
 - `User-Agent: hybridinference/1.0`, because Go asks clients to name
-  themselves. A `User-Agent` in the route's `extra_headers` replaces it.
+  themselves.
 
 Go limits usage per 5 hours, week and month. At a limit it refuses requests:
 they fall back to the model's other routes, and the circuit alert treats it as a
