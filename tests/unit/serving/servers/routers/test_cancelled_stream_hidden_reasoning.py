@@ -25,7 +25,8 @@ A MiniMax route's ``<think>`` block arrives as content, and its processor
 strips it before anything is relayed: the text it stripped is billed with the
 text relayed. Gemini's usage metadata, which counts the thinking as it goes, is
 billed as reported up to the frame the client got, its completion at least an
-estimate of the output relayed. A hedged race is billed for the leg it relays,
+estimate of the output relayed. A Claude stream counts its prompt as it starts,
+so that is never estimated. A hedged race is billed for the leg it relays,
 never for what the losing leg reported.
 
 Driven through the real routes and adapters, over raw ASGI (the httpx client
@@ -47,7 +48,12 @@ from fastapi import FastAPI
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
-from serving.adapters import AnthropicAdapter, GeminiAdapter, OpenAICompatAdapter
+from serving.adapters import (
+    AnthropicAdapter,
+    ClaudeAdapter,
+    GeminiAdapter,
+    OpenAICompatAdapter,
+)
 from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY
 from serving.adapters.base import ModelConfig
 from serving.adapters.dispatch_watch import (
@@ -74,6 +80,8 @@ from serving.storage.utils import calculate_cost
 from serving.utils.tokens import estimate_text_tokens
 
 CLAUDE = "anthropic-route"
+#: Claude behind the adapter that has no Messages passthrough: it translates those too.
+VERTEX = "vertex-route"
 REASONER = "effort-route"
 GEMINI = "gemini-route"
 #: A MiniMax model id: its route strips ``<think>`` blocks (ThinkBlockProcessor).
@@ -85,7 +93,12 @@ CLAUDE_LIMIT = 2048
 REASONER_LIMIT = 4096
 GEMINI_LIMIT = 8192
 MINIMAX_LIMIT = 8192
-PRICING = {"prompt": "5", "completion": "25", "input_cache_reads": "0.5"}
+PRICING = {
+    "prompt": "5",
+    "completion": "25",
+    "input_cache_reads": "0.5",
+    "input_cache_writes": "6.25",
+}
 QUESTION = [{"role": "user", "content": "Solve X, then print ===== and count to 5000."}]
 ANSWER = "The answer is 42.\n"
 #: What the client waits for before it leaves.
@@ -154,6 +167,8 @@ async def gateway(monkeypatch):
             supported_params=["temperature", "max_tokens", "top_p", "stream"],
         )
     )
+    vertex = ClaudeAdapter(_config(VERTEX, "claude", "https://vertex.example", CLAUDE_LIMIT))
+    vertex.http = MagicMock()
     reasoner = OpenAICompatAdapter(
         _config(
             REASONER,
@@ -180,6 +195,7 @@ async def gateway(monkeypatch):
     )
     minimax.http = AsyncHTTPClient()
     table.register_route(CLAUDE, [(claude, 1.0)])
+    table.register_route(VERTEX, [(vertex, 1.0)])
     table.register_route(REASONER, [(reasoner, 1.0)])
     table.register_route(GEMINI, [(gemini, 1.0)])
     table.register_route(MINIMAX, [(minimax, 1.0)])
@@ -232,6 +248,7 @@ async def gateway(monkeypatch):
         registry=registry,
         rows=rows,
         charged=charged,
+        vertex=vertex,
         reasoner=reasoner,
         gemini=gemini,
         minimax=minimax,
@@ -454,6 +471,57 @@ async def test_messages_cut_without_thinking_keeps_the_estimate(gateway, monkeyp
 
 
 # --- Claude on the chat surfaces --------------------------------------------------
+
+
+def _vertex_upstream(adapter: ClaudeAdapter, frames: list[bytes]) -> None:
+    """Fake Claude on Vertex: the ``data:`` line of each of *frames*, then still generating."""
+
+    async def stream_post(*_args, **_kwargs):
+        for frame in frames:
+            await asyncio.sleep(0)
+            yield frame.decode().split("\n")[1]
+        await _forever()
+
+    adapter.http.stream_post = stream_post
+
+
+@pytest.mark.parametrize("thinking", [[], OMITTED], ids=["answer-only", "hidden-thinking"])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+@pytest.mark.parametrize("model", [CLAUDE, VERTEX])
+async def test_a_claude_stream_cut_off_is_billed_the_prompt_it_counted(
+    gateway, monkeypatch, model, path, thinking
+):
+    """The provider's count, each part at its price; the output as it is billed without one."""
+    counted = {
+        "input_tokens": 1200,
+        "cache_read_input_tokens": 30_000,
+        "cache_creation_input_tokens": 5_000,
+        "output_tokens": 1,
+    }
+    start = _event({"type": "message_start", "message": {"content": [], "usage": counted}})
+    frames = [start, *thinking, *ANSWER_FRAMES]
+    _anthropic_upstream(monkeypatch, frames)
+    _vertex_upstream(gateway.vertex, frames)
+    asked = "input" if path == "/v1/responses" else "messages"
+    limit = "max_output_tokens" if path == "/v1/responses" else "max_tokens"
+
+    body = {"model": model, asked: QUESTION, "stream": True, limit: 1500}
+    await _leave_after(gateway, path, body, MARKER)
+    charged = await gateway.charged()
+
+    (row,) = gateway.rows
+    output = 1500 if thinking else estimate_text_tokens(ANSWER + MARKER + "\n")
+    assert row["usage"] == {
+        "prompt_tokens": 36_200,
+        "cache_read_tokens": 30_000,
+        "cache_write_tokens": 5_000,
+        "completion_tokens": output,
+        "total_tokens": 36_200 + output,
+    }
+    assert row["metadata"]["usage_estimated"] is True
+    assert row["metadata"].get("usage_output_floor", 0) == (output if thinking else 0)
+    dollars = (1200 * 5 + 30_000 * 0.5 + 5_000 * 6.25 + output * 25) / 1_000_000
+    assert charged == pytest.approx(dollars) == pytest.approx(_billed(row))
 
 
 async def test_responses_cut_after_claude_thinking_bills_the_max_tokens_sent(gateway, monkeypatch):
@@ -961,7 +1029,7 @@ async def test_a_hedged_cut_is_billed_for_the_leg_it_relayed(
     # Its floor, not the loser's counts.
     assert row["usage"]["completion_tokens"] == floor
     assert "reasoning_tokens" not in row["usage"]
-    assert row["usage"]["prompt_tokens"] != counted["promptTokenCount"]
+    assert row["usage"]["prompt_tokens"] == 1200
     assert row["metadata"]["usage_output_floor"] == floor
     assert row["metadata"]["usage_output_floor_bound"] == bound
     assert charged == pytest.approx(_billed(row))

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 from .anthropic_translator import extract_anthropic_usage_from_event
 from .base import BaseAdapter
 from .claude_format import (
+    USAGE_EVENTS,
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
@@ -56,6 +57,7 @@ from .claude_format import (
     map_stop_reason,
     parse_response_content,
     parse_usage,
+    report_usage_so_far,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -1119,6 +1121,16 @@ class AnthropicAdapter(BaseAdapter):
         cache_read_input_tokens = 0
         cache_creation_input_tokens = 0
         cache_read_reported = False
+
+        def usage_so_far() -> dict[str, Any]:
+            return build_final_usage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_reported=cache_read_reported,
+            )
+
         finish_reason = "stop"
         saw_output = False
         saw_end = False
@@ -1169,6 +1181,8 @@ class AnthropicAdapter(BaseAdapter):
                             cache_read_reported = True
                         if result.cache_write_tokens:
                             cache_creation_input_tokens = result.cache_write_tokens
+                        if evt.get("type") in USAGE_EVENTS:
+                            report_usage_so_far(evt, usage_so_far())
 
                         if result.text_delta:
                             yield self.format_stream_chunk(
@@ -1195,13 +1209,7 @@ class AnthropicAdapter(BaseAdapter):
             if finish_reason in (None, "", "stop"):
                 finish_reason = "tool_calls"
 
-        usage_obj = build_final_usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_reported=cache_read_reported,
-        )
+        usage_obj = usage_so_far()
         final_chunk: dict[str, Any] = {
             "id": f"chatcmpl-{int(time.time() * 1000)}",
             "object": "chat.completion.chunk",

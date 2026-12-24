@@ -21,7 +21,9 @@ from aiohttp import web
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
+from serving.adapters.dispatch_watch import DispatchRecord
 from serving.http import AsyncHTTPClient
+from serving.utils import context as req_ctx
 
 pytestmark = pytest.mark.asyncio
 
@@ -342,6 +344,53 @@ async def test_a_chat_stream_counts_input_reported_at_its_end(upstream, kind):
         "total_tokens": 1507,
         "cache_read_tokens": 300,
     }
+
+
+async def _reported(kind: str, upstream: Upstream) -> list[dict[str, Any] | None]:
+    """What a chat stream has reported at its first text and at its end, and the usage it sends."""
+    record = DispatchRecord()
+    with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+        stream = _adapter(kind, upstream).stream_chat_completion(USER)
+        await anext(stream)
+        at_first = record.reported_usage
+        rest = [chunk async for chunk in stream]
+    return [at_first, record.reported_usage, _data_chunks(rest)[-1]["usage"]]
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_chat_stream_reports_its_counts_as_it_reads_them(upstream, kind):
+    """For billing one that is cut off: its prompt from the start, its output from the end."""
+    events = _text_events()
+    events[0]["message"]["usage"] = {
+        "input_tokens": 1200,
+        "cache_read_input_tokens": 30_000,
+        "cache_creation_input_tokens": 5_000,
+        "output_tokens": 1,  # a placeholder
+    }
+    events[-2]["usage"] = {"output_tokens": 7}
+    upstream.sse = events
+
+    prompt = {"prompt_tokens": 36_200, "cache_read_tokens": 30_000, "cache_write_tokens": 5_000}
+    whole = {**prompt, "completion_tokens": 7, "total_tokens": 36_207}
+    assert await _reported(kind, upstream) == [prompt, whole, whole]
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_chat_stream_reports_no_prompt_its_start_did_not_count(upstream, kind):
+    upstream.sse = _late_usage_events()
+
+    at_first, at_the_end, sent = await _reported(kind, upstream)
+
+    assert at_first is None
+    assert at_the_end == sent
+
+
+async def test_a_whole_message_sent_as_the_stream_reports_all_its_counts(upstream):
+    """As Vertex answers a stream request at times."""
+    upstream.reply = _message_reply()
+
+    whole = {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+    assert (await _reported("claude", upstream))[:2] == [whole, whole]
 
 
 @pytest.mark.parametrize("late", [True, False], ids=["reported-at-end", "zero-at-end"])

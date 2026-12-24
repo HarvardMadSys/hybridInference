@@ -428,9 +428,12 @@ def report_usage(usage: dict[str, Any]) -> None:
     """Tell the dispatch record the usage the upstream has reported so far.
 
     OpenAI-shaped (``prompt_tokens``, ``completion_tokens``, ``total_tokens``
-    and, when reported, ``reasoning_tokens`` and ``cache_read_tokens``), with
-    the upstream's own counts only. Call it before the frame the usage came with
-    is passed on, so a stream cut off after that frame is billed those counts.
+    and, when reported, ``reasoning_tokens``, ``cache_read_tokens`` and
+    ``cache_write_tokens``), with the upstream's own counts only. Leave
+    ``completion_tokens`` out while the upstream has not counted its output: a
+    stream cut off then is billed the prompt reported and an estimate of the
+    output. Call it before the frame the usage came with is passed on, so a
+    stream cut off after that frame is billed those counts.
     """
     _tell("on_usage", usage, key=req_ctx.UPSTREAM_DISPATCH_RECORD)
 

@@ -35,6 +35,7 @@ from serving.utils.tokens import dispatched_output_cap
 
 from .base import BaseAdapter
 from .claude_format import (
+    USAGE_EVENTS,
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
@@ -47,6 +48,7 @@ from .claude_format import (
     map_stop_reason,
     parse_response_content,
     parse_usage,
+    report_usage_so_far,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -250,8 +252,17 @@ class ClaudeAdapter(BaseAdapter):
         cache_read_input_tokens = 0
         cache_creation_input_tokens = 0
         cache_read_reported = False
-        finish_reason = "stop"
 
+        def usage_so_far() -> dict[str, Any]:
+            return build_final_usage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_reported=cache_read_reported,
+            )
+
+        finish_reason = "stop"
         accumulator = ToolCallAccumulator()
         saw_output = False
         saw_end = False
@@ -362,6 +373,7 @@ class ClaudeAdapter(BaseAdapter):
                     prompt_tokens = (
                         input_tokens + cache_read_input_tokens + cache_creation_input_tokens
                     )
+                    report_usage_so_far(chunk_data, usage_so_far())
 
                     if full_text:
                         total_content = full_text
@@ -419,6 +431,8 @@ class ClaudeAdapter(BaseAdapter):
                     cache_read_reported = True
                 if result.cache_write_tokens:
                     cache_creation_input_tokens = result.cache_write_tokens
+                if chunk_type in USAGE_EVENTS:
+                    report_usage_so_far(chunk_data, usage_so_far())
 
                 if result.text_delta:
                     total_content += result.text_delta
@@ -472,13 +486,7 @@ class ClaudeAdapter(BaseAdapter):
                 finish_reason = "tool_calls"
 
         # Build and emit final usage chunk with _routing metadata
-        usage_obj = build_final_usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_reported=cache_read_reported,
-        )
+        usage_obj = usage_so_far()
         final_chunk = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
             "object": "chat.completion.chunk",

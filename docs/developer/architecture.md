@@ -213,6 +213,9 @@ fails isn't billed.
 - A cut-off Gemini stream is billed the last usage its frames reported,
   thinking included, and at least an estimate of the relayed output; without
   frame usage it's estimated, without its thinking.
+- A Claude stream reports the size of its prompt as it starts. Cut off after
+  that, it's billed that prompt, with cache reads and writes at their own
+  prices, and an estimate of the output.
 - The estimate includes `<think>` blocks the `think_block` processor withheld
   from the client, here and for finished streams with no reported usage. A
   route uses that processor when its `processor` names it or, by default,
