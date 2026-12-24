@@ -475,6 +475,20 @@ async def test_a_batch_stores_quotas_given_in_the_ledger_currency_in_usd(
     assert (quota["currency"], quota["amount"]) == ("CNY", 40.0)
 
 
+@pytest.mark.parametrize("stored", ["", "nan"])
+async def test_a_quota_that_does_not_read_is_listed_without_an_amount(
+    client, op_store, console_admin, cny_ledger, stored
+):
+    op_store.rows["user_daily_quota_free"] = {"value": stored, "value_type": "float"}
+
+    response = await client.get("/admin/settings")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["settings"]}
+    assert items["user_daily_quota_free"]["amount"] is None
+    assert items["user_daily_quota_pro"]["amount"] == 800.0
+
+
 async def test_a_batch_in_a_stale_currency_writes_nothing_and_spends_no_password(
     client, op_store, console_admin, cny_ledger
 ):

@@ -2103,7 +2103,10 @@ class RuntimeSettingItem(NativeOnlyFields):
                 ("min", "min_amount"),
                 ("max", "max_amount"),
             ):
-                converted = native_amount(getattr(self, source))
+                try:
+                    converted = native_amount(getattr(self, source))
+                except (ValueError, ArithmeticError):  # a stored value that is no amount
+                    converted = None
                 setattr(self, target, None if converted is None else float(converted))
             self.description = self.description.replace("USD", self.currency)
         return self

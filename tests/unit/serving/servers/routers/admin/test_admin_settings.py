@@ -325,3 +325,59 @@ async def test_list_settings_includes_a_logging_switch(admin_client, key):
     assert key in by_key
     assert by_key[key]["value_type"] == "bool"
     assert by_key[key]["default_value"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_integer_no_float_holds_is_refused(admin_client):
+    """``math.isfinite`` raises on it, which answered 500."""
+    client, op_store, _ = admin_client
+
+    response = await client.patch(
+        "/admin/settings/user_concurrency_free",
+        json={"value": 10**400},
+        headers={"Authorization": "Bearer test-admin"},
+    )
+
+    assert response.status_code == 400
+    op_store.set_setting.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_audit_record_names_the_value_that_was_in_force(admin_client):
+    """A stored ``on`` reads as true, so it is what the change is recorded against."""
+    client, op_store, log_action = admin_client
+    op_store.get_setting = AsyncMock(return_value={"value": "on", "value_type": "bool"})
+
+    response = await client.patch(
+        "/admin/settings/signup_enabled",
+        json={"value": False},
+        headers={"Authorization": "Bearer test-admin"},
+    )
+
+    assert response.status_code == 200
+    assert log_action.await_args.kwargs["details"]["old_value"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value_type", "text"),
+    [("user_concurrency_free", "int", ""), ("user_daily_quota_free", "float", "nan")],
+)
+async def test_a_setting_that_does_not_read_can_be_listed_and_repaired(
+    admin_client, key, value_type, text
+):
+    client, op_store, log_action = admin_client
+    headers = {"Authorization": "Bearer test-admin"}
+
+    async def stored(name):
+        return {"value": text, "value_type": value_type} if name == key else None
+
+    op_store.get_setting = AsyncMock(side_effect=stored)
+
+    listed = await client.get("/admin/settings", headers=headers)
+    assert listed.status_code == 200
+    assert {item["key"]: item["value"] for item in listed.json()["settings"]}[key] == text
+    repaired = await client.patch(f"/admin/settings/{key}", json={"value": 3}, headers=headers)
+    assert repaired.status_code == 200
+    # As text: PostgreSQL refuses a NaN in the record's JSON.
+    assert log_action.await_args.kwargs["details"]["old_value"] == text

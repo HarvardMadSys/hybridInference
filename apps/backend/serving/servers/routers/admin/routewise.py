@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import math
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -18,6 +17,7 @@ from serving.config.routewise_model_settings import (
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
+    check_setting,
     get_runtime_settings,
 )
 from serving.schemas_admin import (
@@ -78,21 +78,6 @@ SERVED_PROVIDER_TYPE_SQL = (
 )
 
 
-def _serialize_existing_value(raw: str | None, expected_type: str) -> Any:
-    if raw is None:
-        return None
-    if expected_type == "bool":
-        return raw.lower() in ("true", "1", "yes") if isinstance(raw, str) else raw
-    try:
-        if expected_type == "int":
-            return int(raw)
-        if expected_type == "float":
-            return float(raw)
-    except (TypeError, ValueError):
-        return raw
-    return raw
-
-
 def _routewise_setting_entry(key: str) -> dict[str, Any]:
     if key not in ROUTEWISE_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
@@ -104,42 +89,10 @@ def _routewise_setting_entry(key: str) -> dict[str, Any]:
 
 def _validate_routewise_setting_value(key: str, value: Any) -> dict[str, Any]:
     entry = _routewise_setting_entry(key)
-    expected_type = entry["type"]
-    if expected_type == "bool" and not isinstance(value, bool):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a boolean value")
-    if expected_type == "int" and (not isinstance(value, int) or isinstance(value, bool)):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects an integer value")
-    if expected_type == "float" and (
-        not isinstance(value, (int, float)) or isinstance(value, bool)
-    ):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a numeric value")
-    if expected_type == "str" and not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a string value")
-
-    if expected_type == "float":
-        try:
-            is_finite = math.isfinite(float(value))
-        except (OverflowError, TypeError, ValueError):
-            is_finite = False
-        if not is_finite:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' expects a finite numeric value",
-            )
-
-    if expected_type in ("int", "float"):
-        lo = entry.get("min")
-        hi = entry.get("max")
-        if lo is not None and value < lo:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is below min ({lo})",
-            )
-        if hi is not None and value > hi:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is above max ({hi})",
-            )
+    try:
+        check_setting(key, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return entry
 
 
@@ -312,14 +265,7 @@ async def update_routewise_setting_endpoint(
     entry = _validate_routewise_setting_value(key, value)
     expected_type = entry["type"]
 
-    old_row = await op_store.get_setting(key)
-    if old_row is not None:
-        old_value = _serialize_existing_value(old_row.get("value"), expected_type)
-    else:
-        from serving.config.settings import get_settings
-
-        old_value = getattr(get_settings(), key, entry["default"])
-
+    old_value = await rt.stored_value(key)
     await op_store.set_setting(key, str(value), expected_type, admin_id)
     for rw_key in ROUTEWISE_KEYS:
         rt.invalidate_key(rw_key)

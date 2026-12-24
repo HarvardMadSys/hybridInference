@@ -963,6 +963,36 @@ def test_a_restored_provider_name_is_held_to_what_the_registry_accepts(key, valu
     assert exc_info.value.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "detail"),
+    [
+        ("signup_enabled", "maybe", "Setting 'signup_enabled' expects a boolean value"),
+        ("user_concurrency_free", "", "Setting 'user_concurrency_free' expects an integer value"),
+        ("user_daily_quota_free", "abc", "Setting 'user_daily_quota_free' expects a numeric value"),
+    ],
+)
+def test_a_restored_setting_that_does_not_read_is_refused_by_name(key, value, detail) -> None:
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    with pytest.raises(HTTPException) as refused:
+        _validate_site_setting(ConfigBackupSiteSetting(key=key, value=value, value_type="str"))
+
+    assert (refused.value.status_code, refused.value.detail) == (400, detail)
+
+
+def test_a_restored_routewise_override_is_stored_as_the_admin_api_writes_it() -> None:
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    key = "model_routewise_setting:routewise_probe_enabled:chat"
+    restored = ConfigBackupSiteSetting(key=key, value="on", value_type="str")
+
+    assert _validate_site_setting(restored) == (key, "True", "bool")
+
+
 @pytest.mark.asyncio
 async def test_restore_replaces_the_signup_domain_allowlist_and_refreshes_resolvers(
     console_admin,

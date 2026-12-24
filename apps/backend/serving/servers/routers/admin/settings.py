@@ -12,7 +12,6 @@ behind one confirmation.
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -30,6 +29,7 @@ from serving.config.experiments import EXPERIMENT_SETTINGS_KEYS
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
+    check_setting,
     get_runtime_settings,
     runtime_setting_security_relevant,
 )
@@ -115,7 +115,6 @@ def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[d
     if key in ROUTEWISE_SETTINGS_KEYS or key in EXPERIMENT_SETTINGS_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
 
-    expected_type = entry["type"]
     if key.startswith("user_daily_quota_") and currency is not None:
         policy = get_accounting_policy()
         if currency != policy.currency:
@@ -124,36 +123,10 @@ def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[d
             value = float(policy.to_usd(value))
         except (ValueError, TypeError, ArithmeticError) as exc:
             raise HTTPException(400, "Quota must be a finite non-negative amount") from exc
-    if expected_type == "bool" and not isinstance(value, bool):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a boolean value")
-    # ``bool`` is a subclass of ``int`` in Python; without the explicit check, a
-    # JSON ``true`` would be accepted as an int/float and persisted as ``"True"``,
-    # which then fails coercion on read (``int("True")`` raises).
-    if expected_type == "int" and (not isinstance(value, int) or isinstance(value, bool)):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects an integer value")
-    if expected_type == "float" and (
-        not isinstance(value, (int, float)) or isinstance(value, bool)
-    ):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a numeric value")
-    if expected_type == "str" and not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a string value")
-
-    if expected_type in ("int", "float"):
-        # Before the bounds: NaN compares false to both of them.
-        if not math.isfinite(value):
-            raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a finite number")
-        lo = entry.get("min")
-        hi = entry.get("max")
-        if lo is not None and value < lo:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is below min ({lo})",
-            )
-        if hi is not None and value > hi:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is above max ({hi})",
-            )
+    try:
+        check_setting(key, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if key == "user_auth_enabled" and value is True:
         try:
@@ -192,22 +165,6 @@ async def _confirm_if_guarded(
         await confirm_administrator(
             request, op_store, password, action=security_action("Changing", guarded)
         )
-
-
-async def _stored_value(key: str, entry: dict[str, Any], op_store: Any) -> Any:
-    """What *key* holds now, for the audit log: its stored row, else the environment's."""
-    expected_type = entry["type"]
-    old_row = await op_store.get_setting(key)
-    if old_row is None:
-        return getattr(get_settings(), key, entry["default"])
-    raw = old_row.get("value")
-    if expected_type == "bool":
-        return raw.lower() in ("true", "1", "yes") if isinstance(raw, str) else raw
-    if expected_type == "int":
-        return int(raw) if raw is not None else None
-    if expected_type == "float":
-        return float(raw) if raw is not None else None
-    return raw
 
 
 async def _publish(
@@ -275,7 +232,7 @@ async def update_runtime_setting_endpoint(
     rt = require_runtime_settings(rt)
     entry, value = _checked_value(key, payload.value, payload.currency)
     await _confirm_if_guarded(request, op_store, [key], payload.password)
-    old_value = await _stored_value(key, entry, op_store)
+    old_value = await rt.stored_value(key)
     await op_store.set_setting(key, str(value), entry["type"], admin_id)
     return await _publish(key, entry, value, old_value, actor=actor, op_store=op_store, rt=rt)
 
@@ -305,9 +262,7 @@ async def update_runtime_settings_endpoint(
         key: _checked_value(key, value, payload.currency) for key, value in payload.values.items()
     }
     await _confirm_if_guarded(request, op_store, list(checked), payload.password)
-    old_values = {
-        key: await _stored_value(key, entry, op_store) for key, (entry, _) in checked.items()
-    }
+    old_values = {key: await rt.stored_value(key) for key in checked}
     await op_store.set_settings(
         [(key, str(value), entry["type"]) for key, (entry, value) in checked.items()], admin_id
     )
