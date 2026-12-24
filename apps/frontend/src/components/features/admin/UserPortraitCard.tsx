@@ -1,12 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 
 import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
+import { BoundedMarkdown } from '@/components/ui/BoundedMarkdown';
 import type { UserPortrait, UserPortraitRisk } from '@/lib/api/admin';
-import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
 
 import { MARKDOWN_PROSE, PILL } from './adminStyles';
 import { LabelChip } from './LabelChip';
@@ -114,9 +112,7 @@ export function UserPortraitCard({
         <div className={`mt-2 ${MARKDOWN_PROSE}`}>
           {/* Model output written from the account's own prompts: its images
               must not load in an administrator's browser. */}
-          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeImagesAsLinks]}>
-            {portrait.summary}
-          </ReactMarkdown>
+          <BoundedMarkdown text={portrait.summary} />
         </div>
       )}
       {portrait.concerns && portrait.risk && portrait.risk !== 'none' && (
