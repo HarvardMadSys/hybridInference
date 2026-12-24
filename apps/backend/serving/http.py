@@ -32,6 +32,7 @@ from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, S
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
+from serving.utils.upstream_errors import mask_secrets
 
 logger = get_logger(__name__)
 
@@ -70,15 +71,34 @@ def _dump_json(payload: Any) -> str:
     return text
 
 
+#: The headers an adapter sends its provider key in.
+_KEY_HEADERS = ("Authorization", "x-api-key", "x-goog-api-key", "api-key")
+#: Anything shorter is a placeholder for a server that asks for no key
+#: (``EMPTY``), and a word its messages may use.
+_MIN_KEY_CHARS = 8
+
+
+def _sent_keys(resp: Any) -> list[str]:
+    """Return the provider keys carried by the request that *resp* answers."""
+    headers = getattr(resp.request_info, "headers", None) or {}
+    keys = [str(headers.get(name, "")).rpartition(" ")[2] for name in _KEY_HEADERS]
+    return [key for key in keys if len(key) >= _MIN_KEY_CHARS]
+
+
 def upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseError:
     """Build the ``ClientResponseError`` raised for an upstream error response.
 
     The upstream body rides along as ``error_body`` so the provider's own message
     survives for logging and user-facing display. One construction for both the
     JSON and the streaming path, so the status they raise cannot drift apart.
+
+    The key the request carried reads ``***`` in the body and the reason, whatever
+    its form: a provider may repeat it, and both reach the caller and the logs.
     """
+    keys = _sent_keys(resp)
+    error_body = mask_secrets(error_body, keys)
     status = resp.status
-    message = resp.reason or "Unknown error"
+    message = mask_secrets(resp.reason or "Unknown error", keys)
     if status == 500 and error_body and _UNDECODABLE_MEDIA_RE.search(error_body):
         status = 400
         message = "Bad Request (upstream answered 500: the request's media could not be decoded)"
