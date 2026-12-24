@@ -1,0 +1,955 @@
+"""Versioned benchmark report outer layer (manifest, trials, timeline, histograms, summary)."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import platform
+import secrets
+from typing import TYPE_CHECKING, Any
+
+from benchmark.common.cluster import EngineInfo, compute_rss_memory_metrics, current_git_info
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from benchmark.common.config import CpuAllocation, RunSpec
+    from benchmark.common.database import DatabaseHandle
+
+SCHEMA_VERSION = 1
+
+HISTOGRAM_SPEC_V1: dict[str, Any] = {
+    "version": "piecewise-v1",
+    "unit": "ms",
+    "bands": [
+        {"range_ms": [0.0, 100.0], "step_ms": 0.1, "buckets": 1000},
+        {"range_ms": [100.0, 1000.0], "step_ms": 1.0, "buckets": 900},
+        {"range_ms": [1000.0, 60000.0], "step_ms": 10.0, "buckets": 5900},
+    ],
+}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def _sanitized_environment(rlimit_nofile: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Return host-neutral OS and Python runtime facts without hostname or username."""
+    return {
+        "os_system": platform.system(),
+        "os_release": platform.release(),
+        "machine": platform.machine(),
+        "python_version": platform.python_version(),
+        "cpu_count": os.cpu_count() or 1,
+        "rlimit_nofile": (
+            {"soft": rlimit_nofile[0], "hard": rlimit_nofile[1]}
+            if rlimit_nofile is not None
+            else None
+        ),
+    }
+
+
+def build_reproduce_command(spec: RunSpec) -> str:
+    """Construct a lossless, sanitized reproduction command using placeholder paths."""
+    exp, dep, traf, data, rout, obs = (
+        spec.experiment,
+        spec.deployment,
+        spec.traffic,
+        spec.data,
+        spec.routing,
+        spec.observability,
+    )
+    args: list[str] = ["--scenario", exp.scenario]
+    if exp.scenario == "streaming":
+        args.extend(["--concurrencies", ",".join(str(c) for c in traf.concurrencies)])
+        args.extend(["--check", exp.check_mode])
+        args.extend(["--ramp-sec", str(exp.ramp_sec)])
+        if exp.drain_timeout_sec:
+            args.extend(["--drain-timeout-sec", str(exp.drain_timeout_sec)])
+        args.extend(["--frames", str(traf.frames)])
+        args.extend(["--ttft-ms", str(traf.ttft_ms)])
+        args.extend(["--frame-interval-ms", str(traf.frame_interval_ms)])
+        if traf.skip_direct:
+            args.append("--skip-direct")
+        if traf.skip_disconnect:
+            args.append("--skip-disconnect")
+    elif exp.scenario == "throughput":
+        args.extend(["--rates", ",".join(str(r) for r in traf.rates)])
+        args.extend(["--warm-sec", str(int(exp.warm_sec))])
+        args.extend(["--frames", str(traf.frames)])
+        args.extend(["--ttft-ms", str(traf.ttft_ms)])
+        args.extend(["--frame-interval-ms", str(traf.frame_interval_ms)])
+        args.extend(["--slo-ms", str(traf.slo_ms)])
+        args.extend(["--in-flight-limit", str(traf.in_flight_limit)])
+        args.extend(["--direct-rate", str(traf.direct_rate)])
+        args.extend(["--direct-seconds", str(traf.direct_seconds)])
+        if obs.request_probe:
+            args.extend(["--request-probe", obs.request_probe])
+        if data.prefill_rows:
+            args.extend(["--prefill", str(data.prefill_rows)])
+        if data.analytics:
+            args.append("--analytics")
+        if data.cases:
+            args.append("--cases")
+        if data.block_device is not None:
+            args.extend(["--block", "$BLOCK_STAT"])
+
+    dur_val = int(exp.duration_sec) if exp.scenario == "throughput" else exp.duration_sec
+    args.extend(["--duration-sec", str(dur_val)])
+    args.extend(["--repeats", str(exp.repeats)])
+    args.extend(["--prompt-bytes", str(traf.prompt_bytes)])
+    args.extend(["--accounts", str(data.accounts)])
+    args.extend(["--workers", str(dep.workers)])
+    args.extend(["--topology", dep.topology])
+    args.extend(["--loop", dep.loop])
+    args.extend(["--http", dep.http])
+    args.extend(["--request-pool", str(dep.request_pool)])
+    if dep.disable_gc:
+        args.append("--disable-gc")
+    args.extend(["--db", data.db_mode])
+    args.extend(["--accounting", data.accounting_mode])
+    if data.store_full_content:
+        args.append("--store-full-content")
+    if data.single_project:
+        args.append("--single-project")
+    args.extend(["--router", rout.router])
+    args.extend(["--protocol", traf.protocol])
+    if dep.cpu_plan is not None and not dep.cpu_plan.shared:
+        args.extend(["--cpu-plan", "$CPU_PLAN"])
+    if dep.engine_bin is not None:
+        args.extend(["--engine-bin", "$ENGINE_BIN"])
+        if dep.allow_stale_engine:
+            args.append("--allow-stale-engine")
+    args.extend(["--output", "$OUT"])
+    return 'make bench ARGS="' + " ".join(args) + '"'
+
+
+def build_manifest(
+    *,
+    spec: RunSpec,
+    allocation: CpuAllocation,
+    engine: EngineInfo,
+    database: DatabaseHandle | dict[str, Any],
+    runtime: dict[str, Any] | None = None,
+    calibration: dict[str, Any] | None = None,
+    rlimit_nofile: tuple[int, int] | None = None,
+    git_info: dict[str, Any] | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the versioned ``manifest.json`` document for a benchmark run."""
+    db_dict = (
+        database.to_sanitized_dict() if hasattr(database, "to_sanitized_dict") else dict(database)
+    )
+    now_utc = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if spec.traffic.skip_direct or calibration is None:
+        cal_status = "skipped_uncalibrated"
+    elif _calibration_invalid_reasons(spec.experiment.scenario, calibration):
+        cal_status = "failed"
+    else:
+        cal_status = "calibrated"
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id
+        or f"run-{datetime.datetime.now(datetime.UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}",
+        "created_at_utc": now_utc,
+        "scenario": spec.experiment.scenario,
+        "suite": spec.experiment.suite,
+        "git": git_info if git_info is not None else current_git_info(),
+        "engine": engine.to_sanitized_dict(),
+        "environment": _sanitized_environment(rlimit_nofile),
+        "runtime": dict(runtime or {}),
+        "cpu_allocation": allocation.to_dict(),
+        "database": db_dict,
+        "run_spec": spec.to_sanitized_dict(),
+        "reproduce_command": build_reproduce_command(spec),
+        "calibration_status": cal_status,
+        "calibration": calibration,
+        "thresholds": {
+            "check_mode": spec.experiment.check_mode,
+            "ttft_p99_budget_ms": spec.experiment.ttft_p99_budget_ms,
+            "error_rate_budget": spec.experiment.error_rate_budget,
+            "slo_ms": spec.traffic.slo_ms,
+            "window_tolerance_pct": spec.experiment.window_tolerance_pct,
+        },
+    }
+
+
+def _window_drift_reason(
+    configured_s: float,
+    observed_s: float | None,
+    *,
+    label: str,
+    tolerance_pct: float = 1.0,
+) -> str | None:
+    if configured_s <= 0 or observed_s is None or observed_s <= 0:
+        return None
+    allowed_delta = max(0.25, configured_s * (tolerance_pct / 100.0))
+    if abs(observed_s - configured_s) > allowed_delta:
+        return (
+            f"window_duration_drift_{label}"
+            f"(configured={configured_s:.2f}s,actual={observed_s:.2f}s,tol={tolerance_pct:.1f}%)"
+        )
+    return None
+
+
+def _evaluate_streaming_verdict(
+    *,
+    load: dict[str, Any],
+    telemetry: dict[str, Any],
+    check_mode: str,
+    configured_window_s: float | None = None,
+    window_tolerance_pct: float = 1.0,
+    ttft_budget_ms: float = 50.0,
+    error_budget: float = 0.001,
+) -> dict[str, Any]:
+    """Compute layered valid / delivery_pass / accounted / target_pass verdict for streaming."""
+    invalid_reasons = list(load.get("invalid_reasons") or [])
+    valid = bool(load.get("valid_run", True))
+    ttft_cnt = int((load.get("added_ttft_ms") or {}).get("count", 0))
+    if ttft_cnt <= 0 and "zero_window_ttft_samples" not in invalid_reasons:
+        valid = False
+        invalid_reasons.append("zero_window_ttft_samples")
+    if int(load.get("drain_timed_out", 0)) > 0:
+        valid = False
+        if not any(r.startswith("drain_timed_out") for r in invalid_reasons):
+            invalid_reasons.append(f"drain_timed_out={int(load['drain_timed_out'])}")
+
+    client_ttft = load.get("client_ttft_ms")
+    if isinstance(client_ttft, dict):
+        client_ttft_cnt = int(client_ttft.get("count", 0))
+        if client_ttft_cnt > 0 and ttft_cnt != client_ttft_cnt:
+            valid = False
+            invalid_reasons.append(f"missing_paired_ttft({ttft_cnt}/{client_ttft_cnt})")
+    else:
+        win_started = load.get("window_requests_started")
+        err_cnt = int(load.get("error_count", 0))
+        if (
+            isinstance(win_started, int)
+            and win_started > 0
+            and err_cnt == 0
+            and ttft_cnt < win_started
+        ):
+            valid = False
+            invalid_reasons.append(f"missing_paired_ttft({ttft_cnt}/{win_started})")
+    if (dropped_timings := int(load.get("mock_dropped_timings", 0))) > 0:
+        valid = False
+        invalid_reasons.append(f"mock_dropped_timings={dropped_timings}")
+
+    load_dur = float(load.get("duration_sec", 0.0))
+    cfg_dur = configured_window_s if configured_window_s is not None else load_dur
+    tel_wall_raw = (telemetry.get("rusage") or {}).get("wall_sec")
+    tel_wall = (
+        float(tel_wall_raw) if isinstance(tel_wall_raw, (int, float)) and tel_wall_raw > 0 else None
+    )
+
+    for lbl, obs_s in (("load", load_dur), ("telemetry", tel_wall)):
+        drift = _window_drift_reason(cfg_dur, obs_s, label=lbl, tolerance_pct=window_tolerance_pct)
+        if drift is not None:
+            valid = False
+            invalid_reasons.append(drift)
+
+    reasons: list[str] = list(invalid_reasons)
+    conc = int(load.get("concurrency", 0))
+    avg_active = float(load.get("avg_active_streams", 0.0))
+    delivered_fps = float(load.get("delivered_frames_per_sec", 0.0))
+    target_fps = float(load.get("target_frames_per_sec", 0.0))
+    added_p99 = float((load.get("added_ttft_ms") or {}).get("p99", 0.0))
+    eff_err = max(float(load.get("error_rate", 0.0)), float(load.get("window_error_rate", 0.0)))
+    integrity = load.get("integrity") or {}
+    bad_frames = sum(
+        int(integrity.get(k, 0))
+        for k in (
+            "missing_frames",
+            "duplicate_frames",
+            "out_of_order_frames",
+            "truncated_streams",
+            "stream_read_errors",
+        )
+    )
+    log_q = telemetry.get("log_queue") or {}
+    log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
+    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+
+    ratio = 0.98 if check_mode == "acceptance" else 0.95
+    if conc > 0 and avg_active < conc * ratio:
+        reasons.append(f"avg_active_streams={avg_active:.1f}<{ratio * 100:.0f}%_of_{conc}")
+    if ttft_cnt > 0 and added_p99 >= ttft_budget_ms:
+        reasons.append(f"added_ttft_p99={added_p99:.2f}ms>={ttft_budget_ms:.0f}ms")
+    if eff_err >= error_budget:
+        reasons.append(f"error_rate={eff_err * 100:.3f}%>={error_budget * 100:.3f}%")
+    if target_fps > 0 and delivered_fps < target_fps * ratio:
+        reasons.append(f"delivered_fps={delivered_fps:.1f}<{ratio * 100:.0f}%_of_{target_fps:.1f}")
+    if bad_frames > 0:
+        reasons.append(f"integrity_errors={bad_frames}")
+    if log_drops > 0:
+        reasons.append(f"log_drops={log_drops}")
+    if log_failed > 0:
+        reasons.append(f"log_write_failures={log_failed}")
+
+    delivery_pass = valid and (len(reasons) == 0)
+    # Per PR 1 scope (Section 8.1 & PR 2 plan): streaming does not yet perform per-request
+    # billing/log reconciliation, so accounted MUST be None (never defaulted to True).
+    accounted: bool | None = None
+
+    target_pass: bool | None = None
+    if check_mode == "acceptance":
+        eff_dur = min(load_dur, tel_wall) if tel_wall is not None else load_dur
+        strict_ok = (
+            valid
+            and delivery_pass
+            and accounted is True
+            and avg_active >= 1000.0
+            and delivered_fps >= 40000.0
+            and added_p99 < 50.0
+            and eff_err < 0.001
+            and eff_dur >= 3600.0
+        )
+        if not strict_ok:
+            if avg_active < 1000.0:
+                reasons.append(f"target_avg_active={avg_active:.1f}<1000")
+            if delivered_fps < 40000.0:
+                reasons.append(f"target_delivered_fps={delivered_fps:.1f}<40000")
+            if eff_dur < 3600.0:
+                reasons.append(f"target_duration_s={eff_dur:.1f}<3600")
+            if accounted is not True:
+                reasons.append("target_requires_per_request_reconciliation")
+        target_pass = strict_ok
+
+    return {
+        "valid": valid,
+        "delivery_pass": delivery_pass,
+        "accounted": accounted,
+        "target_pass": target_pass,
+        "legacy_pass": delivery_pass,
+        "reasons": reasons,
+    }
+
+
+def build_streaming_trial_record(
+    *,
+    trial_id: str,
+    repeat_index: int,
+    load: dict[str, Any],
+    telemetry: dict[str, Any],
+    rss: dict[str, Any],
+    warmup_idle_rss_mb: float | None,
+    worker_pid: int | None = None,
+    check_mode: str = "regression",
+    configured_window_s: float | None = None,
+    window_tolerance_pct: float = 1.0,
+) -> dict[str, Any]:
+    """Convert one streaming trial into the unified versioned ``trial.json`` structure."""
+    avg_active = float(load.get("avg_active_streams", 0.0))
+    memory = compute_rss_memory_metrics(
+        warmup_idle_rss_mb=warmup_idle_rss_mb,
+        rss_summary=rss,
+        avg_active_streams=avg_active,
+    )
+    actual_dur = float(load.get("duration_sec", 0.0))
+    cfg_dur = configured_window_s if configured_window_s is not None else actual_dur
+    tel_wall_raw = (telemetry.get("rusage") or {}).get("wall_sec")
+    tel_wall = (
+        round(float(tel_wall_raw), 4)
+        if isinstance(tel_wall_raw, (int, float)) and tel_wall_raw > 0
+        else None
+    )
+    verdict = _evaluate_streaming_verdict(
+        load=load,
+        telemetry=telemetry,
+        check_mode=check_mode,
+        configured_window_s=cfg_dur,
+        window_tolerance_pct=window_tolerance_pct,
+    )
+    cpu_pct = float((telemetry.get("rusage") or {}).get("cpu_percent", 0.0))
+    lag_p99 = float((telemetry.get("event_loop_lag_ms") or {}).get("p99", 0.0))
+    missing_reasons = list(memory["missing_reasons"])
+    missing_reasons.append("streaming_reconciliation_deferred_to_pr2")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "trial_id": trial_id,
+        "scenario": "streaming",
+        "phase": "steady",
+        "repeat_index": repeat_index,
+        "key": {"concurrency": int(load.get("concurrency", 0))},
+        "window_s": tel_wall if tel_wall is not None else actual_dur,
+        "load_duration_s": actual_dur,
+        "telemetry_wall_s": tel_wall,
+        "configured_window_s": cfg_dur,
+        "streaming": {
+            "concurrency": int(load.get("concurrency", 0)),
+            "avg_active_streams": avg_active,
+            "peak_active_streams": int(load.get("peak_active_streams", 0)),
+            "delivered_frames_per_sec": float(load.get("delivered_frames_per_sec", 0.0)),
+            "target_frames_per_sec": float(load.get("target_frames_per_sec", 0.0)),
+            "requests_started": int(load.get("requests_started", 0)),
+            "streams_completed": int(load.get("streams_completed", 0)),
+            "added_ttft_ms": dict(load.get("added_ttft_ms") or {}),
+            "itl_ms": dict(load.get("itl_ms") or {}),
+            "error_rate": float(load.get("error_rate", 0.0)),
+            "window_error_rate": float(load.get("window_error_rate", 0.0)),
+            "error_reasons": dict(load.get("error_reasons") or {}),
+            "integrity": dict(load.get("integrity") or {}),
+        },
+        "short": None,
+        "memory": memory,
+        "workers": [
+            {
+                "worker_id": "w0",
+                "pid": worker_pid,
+                "cpu_percent": cpu_pct,
+                "rusage": dict(telemetry.get("rusage") or {}),
+                "event_loop_lag_ms": dict(telemetry.get("event_loop_lag_ms") or {}),
+                "event_loop_lag_p99_ms": lag_p99,
+                "rss": dict(rss),
+                "db_pools": dict(telemetry.get("db_pools") or {}),
+                "log_queue": dict(telemetry.get("log_queue") or {}),
+            }
+        ],
+        "audit": {
+            "accounted": None,
+            "reason": "reconciliation_not_enabled_in_pr1_streaming",
+        },
+        "verdict": verdict,
+        "sample_counts": {
+            "added_ttft": int((load.get("added_ttft_ms") or {}).get("count", 0)),
+            "itl": int((load.get("itl_ms") or {}).get("count", 0)),
+            "rss_steady": int(memory["steady_sample_count"]),
+        },
+        "missing_reasons": missing_reasons,
+        "legacy_ref": {
+            "scenario": "streaming",
+            "concurrency": int(load.get("concurrency", 0)),
+            "repeat_index": repeat_index,
+        },
+    }
+
+
+def build_throughput_trial_record(
+    *,
+    trial_id: str,
+    repeat_index: int,
+    raw_report: dict[str, Any],
+    warmup_idle_rss_mb: float | None,
+    worker_pid: int | None = None,
+    request_probe: str | None = "detail",
+    frames: int = 0,
+    window_tolerance_pct: float = 1.0,
+) -> dict[str, Any]:
+    """Convert one throughput trial dict into the unified versioned ``trial.json`` structure."""
+    load = raw_report.get("load") or {}
+    gw = raw_report.get("gateway") or {}
+    rss = raw_report.get("rss") or {}
+    audit = raw_report.get("audit") or {}
+    seconds = float(raw_report.get("seconds", 0.0))
+    tel_wall_raw = (gw.get("rusage") or {}).get("wall_sec")
+    tel_wall = (
+        round(float(tel_wall_raw), 4)
+        if isinstance(tel_wall_raw, (int, float)) and tel_wall_raw > 0
+        else None
+    )
+
+    # Non-streaming short requests have no sustained active-stream metric; pass None so
+    # incremental_rss_per_active_stream_kb cleanly reports None (null) per requirement #2.
+    memory = compute_rss_memory_metrics(
+        warmup_idle_rss_mb=warmup_idle_rss_mb,
+        rss_summary=rss,
+        avg_active_streams=None,
+    )
+
+    scheduled = int(load.get("scheduled", 0))
+    ok = int(load.get("ok", 0))
+    dropped = int(load.get("dropped", 0))
+    added_n = int((load.get("added_ms") or {}).get("n", 0))
+    valid = seconds > 0 and scheduled > 0
+    reasons: list[str] = []
+    if not valid:
+        reasons.append("empty_or_zero_duration_trial")
+    if ok > 0 and added_n != ok:
+        valid = False
+        reasons.append(f"missing_paired_timings({added_n}/{ok})")
+    drift = _window_drift_reason(
+        seconds, tel_wall, label="telemetry", tolerance_pct=window_tolerance_pct
+    )
+    if drift is not None:
+        valid = False
+        reasons.append(drift)
+
+    if request_probe == "no-log":
+        accounted: bool | None = None
+        reasons.append("no_log_mode_unaccounted")
+    elif "accounted" in raw_report:
+        accounted = bool(raw_report["accounted"])
+        if not accounted:
+            reasons.append("reconciliation_or_write_issues")
+    else:
+        accounted = None
+
+    delivery_pass = valid and (ok == scheduled) and (dropped == 0)
+    if ok != scheduled:
+        reasons.append(f"incomplete_delivery({ok}/{scheduled})")
+    if dropped > 0:
+        reasons.append(f"dropped={dropped}")
+
+    cpu_pct = float((gw.get("rusage") or {}).get("cpu_percent", 0.0))
+    lag_p99 = float((gw.get("event_loop_lag_ms") or {}).get("p99", 0.0))
+    missing_reasons = list(memory["missing_reasons"])
+    if frames == 0:
+        missing_reasons.append("non_streaming_short_request_trial")
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "trial_id": trial_id,
+        "scenario": "throughput",
+        "phase": "steady",
+        "repeat_index": repeat_index,
+        "key": {"target_rps": int(raw_report.get("target", 0))},
+        "window_s": tel_wall if tel_wall is not None else seconds,
+        "telemetry_wall_s": tel_wall,
+        "configured_window_s": seconds,
+        "drain_s": raw_report.get("drain_s"),
+        "streaming": None,
+        "short": {
+            "target_rps": int(raw_report.get("target", 0)),
+            "scheduled": scheduled,
+            "sent": int(load.get("sent", 0)),
+            "ok": ok,
+            "dropped": dropped,
+            "late_writes": int(load.get("late_writes", 0)),
+            "scheduled_rps": float(load.get("scheduled_rps", 0.0)),
+            "sent_rps": float(load.get("sent_rps", 0.0)),
+            "complete_rps": float(load.get("complete_rps", 0.0)),
+            "cohort_rps": float(load.get("cohort_rps", 0.0)),
+            "goodput": float(load.get("goodput", 0.0)),
+            "peak_in_flight": int(load.get("peak", 0)),
+            "e2e_ms": dict(load.get("e2e_ms") or {}),
+            "added_ms": dict(load.get("added_ms") or {}),
+            "scheduler_ms": dict(load.get("scheduler_ms") or {}),
+            "outcomes": dict(load.get("outcomes") or {}),
+        },
+        "memory": memory,
+        "workers": [
+            {
+                "worker_id": "w0",
+                "pid": worker_pid,
+                "cpu_percent": cpu_pct,
+                "rusage": dict(gw.get("rusage") or {}),
+                "event_loop_lag_ms": dict(gw.get("event_loop_lag_ms") or {}),
+                "event_loop_lag_p99_ms": lag_p99,
+                "rss": dict(rss),
+                "db_pools": dict(gw.get("db_pools") or {}),
+                "log_queue": dict(gw.get("log_queue") or {}),
+            }
+        ],
+        "audit": {
+            "accounted": accounted,
+            "issues": dict(audit.get("issues") or {}),
+            "rows": audit.get("rows"),
+            "expected_micro_usd": audit.get("expected_micro_usd"),
+            "charged_micro_usd": audit.get("charged_micro_usd"),
+            "reservations_after": raw_report.get("reservations"),
+        },
+        "verdict": {
+            "valid": valid,
+            "delivery_pass": delivery_pass,
+            "accounted": accounted,
+            "target_pass": None,
+            "legacy_pass": bool(raw_report.get("complete", False)),
+            "reasons": reasons,
+        },
+        "sample_counts": {
+            "e2e": int((load.get("e2e_ms") or {}).get("n", 0)),
+            "added": int((load.get("added_ms") or {}).get("n", 0)),
+            "rss_steady": int(memory["steady_sample_count"]),
+        },
+        "missing_reasons": missing_reasons,
+        "legacy_ref": {
+            "scenario": "throughput",
+            "prefix": raw_report.get("prefix"),
+            "target_rps": int(raw_report.get("target", 0)),
+        },
+    }
+
+
+def _calibration_invalid_reasons(scenario: str, calibration: dict[str, Any] | None) -> list[str]:
+    if not isinstance(calibration, dict):
+        return []
+    reasons: list[str] = []
+    if scenario == "streaming":
+        if calibration.get("valid_run") is False:
+            inv = list(calibration.get("invalid_reasons") or [])
+            suffix = f"({','.join(inv)})" if inv else ""
+            reasons.append(f"calibration_direct_invalid{suffix}")
+        if int(calibration.get("drain_timed_out", 0)) > 0:
+            reasons.append(f"calibration_drain_timed_out={int(calibration['drain_timed_out'])}")
+        err_cnt = int(calibration.get("error_count", 0))
+        eff_err = max(
+            float(calibration.get("error_rate", 0.0)),
+            float(calibration.get("window_error_rate", 0.0)),
+        )
+        if err_cnt > 0 or eff_err > 0.0:
+            reasons.append(f"calibration_direct_errors(count={err_cnt},rate={eff_err * 100:.2f}%)")
+        target_fps = float(calibration.get("target_frames_per_sec", 0.0))
+        delivered_fps = float(calibration.get("delivered_frames_per_sec", 0.0))
+        if target_fps > 0 and delivered_fps < target_fps * 0.95:
+            reasons.append(
+                f"calibration_direct_low_fps({delivered_fps:.1f}<95%_of_{target_fps:.1f})"
+            )
+        conc = int(calibration.get("concurrency", 0))
+        avg_active = float(calibration.get("avg_active_streams", 0.0))
+        if conc > 0 and avg_active < conc * 0.95:
+            reasons.append(f"calibration_direct_low_active({avg_active:.1f}<95%_of_{conc})")
+        integrity = calibration.get("integrity") or {}
+        bad_frames = sum(
+            int(integrity.get(k, 0))
+            for k in (
+                "missing_frames",
+                "duplicate_frames",
+                "out_of_order_frames",
+                "truncated_streams",
+                "stream_read_errors",
+            )
+        )
+        if bad_frames > 0:
+            reasons.append(f"calibration_direct_integrity_errors={bad_frames}")
+        added_ttft = calibration.get("added_ttft_ms")
+        client_ttft = calibration.get("client_ttft_ms")
+        if isinstance(added_ttft, dict):
+            added_cnt = int(added_ttft.get("count", 0))
+            if added_cnt <= 0:
+                reasons.append("calibration_direct_zero_ttft_samples")
+            elif isinstance(client_ttft, dict):
+                client_cnt = int(client_ttft.get("count", 0))
+                if client_cnt > 0 and added_cnt != client_cnt:
+                    reasons.append(
+                        f"calibration_direct_missing_paired_ttft({added_cnt}/{client_cnt})"
+                    )
+        if (dropped_t := int(calibration.get("mock_dropped_timings", 0))) > 0:
+            reasons.append(f"calibration_direct_dropped_timings={dropped_t}")
+    elif scenario == "throughput":
+        sched = int(calibration.get("scheduled", 0))
+        ok = int(calibration.get("ok", 0))
+        sched_p99 = (calibration.get("scheduler_ms") or {}).get("p99")
+        added_n = int((calibration.get("added_ms") or {}).get("n", 0))
+        sched_rps = float(calibration.get("scheduled_rps", 0.0))
+        sent_rps = float(calibration.get("sent_rps", 0.0))
+        if sched <= 0 or ok != sched:
+            reasons.append(f"calibration_direct_incomplete({ok}/{sched})")
+        if sched_rps > 0 and sent_rps < sched_rps * 0.995:
+            reasons.append(
+                f"calibration_direct_low_sent_rps({sent_rps:.2f}<99.5%_of_{sched_rps:.2f})"
+            )
+        if isinstance(sched_p99, (int, float)) and sched_p99 > 5.0:
+            reasons.append(f"calibration_scheduler_p99={sched_p99:.2f}ms>5ms")
+        if ok > 0 and "added_ms" in calibration and added_n != ok:
+            reasons.append(f"calibration_direct_missing_paired_timings({added_n}/{ok})")
+    return reasons
+
+
+def _aggregate_run_verdict(
+    trials: list[dict[str, Any]],
+    *,
+    scenario: str = "streaming",
+    calibration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not trials:
+        return {
+            "valid": False,
+            "delivery_pass": False,
+            "accounted": None,
+            "target_pass": None,
+            "reasons": ["no_trials_recorded"],
+        }
+    cal_reasons = _calibration_invalid_reasons(scenario, calibration)
+    valid = (len(cal_reasons) == 0) and all(bool(t["verdict"]["valid"]) for t in trials)
+    delivery = valid and all(bool(t["verdict"]["delivery_pass"]) for t in trials)
+    acc_vals = [t["verdict"]["accounted"] for t in trials]
+    if any(v is False for v in acc_vals):
+        accounted: bool | None = False
+    elif all(v is True for v in acc_vals):
+        accounted = True
+    else:
+        accounted = None
+
+    tgt_vals = [t["verdict"]["target_pass"] for t in trials]
+    if any(v is False for v in tgt_vals):
+        target_pass: bool | None = False
+    elif all(v is True for v in tgt_vals):
+        target_pass = bool(valid)
+    else:
+        target_pass = None
+
+    reasons = list(
+        dict.fromkeys(
+            [
+                *cal_reasons,
+                *(
+                    f"{t['trial_id']}:{r}"
+                    for t in trials
+                    for r in (t["verdict"].get("reasons") or [])
+                ),
+            ]
+        )
+    )
+    return {
+        "valid": valid,
+        "delivery_pass": delivery,
+        "accounted": accounted,
+        "target_pass": target_pass,
+        "reasons": reasons,
+    }
+
+
+def _fmt_opt(val: float | int | None, suffix: str = "", digits: int = 2) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, int):
+        return f"{val}{suffix}"
+    return f"{val:.{digits}f}{suffix}"
+
+
+def render_summary_markdown(
+    manifest: dict[str, Any],
+    trials: list[dict[str, Any]],
+    overall_verdict: dict[str, Any],
+) -> str:
+    """Render a traceable human-readable ``summary.md`` for a benchmark run."""
+    eng = manifest.get("engine") or {}
+    env = manifest.get("environment") or {}
+    db = manifest.get("database") or {}
+    git = manifest.get("git") or {}
+    cpu = manifest.get("cpu_allocation") or {}
+
+    lines = [
+        f"# HybridInference Benchmark Report (`{manifest['scenario']}`)",
+        "",
+        f"- **Run ID**: `{manifest['run_id']}` (schema v{manifest['schema_version']})",
+        f"- **Git**: `{git.get('commit', 'unknown')}` (dirty=`{git.get('dirty', False)}`)",
+        f"- **Engine**: mode=`{eng.get('mode')}`, build=`{eng.get('build_version')}`, "
+        f"binary_sha256=`{str(eng.get('binary_sha256', ''))[:12]}`, "
+        f"source_sha256=`{str(eng.get('current_source_sha256', ''))[:12]}`, "
+        f"source_matches=`{eng.get('source_matches')}`",
+        f"- **Runtime**: Python {env.get('python_version')}, {env.get('os_system')}/{env.get('machine')}, "
+        f"{env.get('cpu_count')} CPUs, CPU plan shared=`{cpu.get('shared')}`",
+        f"- **Database**: mode=`{db.get('mode')}`, io_available=`{db.get('io_available')}`, "
+        f"device=`{db.get('sampled_device')}`",
+        f"- **Calibration**: status=`{manifest.get('calibration_status', 'unknown')}`",
+        f"- **Overall Verdict**: valid=`{overall_verdict['valid']}`, "
+        f"delivery_pass=`{overall_verdict['delivery_pass']}`, "
+        f"accounted=`{overall_verdict['accounted']}`, "
+        f"target_pass=`{overall_verdict['target_pass']}`",
+        "",
+    ]
+
+    if manifest.get("calibration"):
+        cal = manifest["calibration"]
+        lines.append(f"**Calibration (Direct Baseline)**: `{json.dumps(cal, sort_keys=True)}`")
+        lines.append("")
+
+    if manifest["scenario"] == "streaming":
+        lines.extend(
+            [
+                "| Trial | C | Active (avg/pk) | Frames/s | Added TTFT P99 (ms) | ITL P99 (ms) | CPU% | Idle RSS (MiB) | Steady RSS avg/pk (MiB) | ΔRSS/Active Stream (KiB) | Verdict |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for t in trials:
+            s = t["streaming"] or {}
+            m = t["memory"] or {}
+            w0 = (t.get("workers") or [{}])[0]
+            v = t["verdict"]
+            v_str = (
+                f"valid={v['valid']}, deliv={v['delivery_pass']}, "
+                f"acct={v['accounted']}, tgt={v['target_pass']}"
+            )
+            lines.append(
+                f"| `{t['trial_id']}` | {s.get('concurrency', 0)} | "
+                f"{s.get('avg_active_streams', 0.0):.1f}/{s.get('peak_active_streams', 0)} | "
+                f"{s.get('delivered_frames_per_sec', 0.0):,.1f} | "
+                f"{(s.get('added_ttft_ms') or {}).get('p99', 0.0):.2f} | "
+                f"{(s.get('itl_ms') or {}).get('p99', 0.0):.2f} | "
+                f"{w0.get('cpu_percent', 0.0):.1f}% | "
+                f"{_fmt_opt(m.get('warmup_idle_rss_mb'))} | "
+                f"{_fmt_opt(m.get('steady_rss_avg_mb'))}/{_fmt_opt(m.get('steady_rss_peak_mb'))} | "
+                f"{_fmt_opt(m.get('incremental_rss_per_active_stream_kb'))} | {v_str} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| Trial | Target RPS | Complete/Cohort RPS | Goodput | E2E P99 (ms) | Added P99 (ms) | CPU% | Idle RSS (MiB) | Steady RSS avg/pk (MiB) | ΔRSS/Active Stream (KiB) | Verdict |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for t in trials:
+            s = t["short"] or {}
+            m = t["memory"] or {}
+            w0 = (t.get("workers") or [{}])[0]
+            v = t["verdict"]
+            v_str = (
+                f"valid={v['valid']}, deliv={v['delivery_pass']}, "
+                f"acct={v['accounted']}, tgt={v['target_pass']}"
+            )
+            lines.append(
+                f"| `{t['trial_id']}` | {s.get('target_rps', 0)} | "
+                f"{s.get('complete_rps', 0.0):.1f}/{s.get('cohort_rps', 0.0):.1f} | "
+                f"{s.get('goodput', 0.0):.1f} | "
+                f"{_fmt_opt((s.get('e2e_ms') or {}).get('p99'))} | "
+                f"{_fmt_opt((s.get('added_ms') or {}).get('p99'))} | "
+                f"{w0.get('cpu_percent', 0.0):.1f}% | "
+                f"{_fmt_opt(m.get('warmup_idle_rss_mb'))} | "
+                f"{_fmt_opt(m.get('steady_rss_avg_mb'))}/{_fmt_opt(m.get('steady_rss_peak_mb'))} | "
+                f"{_fmt_opt(m.get('incremental_rss_per_active_stream_kb'))} | {v_str} |"
+            )
+
+    if overall_verdict["reasons"]:
+        lines.extend(["", "## Failure & Diagnostic Reasons", ""])
+        lines.extend(f"- `{r}`" for r in overall_verdict["reasons"])
+
+    lines.extend(
+        [
+            "",
+            "## Reproduce",
+            "",
+            "```sh",
+            manifest.get("reproduce_command", ""),
+            "```",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_run_bundle(
+    output_dir: Path,
+    manifest: dict[str, Any],
+    trials: list[dict[str, Any]],
+    *,
+    timelines: dict[str, list[dict[str, Any]]] | None = None,
+    histograms: dict[str, dict[str, Any]] | None = None,
+    allow_existing: bool = False,
+) -> dict[str, Any]:
+    """Atomically write the unified versioned report bundle into *output_dir*."""
+    if not allow_existing and output_dir.exists() and any(output_dir.iterdir()):
+        raise ValueError(f"report output directory already exists and is non-empty: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    overall_verdict = _aggregate_run_verdict(
+        trials,
+        scenario=str(manifest.get("scenario", "streaming")),
+        calibration=manifest.get("calibration"),
+    )
+    timelines = timelines or {}
+    histograms = histograms or {}
+
+    _atomic_write_json(output_dir / "manifest.json", manifest)
+
+    all_timeline_rows: list[str] = []
+    all_histograms: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "spec": HISTOGRAM_SPEC_V1,
+        "trials": {},
+    }
+
+    for trial in trials:
+        tid = trial["trial_id"]
+        tdir = output_dir / "trials" / tid
+        _atomic_write_json(tdir / "trial.json", trial)
+
+        t_rows = timelines.get(tid, [])
+        t_lines = [json.dumps({"trial_id": tid, **row}) for row in t_rows]
+        _atomic_write_text(tdir / "timeline.ndjson", ("\n".join(t_lines) + "\n") if t_lines else "")
+        all_timeline_rows.extend(t_lines)
+
+        t_hist = histograms.get(tid, _extract_trial_histograms(trial))
+        _atomic_write_json(
+            tdir / "histograms.json",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "spec": HISTOGRAM_SPEC_V1,
+                "trial_id": tid,
+                "series": t_hist,
+            },
+        )
+        all_histograms["trials"][tid] = t_hist
+
+    root_trial = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": manifest["run_id"],
+        "scenario": manifest["scenario"],
+        "trial_count": len(trials),
+        "verdict": overall_verdict,
+        "trials": trials,
+    }
+    _atomic_write_json(output_dir / "trial.json", root_trial)
+    _atomic_write_text(
+        output_dir / "timeline.ndjson",
+        ("\n".join(all_timeline_rows) + "\n") if all_timeline_rows else "",
+    )
+    _atomic_write_json(output_dir / "histograms.json", all_histograms)
+
+    summary_md = render_summary_markdown(manifest, trials, overall_verdict)
+    _atomic_write_text(output_dir / "summary.md", summary_md)
+    return root_trial
+
+
+def _extract_trial_histograms(trial: dict[str, Any]) -> dict[str, Any]:
+    series: dict[str, Any] = {}
+    if trial.get("streaming"):
+        s = trial["streaming"]
+        if s.get("added_ttft_ms"):
+            series["added_ttft_ms"] = {"source": "go_engine", "summary": s["added_ttft_ms"]}
+        if s.get("itl_ms"):
+            series["itl_ms"] = {"source": "go_engine", "summary": s["itl_ms"]}
+    if trial.get("short"):
+        s = trial["short"]
+        for key in ("e2e_ms", "added_ms", "scheduler_ms"):
+            if s.get(key):
+                series[key] = {"source": "go_engine", "summary": s[key]}
+    for worker in trial.get("workers") or []:
+        wid = worker.get("worker_id", "w0")
+        if worker.get("event_loop_lag_ms"):
+            series[f"{wid}.event_loop_lag_ms"] = {
+                "source": "gateway_telemetry",
+                "summary": worker["event_loop_lag_ms"],
+            }
+    return series
+
+
+def load_run_bundle(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load and validate a versioned report directory for inspection or comparison."""
+    required = ("manifest.json", "trial.json", "timeline.ndjson", "histograms.json", "summary.md")
+    missing = [name for name in required if not (run_dir / name).is_file()]
+    if missing:
+        raise ValueError(f"incomplete report directory {run_dir}: missing {', '.join(missing)}")
+    try:
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        trial_doc = json.loads((run_dir / "trial.json").read_text(encoding="utf-8"))
+        hist_doc = json.loads((run_dir / "histograms.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"corrupt or truncated report JSON in {run_dir}: {exc}") from exc
+
+    for name, doc in (
+        ("manifest.json", manifest),
+        ("trial.json", trial_doc),
+        ("histograms.json", hist_doc),
+    ):
+        if not isinstance(doc, dict):
+            raise ValueError(f"{name} in {run_dir} must be a JSON object")
+        if doc.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported schema_version in {run_dir}/{name}: "
+                f"{doc.get('schema_version')!r} (expected {SCHEMA_VERSION})"
+            )
+    if "trials" not in trial_doc or not isinstance(trial_doc["trials"], list):
+        raise ValueError(f"trial.json in {run_dir} is missing a 'trials' list")
+    return manifest, trial_doc
