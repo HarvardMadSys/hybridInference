@@ -269,8 +269,6 @@ async def batch_summary(
     return {"users": users, "totals": totals}
 
 
-#: How far back the health view counts the attempts of unfinished batches.
-HEALTH_RECENT_SECONDS = 3600
 #: How recent a worker's heartbeat must be for the health view to list it
 #: idle. Workers publish one every two seconds (the shared interactive load).
 HEALTH_SEEN_SECONDS = 30.0
@@ -325,19 +323,17 @@ async def batch_health(
     batch work only on lab machines, which are switched off for it now) and
     ``lab_routes`` (its batch work may run on a lab machine, switched on or
     not).
-    ``workers`` lists the batch workers holding requests or seen lately,
-    ``paused`` the paused batches by reason, and ``recent`` the outcomes of the
-    last hour's attempts of unfinished batches by error code. ``this_worker``
-    is what only the worker of the process answering knows: models it gives no
-    new claims for a while (after failures in a row, or while their upstream
-    queues them for capacity), and those it probes with one request after such
-    a wait. Nothing a request sent or was answered is returned.
+    ``workers`` lists the batch workers holding requests or seen lately, and
+    ``paused`` the paused batches by reason. ``this_worker`` is what only the
+    worker of the process answering knows: models it gives no new claims for a
+    while (after failures in a row, or while their upstream queues them for
+    capacity), and those it probes with one request after such a wait. Nothing
+    a request sent or was answered is returned.
     """
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     cfg = batch_config()
     health = await batch_store.health(
-        recent_seconds=HEALTH_RECENT_SECONDS,
         seen_seconds=HEALTH_SEEN_SECONDS,
         # Interactive load as the workers count it, so `room` is what they see.
         load_ttl_seconds=LOAD_TTL_SECONDS,
@@ -393,7 +389,6 @@ async def batch_health(
         # Each owner's batch quota by role: how many of their requests one
         # worker runs at a time (0: no cap).
         "role_concurrency": dict(sorted(cfg.role_concurrency.items())),
-        "recent_seconds": HEALTH_RECENT_SECONDS,
         **health,
         "this_worker": scheduler.status_snapshot() if scheduler is not None else None,
     }

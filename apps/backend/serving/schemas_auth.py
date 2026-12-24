@@ -1112,7 +1112,6 @@ class ProjectResponse(MoneyResponse):
     max_concurrent_requests: int | None = None
     spent_today_usd: float = 0.0
     spent_month_usd: float = 0.0
-    key_count: int = 0
     created_at: datetime
 
     #: The same budgets and spend in the accounting ``currency``.

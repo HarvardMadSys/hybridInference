@@ -647,7 +647,6 @@ class CachedOperationalStore(OperationalStore):
 
     get_project_spend = _forward(OperationalStore.get_project_spend)
     get_project_spend_amount = _forward(OperationalStore.get_project_spend_amount)
-    count_project_keys = _forward(OperationalStore.count_project_keys)
     get_account_budgets = _forward(OperationalStore.get_account_budgets)
     get_account_budget_amounts = _forward(OperationalStore.get_account_budget_amounts)
 

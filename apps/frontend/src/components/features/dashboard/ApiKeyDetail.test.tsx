@@ -87,7 +87,6 @@ describe('ApiKeyDetail', () => {
           max_concurrent_requests: null,
           spent_today_usd: 2,
           spent_month_usd: 9,
-          key_count: 2,
           created_at: '2026-11-01T00:00:00Z',
         },
       ],

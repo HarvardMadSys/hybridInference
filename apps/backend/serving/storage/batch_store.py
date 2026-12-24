@@ -3919,9 +3919,7 @@ class BatchStore:
             }
         return activity
 
-    async def health(
-        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
-    ) -> dict[str, Any]:
+    async def health(self, *, seen_seconds: float, load_ttl_seconds: float) -> dict[str, Any]:
         """What batch work is doing across the deployment, for the admin console.
 
         Read from the database, so every process's work is in it; the
@@ -3956,11 +3954,6 @@ class BatchStore:
 
             ``paused``: one row per pause reason: ``batches``, ``users``,
             ``until`` (the latest).
-
-            ``recent``: the attempts of unfinished batches that ended within
-            ``recent_seconds``, one row per ``outcome`` and error ``code``,
-            with ``attempts``. Only unfinished batches, so the read stays on
-            the attempts index; a finished batch's outcome is in its counts.
         """
         async with self._pool.acquire() as conn:
             models = await conn.fetch(
@@ -4057,24 +4050,11 @@ class BatchStore:
                 ORDER BY 1
                 """
             )
-            recent = await conn.fetch(
-                """
-                SELECT a.outcome, a.error->>'code' AS code, count(*) AS attempts
-                FROM batch_jobs AS j
-                JOIN batch_attempts AS a ON a.batch_id = j.id
-                WHERE j.status IN ('validating', 'in_progress', 'finalizing', 'cancelling')
-                  AND a.finished_at > now() - make_interval(secs => $1)
-                GROUP BY 1, 2
-                ORDER BY 3 DESC, 1, 2
-                """,
-                float(recent_seconds),
-            )
         return {
             "models": [dict(row) for row in models],
             "interactive": {row["model_id"]: row["in_flight"] for row in interactive},
             "workers": [dict(row) for row in workers],
             "paused": [dict(row) for row in paused],
-            "recent": [dict(row) for row in recent],
         }
 
     async def item_diagnostics(

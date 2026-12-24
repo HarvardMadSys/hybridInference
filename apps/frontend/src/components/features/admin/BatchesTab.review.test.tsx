@@ -155,11 +155,9 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: {},
-    recent_seconds: 3600,
     models: [],
     workers: [],
     paused: [],
-    recent: [],
     this_worker: {
       worker_id: 'host:1:abc',
       running: true,

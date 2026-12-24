@@ -2738,7 +2738,7 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
     await store.publish_interactive_load(process_id="worker-1", load={model: 2})
     await store.publish_interactive_load(process_id="worker-idle", load={})
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     counts = {key: row[key] for key in ("running", "stalled", "ready", "backing_off")}
@@ -2759,8 +2759,6 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
 
     [pause] = health["paused"]
     assert (pause["reason"], pause["batches"], pause["users"]) == ("quota", 1, 1)
-    # Only finished attempts count: the retried one; the running ones have none yet.
-    assert health["recent"] == [{"outcome": "retry", "code": "rate_limited", "attempts": 1}]
 
 
 async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, store):
@@ -2778,7 +2776,7 @@ async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, 
         "WHERE process_id = 'worker-quiet'",
     )
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     listed = {worker["worker_id"] for worker in health["workers"]}
     assert "worker-gone" not in listed
@@ -2794,7 +2792,7 @@ async def test_health_counts_only_a_batch_that_would_run_as_paused(pool, store):
     # A cancel under way leaves the pause behind: its requests are held, not paused.
     await _execute(pool, "UPDATE batch_jobs SET status = 'cancelling' WHERE id = $1", paused["id"])
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     assert (row["paused"], row["held"]) == (0, 2)
