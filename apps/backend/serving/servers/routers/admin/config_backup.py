@@ -236,6 +236,19 @@ async def _call_store(
     return default
 
 
+async def _removed_env_keys(
+    op_store: Any, disabled: list[tuple[str, str, str]]
+) -> set[tuple[str, str]]:
+    """The ``(provider, key_hash)`` of the *disabled* environment keys that were removed."""
+    return {
+        (provider, str(key_hash))
+        for provider in {str(row[0]) for row in disabled}
+        for key_hash in await _call_store(
+            op_store, "list_removed_provider_env_key_hashes", provider, default=()
+        )
+    }
+
+
 def _validate_runtime_setting_string(key: str, raw: str) -> str:
     entry = RUNTIME_SETTINGS_REGISTRY[key]
     expected_type = str(entry["type"])
@@ -657,11 +670,13 @@ async def _build_backup(
         "list_all_disabled_provider_env_keys",
         default=[],
     )
+    removed_env_keys = await _removed_env_keys(op_store, disabled_env_rows)
     disabled_provider_env_keys = [
         ConfigBackupDisabledEnvKey(
             provider=str(provider),
             key_hash=str(key_hash),
             key_prefix=str(key_prefix),
+            removed=(str(provider), str(key_hash)) in removed_env_keys,
         )
         for provider, key_hash, key_prefix in disabled_env_rows
     ]
@@ -1589,6 +1604,7 @@ async def _apply_operational_and_batch_stores(
                     str(provider),
                     str(key_hash),
                 )
+        removed_env_keys = await _removed_env_keys(op_store, current_disabled_env)
         for (provider, key_hash), item in target_disabled_env.items():
             await _call_store(
                 op_store,
@@ -1597,6 +1613,9 @@ async def _apply_operational_and_batch_stores(
                 key_hash=key_hash,
                 key_prefix=item.key_prefix,
                 disabled_by=admin_id,
+                removed=(provider, key_hash) in removed_env_keys
+                if item.removed is None
+                else item.removed,
             )
 
         # 5. provider_env_key_min_roles

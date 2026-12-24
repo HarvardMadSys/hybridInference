@@ -889,6 +889,39 @@ async def test_restoring_a_provider_keyless_is_a_change_to_confirm(config_client
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("in_the_file", "restored"),
+    [({"removed": True}, True), ({"removed": False}, False), ({}, True)],
+    ids=["removed", "only-disabled", "from-an-earlier-release"],
+)
+async def test_a_restore_does_not_bring_back_a_removed_environment_key(
+    config_client, in_the_file, restored
+) -> None:
+    """Recorded as only disabled, it could be enabled again, for every tier."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_all_disabled_provider_env_keys = AsyncMock(
+        return_value=[("acme", "hash-1", "sk-acme"), ("acme", "hash-2", "sk-other")]
+    )
+    op_store.list_removed_provider_env_key_hashes = AsyncMock(return_value={"hash-1"})
+    op_store.disable_provider_env_key = AsyncMock()
+
+    exported = await _exported(client)
+    keys = exported["disabled_provider_env_keys"]
+    assert [key.pop("removed") for key in keys] == [True, False]
+
+    response = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**exported, "disabled_provider_env_keys": [{**keys[0], **in_the_file}]},
+    )
+
+    assert response.status_code == 200, response.text
+    op_store.disable_provider_env_key.assert_awaited_once()
+    assert op_store.disable_provider_env_key.await_args.kwargs["removed"] is restored
+
+
+@pytest.mark.asyncio
 async def test_a_withheld_value_is_accepted_only_for_a_secret(config_client) -> None:
     client, _store, _audit = config_client
 
