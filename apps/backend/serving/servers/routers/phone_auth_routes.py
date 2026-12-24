@@ -171,7 +171,18 @@ async def send_phone_code(
     if not await verify_turnstile_token(body.turnstile_token, client_ip):
         raise HTTPException(400, "Captcha verification failed")
 
+    answer = PhoneCodeResponse(
+        message="If this phone number is eligible, a verification code has been sent.",
+        retry_after=settings.sms_otp_send_cooldown_seconds,
+    )
     existing_user = await op_store.get_user_by_phone(body.phone)
+    if body.purpose in OWNER_PURPOSES and not (
+        existing_user and existing_user["id"] == user_id and existing_user.get("phone_verified")
+    ):
+        # Only the number verified on this very account can confirm its owner.
+        # Any other number's allowance is not this account's to use.
+        await _wait_like_a_send()
+        return answer
     if body.purpose == "login" and existing_user:
         user_id = existing_user["id"]
     code = f"{secrets.randbelow(1_000_000):06d}"
@@ -215,11 +226,6 @@ async def send_phone_code(
         eligible = bool(existing_user)
     elif body.purpose == "signup":
         eligible = existing_user is None
-    elif body.purpose in OWNER_PURPOSES:
-        # Only the number verified on this very account can confirm its owner.
-        eligible = bool(
-            existing_user and existing_user["id"] == user_id and existing_user.get("phone_verified")
-        )
     elif existing_user and existing_user["id"] != user_id:
         eligible = False
     if eligible:
@@ -238,10 +244,7 @@ async def send_phone_code(
     else:
         await op_store.invalidate_phone_code(challenge_id)
         await _wait_like_a_send()
-    return PhoneCodeResponse(
-        message="If this phone number is eligible, a verification code has been sent.",
-        retry_after=settings.sms_otp_send_cooldown_seconds,
-    )
+    return answer
 
 
 @router.post("/signup", response_model=PhoneSignupResponse, status_code=201)
