@@ -195,6 +195,17 @@ _CACHE_READ_FIELDS = (
 _CACHE_WRITE_FIELDS = ("cache_creation_input_tokens", "cache_write_tokens")
 
 
+def _cache_write_count(usage: dict[str, Any]) -> int | None:
+    """The cache writes *usage* reports: at its top level, else in ``prompt_tokens_details``."""
+    for block in (usage, usage.get("prompt_tokens_details")):
+        if isinstance(block, dict):
+            for field in _CACHE_WRITE_FIELDS:
+                count = optional_token_count(block.get(field))
+                if count is not None:
+                    return count
+    return None
+
+
 def extract_cache_tokens(
     usage: dict[str, Any] | None,
     *,
@@ -214,6 +225,7 @@ def extract_cache_tokens(
     - usage["*_tokens_details"]["cache_hit_tokens"] (MiniMax)
     - usage["cache_creation_input_tokens"] (Anthropic Claude write)
     - usage["cache_write_tokens"] (direct/normalized)
+    - usage["prompt_tokens_details"]["cache_write_tokens"] (OpenRouter write)
 
     Args:
         usage: Usage dictionary from model response
@@ -247,13 +259,7 @@ def extract_cache_tokens(
     if isinstance(explicit, bool) and not explicit:
         # The producer asserts nothing was measured. Cache write accounting is
         # a separate measurement and is unaffected.
-        cache_write = None
-        for field in _CACHE_WRITE_FIELDS:
-            count = optional_token_count(usage.get(field))
-            if count is not None:
-                cache_write = count
-                break
-        return None, cache_write
+        return None, _cache_write_count(usage)
 
     # --- cache read tokens ---
     cache_read: int | None = None
@@ -312,16 +318,7 @@ def extract_cache_tokens(
     if cache_read is None and saw_null_details and null_details_means_miss:
         cache_read = 0
 
-    # --- cache write tokens ---
-    cache_write: int | None = None
-
-    for field in _CACHE_WRITE_FIELDS:
-        count = optional_token_count(usage.get(field))
-        if count is not None:
-            cache_write = count
-            break
-
-    return cache_read, cache_write
+    return cache_read, _cache_write_count(usage)
 
 
 def normalize_usage(usage: dict[str, Any] | None) -> dict[str, Any] | None:

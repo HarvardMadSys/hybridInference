@@ -742,6 +742,11 @@ def _openrouter_endpoint_pricing(endpoint: Mapping[str, Any]) -> dict[str, str] 
     completion = _openrouter_price_per_million(raw_pricing.get("completion"))
     if prompt is None or completion is None:
         return None
+    cache_writes = _openrouter_price_per_million(raw_pricing.get("input_cache_write")) or "0"
+    if 0 < Decimal(cache_writes) < Decimal(prompt):
+        # No provider writes a cache for less than plain input. For Gemini, OpenRouter
+        # lists the storage alone, which it charges on top of the input price.
+        cache_writes = format(Decimal(prompt) + Decimal(cache_writes), "f")
     return {
         "prompt": prompt,
         "completion": completion,
@@ -749,8 +754,7 @@ def _openrouter_endpoint_pricing(endpoint: Mapping[str, Any]) -> dict[str, str] 
         "request": "0",
         "input_cache_reads": _openrouter_price_per_million(raw_pricing.get("input_cache_read"))
         or "0",
-        "input_cache_writes": _openrouter_price_per_million(raw_pricing.get("input_cache_write"))
-        or "0",
+        "input_cache_writes": cache_writes,
     }
 
 
