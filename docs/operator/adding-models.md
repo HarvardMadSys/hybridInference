@@ -697,9 +697,11 @@ The gateway also sends:
 Go limits usage per 5 hours, week and month. At a limit it refuses requests:
 they fall back to the model's other routes, and the circuit alert treats it as a
 spent plan. If **Use balance** is on in your OpenCode account, Go charges your
-balance instead, and the gateway can't see that. RouteWise can't read what is
-left of the plan unless a [backend
-extension](../developer/backend-extensions.md) registers a quota source for it.
+balance instead, and the gateway can't see that.
+
+**Admin → Routing → Providers → Quotas** shows how much of each limit a key has
+used and when it resets, read from OpenCode when you open or refresh the page.
+These are percentages, so RouteWise can't use them as a quota source.
 
 ## Troubleshooting
 

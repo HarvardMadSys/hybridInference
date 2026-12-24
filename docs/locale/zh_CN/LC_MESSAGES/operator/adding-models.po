@@ -1834,8 +1834,12 @@ msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themse
 msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。路由的 `extra_headers` 中的 `User-Agent` 会替换它。"
 
 #: ../operator/adding-models.md
-msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that. RouteWise can't read what is left of the plan unless a [backend extension](../developer/backend-extensions.md) registers a quota source for it."
-msgstr "Go 按 5 小时、每周和每月限制用量。达到上限时它会拒绝请求：请求回退到该模型的其他路由，熔断告警会把它视为套餐用尽。如果你的 OpenCode 账户开启了 **Use balance**，Go 会改为从余额扣费，而网关看不到这一点。除非有[后端扩展](../developer/backend-extensions.md)为它注册配额来源，否则 RouteWise 无法读取套餐的剩余用量。"
+msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that."
+msgstr "Go 按 5 小时、每周和每月限制用量。达到上限时它会拒绝请求：请求回退到该模型的其他路由，熔断告警会把它视为套餐用尽。如果你的 OpenCode 账户开启了 **Use balance**，Go 会改为从余额扣费，而网关看不到这一点。"
+
+#: ../operator/adding-models.md
+msgid "**Admin → Routing → Providers → Quotas** shows how much of each limit a key has used and when it resets, read from OpenCode when you open or refresh the page. These are percentages, so RouteWise can't use them as a quota source."
+msgstr "**Admin → Routing → Providers → Quotas** 显示每个 key 已用掉各项限额的多少，以及何时重置；这些数据在打开或刷新页面时从 OpenCode 读取。它们是百分比，因此 RouteWise 不能把它们用作配额来源。"
 
 #: ../operator/adding-models.md:651
 msgid "Troubleshooting"
