@@ -98,7 +98,7 @@ __all__ = [
 
 _VALID_ROUTE_TYPES: frozenset[str] = frozenset({"on_demand", "quota", "concurrency"})
 _RESOURCE_ROUTE_TYPES: frozenset[str] = frozenset({"quota", "concurrency"})
-_VALID_MODEL_TYPES: frozenset[str] = frozenset({"chat", "embedding"})
+_VALID_MODEL_TYPES: frozenset[str] = frozenset({"chat", "completion", "embedding"})
 
 _EndpointOrigin = Literal["catalog", "catalog_override", "runtime_candidate", "nimbus_local"]
 
@@ -430,7 +430,9 @@ def validate_model_type_for_strategy(model_type: str, strategy: str) -> None:
     normalized = str(model_type or "chat").strip().lower()
     if normalized not in _VALID_MODEL_TYPES:
         raise RoutingValidationError(f"unknown model_type {model_type!r}")
-    if normalized != "chat" and strategy in {"routewise", "nimbus"}:
+    if (normalized == "embedding" and strategy == "routewise") or (
+        normalized != "chat" and strategy == "nimbus"
+    ):
         raise RoutingValidationError(f"{strategy} requires a chat model")
 
 

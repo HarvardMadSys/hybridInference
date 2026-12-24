@@ -1051,6 +1051,14 @@ class OpenAICompatAdapter(BaseAdapter):
             headers[BATCH_QUEUED_HEADER] = "1" if queued else "0"
         return headers
 
+    def _request_headers(self, messages: list[dict[str, Any]]) -> dict[str, str]:
+        """Return the headers this one request needs beyond :meth:`_build_headers`.
+
+        Hook for subclasses, called with the client's messages. A key rotation
+        sends the same headers again with the next key.
+        """
+        return {}
+
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
         """Take an outbound concurrency slot for the key this request will use.
 
@@ -1111,7 +1119,12 @@ class OpenAICompatAdapter(BaseAdapter):
         return api_key, lease, None
 
     async def _post_with_pool(
-        self, url: str, payload: dict[str, Any], *, max_body_bytes: int | None = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        max_body_bytes: int | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """POST JSON with sequential key-pool rotation on any upstream error.
 
@@ -1137,13 +1150,14 @@ class OpenAICompatAdapter(BaseAdapter):
 
         ``max_body_bytes``, when given, bounds the response body read (see
         ``AsyncHTTPClient.json_post``); otherwise the client's default applies.
+        ``request_headers`` (:meth:`_request_headers`) go with every key tried.
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
         for _pool_epoch in range(4):
             lease_pool = self._key_pool
             if lease_pool is None:
-                headers = self._build_headers()
+                headers = {**self._build_headers(), **(request_headers or {})}
                 try:
                     slot = await self._acquire_upstream_slot(self.config.api_key)
                 except UpstreamSaturated as exc:
@@ -1256,7 +1270,10 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         continue
 
-                    headers = self._build_headers(api_key_override=api_key)
+                    headers = {
+                        **self._build_headers(api_key_override=api_key),
+                        **(request_headers or {}),
+                    }
                     try:
                         req_ctx.validate_upstream_send(self, api_key=api_key)
                     except BaseException as policy_exc:
@@ -1358,10 +1375,36 @@ class OpenAICompatAdapter(BaseAdapter):
         timeout: Any = None,
         *,
         grant: ClientLease | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
         Yields exactly one tuple: ``(stream_iter, lease, first_chunk, slot)``.
+
+        - ``stream_iter`` is the underlying async iterator from ``stream_post``;
+          the caller should continue iterating it after processing
+          ``first_chunk``.
+        - ``lease`` is the ``Lease`` to release according to the stream outcome,
+          or ``None`` when no pool is configured.
+        - ``first_chunk`` is the first chunk already pulled from the iterator
+          (must be processed first by the caller).
+        - ``slot`` is the outbound concurrency slot, which the caller must
+          release wherever it releases the lease. Concurrency means *generations
+          in flight*, not responses opened, so the slot has to live as long as
+          the stream does — every exit path included (normal end, mid-stream
+          error, client disconnect). Releasing it here, where the body has not
+          been read yet, would cap nothing.
+
+        Rotates keys only on status (``ClientResponseError``) opening errors,
+        which the client raises before any response-body byte is read: 429/auth
+        rotate (muting the key only once there is nothing left to rotate to),
+        request-scoped 4xx propagate. A key whose outbound allowance is full
+        rotates the same way, without touching the key's own state. A non-status
+        I/O error may instead be a disconnect after the upstream returned 2xx and
+        began streaming, so it propagates without rotating to avoid re-submitting
+        (duplicate generation / double billing). Mid-stream errors are handled by
+        the streaming consumer, not here. ``request_headers``
+        (:meth:`_request_headers`) go with every key tried.
         """
 
         def open_stream(headers: dict[str, str], selected_key: str | None) -> AsyncIterator[str]:
@@ -1390,7 +1433,7 @@ class OpenAICompatAdapter(BaseAdapter):
         for _pool_epoch in range(4):
             lease_pool = self._key_pool
             if lease_pool is None:
-                headers = self._build_headers()
+                headers = {**self._build_headers(), **(request_headers or {})}
                 try:
                     slot = await self._acquire_upstream_slot(self.config.api_key)
                 except UpstreamSaturated as exc:
@@ -1500,7 +1543,10 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         continue
 
-                    headers = self._build_headers(api_key_override=api_key)
+                    headers = {
+                        **self._build_headers(api_key_override=api_key),
+                        **(request_headers or {}),
+                    }
                     try:
                         req_ctx.validate_upstream_send(self, api_key=api_key)
                     except BaseException as policy_exc:
@@ -1817,7 +1863,11 @@ class OpenAICompatAdapter(BaseAdapter):
         if _log_payload:
             logger.debug(f"[OpenAICompat] Payload: {payload}")
 
-        response = await self._post_with_pool(url, payload)
+        # Passed only when an adapter has some: the other kinds' call is unchanged.
+        extra = self._request_headers(messages)
+        response = await self._post_with_pool(
+            url, payload, **({"request_headers": extra} if extra else {})
+        )
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -1899,7 +1949,13 @@ class OpenAICompatAdapter(BaseAdapter):
             admission as grant,
             aclosing(
                 self._stream_prepared(
-                    url, payload, cleaned_messages, reasoning_asked, grant, stream_timeout
+                    url,
+                    payload,
+                    cleaned_messages,
+                    reasoning_asked,
+                    grant,
+                    stream_timeout,
+                    request_headers=self._request_headers(messages),
                 )
             ) as stream,
         ):
@@ -2008,6 +2064,7 @@ class OpenAICompatAdapter(BaseAdapter):
         stream_timeout: aiohttp.ClientTimeout | None,
         *,
         text_completion: bool = False,
+        request_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """Read an upstream stream into chat chunks.
 
@@ -2165,6 +2222,7 @@ class OpenAICompatAdapter(BaseAdapter):
             payload,
             timeout=stream_timeout,
             **({"grant": grant} if grant is not None else {}),
+            **({"request_headers": request_headers} if request_headers else {}),
         ):
             stream_iter = it
             active_lease = lease

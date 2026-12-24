@@ -105,6 +105,13 @@ EXPERIMENT_FORK = "experiment_fork"
 # no later scope on a task could read as a shadow.
 SHADOW_RUN = "shadow_run"
 
+# req_ctx key holding the session id the client declared
+# (``serving.utils.session_identity``), or None. Each request surface publishes
+# it beside ``affinity_key``; an adapter whose provider wants a session id with
+# every request derives one from it (``serving.adapters.opencode_go``). A
+# leftover value would join the next request to another client's session.
+CLIENT_SESSION = "client_session"
+
 # When this gateway received the request, as a ``time.monotonic()`` time. Seeded
 # by ``RequestIdMiddleware``, the outermost one, so it counts everything the
 # gateway does before a dispatch. An adapter whose route is answered by an
@@ -211,6 +218,7 @@ REQUEST_SCOPED_KEYS = (
     # request (health probe, warmup) to the previous caller's upstream key.
     "auth_key_hash",
     "affinity_key",
+    CLIENT_SESSION,
     USER_ROLE,
     # Seeded for every HTTP request; cleared so a scope that seeds nothing, a batch
     # item on the same task, cannot report the previous request's arrival as its own.

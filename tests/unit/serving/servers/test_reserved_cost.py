@@ -225,7 +225,7 @@ def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked)
 
 
 def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
-    """A catalog's ``type: embedding`` leaves the route's config typed ``chat``."""
+    """No output is reserved for an embedding, whatever type the adapter's config carries."""
     embedding = types.SimpleNamespace(config=_config("4", "9", max_output=8_000))
     payload = {"model": "e", "input": ["x"]}
     body = json.dumps(payload).encode() + b" " * 40_000
@@ -371,8 +371,9 @@ def test_the_messages_translation_forwards_max_tokens_alone():
 
 def test_every_batch_target_is_an_api_the_estimate_knows():
     """A batch item is estimated as the API its target names (``BatchScheduler._estimated_cost``)."""
-    targets = {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES}
+    from serving.batch.targets import TARGET_URLS
 
-    # Text completions are online only, so the estimate knows one API more.
-    assert targets <= set(OUTPUT_LIMIT_FIELDS)
-    assert set(OUTPUT_LIMIT_FIELDS) - targets == {"completions"}
+    assert set(TARGET_URLS.values()) == set(OUTPUT_LIMIT_FIELDS)
+    assert {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES} < set(
+        TARGET_URLS.values()
+    )

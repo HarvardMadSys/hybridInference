@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from serving.protocols.text_completions import (
@@ -9,8 +11,13 @@ from serving.protocols.text_completions import (
     TextCompletion,
     TextCompletionRequestError,
     chat_chunk_from_engine,
+    chat_refusal,
+    chat_refusal_detail,
     chat_request,
+    completion_model,
+    is_completion_model,
     text_completion_chunk,
+    text_completion_refusal,
     text_completion_response,
 )
 
@@ -187,3 +194,59 @@ def test_an_engine_frame_is_read_as_the_chat_chunk_it_corresponds_to():
         ],
     }
     assert chat_chunk_from_engine({"choices": [], "usage": {}})["choices"] == []
+
+
+def _route(*types: str | None) -> SimpleNamespace:
+    adapters = [(SimpleNamespace(config=SimpleNamespace(model_type=kind)), 1.0) for kind in types]
+    return SimpleNamespace(adapters=adapters)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("types", "expected"),
+    [
+        (("completion",), True),
+        (("completion", "completion"), True),
+        (("chat",), False),
+        (("completion", "chat"), False),
+        ((None,), False),
+        ((), False),
+    ],
+    ids=["one", "every-route", "chat", "mixed", "untyped", "no-routes"],
+)
+def test_a_completion_model_is_one_every_route_of_which_is_typed_so(types, expected):
+    assert completion_model(_route(*types)) is expected
+    assert is_completion_model(adapter.config for adapter, _ in _route(*types).adapters) is expected
+
+
+@pytest.mark.unit
+def test_a_route_without_adapters_or_configs_is_not_a_completion_model():
+    assert completion_model(SimpleNamespace()) is False
+    assert completion_model(SimpleNamespace(adapters=[(object(), 1.0)])) is False
+
+
+@pytest.mark.unit
+def test_the_chat_refusal_is_openais_message_and_body():
+    assert chat_refusal() == (
+        "This is not a chat model and thus not supported in the v1/chat/completions endpoint. "
+        "Did you mean to use v1/completions?"
+    )
+    assert chat_refusal_detail("v1/responses") == {
+        "error": {
+            "message": (
+                "This is not a chat model and thus not supported in the v1/responses endpoint. "
+                "Did you mean to use v1/completions?"
+            ),
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": None,
+        }
+    }
+
+
+@pytest.mark.unit
+def test_the_text_completion_refusal_points_to_chat_only_for_a_model_that_takes_chat():
+    assert text_completion_refusal("m").endswith(" Use /v1/chat/completions.")
+    assert text_completion_refusal("m", chat=False) == (
+        "Model 'm' does not support /v1/completions, which is served only by self-hosted engines."
+    )

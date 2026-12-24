@@ -9,6 +9,7 @@ not enforce the schema does.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -110,7 +111,7 @@ async def test_a_reply_that_never_conforms_is_still_a_reply():
     result, row = await _run(upstream)
 
     assert result.error is None, result
-    assert result.response["choices"][0]["message"]["content"] == "still prose"
+    assert json.loads(result.response.text)["choices"][0]["message"]["content"] == "still prose"
     assert row["metadata"]["structured_output"]["conforms"] is False
 
 
@@ -131,7 +132,7 @@ async def test_every_upstream_call_is_billed_not_only_the_reply_returned():
     assert (row["usage"]["prompt_tokens"], row["usage"]["completion_tokens"]) == (30, 15)
     assert row["usage"]["total_tokens"] == 45
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(result.cost_usd)
-    assert result.response["usage"]["prompt_tokens"] == 10
+    assert json.loads(result.response.text)["usage"]["prompt_tokens"] == 10
 
 
 async def test_summed_usage_keeps_a_total_only_when_every_call_reported_one():

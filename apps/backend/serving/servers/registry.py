@@ -29,6 +29,7 @@ from serving.adapters import (
     GeminiAdapter,
     ModelConfig,
     OpenAICompatAdapter,
+    OpenCodeGoAdapter,
     OpenRouterAdapter,
 )
 from serving.adapters.base import (
@@ -298,6 +299,7 @@ RESERVED_PROVIDER_LABELS = {
     "ollama",
     "openai",
     "openai_compat",
+    "opencode_go",
     "openrouter",
     "router",
     "sglang",
@@ -374,7 +376,9 @@ def parse_openrouter_kind(kind: str) -> tuple[str, str | None]:
 # ``include_usage_in_stream`` explicitly, true or false, and that value wins.
 # The set is a statement about the protocol each kind speaks, never about who
 # owns the endpoint -- a provider label in the catalog says nothing about it.
-_STREAM_USAGE_DEFAULT_KINDS = frozenset({"deepseek", "zai", "kimi", "minimax", "sglang", "vllm"})
+_STREAM_USAGE_DEFAULT_KINDS = frozenset(
+    {"deepseek", "zai", "kimi", "minimax", "opencode_go", "sglang", "vllm"}
+)
 
 #: Why a route that hides its reasoning must ask for stream usage: the catalog
 #: refuses the declaration with it, and Admin's route editor a route it would
@@ -693,7 +697,11 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
 
 
 def catalog_model_type(model: dict[str, Any]) -> str:
-    """Resolve the model type used to choose the chat or embedding registry."""
+    """Resolve the model type: ``chat``, ``completion`` (no chat template) or ``embedding``.
+
+    An embedding model goes to the embedding registry; the others to the chat
+    route table, where a completion model serves ``/v1/completions`` alone.
+    """
     return model.get("type") or model.get("model_type") or "chat"
 
 
@@ -991,7 +999,7 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
     Args:
         kind: Adapter kind (``"vllm"``, ``"sglang"``, ``"claude"``, ``"deepseek"``, ``"gemini"``, ``"zai"``,
               ``"kimi"``, ``"minimax"``, ``"chutes"``, ``"featherless"``, ``"ollama"``,
-              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
+              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"opencode_go"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
         cfg: ``ModelConfig`` keyword arguments.
 
     Returns:
@@ -1069,6 +1077,8 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
 
     if kind == "openrouter":
         return OpenRouterAdapter(model_cfg)
+    if kind == "opencode_go":
+        return OpenCodeGoAdapter(model_cfg)
 
     if kind == "claude":
         return ClaudeAdapter(model_cfg)
@@ -1571,8 +1581,12 @@ def register_from_models_document(
 
                 # Adapter config inherits from top-level model config
                 adapter_cfg = dict(top_cfg)
-                # "type" is routing-only metadata, not a ModelConfig field
+                # The catalog names the type ``type`` or ``model_type``; the
+                # adapter carries the one registration chose, as ``model_type``
+                # (not a ModelConfig field under the other name). Requests read
+                # it there: a completion model refuses chat.
                 adapter_cfg.pop("type", None)
+                adapter_cfg["model_type"] = catalog_model_type(top_cfg)
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
                 adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None

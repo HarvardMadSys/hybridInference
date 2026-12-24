@@ -304,6 +304,13 @@ describe('BatchesView', () => {
           endpoint: '/v1/embeddings',
           models: ['embed-1'],
         }),
+        batch('batch_c', {
+          api_surface: 'openai_file',
+          input: 'file',
+          target: 'completions',
+          endpoint: '/v1/completions',
+          models: ['base-1'],
+        }),
       ]),
     );
     render(<BatchesView />);
@@ -313,6 +320,7 @@ describe('BatchesView', () => {
     const file = screen.getByTestId('batch-batch_f');
     expect(file).toHaveTextContent('Embeddings · embed-1');
     expect(file).not.toHaveTextContent('JSONL file');
+    expect(screen.getByTestId('batch-batch_c')).toHaveTextContent('Text completions · base-1');
     // No vendor-named products, no separate API surfaces.
     for (const text of [/OpenAI batch/, /Anthropic/, /Message Batch/, /\/v1\/messages\/batches/]) {
       expect(screen.queryByText(text)).toBeNull();

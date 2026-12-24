@@ -47,11 +47,14 @@ Use one of these ids as `model`. Each entry also gives `context_length`,
 - Without a key you see only the public list.
 - Models with `embeddings` in `supported_features` work only through
   `/v1/embeddings`.
+- Models with `completions` in `supported_features` work only through
+  `/v1/completions` ([Complete raw text](#complete-raw-text)).
 - A model with `on_demand: true` starts on shared GPUs at its first request.
   Expect a slow first answer, or `503` while it waits for a GPU.
 - `auto` and `auto-<name>` models pick a suitable model for each request.
 - `/anthropic/v1/models` returns Anthropic's shape, as does `/v1/models` with
-  an `anthropic-version` header.
+  an `anthropic-version` header. That list leaves out the models that work only
+  through `/v1/embeddings` or `/v1/completions`.
 
 ## Send a chat completion
 
@@ -99,6 +102,12 @@ print(response.choices[0].text)
 
 - Only models served on self-hosted engines (vLLM and SGLang) answer it. Any
   other model answers 400 and is used through `/v1/chat/completions` instead.
+- A model with `completions` in `supported_features`, such as a base model, has
+  no chat template and answers only here. A chat request to it, through
+  `/v1/chat/completions`, `/v1/responses` or `/v1/messages`, gets 400 with
+  OpenAI's message, which names the endpoint you called:
+  `This is not a chat model and thus not supported in the v1/chat/completions endpoint. Did you mean to use v1/completions?`
+  OpenAI answers 404 here, but on the gateway a 404 means an unknown model.
 - The answer has OpenAI's completions shape: `choices[0].text`, and with
   `logprobs` (0 to 20) the `tokens`, `token_logprobs`, `top_logprobs` and
   `text_offset` of each generated token.
@@ -110,7 +119,8 @@ print(response.choices[0].text)
   completion, so `n` and `best_of` must be 1; send one request per prompt.
 - `top_k`, `min_p` and `logprob_token_ids` work where the model's listing
   includes them, as on chat.
-- Batches do not accept `/v1/completions` yet.
+- Batches accept `/v1/completions` too, with the same body; see
+  [Text completions in a batch](batches.md#text-completions-in-a-batch).
 
 ## Stream the answer
 
@@ -231,7 +241,7 @@ the top level. Errors from the model's provider end with `(request_id: …)`.
 
 | Status | What it means | What to do |
 |---|---|---|
-| `400` | The request is malformed, or asks for something the model can't do, such as a prompt longer than its context window. The message says what | Fix the request |
+| `400` | The request is malformed, or asks for something the model can't do, such as a prompt longer than its context window or a chat request to a model that answers only `/v1/completions`. The message says what | Fix the request |
 | `401` | The key is missing, mistyped, expired or revoked | Check the key you send, or create a new one on **API Keys** |
 | `403` | Your account can't make requests right now, for example because your email isn't verified yet or your organization is suspended | Follow the message, or ask your gateway's operator |
 | `404` | No model has that id, or you may not use it. The gateway doesn't distinguish the two | Pick an id from `GET /v1/models` |

@@ -715,8 +715,8 @@ msgid "**Quotas**"
 msgstr "**Quotas**"
 
 #: ../operator/configuration.md
-msgid "Each key's use of its plan's limits, where a quota extension reports them"
-msgstr "在额度扩展上报的情况下，每个 key 对其套餐限额的使用情况"
+msgid "Each key's use of its plan's limits, read when you open or refresh the page. OpenCode Go works out of the box; other providers need a quota extension"
+msgstr "每个 key 对其套餐限额的使用情况，在打开或刷新页面时读取。OpenCode Go 开箱即用；其他 provider 需要额度扩展"
 
 #: ../operator/configuration.md
 msgid "**Availability**"

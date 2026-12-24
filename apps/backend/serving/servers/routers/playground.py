@@ -18,6 +18,7 @@ from serving.config.settings import has_role
 from serving.model_access import model_access_denial
 from serving.model_effort_capabilities import model_effort_domain
 from serving.protocols.request_limits import MAX_MESSAGES, MAX_TOOLS
+from serving.protocols.text_completions import completion_model
 from serving.servers.auth import (
     _account_quotas,
     _gate,
@@ -143,6 +144,7 @@ _PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     "sglang": "SGLang",
     "deepseek": "DeepSeek",
     "minimax": "Minimax",
+    "opencode_go": "OpenCode Go",
 }
 
 
@@ -152,6 +154,7 @@ _BASE_URL_DISPLAY_NAMES: dict[str, str] = {
     "api.featherless.ai": "Featherless AI",
     "ollama.com": "Ollama",
     "api.z.ai": "ZAI",
+    "opencode.ai": "OpenCode",
     "api.together.ai": "Together AI",
 }
 
@@ -374,13 +377,13 @@ async def list_models(
     Lists the models the caller may use, by the check every inference surface
     applies (``model_access_denial``). A model's routes, which a request may
     name to pin itself to one, are listed for administrators only, the only
-    callers who may pin.
+    callers who may pin. A completion model is left out: the playground chats.
     """
     canonical_models: dict[str, PlaygroundModelItem] = {}
     show_routes = _is_admin(_admin)
 
     for model_id, route in router_exec.routes.items():
-        if not getattr(route, "published", True) or not route.adapters:
+        if not getattr(route, "published", True) or not route.adapters or completion_model(route):
             continue
 
         primary_cfg = route.adapters[0][0].config

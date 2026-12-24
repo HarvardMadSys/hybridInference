@@ -483,6 +483,65 @@ async def test_text_completion_refusal_releases_published_bundle(stream: bool) -
 
 
 @pytest.mark.asyncio
+async def test_completion_only_catalog_survives_refresh_and_refuses_chat() -> None:
+    services, _db, _store, rec = make_default_world()
+    engine = make_catalog_endpoint("base", 9101)
+    engine.registered_kind = "vllm"
+    engine.config.model_type = "completion"
+    services.router.register_route(MODEL_ID, [(engine, 1.0)])
+    rec.seed_from_services()
+    bundle = await rec.reconcile_model(MODEL_ID)
+    assert bundle is not None
+    async with completions_client(services, include_messages=True) as client:
+        for path in (CHAT_PATH, MESSAGES_PATH):
+            response = await client.post(path, json={**chat_request(), "max_tokens": 8})
+            assert response.status_code == 400, response.text
+            assert "v1/completions" in response.text
+            assert bundle.active_leases == 0
+        assert engine.chat_calls == 0
+        response = await client.post("/v1/completions", json={"model": MODEL_ID, "prompt": "hi"})
+        assert response.status_code == 200, response.text
+        assert response.json()["object"] == "text_completion"
+        assert bundle.active_leases == 0
+
+
+@pytest.mark.asyncio
+async def test_paused_text_batch_releases_bundle_beside_chat_route() -> None:
+    from serving.batch.dispatch import dispatch_item
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.config.lab_machines import LabMachine, LabMachineResolver, LabMachinesDocument
+
+    services, _db, _store, rec = make_default_world()
+    chat = make_catalog_endpoint("chat", 9101)
+    lab = make_catalog_endpoint("lab", 9102)
+    lab.registered_kind = "vllm"
+    lab.config.route_metadata = {"lab_machine": "lab-a"}
+    switches = LabMachineResolver(store=None)
+    switches.set_document(
+        LabMachinesDocument(enabled=False, machines={"lab-a": LabMachine(enabled=True)})
+    )
+    services.router.batch_route_resolver = BatchRouteResolver(store=None, lab_machines=switches)
+    services.router.batch_route_resolver.set_choice(MODEL_ID, "chat", True)
+    services.router.register_route(MODEL_ID, [(chat, 1.0), (lab, 1.0)])
+    rec.seed_from_services()
+    bundle = await rec.reconcile_model(MODEL_ID)
+    assert bundle is not None
+    result = await dispatch_item(
+        app=SimpleNamespace(state=SimpleNamespace(services=services)),
+        services=services,
+        user_ctx={"user_id": "owner", "role": "internal", "authenticated": True},
+        body={"model": MODEL_ID, "prompt": "hi"},
+        batch_id="b",
+        target="completions",
+        item_id=1,
+        attempt=1,
+    )
+    assert result.paused and result.retryable, result
+    assert chat.chat_calls == lab.chat_calls == 0
+    assert bundle.active_leases == 0
+
+
+@pytest.mark.asyncio
 async def test_chat_stream_session_stream_cancellation_releases_bundle_lease() -> None:
     _services, db, _store, rec = make_default_world()
     seed_cloud_candidate(db, route_id=f"{MODEL_ID}:cloud-9101", port=9101)

@@ -94,6 +94,7 @@ _PROVIDER_ENV_KEY_VARS: dict[str, tuple[str, str]] = {
     "kimi": ("MOONSHOT_API_KEY", "MOONSHOT_API_KEY"),
     "minimax": ("MINIMAX_API_KEY", "MINIMAX_API_KEY"),
     "ollama": ("OLLAMA_API_KEY", "OLLAMA_API_KEY"),
+    "opencode_go": ("OPENCODE_GO_API_KEY", "OPENCODE_GO_API_KEY"),
     "openrouter": ("OPENROUTER_API_KEY", "OPENROUTER_API_KEY"),
     "staging": ("STAGING_API_KEY", "STAGING_API_KEY"),
     "zai": ("ZAI_API_KEY", "ZAI_API_KEY"),

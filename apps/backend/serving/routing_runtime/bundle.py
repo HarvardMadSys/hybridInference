@@ -125,7 +125,7 @@ class PublishedModelBundle:
         self,
         *,
         model_id: str,
-        model_type: Literal["chat", "embedding"],
+        model_type: Literal["chat", "completion", "embedding"],
         origin: Literal["catalog", "runtime"],
         aliases: tuple[str, ...],
         required_role: str,

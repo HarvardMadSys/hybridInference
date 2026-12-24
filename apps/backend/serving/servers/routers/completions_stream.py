@@ -766,7 +766,7 @@ class StreamSession:
             if not self._yielded_first_chunk:
                 yield _commit()
 
-            logger.info(f"Stream complete: total_chunks={self._chunk_count}")
+            logger.debug("Stream complete: total_chunks=%d", self._chunk_count)
 
             if not self._final_text and not self._tool_calls:
                 logger.warning(

@@ -25,6 +25,7 @@ from serving.config.provider_labels import (
 )
 from serving.http import read_at_most
 from serving.routing_runtime.provider_specs import (
+    _PROVIDER_DEFAULT_BASE_URLS,
     PROVIDER_TARGETS,
     ConfigProviderSpec,
     base_url_with_provider_default as _base_url_with_provider_default,
@@ -76,6 +77,14 @@ from serving.utils.upstream_errors import (
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin")
+
+#: The built-in providers' default base URLs, under the name this module gave
+#: them before they moved to ``serving.routing_runtime.provider_specs``. It is
+#: the same dict, not a copy: a distribution's backend extension imports it from
+#: here and updates it at registration (FreeInference adds its coding-plan URLs
+#: for ``kimi`` and ``zai``), and the routes it builds read it there. Without the
+#: name the extension fails to load and the gateway does not start.
+PROVIDER_DEFAULT_BASE_URLS = _PROVIDER_DEFAULT_BASE_URLS
 
 PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 SELF_SERVE_ADAPTER_KINDS = {"openai_compat"}

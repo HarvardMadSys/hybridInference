@@ -20,6 +20,7 @@ from serving.adapters.upstream_limiter import resolve_deployment_classification
 from serving.config import app_config, nimbus_catalog, nimbus_instances, nimbus_routes, revisions
 from serving.config.offload_routes import offload_route_setting_key
 from serving.config.settings import VALID_ROLES
+from serving.protocols.text_completions import is_completion_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.registry import _make_adapter, _make_provider_id
 from serving.servers.routewise_compat import (
@@ -157,7 +158,7 @@ class CatalogModelSeed:
     """Immutable boot-time baseline model metadata and adapters."""
 
     model_id: str
-    model_type: Literal["chat", "embedding"]
+    model_type: Literal["chat", "completion", "embedding"]
     aliases: tuple[str, ...]
     required_role: str
     configured_strategy: str
@@ -623,6 +624,13 @@ class RoutingReconciler:
             if is_runtime_only
             else list(explicit_baseline if explicit_baseline is not None else live_entries)
         )
+        # Chat and text-only models share a route table. Catalog overrides and
+        # new endpoints must retain the original interface across republishes.
+        model_type: Literal["chat", "completion"] = (
+            "completion"
+            if is_completion_model(a.config for a, _, _ in baseline_entries)
+            else "chat"
+        )
         if not is_runtime_only:
             setattr(route, BASELINE_ENTRIES_ATTR, list(baseline_entries))
         seeds: list[_CatalogRouteSeed] = []
@@ -656,7 +664,7 @@ class RoutingReconciler:
                 ep_origin = "catalog"
             ep_spec = _spec_from_existing_adapter(
                 model_id=canonical,
-                model_type="chat",
+                model_type=model_type,
                 route_id=rid,
                 endpoint_id=ep_id,
                 weight=float(weight),
@@ -689,7 +697,7 @@ class RoutingReconciler:
             router_params = freeze_value(raw_cfg.get("router_params") or {})
             seed = CatalogModelSeed(
                 model_id=canonical,
-                model_type="chat",
+                model_type=model_type,
                 aliases=aliases,
                 required_role=role_for_route,
                 configured_strategy=cfg_strategy,
@@ -796,7 +804,7 @@ class RoutingReconciler:
 
         boot_bundle = PublishedModelBundle(
             model_id=canonical,
-            model_type="chat",
+            model_type=model_type,
             origin="runtime" if is_runtime_only else "catalog",
             aliases=aliases,
             required_role=role_for_route,
@@ -1701,7 +1709,7 @@ class RoutingReconciler:
                 committed = False
             if not committed:
                 return None, [], [], [], []
-            model_type: Literal["chat", "embedding"] = "chat"
+            model_type: Literal["chat", "completion", "embedding"] = "chat"
             required_role = str(stored_role)
             aliases: tuple[str, ...] = ()
             configured_strategy = stored_strategy or "fixed"
@@ -1732,7 +1740,7 @@ class RoutingReconciler:
         validate_model_type_for_strategy(model_type, effective_strategy)
 
         configured_rw_params: dict[str, Any] = {}
-        if registry is not None and model_type == "chat":
+        if registry is not None and model_type != "embedding":
             with contextlib.suppress(KeyError, ValueError, TypeError):
                 get_cat_rw = getattr(registry, "get_catalog_routewise_params", None)
                 if callable(get_cat_rw):
@@ -1829,7 +1837,7 @@ class RoutingReconciler:
         seed: CatalogModelSeed | None,
         is_runtime: bool,
         active_nimbus: Mapping[str, Any] | None,
-        model_type: Literal["chat", "embedding"],
+        model_type: Literal["chat", "completion", "embedding"],
         required_role: str,
         aliases: tuple[str, ...],
         effective_strategy: str,
@@ -2815,7 +2823,7 @@ class RoutingReconciler:
         self,
         *,
         model_id: str,
-        model_type: Literal["chat", "embedding"],
+        model_type: Literal["chat", "completion", "embedding"],
         effective_strategy: str,
         bundle_table: FixedRouter,
         snapshot: RoutingModelSnapshot,
