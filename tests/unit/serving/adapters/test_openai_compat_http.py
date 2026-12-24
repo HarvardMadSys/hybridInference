@@ -373,6 +373,29 @@ async def test_an_aborted_stream_is_an_upstream_error(upstream):
     assert caught.value.status == 502
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["one-key", "second-of-a-pool"])
+async def test_an_error_frame_does_not_repeat_the_key(upstream, caplog, pooled):
+    """A provider may repeat the key it was sent. A frame that is not JSON is logged as well."""
+    adapter = _adapter(upstream, api_key="test-key-two")
+    if pooled:
+        adapter = _adapter(upstream, api_key=None, api_keys=["test-key-one", "test-key-two"])
+        adapter._key_pool.remove_key("test-key-one")
+    refusal = "test-key-two may not use this model"
+    upstream.frames = [
+        _chunk({"content": "ok"}),
+        f'{{"error": {{"message": "{refusal}',
+        {"error": {"message": refusal, "code": 403}},
+    ]
+
+    with pytest.raises(aiohttp.ClientError) as caught:
+        await _stream(adapter)
+
+    assert upstream.requests[-1]["headers"]["authorization"] == "Bearer test-key-two"
+    assert (caught.value.status, str(caught.value)) == (403, "*** may not use this model")
+    assert "Failed to parse chunk: " in caplog.text
+    assert "test-key-two" not in caplog.text
+
+
 # --- what comes back ------------------------------------------------------------------------
 
 

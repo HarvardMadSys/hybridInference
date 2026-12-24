@@ -434,6 +434,30 @@ async def test_an_upstream_error_does_not_carry_the_credential(upstream, mode):
     assert "test-upstream-credential" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("mode", "answer"),
+    [
+        ("chat", {"error": {"code": 403, "message": "KEY may not use this model"}}),
+        ("chat", {"candidates": [{"index": 0, "note": "KEY may not use this model"}]}),
+        ("stream", {"error": {"code": 403, "message": "KEY may not use this model"}}),
+    ],
+    ids=["reply", "unfinished-candidate", "stream"],
+)
+async def test_an_error_inside_an_answer_does_not_repeat_the_credential(upstream, mode, answer):
+    text = json.dumps(answer).replace("KEY", "test-upstream-credential")
+    adapter = _adapter(upstream)
+
+    with pytest.raises(Exception, match=r"\*\*\* may not use this model") as caught:
+        if mode == "chat":
+            upstream.reply = json.loads(text)
+            await adapter.chat_completion(USER)
+        else:
+            upstream.lines = [f"data: {text}"]
+            [c async for c in adapter.stream_chat_completion(USER)]
+
+    assert "test-upstream-credential" not in str(caught.value)
+
+
 # --- reasoning usage -------------------------------------------------------------------
 
 _THINKING_USAGE = {

@@ -16,7 +16,7 @@ import aiohttp
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
-from serving.http import MAX_RESPONSE_BODY_BYTES, stream_post_validated
+from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -677,10 +677,11 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class _OwnedKeyLease:
-    """Pairs a leased key entry with the exact ``KeyPool`` instance that issued it."""
+    """Pairs a leased key entry, and its key, with the ``KeyPool`` instance that issued it."""
 
     pool: KeyPool
     lease: Any
+    api_key: str
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -1656,7 +1657,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         raise
 
                     committed_to_caller = True
-                    yield stream_iter, _OwnedKeyLease(lease_pool, lease), first, slot
+                    yield stream_iter, _OwnedKeyLease(lease_pool, lease, api_key), first, slot
                     return
                 finally:
                     if not committed_to_caller:
@@ -2260,6 +2261,11 @@ class OpenAICompatAdapter(BaseAdapter):
             primed = first
             break  # helper yields exactly once
 
+        def without_key(text: str) -> str:
+            """*text*, an error of this stream's, without the key the request carried."""
+            key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
+            return mask_sent_keys(text, self._build_headers(key))
+
         idle_timeout = get_stream_idle_timeout_seconds()
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
@@ -2348,7 +2354,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 else None
                             )
                             raise UpstreamStreamError(
-                                _stream_error_message(error),
+                                without_key(_stream_error_message(error)),
                                 _stream_error_status(error),
                             )
                         if isinstance(raw_choices, list) and any(
@@ -2411,6 +2417,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 yield formatted
 
                     except (json.JSONDecodeError, RecursionError):
+                        data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
             if not saw_done and not saw_terminal_finish_reason:

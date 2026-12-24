@@ -155,6 +155,16 @@ class SSEParser:
         return messages
 
     @property
+    def unfinished(self) -> str:
+        """The first characters, at most 64, of the frame still waiting for its blank line."""
+        start = ""
+        for piece in self._pending:
+            start += piece[:64]
+            if len(start) >= 64:
+                break
+        return start[:64]
+
+    @property
     def has_incomplete_utf8(self) -> bool:
         """Whether the incremental UTF-8 decoder still buffers an incomplete multibyte sequence."""
         buffered, _ = self._decoder.getstate()

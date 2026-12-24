@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.http import stream_post_validated
+from serving.http import mask_sent_keys, stream_post_validated
 from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -295,13 +295,14 @@ class ClaudeAdapter(BaseAdapter):
                 try:
                     chunk_data = json.loads(raw)
                 except json.JSONDecodeError:
+                    line = mask_sent_keys(line, headers)
                     logger.warning(f"Failed to parse JSON: {line[:100]}")
                     continue
 
                 # Check for upstream API errors
                 if "Code" in chunk_data and "Error" in chunk_data:
                     error_code = chunk_data.get("Code")
-                    error_msg = chunk_data.get("Error")
+                    error_msg = mask_sent_keys(str(chunk_data.get("Error")), headers)
                     logger.error(f"[CLAUDE UPSTREAM ERROR] Code: {error_code}, Error: {error_msg}")
                     logger.error(
                         "[CLAUDE UPSTREAM ERROR] This is likely an issue with the API, not our code."
@@ -402,7 +403,7 @@ class ClaudeAdapter(BaseAdapter):
                     report_first_token(slot)
 
                 # Normal streaming events — delegate to shared handler
-                result = handle_stream_event(chunk_data, accumulator)
+                result = handle_stream_event(chunk_data, accumulator, headers)
 
                 if result.hidden_reasoning:
                     report_hidden_reasoning(output_cap)
