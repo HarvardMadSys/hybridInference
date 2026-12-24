@@ -2551,6 +2551,14 @@ async def shutdown(services: AppServices) -> None:
         except Exception as exc:
             logger.error(f"Managed router shutdown failed: {exc}")
 
+    # Await any in-flight router stop / exclusive adapter close drain tasks
+    live_table = getattr(services, "live_routing_table", None)
+    if live_table is not None:
+        try:
+            await live_table.await_drain_tasks()
+        except Exception as exc:
+            logger.error(f"Routing runtime drain tasks shutdown failed: {exc}")
+
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the
     # incident. Announce those closes now, while the channel and alert history

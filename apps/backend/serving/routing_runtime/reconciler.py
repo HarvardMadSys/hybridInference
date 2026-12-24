@@ -21,7 +21,6 @@ from serving.utils.logging import get_logger
 from .bundle import (
     LiveRoutingTable,
     PublishedModelBundle,
-    close_exclusive_adapter,
 )
 from .compiler import (
     compile_candidate_bundle_with_creds,
@@ -382,9 +381,8 @@ class RoutingReconciler:
             resolve_credentials_fn=self.resolve_route_credentials,
         )
 
-    @staticmethod
-    def _discard_unused_adapters(created: Sequence[tuple[Any, str]]) -> None:
-        discard_unused_adapters(created)
+    def _discard_unused_adapters(self, created: Sequence[tuple[Any, str]]) -> None:
+        discard_unused_adapters(created, live_table=self.live_table)
 
     def _sync_shared_resolvers_from_snapshot(self, snapshot: RoutingModelSnapshot) -> None:
         model_id = snapshot.model_id
@@ -653,7 +651,7 @@ class RoutingReconciler:
                     or base_meta.get("upstream_provider")
                     or r_seed.adapter.config.provider
                 )
-                close_exclusive_adapter(r_seed.adapter, key_prov)
+                self.live_table.close_adapter(r_seed.adapter, key_prov)
 
     async def retire_catalog_model_and_cleanup_visibility(
         self,
@@ -823,6 +821,7 @@ class RoutingReconciler:
             raise RoutingUnavailableError("Operational store is not configured")
 
         for attempt in range(max(1, max_retries)):
+            model_gen = self.live_table.model_generation(canonical_id)
             cred_mark = dynamic_keys.credential_mutation_mark()
             prov_fence_mark = self.security_gate.provider_fence_mark()
             role_fence_mark = self.security_gate.role_fence_mark()
@@ -862,7 +861,11 @@ class RoutingReconciler:
                 )
                 if epoch_changed:
                     raise EpochChangedError(snapshot.stamp.epoch, "changed")
-                if not is_fresh or dynamic_keys.credential_mutation_mark() != cred_mark:
+                if (
+                    not is_fresh
+                    or dynamic_keys.credential_mutation_mark() != cred_mark
+                    or self.live_table.model_generation(canonical_id) != model_gen
+                ):
                     self._discard_unused_adapters(newly_created)
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
@@ -881,20 +884,17 @@ class RoutingReconciler:
                 if bundle is None:
                     self._discard_unused_adapters(newly_created)
                     newly_created = []
-                    retired_bundle = self.live_table.retire(canonical_id, services=self.services)
-                    if (
-                        retired_bundle is not None
-                        and retired_bundle.active_leases == 0
-                        and isinstance(retired_bundle.router, ManagedRouter)
-                    ):
-                        with contextlib.suppress(Exception):
-                            await retired_bundle.router.stop()
-                    if isinstance(pre_existing_managed, ManagedRouter):
-                        managed = getattr(self.services, "managed_routers", None)
-                        if isinstance(managed, list):
-                            managed[:] = [r for r in managed if r is not pre_existing_managed]
-                        with contextlib.suppress(Exception):
-                            await pre_existing_managed.stop()
+                    retired_bundle = self.live_table.retire(
+                        canonical_id,
+                        services=self.services,
+                        unbundled_prior_router=pre_existing_managed,
+                    )
+                    await self.live_table.await_registered_router_stops(
+                        (
+                            retired_bundle.router if retired_bundle is not None else None,
+                            pre_existing_managed,
+                        )
+                    )
                     self.security_gate.commit_published(
                         target_policy,
                         snapshot.stamp,
@@ -921,16 +921,42 @@ class RoutingReconciler:
                     and getattr(rw_candidate, "_staged_runtime_state", False)
                 )
                 if (
+                    self.live_table.model_generation(canonical_id) != model_gen
+                    or self.live_table.is_router_retired(bundle.router)
+                    or (
+                        rw_candidate is not None and self.live_table.is_router_retired(rw_candidate)
+                    )
+                    or self.live_table.bundle_has_closed_adapter(bundle)
+                ):
+                    self._discard_unused_adapters(newly_created)
+                    newly_created = []
+                    if attempt + 1 < max(1, max_retries):
+                        continue
+                    raise RoutingConflictError(
+                        f"Routing state for model {canonical_id!r} changed concurrently before start"
+                    )
+                if (
                     start_managed
                     and isinstance(bundle.router, ManagedRouter)
                     and (previous_bundle is None or bundle.router is not previous_bundle.router)
                 ):
-                    await bundle.router.start()
-                    router_started = True
+                    started_result = await bundle.router.start()
+                    router_started = started_result is not False
 
                 cred_contended = False
+                state_contended = False
                 with self.live_table._lock, dynamic_keys._lock:
-                    if not dynamic_keys.can_commit_staged_bundle_credentials(
+                    if (
+                        self.live_table.model_generation(canonical_id) != model_gen
+                        or self.live_table.is_router_retired(bundle.router)
+                        or (
+                            rw_candidate is not None
+                            and self.live_table.is_router_retired(rw_candidate)
+                        )
+                        or self.live_table.bundle_has_closed_adapter(bundle)
+                    ):
+                        state_contended = True
+                    elif not dynamic_keys.can_commit_staged_bundle_credentials(
                         expected_mutation_mark=cred_mark,
                         epoch=snapshot.stamp.epoch,
                         provider_revision=snapshot.stamp.provider_revision,
@@ -964,11 +990,17 @@ class RoutingReconciler:
                             bundle,
                             services=self.services,
                             before_visible_commit=_commit_creds_and_empty_pools,
+                            unbundled_prior_router=pre_existing_managed,
+                            expected_generation=model_gen,
                         )
                         published = True
 
-                if cred_contended:
-                    if router_started and isinstance(bundle.router, ManagedRouter):
+                if state_contended or cred_contended:
+                    if (
+                        router_started
+                        and isinstance(bundle.router, ManagedRouter)
+                        and not self.live_table.is_router_retired(bundle.router)
+                    ):
                         with contextlib.suppress(Exception):
                             await bundle.router.stop()
                         router_started = False
@@ -976,6 +1008,10 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
+                    if state_contended:
+                        raise RoutingConflictError(
+                            f"Routing state for model {canonical_id!r} changed concurrently before commit"
+                        )
                     raise RoutingConflictError(
                         f"Provider credentials for model {canonical_id!r} changed concurrently before commit"
                     )
@@ -993,21 +1029,12 @@ class RoutingReconciler:
             if start_managed and was_staged and rw_candidate is not None:
                 rw_candidate._ensure_quota_refresh_task()
                 await rw_candidate.refresh_probe_task()
-            if (
-                previous_bundle is not None
-                and previous_bundle.router is not bundle.router
-                and previous_bundle.active_leases == 0
-                and isinstance(previous_bundle.router, ManagedRouter)
-            ):
-                with contextlib.suppress(Exception):
-                    await previous_bundle.router.stop()
-            if (
-                previous_bundle is None
-                and isinstance(pre_existing_managed, ManagedRouter)
-                and pre_existing_managed is not bundle.router
-            ):
-                with contextlib.suppress(Exception):
-                    await pre_existing_managed.stop()
+            await self.live_table.await_registered_router_stops(
+                (
+                    previous_bundle.router if previous_bundle is not None else None,
+                    pre_existing_managed,
+                )
+            )
 
             self.security_gate.commit_published(
                 target_policy,
