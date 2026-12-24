@@ -225,7 +225,7 @@ def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked)
 
 
 def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
-    """A catalog's ``type: embedding`` leaves the route's config typed ``chat``."""
+    """No output is reserved for an embedding, whatever type the adapter's config carries."""
     embedding = types.SimpleNamespace(config=_config("4", "9", max_output=8_000))
     payload = {"model": "e", "input": ["x"]}
     body = json.dumps(payload).encode() + b" " * 40_000
@@ -296,7 +296,7 @@ def test_a_request_read_outside_a_route_trusts_no_output_field():
 
 def test_an_api_the_estimate_does_not_know_cannot_be_declared():
     with pytest.raises(ValueError, match="unknown API"):
-        estimated_as("completions")
+        estimated_as("images")
 
 
 # -- an auto model: the models its tier may serve the caller --------------------------
@@ -371,6 +371,9 @@ def test_the_messages_translation_forwards_max_tokens_alone():
 
 def test_every_batch_target_is_an_api_the_estimate_knows():
     """A batch item is estimated as the API its target names (``BatchScheduler._estimated_cost``)."""
-    targets = {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES}
+    from serving.batch.targets import TARGET_URLS
 
-    assert targets == set(OUTPUT_LIMIT_FIELDS)
+    assert set(TARGET_URLS.values()) == set(OUTPUT_LIMIT_FIELDS)
+    assert {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES} < set(
+        TARGET_URLS.values()
+    )

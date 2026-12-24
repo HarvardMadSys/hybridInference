@@ -211,7 +211,12 @@ async def _catalog(
     models: dict[str, list[dict[str, Any]]] = {"chat": [], "embeddings": []}
     info: dict[str, dict[str, Any]] = {}
     for item in catalog.data:
-        kind = "embeddings" if "embeddings" in (item.supported_features or []) else "chat"
+        features = item.supported_features or []
+        if "completions" in features:
+            # A completion model takes no chat item, and the console creates
+            # chat and embeddings batches only.
+            continue
+        kind = "embeddings" if "embeddings" in features else "chat"
         entry = {
             "id": item.id,
             "name": item.name,

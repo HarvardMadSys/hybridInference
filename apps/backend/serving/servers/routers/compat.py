@@ -1,23 +1,27 @@
-"""Compatibility wrappers for legacy completion endpoints.
+"""The completions endpoints beside chat: OpenAI's ``/v1/completions`` and the ``/completion`` alias.
 
 Both are served by the chat execution (``completions.execute_chat``) under
 their own concurrency dependency, with the runtime settings the chat route
-uses, and answered in the chat route's shape. An experiment copies them as the
-``completions`` surface (``serving.experiments.edge``).
+uses.
+
+* ``/v1/completions`` is OpenAI's text completions: its prompt goes to the
+  engine untemplated and the answer comes back in the completions shape
+  (``serving.protocols.text_completions``).
+* ``/completion`` takes a chat body and answers in the chat route's shape. An
+  experiment copies it as the ``completions`` surface
+  (``serving.experiments.edge``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.experiments.edge import capture_for
+from serving.protocols.text_completions import TextCompletionRequestError, chat_request
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
@@ -32,6 +36,7 @@ from serving.servers.deps import (
 from serving.servers.request_body import take_json_body
 
 from .completions import (
+    ChatOptions,
     ChatServices,
     ChatStream,
     release_unstarted_chat_streams,
@@ -91,21 +96,28 @@ async def _serve_compat_request(
     http_response: Response,
     ctx: _CompatContext,
     *,
-    require_dict: bool = False,
-    transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    text: bool = False,
 ) -> Any:
-    """Decode the JSON body, optionally rewrite it, and serve it as chat."""
+    """Decode the JSON body and serve it through the chat execution.
+
+    With *text*, the body is a text completion's, served as the chat body it
+    maps to (``serving.protocols.text_completions.chat_request``).
+    """
     try:
         body = await take_json_body(request)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
-    if require_dict and not isinstance(body, dict):
-        raise HTTPException(400, "Request body must be a JSON object")
-    payload = transform(body) if transform is not None else body
+    options = None
+    if text:
+        try:
+            body, completion = chat_request(body)
+        except TextCompletionRequestError as e:
+            raise HTTPException(400, e.message) from None
+        options = ChatOptions.text(ctx.runtime_settings, completion)
     serving = serve_chat_http(
-        payload,
+        body,
         request,
         http_response,
         authorization=ctx.authorization,
@@ -114,9 +126,10 @@ async def _serve_compat_request(
         streams=ctx.streams,
         services=ctx.services,
         runtime_settings=ctx.runtime_settings,
+        options=options,
     )
     # As in chat_completions: the call holds the body, and this frame does not.
-    del body, payload
+    del body
     return await serving
 
 
@@ -136,38 +149,19 @@ async def single_completion(
 
 
 @router.post("/v1/completions")
-@estimated_as("chat")
-async def legacy_completions(
+@estimated_as("completions")
+async def text_completions(
     request: Request,
     http_response: Response,
     ctx: _CompatContext = Depends(_compat_context),
-    _experiment: None = Depends(capture_for("completions", legacy_prompt=True), scope="request"),
 ):
-    """OpenAI-style legacy completions endpoint: convert to chat format."""
-    # A client's malformed body is a 400 here as on /completion, not a 500.
-    return await _serve_compat_request(
-        request,
-        http_response,
-        ctx,
-        require_dict=True,
-        transform=legacy_prompt_to_chat,
-    )
+    """Serve OpenAI's text completions: the prompt reaches the engine unchanged, untemplated.
 
-
-def legacy_prompt_to_chat(body: dict[str, Any]) -> dict[str, Any]:
-    """Rewrite a ``/v1/completions`` body, in place, as the chat request it is served as.
-
-    Its ``prompt`` (an empty one when missing) becomes the one user message.
-    An experiment's shadow of such a request rewrites its own copy of the body
-    the same way (``serving.experiments.shadow``).
-
-    Returns:
-        *body*.
+    Served by the routes that serve it, vLLM and SGLang engines, and refused
+    for a model with none (``serving.protocols.text_completions``). Not copied
+    by experiments, whose shadows run chat.
     """
-    prompt = body.get("prompt", "")
-    body["messages"] = [{"role": "user", "content": prompt}]
-    body.pop("prompt", None)
-    return body
+    return await _serve_compat_request(request, http_response, ctx, text=True)
 
 
 def _chat_services(

@@ -1,8 +1,9 @@
-"""The four batch targets: what each accepts, and the model it runs on.
+"""The five batch targets: what each accepts, and the model it runs on.
 
 A target is the inference surface a batch item runs through: ``chat``
-(``/v1/chat/completions``), ``embeddings`` (``/v1/embeddings``), ``messages``
-(the Anthropic Messages API) and ``responses`` (``/v1/responses``). This module
+(``/v1/chat/completions``), ``completions`` (``/v1/completions``),
+``embeddings`` (``/v1/embeddings``), ``messages`` (the Anthropic Messages API)
+and ``responses`` (``/v1/responses``). This module
 decides, before anything is stored, whether an item's body is one the target
 can run *as written*, and pins the canonical model it runs on (an alias is
 resolved now, so a later remapping cannot make the item run something else).
@@ -12,6 +13,9 @@ The rule throughout: a parameter is either honoured or refused. Nothing is
 dropped on the way to a provider without the caller knowing:
 
 - ``chat`` and ``embeddings`` accept what the interactive endpoints accept.
+- ``completions`` accepts what ``/v1/completions`` accepts: one prompt, sent
+  to the engine untemplated, on a model with a batch route that serves text
+  completions (a vLLM or SGLang engine); a model with none is refused.
 - ``messages`` accepts a fixed set of parameters, content blocks and tool kinds
   (:data:`_NATIVE_TOP_LEVEL`, :data:`_NATIVE_BLOCKS`): server tools, Files API
   sources, containers, MCP servers, betas and a cache marker other than an
@@ -72,10 +76,19 @@ from serving.protocols.responses_translator import (
     responses_input_to_messages,
     responses_request_to_chat_params,
 )
+from serving.protocols.text_completions import (
+    TextCompletionRequestError,
+    chat_refusal,
+    chat_request,
+    completion_model,
+    serves_text_completions,
+    text_completion_refusal,
+)
 from serving.schemas import ChatCompletionRequest, EmbeddingRequest
 from serving.servers.model_availability import model_not_found_detail
 from serving.storage.batch_store import (
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
@@ -93,6 +106,7 @@ logger = get_logger(__name__)
 #: batch shape; a Messages batch also names its ``anthropic-version`` header.
 TARGET_URLS: dict[str, str] = {
     "/v1/chat/completions": TARGET_CHAT,
+    "/v1/completions": TARGET_COMPLETIONS,
     "/v1/embeddings": TARGET_EMBEDDINGS,
     "/v1/messages": TARGET_MESSAGES,
     "/v1/responses": TARGET_RESPONSES,
@@ -100,6 +114,7 @@ TARGET_URLS: dict[str, str] = {
 #: The endpoint each target is logged and described under.
 TARGET_PATHS: dict[str, str] = {
     TARGET_CHAT: "/v1/chat/completions",
+    TARGET_COMPLETIONS: "/v1/completions",
     TARGET_EMBEDDINGS: "/v1/embeddings",
     TARGET_RESPONSES: "/v1/responses",
     TARGET_MESSAGES: "/v1/messages",
@@ -454,14 +469,20 @@ def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
     )
 
 
-def _batch_adapters(ctx: AdmissionContext, canonical: str, route: Any) -> list[Any]:
+def _batch_adapters(
+    ctx: AdmissionContext, canonical: str, route: Any, *, text: bool = False
+) -> list[Any]:
     """The routes of *canonical* that may serve its batch work.
 
     Those batch work may use now, or while the model is paused, the lab routes
-    it waits for.
+    it waits for. With *text*, of the routes that serve a text completion only:
+    narrowed first, so a switched-off lab route that serves one still counts
+    beside an allowed route that does not.
     """
     lab_routes = _lab_routes(ctx, canonical)
     adapters = _route_adapters(route)
+    if text:
+        adapters = [adapter for adapter in adapters if serves_text_completions(adapter)]
     return [
         adapter
         for adapter in adapters
@@ -577,6 +598,8 @@ async def _admit_body(target: str, body: Any, ctx: AdmissionContext) -> str:
         raise ItemRejected("invalid_request", problem)
     if target == TARGET_CHAT:
         return await _admit_chat(body, ctx)
+    if target == TARGET_COMPLETIONS:
+        return await _admit_completions(body, ctx)
     if target == TARGET_EMBEDDINGS:
         return await _admit_embeddings(body, ctx)
     if target == TARGET_MESSAGES:
@@ -595,6 +618,13 @@ async def _cached_route_model(
         route = ctx.routes.get(resolver(model) if resolver else model)
         return canonical, route
     canonical, route = await _admit_route_model(model, ctx, alias_resolver=resolver)
+    if target != TARGET_COMPLETIONS and completion_model(route):
+        # No chat template: every item would reach an engine that can only
+        # answer 400. Refused as the online surface refuses it, naming the
+        # target's endpoint as OpenAI does (no leading slash).
+        raise ItemRejected(
+            "invalid_request", chat_refusal(TARGET_PATHS[target].lstrip("/")), param="model"
+        )
     ctx._models[key] = canonical
     return canonical, route
 
@@ -614,6 +644,47 @@ async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
         # Refused now, as the item would be when it runs (execute_chat), rather
         # than once its batch has started.
         refusal = logprob_token_ids_refusal(chat.model, _batch_adapters(ctx, canonical, route))
+        if refusal is not None:
+            raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
+    return canonical
+
+
+async def _admit_completions(body: dict[str, Any], ctx: AdmissionContext) -> str:
+    """Admit a text completion: as ``/v1/completions`` serves it, on a route that serves one.
+
+    The body is read as the online route reads it (``chat_request``), and the
+    chat body it maps to validated as the execution will validate it, so a bad
+    value refuses the whole batch before any of its requests runs.
+    """
+    try:
+        chat_body, _text = chat_request(body)
+    except TextCompletionRequestError as exc:
+        raise ItemRejected("invalid_request", exc.message) from None
+    if chat_body.get("stream"):
+        raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
+    if problem := chat_limit_problem(chat_body):
+        raise ItemRejected("invalid_request", problem)
+    try:
+        chat = ChatCompletionRequest.model_validate(chat_body)
+    except ValidationError as exc:
+        raise ItemRejected(
+            "invalid_request",
+            "body is not a valid text completion request: "
+            f"{summarize_validation_error(exc, chat_body)}",
+        ) from None
+    canonical, route = await _cached_route_model(chat.model, ctx, TARGET_COMPLETIONS)
+    serving = _batch_adapters(ctx, canonical, route, text=True)
+    if not serving:
+        # Refused now, as the item would be when it runs (execute_chat): no
+        # route batch work may use sends a prompt to an engine untemplated.
+        raise ItemRejected(
+            BATCH_ROUTE_UNAVAILABLE,
+            text_completion_refusal(chat.model, chat=not completion_model(route)),
+            status=400,
+            param="model",
+        )
+    if chat.logprob_token_ids:
+        refusal = logprob_token_ids_refusal(chat.model, serving)
         if refusal is not None:
             raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
     return canonical

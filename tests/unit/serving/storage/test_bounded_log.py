@@ -23,6 +23,7 @@ from serving.storage.bounded_log import (
     elide_middle,
     json_size_within,
     served_chat_body,
+    without_logprobs,
 )
 
 if TYPE_CHECKING:
@@ -444,3 +445,49 @@ def test_fields_past_the_most_a_chat_row_keeps_are_let_go() -> None:
 
     assert cut is True
     assert set(held) == {f"f{i}" for i in range(bounded_log._MAX_FIELDS)}
+
+
+def _with_logprobs(tokens: int) -> dict[str, Any]:
+    entry = {"token": "a", "logprob": -0.5, "bytes": [97]}
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "a" * tokens},
+                "finish_reason": "length",
+                "logprobs": {"content": [{**entry, "top_logprobs": [entry]}] * tokens},
+            },
+            {"index": 1, "message": {"role": "assistant", "content": ""}, "logprobs": None},
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": tokens, "total_tokens": tokens + 1},
+    }
+
+
+def test_a_batch_rows_answer_keeps_a_marker_for_its_logprobs() -> None:
+    response = _with_logprobs(3)
+    before = copy.deepcopy(response)
+
+    kept = without_logprobs(response)
+
+    assert kept["choices"][0]["logprobs"] == {"omitted": "logprobs", "tokens": 3}
+    # Everything else is the answer's own, shared rather than copied ...
+    assert kept["choices"][0]["message"] is response["choices"][0]["message"]
+    assert kept["choices"][1] is response["choices"][1]
+    assert kept["usage"] is response["usage"]
+    # ... and the answer itself is left as it was.
+    assert response == before
+
+
+def test_an_answer_without_logprobs_is_kept_as_it_is() -> None:
+    response = _with_logprobs(0)
+    response["choices"][0]["logprobs"] = None
+    assert without_logprobs(response) is response
+    assert without_logprobs(None) is None
+    assert without_logprobs({"error": "x"}) == {"error": "x"}
+
+
+def test_logprobs_in_another_shape_are_left_out_without_a_count() -> None:
+    response = {"choices": [{"index": 0, "logprobs": {"tokens": ["a"], "token_logprobs": [-1]}}]}
+    assert without_logprobs(response)["choices"][0]["logprobs"] == {"omitted": "logprobs"}

@@ -121,3 +121,27 @@ def test_text_that_names_no_window_claims_none(detail):
     assert limit is not None
     assert (limit.window, limit.reset_at) == ("unspecified", None)
     assert limit.suppress_until == NOW + MIN_ALERT_GAP
+
+
+@pytest.mark.parametrize(
+    ("left", "expected"),
+    [
+        ("40min", timedelta(minutes=40)),
+        ("2 hours 15 minutes", timedelta(hours=2, minutes=15)),
+        ("1h30m", timedelta(hours=1, minutes=30)),
+        ("3 days, 4 hours and 5 mins", timedelta(days=3, hours=4, minutes=5)),
+    ],
+)
+def test_time_left_wins_over_the_named_window(left: str, expected: timedelta):
+    # OpenCode Go: a 429 of type GoUsageLimitError.
+    limit = detect_usage_limit(f"5-hour usage limit reached. Resets in {left}. More", now=NOW)
+    assert limit is not None
+    assert limit.reset_at == NOW + expected
+    assert limit.window == "5 hour"
+
+
+@pytest.mark.parametrize("left", ["a while", "5 models", "99999999999999999999 days", "0 min"])
+def test_unreadable_time_left_falls_back_to_the_window(left: str):
+    limit = detect_usage_limit(f"5-hour usage limit reached. Resets in {left}.", now=NOW)
+    assert limit is not None
+    assert limit.reset_at == NOW + timedelta(hours=5)

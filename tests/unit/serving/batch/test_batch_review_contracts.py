@@ -6,6 +6,7 @@ access. The native JSONResponse probes intentionally fail on the Chat-only base.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -57,7 +58,7 @@ async def test_batch_pinned_messages_model_cannot_use_small_budget_reroute(monke
         protocol_profile="2023-06-01",
     )
     assert result.status_code == 200, result
-    assert result.response["model"] == "batch-model"
+    assert json.loads(result.response.text)["model"] == "batch-model"
     assert len(upstream.calls) == 1
     assert upstream.calls[0]["params"]["max_tokens"] == 64
     enabled.assert_not_awaited()

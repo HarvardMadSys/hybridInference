@@ -489,7 +489,7 @@ There's no Prometheus exporter. The gateway reports through:
 
 | Group | Paths | Auth |
 | --- | --- | --- |
-| OpenAI-compatible inference | `POST /v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}` | API key |
+| OpenAI-compatible inference | `POST /v1/chat/completions`, `/v1/completions` (text completions, engine routes only: `serving/protocols/text_completions.py`), `/completion`, `/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}` | API key |
 | Anthropic-compatible inference | `POST /v1/messages`, `/anthropic/v1/messages`, `…/count_tokens` | API key |
 | [Batch inference](../user/batches.md) | `POST`, `GET /v1/batches`; `GET`, `DELETE /v1/batches/{id}`; `POST /v1/batches/{id}/cancel`, `/retry-failed`; `GET /v1/batches/{id}/results`, `/output.jsonl` | API key; creating needs `BATCH_MIN_ROLE` (default `internal`) |
 | [Batch files](../user/batches.md#batches-from-a-file) | `POST`, `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`; `GET /v1/files/{id}/content` | API key; uploading needs `BATCH_MIN_ROLE` |
