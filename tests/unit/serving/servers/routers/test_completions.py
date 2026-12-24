@@ -1164,16 +1164,10 @@ async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_l
         monkeypatch,
     )
 
-    real_wait_for = asyncio.wait_for
-
-    async def fast_wait_for(awaitable, timeout=None):
-        shortened = 0.01 if timeout is not None and timeout > 0.01 else timeout
-        return await real_wait_for(awaitable, timeout=shortened)
-
-    # Keepalive lives in StreamSession (completions_stream); patch its asyncio.
+    # Keepalive lives in StreamSession (completions_stream).
     from serving.servers.routers import completions_stream
 
-    monkeypatch.setattr(completions_stream.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setattr(completions_stream, "_KEEPALIVE_INTERVAL", 0.01)
 
     transport = ASGITransport(app=app)
     async with (

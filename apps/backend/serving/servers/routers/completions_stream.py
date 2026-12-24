@@ -53,6 +53,7 @@ from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refu
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
+    ReusableTimeout,
     StreamChunk,
     StreamQueue,
     StreamText,
@@ -602,26 +603,29 @@ class StreamSession:
                 reader_task = asyncio.create_task(
                     pump_stream(adapter_chunks, chunk_queue, end=_SENTINEL)
                 )
+            keepalive_timer = ReusableTimeout()
             try:
                 while True:
-                    try:
-                        item = await asyncio.wait_for(
-                            chunk_queue.get(), timeout=_KEEPALIVE_INTERVAL
-                        )
-                    except TimeoutError:
-                        if not self._yielded_first_chunk:
-                            # Out of time to hold it: the role chunk is this
-                            # interval's byte.
-                            yield _commit()
-                        else:
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Emitting SSE keepalive (no chunk in "
-                                    f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
-                                )
-                            yield ": keepalive\n\n"
-                        last_client_yield = time.monotonic()
-                        continue
+                    if not chunk_queue.empty():
+                        item = chunk_queue.get_nowait()
+                    else:
+                        try:
+                            with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
+                                item = await chunk_queue.get()
+                        except TimeoutError:
+                            if not self._yielded_first_chunk:
+                                # Out of time to hold it: the role chunk is this
+                                # interval's byte.
+                                yield _commit()
+                            else:
+                                if debug_enabled:
+                                    logger.debug(
+                                        f"Emitting SSE keepalive (no chunk in "
+                                        f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
+                                    )
+                                yield ": keepalive\n\n"
+                            last_client_yield = time.monotonic()
+                            continue
                     if item is _SENTINEL:
                         break
                     if isinstance(item, Exception):
@@ -757,6 +761,7 @@ class StreamSession:
                         yield _commit()
                     yield chunk
             finally:
+                keepalive_timer.close()
                 reader_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await reader_task
