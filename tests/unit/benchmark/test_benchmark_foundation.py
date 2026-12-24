@@ -20,6 +20,8 @@ from benchmark.common.cluster import (
     EngineInfo,
     ResourceScope,
     compute_rss_memory_metrics,
+    file_sha256,
+    probe_engine_version,
     resolve_go_engine,
 )
 from benchmark.common.config import (
@@ -1572,3 +1574,251 @@ def test_direct_calibration_validation_and_skip_direct_guard(tmp_path: Path) -> 
     cmp_mix = compare_runs(cal_dir, uncal_dir)
     assert cmp_mix["compatible"] is False
     assert {"calibration_status", "skip_direct"} <= {m["field"] for m in cmp_mix["mismatches"]}
+
+
+@pytest.mark.unit
+def test_relative_prebuilt_engine_path_resolves_without_path_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: Any
+) -> None:
+    """Relative ``./binary`` paths resolve to absolute paths instead of searching PATH."""
+    src_sha = file_sha256(harness.GO_ENGINE_SRC)
+    local_bin = tmp_path / "local_bench_engine"
+    local_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'version':\n"
+        f"    print(json.dumps({{'build_version': 'test+1', 'source_sha256': {src_sha!r}, "
+        "'git_commit': 'abc1234', 'go_version': 'go1.25', 'goos': 'linux', 'goarch': 'amd64'}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    local_bin.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    # Remove current directory from PATH so an unresolved bare name would fail with FileNotFoundError.
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
+
+    rel = Path("./local_bench_engine")
+    assert str(rel) == "local_bench_engine"
+
+    meta = probe_engine_version(rel)
+    assert meta["source_sha256"] == src_sha
+
+    info = resolve_go_engine(tmp_path / "unused", engine_bin=rel)
+    assert info.mode == "prebuilt"
+    assert info.binary_path.is_absolute()
+    assert info.binary_path == local_bin.resolve()
+    assert info.source_matches is True
+
+    # CLI flag ``--engine-bin ./local_bench_engine`` succeeds and keeps manifest sanitized.
+    rc = bench_cli_main(["--suite", "smoke", "--engine-bin", "./local_bench_engine", "--plan-only"])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["engine"]["mode"] == "prebuilt"
+    assert plan["engine"]["binary_name"] == "local_bench_engine"
+    assert plan["engine"]["source_matches"] is True
+
+    # Environment variable ``BENCH_ENGINE_BIN=./local_bench_engine`` also resolves cleanly.
+    monkeypatch.setenv("BENCH_ENGINE_BIN", "./local_bench_engine")
+    info_env = resolve_go_engine(tmp_path / "unused2")
+    assert info_env.binary_path == local_bin.resolve()
+    rc_env = bench_cli_main(["--suite", "smoke", "--plan-only"])
+    assert rc_env == 0
+    plan_env = json.loads(capsys.readouterr().out)
+    assert plan_env["engine"]["prebuilt_checked"] is True
+
+
+@pytest.mark.unit
+def test_throughput_rejects_streaming_only_skip_flags(capsys: Any) -> None:
+    """Throughput validation rejects ``--skip-direct`` and ``--skip-disconnect`` upfront."""
+    spec_skip_dir, _ = parse_args_to_run_spec(
+        ["--suite", "throughput-smoke", "--skip-direct", "--plan-only"]
+    )
+    with pytest.raises(ConfigError, match="--skip-direct"):
+        validate_run_spec(spec_skip_dir)
+
+    assert bench_cli_main(["--suite", "throughput-smoke", "--skip-direct", "--plan-only"]) == 2
+    assert "--skip-direct" in capsys.readouterr().err
+
+    spec_skip_disc, _ = parse_args_to_run_spec(
+        [
+            "--scenario",
+            "throughput",
+            "--rates",
+            "10",
+            "--warm-sec",
+            "1",
+            "--duration-sec",
+            "3",
+            "--skip-disconnect",
+            "--plan-only",
+        ]
+    )
+    with pytest.raises(ConfigError, match="--skip-disconnect"):
+        validate_run_spec(spec_skip_disc)
+
+
+@pytest.mark.unit
+def test_legacy_throughput_output_and_report_dir_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Legacy throughput supports shared ``--output``/``--report-dir`` and rejects overlaps upfront."""
+    # Preflight helper covers identical, disjoint, existing, and nested directory combinations.
+    same = tmp_path / "same_out"
+    assert throughput_run._validate_legacy_output_dirs(same, same) is True
+    assert throughput_run._validate_legacy_output_dirs(tmp_path / "raw", tmp_path / "rep") is False
+
+    existing = tmp_path / "already_exists"
+    existing.mkdir()
+    with pytest.raises(ConfigError, match="already exists"):
+        throughput_run._validate_legacy_output_dirs(existing, None)
+
+    non_empty_rep = tmp_path / "non_empty_rep"
+    non_empty_rep.mkdir()
+    (non_empty_rep / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ConfigError, match="already exists"):
+        throughput_run._validate_legacy_output_dirs(tmp_path / "fresh_raw", non_empty_rep)
+
+    with pytest.raises(ConfigError, match="non-overlapping"):
+        throughput_run._validate_legacy_output_dirs(tmp_path / "nest", tmp_path / "nest" / "rep")
+    with pytest.raises(ConfigError, match="non-overlapping"):
+        throughput_run._validate_legacy_output_dirs(tmp_path / "nest" / "raw", tmp_path / "nest")
+
+    # End-to-end legacy main() with identical --output and --report-dir writes both raw and bundle.
+    block_stat = tmp_path / "block.stat"
+    block_stat.write_text("0 0 0 0 0 0 0 0\n", encoding="utf-8")
+    cpu_plan_file = tmp_path / "cpu.json"
+    cpu_plan_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "gateway": [0],
+                "load": [2, 4],
+                "mock": [6, 8],
+                "postgres": [10, 12],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shared_out = tmp_path / "shared_legacy_run"
+
+    async def fake_run(args: Namespace, _tmp: Path) -> None:
+        (args.output / "run0.json").write_text('{"raw": true}\n', encoding="utf-8")
+        args._engine_info = _fake_engine_info()
+        args._direct_report = {
+            "load": {
+                "scheduled": 50,
+                "ok": 50,
+                "scheduled_rps": 50.0,
+                "sent_rps": 50.0,
+                "scheduler_ms": {"p99": 0.5},
+                "added_ms": {"n": 50},
+            }
+        }
+        args._run_meta = {
+            "settings": {"fsync": "on"},
+            "runtime": {"event_loop_class": "uvloop.Loop"},
+            "warmup_idle_rss_mb": 120.0,
+            "worker_pid": 1234,
+            "sampled_device": "vda",
+            "io_available": True,
+            "run_reports": [
+                (
+                    "rps10-r1",
+                    1,
+                    {
+                        "target": 10,
+                        "seconds": 3,
+                        "prefix": "run0",
+                        "drain_s": 0.01,
+                        "load": {
+                            "scheduled": 30,
+                            "sent": 30,
+                            "ok": 30,
+                            "dropped": 0,
+                            "late_writes": 0,
+                            "scheduled_rps": 10.0,
+                            "sent_rps": 10.0,
+                            "complete_rps": 10.0,
+                            "cohort_rps": 10.0,
+                            "goodput": 10.0,
+                            "peak": 1,
+                            "e2e_ms": {"n": 30, "p50": 12.0, "p95": 15.0, "p99": 16.0, "max": 18.0},
+                            "added_ms": {"n": 30, "p50": 2.0, "p95": 4.0, "p99": 5.0, "max": 6.0},
+                            "scheduler_ms": {
+                                "n": 30,
+                                "p50": 0.1,
+                                "p95": 0.2,
+                                "p99": 0.3,
+                                "max": 0.4,
+                            },
+                            "outcomes": {"200/ok": 30},
+                        },
+                        "gateway": _sample_telemetry(cpu_pct=5.0, wall_sec=3.0),
+                        "rss": {
+                            "avg_mb": 120.0,
+                            "peak_mb": 120.0,
+                            "end_mb": 120.0,
+                            "steady_sample_count": 3,
+                        },
+                        "rss_timeline": [{"elapsed_s": 1.0, "rss_mb": 120.0}],
+                        "timeline": [{"elapsed_ms": 1000, "persisted": 10}],
+                        "audit": {
+                            "issues": {},
+                            "rows": 30,
+                            "expected_micro_usd": 510,
+                            "charged_micro_usd": 510,
+                        },
+                        "reservations": 0,
+                        "accounted": True,
+                        "complete": True,
+                    },
+                )
+            ],
+        }
+
+    siblings = {c: f"{(c // 2) * 2},{(c // 2) * 2 + 1}" for c in range(32)}
+    orig_validate = throughput_run.validate_run_spec
+    monkeypatch.setattr(
+        throughput_run,
+        "validate_run_spec",
+        lambda spec, **kw: orig_validate(
+            spec, allowed_cpus=tuple(range(32)), sibling_reader=siblings.get, **kw
+        ),
+    )
+    monkeypatch.setattr(throughput_run, "run", fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark.throughput.run",
+            "--cpu-plan",
+            str(cpu_plan_file),
+            "--block",
+            str(block_stat),
+            "--rates",
+            "10",
+            "--warm",
+            "1",
+            "--seconds",
+            "3",
+            "--direct-rate",
+            "25",
+            "--direct-seconds",
+            "2",
+            "--accounts",
+            "16",
+            "--output",
+            str(shared_out),
+            "--report-dir",
+            str(shared_out),
+        ],
+    )
+    throughput_run.main()
+
+    assert (shared_out / "run0.json").is_file()
+    manifest, trial_doc = load_run_bundle(shared_out)
+    assert manifest["calibration_status"] == "calibrated"
+    assert trial_doc["verdict"]["valid"] is True
+    assert trial_doc["verdict"]["accounted"] is True
+    assert (shared_out / "timeline.ndjson").read_text(encoding="utf-8").strip() != ""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,9 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
         raise ConfigError("either --suite or --scenario is required")
 
     cpu_plan = load_cpu_plan(args.cpu_plan) if args.cpu_plan is not None else None
+    resolved_engine_bin = (
+        args.engine_bin.expanduser().resolve() if args.engine_bin is not None else None
+    )
 
     if args.suite:
         if args.mode is not None:
@@ -131,7 +135,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             output_dir=args.output,
             cpu_plan=cpu_plan,
             db_mode=args.db_mode,
-            engine_bin=args.engine_bin,
+            engine_bin=resolved_engine_bin,
             allow_stale_engine=args.allow_stale_engine,
         )
         # Apply explicit CLI overrides cleanly while keeping RunSpec frozen.
@@ -159,7 +163,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             http=args.http,
             disable_gc=args.disable_gc,
             request_pool=args.request_pool,
-            engine_bin=args.engine_bin,
+            engine_bin=resolved_engine_bin,
             allow_stale_engine=args.allow_stale_engine,
         )
         traf = TrafficSpec(
@@ -278,7 +282,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             http=args.http,
             disable_gc=args.disable_gc,
             request_pool=args.request_pool,
-            engine_bin=args.engine_bin,
+            engine_bin=resolved_engine_bin,
             allow_stale_engine=args.allow_stale_engine,
         ),
         traffic=TrafficSpec(
@@ -328,13 +332,20 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
 
 def _inspect_engine_plan(spec: RunSpec) -> dict[str, Any]:
     cur_sha = file_sha256(harness.GO_ENGINE_SRC)
-    if spec.deployment.engine_bin is None:
+    env_bin = os.environ.get("BENCH_ENGINE_BIN")
+    raw_bin = spec.deployment.engine_bin or (Path(env_bin) if env_bin else None)
+    if raw_bin is None:
         return {
             "mode": "source",
             "current_source_sha256": cur_sha,
             "prebuilt_checked": False,
         }
-    meta = probe_engine_version(spec.deployment.engine_bin)
+    engine_bin = raw_bin.expanduser().resolve()
+    if not engine_bin.is_file():
+        raise ConfigError(f"prebuilt Go engine binary not found: {engine_bin}")
+    if not os.access(engine_bin, os.X_OK):
+        raise ConfigError(f"prebuilt Go engine binary is not executable: {engine_bin}")
+    meta = probe_engine_version(engine_bin)
     built_sha = meta.get("source_sha256", "")
     matches = bool(built_sha) and built_sha == cur_sha
     if not matches and not spec.deployment.allow_stale_engine:
@@ -344,8 +355,8 @@ def _inspect_engine_plan(spec: RunSpec) -> dict[str, Any]:
         )
     return {
         "mode": "prebuilt",
-        "binary_name": spec.deployment.engine_bin.name,
-        "binary_sha256": file_sha256(spec.deployment.engine_bin),
+        "binary_name": engine_bin.name,
+        "binary_sha256": file_sha256(engine_bin),
         "build_version": meta.get("build_version", "unknown"),
         "built_source_sha256": built_sha,
         "current_source_sha256": cur_sha,

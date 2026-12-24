@@ -598,6 +598,14 @@ def validate_run_spec(
                 "throughput requires an isolated private PostgreSQL database "
                 "(private-tmpfs or private-disk)"
             )
+        if traf.skip_direct:
+            raise ConfigError(
+                "throughput does not support --skip-direct; direct headroom calibration is required"
+            )
+        if traf.skip_disconnect:
+            raise ConfigError(
+                "throughput does not support --skip-disconnect (streaming-only option)"
+            )
 
     return validate_cpu_plan(
         dep.cpu_plan,

@@ -764,10 +764,6 @@ def run_from_spec(
                 "disconnect_check": disc,
                 "diagnosis": diagnose_first_bottleneck(rungs, mode=exp.check_mode),
             }
-            if legacy_output is not None:
-                legacy_output.parent.mkdir(parents=True, exist_ok=True)
-                legacy_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
             if obs.output_dir is not None:
                 manifest = build_manifest(
                     spec=spec,
@@ -787,6 +783,9 @@ def run_from_spec(
                 (obs.output_dir / "legacy_streaming_report.json").write_text(
                     json.dumps(report, indent=2) + "\n", encoding="utf-8"
                 )
+            if legacy_output is not None:
+                legacy_output.parent.mkdir(parents=True, exist_ok=True)
+                legacy_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(format_markdown_report(report))
             return report
 
@@ -841,6 +840,9 @@ def main() -> None:
         cpu_plan = (
             load_cpu_plan(args.cpu_plan) if args.cpu_plan is not None else auto_shared_cpu_plan()
         )
+        resolved_engine_bin = (
+            args.engine_bin.expanduser().resolve() if args.engine_bin is not None else None
+        )
         spec = RunSpec(
             experiment=ExperimentSpec(
                 scenario="streaming",
@@ -857,7 +859,7 @@ def main() -> None:
                 loop=args.loop,
                 http=args.http,
                 disable_gc=args.disable_gc,
-                engine_bin=args.engine_bin,
+                engine_bin=resolved_engine_bin,
                 allow_stale_engine=args.allow_stale_engine,
             ),
             traffic=TrafficSpec(

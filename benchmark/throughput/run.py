@@ -27,6 +27,7 @@ from benchmark.common.cluster import (
     sample_idle_rss_mb,
 )
 from benchmark.common.config import (
+    ConfigError,
     CpuAllocation,
     DataSpec,
     DeploymentSpec,
@@ -956,6 +957,25 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
     )
 
 
+def _validate_legacy_output_dirs(output_dir: Path, report_dir: Path | None) -> bool:
+    """Validate legacy ``--output`` and ``--report-dir`` upfront; return True if they share one dir."""
+    if output_dir.exists():
+        raise ConfigError(f"output directory already exists and must not be reused: {output_dir}")
+    if report_dir is None:
+        return False
+    out_res = output_dir.resolve()
+    rep_res = report_dir.resolve()
+    if out_res == rep_res:
+        return True
+    if rep_res in out_res.parents or out_res in rep_res.parents:
+        raise ConfigError(
+            "--output and --report-dir must be either the same directory or non-overlapping paths"
+        )
+    if report_dir.exists() and (report_dir.is_file() or any(report_dir.iterdir())):
+        raise ConfigError(f"report directory already exists and must not be reused: {report_dir}")
+    return False
+
+
 def main():
     """Validate the workload and CPU placement before starting any services."""
     p = argparse.ArgumentParser(description=__doc__)
@@ -1019,50 +1039,58 @@ def main():
         plan = load_cpu_plan(args.cpu_plan)
     else:
         plan = cpu_plan_from_legacy_seven(args.cpus)
-    spec = RunSpec(
-        experiment=ExperimentSpec(
-            scenario="throughput",
-            warm_sec=float(args.warm),
-            duration_sec=float(args.seconds),
-        ),
-        deployment=DeploymentSpec(
-            workers=1,
-            topology="single",
-            cpu_plan=plan,
-            request_pool=args.request_pool,
-            engine_bin=args.engine_bin,
-            allow_stale_engine=args.allow_stale_engine,
-        ),
-        traffic=TrafficSpec(
-            rates=tuple(args.rates),
-            in_flight_limit=args.limit,
-            prompt_bytes=args.size,
-            frames=args.frames,
-            ttft_ms=10.0,
-            frame_interval_ms=0.0,
-            slo_ms=args.slo_ms,
-            direct_rate=args.direct_rate,
-            direct_seconds=args.direct_seconds,
-        ),
-        data=DataSpec(
-            db_mode="private-disk" if args.disk else "private-tmpfs",
-            block_device=args.block,
-            prefill_rows=args.prefill,
-            store_full_content=args.store_full_content,
-            accounting_mode=args.mode,
-            accounts=args.accounts,
-            single_project=args.single_project,
-            analytics=args.analytics,
-            cases=args.cases,
-            price_per_million="1",
-        ),
-        routing=RoutingSpec(router="fixed"),
-        observability=ObservabilitySpec(
-            request_probe=args.request_probe,
-            output_dir=args.report_dir or args.output,
-        ),
+    resolved_engine_bin = (
+        args.engine_bin.expanduser().resolve() if args.engine_bin is not None else None
     )
-    allocation = validate_run_spec(spec, allow_existing_output=False)
+    args.engine_bin = resolved_engine_bin
+    try:
+        share_report_dir = _validate_legacy_output_dirs(args.output, args.report_dir)
+        spec = RunSpec(
+            experiment=ExperimentSpec(
+                scenario="throughput",
+                warm_sec=float(args.warm),
+                duration_sec=float(args.seconds),
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=plan,
+                request_pool=args.request_pool,
+                engine_bin=resolved_engine_bin,
+                allow_stale_engine=args.allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                rates=tuple(args.rates),
+                in_flight_limit=args.limit,
+                prompt_bytes=args.size,
+                frames=args.frames,
+                ttft_ms=10.0,
+                frame_interval_ms=0.0,
+                slo_ms=args.slo_ms,
+                direct_rate=args.direct_rate,
+                direct_seconds=args.direct_seconds,
+            ),
+            data=DataSpec(
+                db_mode="private-disk" if args.disk else "private-tmpfs",
+                block_device=args.block,
+                prefill_rows=args.prefill,
+                store_full_content=args.store_full_content,
+                accounting_mode=args.mode,
+                accounts=args.accounts,
+                single_project=args.single_project,
+                analytics=args.analytics,
+                cases=args.cases,
+                price_per_million="1",
+            ),
+            routing=RoutingSpec(router="fixed"),
+            observability=ObservabilitySpec(
+                request_probe=args.request_probe,
+                output_dir=args.report_dir or args.output,
+            ),
+        )
+        allocation = validate_run_spec(spec, allow_existing_output=False)
+    except ConfigError as exc:
+        p.error(str(exc))
     args.gateway_cpu = ",".join(str(c) for c in allocation.active_roles["gateway"])
     args.mock_cpu = ",".join(str(c) for c in allocation.active_roles["mock"])
     args.load_cpu = ",".join(str(c) for c in allocation.active_roles["load"])
@@ -1082,19 +1110,24 @@ def main():
         meta = getattr(args, "_run_meta", {})
         engine_info = getattr(args, "_engine_info", None)
         assert engine_info is not None
-        unified_trials = [
-            build_throughput_trial_record(
-                trial_id=tid,
-                repeat_index=rep_idx,
-                raw_report=rep_data,
-                warmup_idle_rss_mb=meta.get("warmup_idle_rss_mb"),
-                worker_pid=meta.get("worker_pid"),
-                request_probe=args.request_probe,
-                frames=args.frames,
-                window_tolerance_pct=spec.experiment.window_tolerance_pct,
+        unified_trials = []
+        timelines: dict[str, list[dict[str, Any]]] = {}
+        for tid, rep_idx, rep_data in meta.get("run_reports", []):
+            unified_trials.append(
+                build_throughput_trial_record(
+                    trial_id=tid,
+                    repeat_index=rep_idx,
+                    raw_report=rep_data,
+                    warmup_idle_rss_mb=meta.get("warmup_idle_rss_mb"),
+                    worker_pid=meta.get("worker_pid"),
+                    request_probe=args.request_probe,
+                    frames=args.frames,
+                    window_tolerance_pct=spec.experiment.window_tolerance_pct,
+                )
             )
-            for tid, rep_idx, rep_data in meta.get("run_reports", [])
-        ]
+            t_rows = [{"stage": "rss", **pt} for pt in (rep_data.get("rss_timeline") or [])]
+            t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
+            timelines[tid] = t_rows
         direct_rep = getattr(args, "_direct_report", None)
         manifest = build_manifest(
             spec=spec,
@@ -1113,7 +1146,13 @@ def main():
             calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
             rlimit_nofile=nofile,
         )
-        write_run_bundle(args.report_dir, manifest, unified_trials)
+        write_run_bundle(
+            args.report_dir,
+            manifest,
+            unified_trials,
+            timelines=timelines,
+            allow_existing=share_report_dir,
+        )
 
 
 if __name__ == "__main__":

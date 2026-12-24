@@ -110,27 +110,30 @@ def engine_ldflags(
 
 def probe_engine_version(binary: Path) -> dict[str, str]:
     """Run ``<engine> version`` and parse its JSON metadata."""
+    resolved = binary.expanduser().resolve()
     try:
         proc = subprocess.run(
-            [str(binary), "version"],
+            [str(resolved), "version"],
             capture_output=True,
             text=True,
             timeout=10.0,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ConfigError(f"failed to execute Go engine binary {binary}: {exc}") from exc
+        raise ConfigError(f"failed to execute Go engine binary {resolved}: {exc}") from exc
     if proc.returncode != 0:
         raise ConfigError(
-            f"Go engine binary {binary.name} does not support 'version' subcommand "
+            f"Go engine binary {resolved.name} does not support 'version' subcommand "
             f"(exit={proc.returncode}, stderr={proc.stderr.strip()!r}); rebuild from current engine.go"
         )
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise ConfigError(f"Go engine {binary.name} returned invalid version JSON: {exc}") from exc
+        raise ConfigError(
+            f"Go engine {resolved.name} returned invalid version JSON: {exc}"
+        ) from exc
     if not isinstance(data, dict):
-        raise ConfigError(f"Go engine {binary.name} returned non-object version metadata")
+        raise ConfigError(f"Go engine {resolved.name} returned non-object version metadata")
     return {str(k): str(v) for k, v in data.items()}
 
 
@@ -146,15 +149,16 @@ def resolve_go_engine(
 
     Defaults to compiling from ``engine.go`` with embedded provenance ldflags.
     When an explicit prebuilt binary is provided (via ``engine_bin`` or env
-    ``BENCH_ENGINE_BIN``), verifies its ``version`` metadata against the current
-    ``engine.go`` SHA-256 to prevent accidentally running a stale binary.
+    ``BENCH_ENGINE_BIN``), resolves it to an absolute path and verifies its
+    ``version`` metadata against the current ``engine.go`` SHA-256 to prevent
+    accidentally running a stale binary or losing relative path prefixes.
     """
     env_bin = os.environ.get("BENCH_ENGINE_BIN")
-    chosen_bin = engine_bin or (Path(env_bin) if env_bin else None)
+    raw_bin = engine_bin or (Path(env_bin) if env_bin else None)
     _, _, cur_src_sha, cur_git_commit = engine_ldflags(engine_src=engine_src, repo_root=repo_root)
 
-    if chosen_bin is None:
-        binary = harness.compile_go_engine(dst_dir)
+    if raw_bin is None:
+        binary = harness.compile_go_engine(dst_dir).resolve()
         meta = probe_engine_version(binary)
         built_sha = meta.get("source_sha256", "")
         return EngineInfo(
@@ -172,6 +176,7 @@ def resolve_go_engine(
             goarch=meta.get("goarch", "unknown"),
         )
 
+    chosen_bin = raw_bin.expanduser().resolve()
     if not chosen_bin.is_file():
         raise ConfigError(f"prebuilt Go engine binary not found: {chosen_bin}")
     if not os.access(chosen_bin, os.X_OK):
