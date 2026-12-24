@@ -78,6 +78,10 @@ daemon connecting straight to `127.0.0.1:3001`) you silently go without them.
 The gateway trusts forwarded headers only from proxies you authorize and never
 rewrites them; see [Trusted proxies and client IPs](trusted-proxies-and-client-ips.md).
 
+The console itself refuses a request with more than 256 cookies (`431`; Chrome
+and Firefox keep at most 180 for one site) or more than 512 query parameters
+(`414`), and a WebSocket (`404`), which it doesn't forward.
+
 ### Cookies another host can set
 
 Browsers send the console every cookie set for its host or any parent domain,

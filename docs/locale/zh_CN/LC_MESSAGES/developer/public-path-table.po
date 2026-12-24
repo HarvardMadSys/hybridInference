@@ -402,9 +402,11 @@ msgstr ""
 
 #: ../developer/public-path-table.md:125
 msgid ""
-"Request and response bodies stream, SSE included, but WebSocket upgrades "
-"would need an upgrade-aware proxy in front of Next.js."
-msgstr "请求和响应体都是流式的，包括 SSE；但 WebSocket 升级需要在 Next.js 前面放一个支持升级的代理。"
+"Request and response bodies stream, SSE included, but a WebSocket gets "
+"`404`: it would need an upgrade-aware proxy in front of Next.js."
+msgstr ""
+"请求和响应体都是流式的，包括 SSE；但 WebSocket 会得到 `404`：它需要在 Next.js "
+"前面放一个支持升级的代理。"
 
 #: ../developer/public-path-table.md:127
 msgid ""

@@ -122,8 +122,8 @@ configuration; the private targets don't.
 
 - `/agents/api/:path*` is matched before `/agents/:path*`. In the other order,
   every API call would get the web app's HTML.
-- Request and response bodies stream, SSE included, but WebSocket upgrades
-  would need an upgrade-aware proxy in front of Next.js.
+- Request and response bodies stream, SSE included, but a WebSocket gets `404`:
+  it would need an upgrade-aware proxy in front of Next.js.
 - Hop-by-hop headers are removed. A redirect naming either internal service
   folds back under the public prefix or, outside it, becomes a path on the
   console's origin, as for pgAdmin (below). A relative redirect that leaves the
