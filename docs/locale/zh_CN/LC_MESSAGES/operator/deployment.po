@@ -255,6 +255,15 @@ msgstr ""
 "ips.md)。"
 
 #: ../operator/deployment.md:81
+msgid ""
+"The console itself refuses a request with more than 256 cookies (`431`; "
+"Chrome and Firefox keep at most 180 for one site) or more than 512 query "
+"parameters (`414`), and a WebSocket (`404`), which it doesn't forward."
+msgstr ""
+"控制台自身会拒绝携带超过 256 个 cookie（`431`；Chrome 和 Firefox 对一个站点最多保留 180 "
+"个）或超过 512 个查询参数（`414`）的请求，以及它不转发的 WebSocket（`404`）。"
+
+#: ../operator/deployment.md:81
 msgid "Cookies another host can set"
 msgstr "其他主机能设置的 cookie"
 

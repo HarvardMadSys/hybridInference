@@ -412,6 +412,16 @@ jobs:
             "${RUNNER_TEMP}/packaged.txt"
           grep -qix 'cache-control: public, max-age=300, must-revalidate' "${RUNNER_TEMP}/packaged.txt"
 
+      # Next calls the hook that installs apps/frontend/src/lib/server/requestGuard.ts.
+      # Only a built server shows that it still does.
+      - name: The running example has the request guard
+        run: |
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Cookie: $(printf 'a=1;%.0s' {1..300})" \
+            "http://127.0.0.1:${SITE_UI_PORT}/healthz")"
+          test "${status}" = 431 || {
+            echo "a request with 300 cookies got ${status}, not 431" >&2; exit 1; }
+
       - name: Show the example container's log
         if: failure()
         run: docker logs "${SITE_UI_RUN}-example" || true
