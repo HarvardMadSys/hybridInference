@@ -37,8 +37,10 @@ batch work and rollups always keep the rest of the pool. One waits at most
 with :class:`DatabaseBusyError` like a request-path lookup. The Responses store's
 loads and saves, made while a request is served, wait at most
 :data:`GENERAL_ACQUIRE_TIMEOUT_SEC` for a general-pool connection the same way
-(:func:`request_connection` with that timeout). Neither opens a connection of
-its own: the budget above is unchanged.
+(:func:`request_connection` with that timeout). The histories of the OpenInfra
+page, which anyone may read once it is published, are computed at most
+:data:`OPENINFRA_HISTORIES_MAX` at a time (:func:`openinfra_history_turn`). None
+of them opens a connection of its own: the budget above is unchanged.
 """
 
 from __future__ import annotations
@@ -97,8 +99,14 @@ GENERAL_ACQUIRE_TIMEOUT_SEC = 5.0
 #: most of it whatever users ask for.
 HISTORY_READS_MAX = 4
 
-#: How long one such read waits for its turn and its connection together.
+#: How long one such read waits for its turn and its connection together, and an
+#: OpenInfra history for its turn.
 HISTORY_READ_WAIT_SEC = 5.0
+
+#: How many OpenInfra histories are computed at once, per process. One over a
+#: day keeps its general-pool connection for seconds; with the reads above, two
+#: leave four of the ten to sign-in, the health check and the log writers.
+OPENINFRA_HISTORIES_MAX = 2
 
 #: The ``Retry-After`` a refused request is given, in seconds.
 DATABASE_BUSY_RETRY_AFTER_SEC = 1
@@ -307,6 +315,7 @@ class _LoopSemaphore:
 
 
 _HISTORY_READS = _LoopSemaphore(HISTORY_READS_MAX)
+_OPENINFRA_HISTORIES = _LoopSemaphore(OPENINFRA_HISTORIES_MAX)
 
 
 @contextlib.asynccontextmanager
@@ -341,6 +350,30 @@ async def history_read_connection(pool: Any, *, timeout: float | None = None) ->
             raise
         finally:
             _cleanup_before_release(conn, pool=pool, cancelled=cancelled)
+
+
+@contextlib.asynccontextmanager
+async def openinfra_history_turn() -> AsyncIterator[None]:
+    """A turn to compute an OpenInfra history: at most :data:`OPENINFRA_HISTORIES_MAX` at once.
+
+    The caller takes its connection within the turn, so a history that waits
+    for one, at most :data:`HISTORY_READ_WAIT_SEC`, holds no connection.
+
+    Raises:
+        DatabaseBusyError: No turn came free in time.
+    """
+    semaphore = _OPENINFRA_HISTORIES.get()
+    try:
+        async with asyncio.timeout(HISTORY_READ_WAIT_SEC):
+            await semaphore.acquire()
+    except TimeoutError as exc:
+        raise DatabaseBusyError(
+            f"no turn for an OpenInfra history within {HISTORY_READ_WAIT_SEC:g}s"
+        ) from exc
+    try:
+        yield
+    finally:
+        semaphore.release()
 
 
 class SingleConnectionPool:

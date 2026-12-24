@@ -35,6 +35,11 @@ it as long. The distinct requests are few by construction: a fixed set of
 windows and spacings times the hosts that exist, and the engines that exist for
 the request lists, so no caller can make every request miss.
 
+Computing a history takes a turn, an administrator's included
+(:func:`serving.storage.pools.openinfra_history_turn`), so that however many are
+asked for at once the rest of the gateway keeps its database connections. One
+that gets no turn in time is answered 503 with ``Retry-After``.
+
 **Fine histories.** A window and spacing of more than
 :data:`FREE_HISTORY_POINTS` points a series (five-second points over more
 than ten hours, ten-second ones over more than twenty) is served only to a
@@ -69,6 +74,7 @@ from serving.openinfra.wire import IngestError, parse_snapshot
 from serving.servers.deps import get_db_pool
 from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.internal_auth import error, refuse_blocked_source
+from serving.storage.pools import DatabaseBusyError, openinfra_history_turn
 from serving.utils import shared_secrets
 from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
@@ -398,6 +404,7 @@ async def history_document(pool: Any, window: float, grain_ms: int | None, node:
     the caller: both are served from the same caches.
 
     Raises:
+        DatabaseBusyError: It got no turn in time (503 with ``Retry-After``).
         HTTPException: 404 for a *node* that never reported, 503 when the
             database cannot be read.
     """
@@ -412,15 +419,19 @@ async def history_document(pool: Any, window: float, grain_ms: int | None, node:
     retired = config.retired_engines()
 
     async def compute() -> bytes:
-        return await _read(
-            pool,
-            lambda c: dashboard.build_history(
-                c, window, grain=grain_ms, node=node, retired=retired
-            ),
-        )
+        # The turn covers the encoding too, which takes seconds for a large history.
+        async with openinfra_history_turn():
+            return await _read(
+                pool,
+                lambda c: dashboard.build_history(
+                    c, window, grain=grain_ms, node=node, retired=retired
+                ),
+            )
 
     try:
         return await _HISTORIES[window, grain_ms].get((pool, node, retired), compute)
+    except DatabaseBusyError:
+        raise
     except Exception:
         logger.warning("openinfra history read failed", exc_info=True)
         raise HTTPException(status_code=503, detail=_UNAVAILABLE) from None

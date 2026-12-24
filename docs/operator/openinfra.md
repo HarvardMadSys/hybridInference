@@ -248,6 +248,11 @@ that look like addresses appear as aliases. The dashboard is computed at most
 every 5 seconds and a history window at most once per point spacing (up to 30
 seconds), with a matching `Cache-Control`.
 
+Each gateway process computes at most two histories at a time, an
+administrator's included, because a long one holds a database connection for
+seconds. A history that waits more than 5 seconds for its turn gets a `503`
+with `Retry-After`, and the page asks again at its next refresh.
+
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under
   `sglang`, in tab order), requests and tokens served in the last hour and

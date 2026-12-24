@@ -701,6 +701,16 @@ msgstr ""
 
 #: ../operator/openinfra.md:251
 msgid ""
+"Each gateway process computes at most two histories at a time, an "
+"administrator's included, because a long one holds a database connection "
+"for seconds. A history that waits more than 5 seconds for its turn gets a"
+" `503` with `Retry-After`, and the page asks again at its next refresh."
+msgstr ""
+"每个网关进程同时最多计算两段历史，管理员的读取也计算在内，因为较长的历史会占用一个数据库连接数秒。等待超过 5 秒仍未轮到的历史会收到带 "
+"`Retry-After` 的 `503`，页面会在下次刷新时重新请求。"
+
+#: ../operator/openinfra.md:251
+msgid ""
 "`GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded`"
 " or `offline`), fleet-wide figures, every host, GPU and engine (engines "
 "under `sglang`, in tab order), requests and tokens served in the last "
