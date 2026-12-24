@@ -643,6 +643,13 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
     });
     expect(getModelQueue).toHaveBeenCalledTimes(3);
   });
+
+  it('waits for a host that takes longer than a minute to answer', async () => {
+    vi.mocked(getModelQueue).mockReturnValue(new Promise(() => {}));
+    renderTab();
+    await advance(MODEL_QUEUE_REFRESH_MS * 3);
+    expect(getModelQueue).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('BatchModelsTab: the batch worker', () => {
