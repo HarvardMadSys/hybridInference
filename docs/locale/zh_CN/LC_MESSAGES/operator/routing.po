@@ -282,8 +282,9 @@ msgstr ""
 #: ../operator/routing.md:111
 msgid ""
 "One failing client can't open a circuit for everyone. Callers are told "
-"apart by affinity key (API key, inference grant or anonymous address):"
-msgstr "一个出错的客户端无法为所有人打开熔断器。调用方按亲和键（API key、推理授权或匿名地址）区分："
+"apart by account, whichever of its API keys or inference grants they use,"
+" and anonymous clients by address:"
+msgstr "一个出错的客户端无法为所有人打开熔断器。调用方按账号区分，无论使用该账号的哪个 API key 或推理授权；匿名客户端按地址区分："
 
 #: ../operator/routing.md:114
 msgid ""

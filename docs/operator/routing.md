@@ -110,7 +110,8 @@ and shared by all routers in it:
   closes or reopens it. Meanwhile a request with no other route gets **503**.
 
 One failing client can't open a circuit for everyone. Callers are told apart
-by affinity key (API key, inference grant or anonymous address):
+by account, whichever of its API keys or inference grants they use, and
+anonymous clients by address:
 
 - while the endpoint serves others, a caller's repeat failures after its first
   counted one are ignored (`caller_repeat_skip_breaker`);

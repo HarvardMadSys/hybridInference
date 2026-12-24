@@ -1230,10 +1230,11 @@ class ClientErrorBurstRule:
     message body). The endpoint and status are what an operator acts on; the
     text is one log query away and stays out of Slack.
 
-    **Distinct callers.** Each event carries an opaque ``caller`` (one per API
-    key, grant or anonymous address; ``unknown`` where none was set). A breach
-    also needs ``min_distinct_callers`` of them in the window, so a deployment
-    can refuse to let one key page it; the card says how many there were.
+    **Distinct callers.** Each event carries an opaque ``caller`` (one per
+    account, or per address for anonymous clients; ``unknown`` where none was
+    set). A breach also needs ``min_distinct_callers`` of them in the window, so
+    a deployment can refuse to let one account page it; the card says how many
+    there were.
     """
 
     name = "client_error_burst"
