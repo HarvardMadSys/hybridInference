@@ -87,6 +87,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+import msgspec
+
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
 from serving.storage.utils import like_escape
@@ -2080,8 +2082,9 @@ class BatchStore:
         prompt_tokens, completion_tokens, cost_usd, request_id, completed_at,
         usage, cost_status, attempts, model_id, bytes``. The response is left
         as its stored JSON text under ``response_text``, for the caller to
-        decode one item at a time (:func:`load_response`), and ``bytes`` is
-        the size of the item's stored text.
+        pass on (:func:`raw_response`) or to decode one item at a time
+        (:func:`load_response`), and ``bytes`` is the size of the item's
+        stored text.
 
         Returns:
             ``(rows, more)``: the rows, and whether the batch has items after
@@ -4429,6 +4432,18 @@ def load_response(row: dict[str, Any]) -> dict[str, Any]:
     if "response_text" in row:
         row["response"] = _load_json(row.pop("response_text"))
     return row
+
+
+def raw_response(row: dict[str, Any]) -> Any:
+    """The response of a :meth:`BatchStore.result_page` row, for msgspec to encode.
+
+    It goes into the encoded answer as its stored JSON text. Only a response in
+    the envelope of :func:`_dump_json` is decoded. None when the row has none.
+    """
+    text = row["response_text"]
+    if text is not None and text.startswith("{"):
+        return msgspec.Raw(text)
+    return _load_json(text)
 
 
 def load_request(row: dict[str, Any]) -> dict[str, Any]:
