@@ -130,3 +130,51 @@ def test_strip_null_bytes_keeps_what_it_kept() -> None:
     }
     assert strip_null_bytes("n\x00") == "n"
     assert strip_null_bytes(7) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize(
+    ("params", "stored"),
+    [
+        ({"stream": 1}, (None, None, True)),
+        ({"stream": "yes"}, (None, None, True)),
+        ({"stream": 0}, (None, None, False)),
+        ({"stream": False, "temperature": 1, "top_p": 0.5}, (1.0, 0.5, False)),
+        ({"temperature": 10**309, "top_p": float("inf")}, (None, None, None)),
+    ],
+)
+async def test_sampling_parameters_reach_the_row_as_its_columns_take_them(
+    params, stored, batch
+) -> None:
+    """The Messages surface logs ``stream``, ``temperature`` and ``top_p`` as they were sent."""
+    conn = MagicMock()
+    conn.execute = AsyncMock(return_value="INSERT 0 1")
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+    pool.acquire.return_value.__aexit__ = AsyncMock(return_value=None)
+    row = {
+        "request_id": "r",
+        "model_id": "m",
+        "provider": "p",
+        "prompt": "hi",
+        "response": None,
+        "usage": None,
+        "latency_ms": 1,
+        "status_code": 200,
+        "params": params,
+    }
+
+    if batch:
+        await PostgresLogStore(pool).log_requests([row, {**row, "request_id": "r2", "params": {}}])
+        columns = conn.execute.await_args.args[1:]
+        assert {column[1] for column in (columns[3], columns[4], columns[7])} == {None}
+        temperature, top_p, stream = columns[3][0], columns[4][0], columns[7][0]
+    else:
+        await PostgresLogStore(pool).log_request(**row)
+        args = conn.execute.await_args.args[1:]
+        temperature, top_p, stream = args[3], args[4], args[7]
+
+    assert (temperature, top_p, stream) == stored
+    # asyncpg takes only a bool for a BOOLEAN column, and 1 == True.
+    assert stream is None or type(stream) is bool

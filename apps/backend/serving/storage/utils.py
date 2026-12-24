@@ -653,6 +653,15 @@ def clamp_int32(value: Any) -> int | None:
     return max(-_INT32_MAX, min(_INT32_MAX, number))
 
 
+def float_or_none(value: Any) -> float | None:
+    """*value* as a FLOAT column takes it, None when it is no finite number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _clean_string(text: str, null_byte: str = "") -> str:
     """*text* with *null_byte* for each null byte and U+FFFD for each unpaired surrogate."""
     text = text.replace("\x00", null_byte)
