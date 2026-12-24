@@ -4236,11 +4236,9 @@ async def execute_messages(
                             model_id=gate_model_id,
                             endpoint_id=dispatch_endpoint_id,
                             adapter=a,
-                            messages=prefill_messages,
-                            params={
-                                "tools": prefill_tools,
-                                "_estimated_input_tokens": prefill_tokens,
-                            },
+                            # The size, not the prompt: a connection opened under
+                            # this context keeps it for life.
+                            params={"_estimated_input_tokens": prefill_tokens},
                             caller_role=caller_role_for_gate,
                             model_role_exempt=model_role_exempt,
                             selected_api_key=k,
@@ -4800,11 +4798,8 @@ async def execute_messages(
                     model_id=gate_model_id,
                     endpoint_id=dispatch_endpoint_id,
                     adapter=a,
-                    messages=prefill_messages,
-                    params={
-                        "tools": prefill_tools,
-                        "_estimated_input_tokens": prefill_tokens,
-                    },
+                    # The size alone, as for the stream above.
+                    params={"_estimated_input_tokens": prefill_tokens},
                     caller_role=caller_role_for_gate,
                     model_role_exempt=model_role_exempt,
                     selected_api_key=k,

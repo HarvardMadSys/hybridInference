@@ -115,7 +115,8 @@ async def test_cap_after_auth(monkeypatch: pytest.MonkeyPatch, model: str) -> No
 
 
 @pytest.mark.asyncio
-async def test_cap_after_upstream_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("path", [CHAT_PATH, MESSAGES_PATH])
+async def test_cap_after_upstream_queue(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     services, db, _, rec = make_default_world()
     seed_cloud_candidate(db, route_id=f"{MODEL_ID}:cloud-9101", port=9101)
     bound = await rec.reconcile_model(MODEL_ID)
@@ -131,8 +132,9 @@ async def test_cap_after_upstream_queue(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(cloud, "_try_upstream_slot", lambda _key: None)
     monkeypatch.setattr(cloud, "_acquire_upstream_slot", wait_for_slot)
-    async with completions_client(services) as client:
-        task = asyncio.create_task(client.post(CHAT_PATH, json=chat_request()))
+    async with completions_client(services, include_messages=True) as client:
+        body = {**chat_request(), "max_tokens": 8}
+        task = asyncio.create_task(client.post(path, json=body))
         await asyncio.wait_for(entered.wait(), 3)
         await activate_nimbus(db, rec)
         resume.set()

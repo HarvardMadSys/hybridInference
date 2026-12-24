@@ -36,6 +36,46 @@ __all__ = ["LeafBackend"]
 _UNSET_API_KEY = object()
 
 
+class _SendCheck:
+    """The gate's check of one attempt, published for its adapter to repeat right before a send.
+
+    Whatever the call creates -- a connection, a timer, a task -- keeps a copy of the
+    request context, and this object with it, for as long as it lives. A pooled
+    connection lives for as long as requests keep coming, so the prompt is let go when
+    the attempt ends.
+    """
+
+    __slots__ = ("_leaf", "_messages", "_outer", "_params")
+
+    def __init__(
+        self,
+        leaf: LeafBackend,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+    ) -> None:
+        self._leaf: LeafBackend | None = leaf
+        self._messages = messages
+        self._params = params
+        self._outer = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
+
+    def __call__(self, adapter: Any, selected_api_key: str | None = None) -> None:
+        if self._leaf is None:
+            raise RuntimeError("the attempt has ended, so its sends cannot be checked")
+        if callable(self._outer):
+            self._outer(adapter, selected_api_key)
+        self._leaf._check_dispatch(
+            self._messages,
+            self._params,
+            adapter=adapter,
+            selected_api_key=selected_api_key,
+            at_send_time=True,
+        )
+
+    def end(self) -> None:
+        """Let the prompt go, and refuse any later send."""
+        self._leaf, self._messages, self._params, self._outer = None, [], {}, None
+
+
 class _GuardedStreamIterator:
     """Thin async-iterator wrapper enforcing ``dispatch_gate`` on first pull without an extra generator frame."""
 
@@ -52,7 +92,7 @@ class _GuardedStreamIterator:
         self._params = params
         self._inner: Any = None
         self._started = False
-        self._validator = leaf._make_send_validator(messages, params)
+        self._validator = _SendCheck(leaf, messages, params)
 
     def __aiter__(self) -> _GuardedStreamIterator:
         return self
@@ -64,10 +104,16 @@ class _GuardedStreamIterator:
             self._inner = self._leaf._adapter.stream_chat_completion(
                 self._messages, **self._params
             ).__aiter__()
-        with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: self._validator}):
-            return await self._inner.__anext__()
+        try:
+            with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: self._validator}):
+                return await self._inner.__anext__()
+        except BaseException:
+            # Over, whichever way: exhausted, failed or cancelled.
+            self._validator.end()
+            raise
 
     async def aclose(self) -> None:
+        self._validator.end()
         if self._inner is not None:
             close = getattr(self._inner, "aclose", None)
             if callable(close):
@@ -245,26 +291,6 @@ class LeafBackend:
                 kwargs["selected_api_key"] = selected_api_key
             self._dispatch_gate.check_attempt(**kwargs)
 
-    def _make_send_validator(
-        self,
-        messages: list[dict[str, Any]],
-        params: Mapping[str, Any],
-    ) -> Any:
-        outer_validator = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
-
-        def _validate(adapter: Any, selected_api_key: str | None = None) -> None:
-            if callable(outer_validator):
-                outer_validator(adapter, selected_api_key)
-            self._check_dispatch(
-                messages,
-                params,
-                adapter=adapter,
-                selected_api_key=selected_api_key,
-                at_send_time=True,
-            )
-
-        return _validate
-
     async def chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -274,10 +300,12 @@ class LeafBackend:
         self._check_dispatch(messages, params)
         if self._dispatch_gate is None:
             return await self._adapter.chat_completion(messages, **params)
-        with req_ctx.push(
-            **{req_ctx.UPSTREAM_SEND_VALIDATOR: self._make_send_validator(messages, params)}
-        ):
-            return await self._adapter.chat_completion(messages, **params)
+        validator = _SendCheck(self, messages, params)
+        try:
+            with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: validator}):
+                return await self._adapter.chat_completion(messages, **params)
+        finally:
+            validator.end()
 
     def stream_chat_completion(
         self,
