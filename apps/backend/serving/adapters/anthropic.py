@@ -47,11 +47,8 @@ from .claude_format import (
     USAGE_EVENTS,
     ToolCallAccumulator,
     build_final_usage,
+    chat_fields,
     convert_messages,
-    convert_stop,
-    convert_tool_choice,
-    convert_tools,
-    extract_system,
     handle_stream_event,
     is_output_event,
     map_stop_reason,
@@ -1012,31 +1009,8 @@ class AnthropicAdapter(BaseAdapter):
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            "max_tokens": validated.get("max_tokens", self.config.max_output_length),
+            **chat_fields(self.config, messages, params, validated),
         }
-
-        sys_text = params.get("system") or extract_system(messages)
-        if sys_text:
-            payload["system"] = sys_text
-
-        for k in ("temperature", "top_p"):
-            if k in validated:
-                payload[k] = validated[k]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated:
-            payload["stop_sequences"] = convert_stop(validated["stop"])
-
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-                if params.get("tool_choice") is not None:
-                    convert_tool_choice(params["tool_choice"], payload)
 
         http = AsyncHTTPClient.shared()
         async with self._upstream_slot():
@@ -1078,32 +1052,9 @@ class AnthropicAdapter(BaseAdapter):
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            "max_tokens": validated.get("max_tokens", self.config.max_output_length),
+            **chat_fields(self.config, messages, params, validated),
             "stream": True,
         }
-
-        sys_text = params.get("system") or extract_system(messages)
-        if sys_text:
-            payload["system"] = sys_text
-
-        for k in ("temperature", "top_p"):
-            if k in validated:
-                payload[k] = validated[k]
-
-        # top_k is never emitted by validate_params -- read the raw params, as
-        # chat_completion does.
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated:
-            payload["stop_sequences"] = convert_stop(validated["stop"])
-
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-                if params.get("tool_choice") is not None:
-                    convert_tool_choice(params["tool_choice"], payload)
 
         # What thinking this stream leaves out may cost: the max_tokens sent.
         output_cap = dispatched_output_cap(

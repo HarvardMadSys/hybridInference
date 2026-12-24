@@ -20,7 +20,7 @@ from serving.http import mask_sent_keys
 from serving.utils.token_utils import optional_token_count
 
 from .anthropic_translator import _normalize_tool_input
-from .base import UsageInfo, converts_client_body
+from .base import ModelConfig, UsageInfo, converts_client_body
 from .dispatch_watch import report_usage
 
 if TYPE_CHECKING:
@@ -222,6 +222,47 @@ def convert_tool_choice(tool_choice: str | dict[str, Any] | None, payload: dict[
 def convert_stop(stop: str | list[str]) -> list[str]:
     """Return OpenAI's ``stop`` as Claude's ``stop_sequences``, which is always a list."""
     return [stop] if isinstance(stop, str) else stop
+
+
+def chat_fields(
+    config: ModelConfig,
+    messages: list[dict[str, Any]],
+    params: dict[str, Any],
+    validated: dict[str, Any],
+) -> dict[str, Any]:
+    """Return what an OpenAI chat request sets in a Messages body beside its messages.
+
+    Chat and stream, direct and through Vertex, all send these fields. Each
+    caller adds the converted messages and what its own API wants beside them
+    (the model, the API version, ``stream``). *messages* are the client's own,
+    before remote media is fetched: a system message's picture is sent as its
+    link, not as its data. *validated* is ``validate_params(params)``.
+    """
+    fields: dict[str, Any] = {
+        "max_tokens": validated.get("max_tokens", config.max_output_length),
+    }
+    system = params.get("system") or extract_system(messages)
+    if system:
+        fields["system"] = system
+    for key in ("temperature", "top_p"):
+        if key in validated:
+            fields[key] = validated[key]
+    # top_k is never emitted by validate_params -- read the raw params
+    # (same as openai_compat's supported-params passthrough).
+    if "top_k" in params and "top_k" in config.supported_params:
+        fields["top_k"] = params["top_k"]
+    if "stop" in validated:
+        fields["stop_sequences"] = convert_stop(validated["stop"])
+
+    tools = convert_tools(params["tools"]) if params.get("tools") and config.supports_tools else []
+    if tools:
+        fields["tools"] = tools
+        convert_tool_choice(params.get("tool_choice"), fields)
+        if params.get("parallel_tool_calls") is False:
+            choice = fields.setdefault("tool_choice", {"type": "auto"})
+            if choice["type"] != "none":
+                choice["disable_parallel_tool_use"] = True
+    return fields
 
 
 @converts_client_body

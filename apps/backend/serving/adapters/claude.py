@@ -38,11 +38,8 @@ from .claude_format import (
     USAGE_EVENTS,
     ToolCallAccumulator,
     build_final_usage,
+    chat_fields,
     convert_messages,
-    convert_stop,
-    convert_tool_choice,
-    convert_tools,
-    extract_system,
     handle_stream_event,
     is_output_event,
     map_stop_reason,
@@ -90,55 +87,12 @@ class ClaudeAdapter(BaseAdapter):
         """
         validated_params = self.validate_params(params)
 
-        # Build Claude-specific payload
-        # Note: API uses Vertex AI style - model is in URL, not payload
+        # The model is in the URL, Vertex style, not in the payload.
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            # Claude Vertex expects message blocks; stream flag left to endpoint semantics
+            **chat_fields(self.config, messages, params, validated_params),
         }
-
-        # Extract system prompt if present; otherwise derive from messages
-        if params.get("system"):
-            payload["system"] = params["system"]
-        else:
-            sys_text = extract_system(messages)
-            if sys_text:
-                payload["system"] = sys_text
-
-        # Add validated parameters
-        payload["max_tokens"] = validated_params.get("max_tokens", self.config.max_output_length)
-
-        if "temperature" in validated_params:
-            payload["temperature"] = validated_params["temperature"]
-
-        if "top_p" in validated_params:
-            payload["top_p"] = validated_params["top_p"]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated_params:
-            # Claude calls these "stop_sequences"
-            payload["stop_sequences"] = convert_stop(validated_params["stop"])
-
-        # Tools support
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-
-                if params.get("tool_choice") or params.get("parallel_tool_calls") is False:
-                    convert_tool_choice(params.get("tool_choice"), payload)
-                    if params.get("parallel_tool_calls") is False:
-                        choice = payload.get("tool_choice")
-                        if choice is None:
-                            choice = {"type": "auto"}
-                            payload["tool_choice"] = choice
-                        if choice.get("type") in {"auto", "any", "tool"}:
-                            choice["disable_parallel_tool_use"] = True
 
         # Build endpoint URL (non-streaming)
         endpoint = f"{self.config.base_url.rstrip('/')}/v1:rawPredict"
@@ -187,54 +141,13 @@ class ClaudeAdapter(BaseAdapter):
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
 
-        # Build Claude-specific payload
-        # Note: API uses Vertex AI style - model is in URL, not payload
-        # Also: streaming is determined by endpoint, not "stream" parameter
+        # The model is in the URL, Vertex style, not in the payload, and the
+        # endpoint, not a "stream" field, asks for a stream.
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
             "messages": convert_messages(await self._inline_remote_media(messages)),
+            **chat_fields(self.config, messages, params, validated_params),
         }
-
-        # Extract system prompt if present; otherwise derive from messages
-        if params.get("system"):
-            payload["system"] = params["system"]
-        else:
-            sys_text = extract_system(messages)
-            if sys_text:
-                payload["system"] = sys_text
-
-        # Add validated parameters
-        payload["max_tokens"] = validated_params.get("max_tokens", self.config.max_output_length)
-
-        if "temperature" in validated_params:
-            payload["temperature"] = validated_params["temperature"]
-
-        if "top_p" in validated_params:
-            payload["top_p"] = validated_params["top_p"]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated_params:
-            payload["stop_sequences"] = convert_stop(validated_params["stop"])
-
-        # Tools support
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-
-                if params.get("tool_choice") or params.get("parallel_tool_calls") is False:
-                    convert_tool_choice(params.get("tool_choice"), payload)
-                    if params.get("parallel_tool_calls") is False:
-                        choice = payload.get("tool_choice")
-                        if choice is None:
-                            choice = {"type": "auto"}
-                            payload["tool_choice"] = choice
-                        if choice.get("type") in {"auto", "any", "tool"}:
-                            choice["disable_parallel_tool_use"] = True
 
         # Build endpoint URL (streaming)
         endpoint = f"{self.config.base_url.rstrip('/')}/v1:streamRawPredict"
