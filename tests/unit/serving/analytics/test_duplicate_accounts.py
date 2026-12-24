@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from itertools import pairwise
+from itertools import combinations, pairwise
 from typing import Any
 
 import pytest
@@ -325,6 +325,26 @@ def test_a_mailbox_holding_many_accounts_is_one_group_not_shared_infrastructure(
 
     assert [group["user_ids"] for group in report["groups"]] == [sorted(users)]
     assert report["oversized"] == []
+
+
+def test_a_large_mailbox_links_neighbours_and_stays_one_group() -> None:
+    def group_of(size: int) -> dict[str, Any]:
+        users = [f"u{i:02d}" for i in range(size)]
+        scan = DuplicateAccountScan(
+            _accounts(*users),
+            requests=[(users[0], None, 3)],
+            mailboxes=[("farm@example.org", users)],
+        )
+        [group] = _report(scan)["groups"]
+        assert group["user_ids"] == [member["user_id"] for member in group["members"]] == users
+        return group
+
+    ordinary = group_of(dup.MAX_GROUP_SIZE)
+    assert len(ordinary["links"]) == len(list(combinations(ordinary["user_ids"], 2)))
+
+    large = group_of(6 * dup.MAX_GROUP_SIZE)
+    assert len(large["links"]) < dup.MAX_GROUP_SIZE * len(large["user_ids"])
+    assert large["score"] > ordinary["score"]
 
 
 # --- time and behaviour -----------------------------------------------------------

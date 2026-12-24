@@ -34,7 +34,7 @@ Each kind of evidence counts once per pair, however many addresses it appears on
 
 A group's score sums the weights of all its linked pairs, including pairs too weak to merge alone; a chain of weak links can't pull strangers together.
 
-A group of more than 10 accounts is usually a shared network. The scan raises the bar inside it until the parts are plausible; parts that stay that large are listed separately as linked too loosely. Groups held together by same-mailbox or same-browser evidence are reported whole, however large.
+A group of more than 10 accounts is usually a shared network. The scan raises the bar inside it until the parts are plausible; parts that stay that large are listed separately as linked too loosely. Groups held together by same-mailbox or same-browser evidence are reported whole, however large. When more than 10 accounts share a mailbox, each is linked only to the 9 that registered next, not to all the others.
 
 ## Shared networks and the operator's own accounts
 
