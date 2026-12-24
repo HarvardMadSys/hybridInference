@@ -380,33 +380,28 @@ async def test_stop_then_restart_is_not_possible_but_refusal_is_loud(caplog):
 
 @pytest.mark.asyncio
 async def test_fixed_pool_drains_concurrent_rows_faster_than_one_writer():
-    """Multiple database writes overlap; one row no longer gates the queue."""
-    store = MagicMock()
-    active = 0
-    max_active = 0
+    """Multiple database writes overlap; one row no longer gates the queue.
 
-    async def _write(**kwargs: object) -> None:
-        nonlocal active, max_active
-        active += 1
-        max_active = max(max_active, active)
-        await asyncio.sleep(0.02)
-        active -= 1
-
-    store.log_request = AsyncMock(side_effect=_write)
+    A write lasts until the test ends it, so the drain is counted in rounds of
+    writes, not in seconds. One writer would need a round for every row.
+    """
+    hang = asyncio.Event()
+    store = _store(hang)
     cl = CompletionsLogger(log_store=store)
-    count = 12
-    started = asyncio.get_running_loop().time()
+    rounds = 3
+    count = rounds * _LOG_WORKERS
     for i in range(count):
         cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+
+    for round_number in range(1, rounds + 1):
+        await _wait_for_writes(store, round_number * _LOG_WORKERS)
+        # End the writes under way; the ones that follow wait again.
+        hang.set()
+        hang.clear()
     await cl.stop()
-    elapsed = asyncio.get_running_loop().time() - started
 
     assert store.log_request.await_count == count
-    assert max_active > 1
-    # A single writer needs 12 * 20ms = 240ms. Four workers should finish in
-    # about 60ms; the bound leaves room for scheduler noise without accepting
-    # the original serialization.
-    assert elapsed < 0.15, elapsed
+    assert rounds < count
 
 
 @pytest.mark.asyncio
@@ -526,20 +521,19 @@ def _batch_store(
 
 
 @pytest.mark.asyncio
-async def test_batching_store_coalesces_burst_preserves_reservation_and_drains_fast_on_stop():
-    """Bursts coalesce into multi-row writes while preserving per-row context and fast stop()."""
-    written: list[dict[str, object]] = []
+@pytest.mark.parametrize("collecting", [False, True], ids=["queued", "collecting"])
+async def test_batching_store_coalesces_burst_preserves_reservation_and_drains_fast_on_stop(
+    monkeypatch, collecting: bool
+):
+    """Bursts coalesce into multi-row writes while preserving per-row context and fast stop().
 
-    async def _write_batch(rows: list[dict[str, object]]) -> None:
-        written.extend(rows)
-
-    async def _write_single(**kwargs: object) -> None:
-        written.append(dict(kwargs))
-
-    store = _batch_store(
-        log_requests=AsyncMock(side_effect=_write_batch),
-        log_request=AsyncMock(side_effect=_write_single),
-    )
+    stop() finds the rows still queued, or a worker that has taken the first
+    one and is waiting for more.
+    """
+    # An hour is far beyond the drain's own limit: a stop() that waited for the
+    # window would lose the rows.
+    monkeypatch.setattr("serving.servers.routers.completions_logging._LOG_BATCH_WINDOW_S", 3600.0)
+    store = _batch_store()
     cl = CompletionsLogger(log_store=store)
     count = 20
     for i in range(count):
@@ -551,18 +545,18 @@ async def test_batching_store_coalesces_burst_preserves_reservation_and_drains_f
         )
         with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
             cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}", "metadata": {"seq": i}})
+        if collecting and i == 0:
+            await asyncio.sleep(0)
+            assert cl.pending()["writing"] == 1
 
-    started = asyncio.get_running_loop().time()
     await cl.stop()
-    elapsed = asyncio.get_running_loop().time() - started
 
-    assert elapsed < 0.2, elapsed
-    assert 1 <= store.log_requests.await_count < 5
-    assert len(written) == count
-    by_id = {row["request_id"]: row for row in written}
-    assert set(by_id) == {f"req-{i}" for i in range(count)}
-    for i in range(count):
-        assert by_id[f"req-{i}"]["metadata"]["spend_reservation"] == f"res-{i}"
+    store.log_request.assert_not_awaited()
+    store.log_requests.assert_awaited_once()
+    (rows,) = store.log_requests.await_args.args
+    assert [(row["request_id"], row["metadata"]["spend_reservation"]) for row in rows] == [
+        (f"req-{i}", f"res-{i}") for i in range(count)
+    ]
     assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 0, "finished": True}
 
 
