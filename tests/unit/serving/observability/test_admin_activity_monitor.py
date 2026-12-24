@@ -161,6 +161,25 @@ def test_each_account_and_address_is_its_own_finding() -> None:
     ]
 
 
+def test_sign_ins_and_actions_are_listed_before_failed_attempts() -> None:
+    findings = new_address_findings(
+        [
+            _sign_in("192.0.2.50", outcome="failure"),
+            _sign_in("192.0.2.51", outcome="failure", minutes=1),
+            _sign_in("192.0.2.53", minutes=3),
+        ],
+        [_action("192.0.2.52", "delete_user", minutes=2)],
+        {},
+    )
+
+    assert [finding.text.split(":")[0] for finding in findings] == [
+        "root@example.org from 192.0.2.52",
+        "root@example.org from 192.0.2.53",
+        "root@example.org from 192.0.2.50",
+        "root@example.org from 192.0.2.51",
+    ]
+
+
 # --- dangerous actions ----------------------------------------------------------
 
 
