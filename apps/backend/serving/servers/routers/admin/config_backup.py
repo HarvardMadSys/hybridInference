@@ -1062,6 +1062,19 @@ async def _changed_route_targets(
     return changed
 
 
+def _target_route_states(payload: ConfigBackupPayload) -> dict[tuple[str, str], RouteState]:
+    """The disabled and deleted routes after a restore of *payload*, by model and route id.
+
+    The restore and its check of the routes it brings back both read them here:
+    of two such entries for one route, the last one counts.
+    """
+    return {
+        (s.model_id, s.route_id): RouteState(disabled=s.disabled, removed=s.removed)
+        for s in payload.provider_route_states
+        if s.disabled or s.removed
+    }
+
+
 async def _moved_routes(
     payload: ConfigBackupPayload, op_store: Any, services: Any
 ) -> list[tuple[str, Any]]:
@@ -1079,7 +1092,7 @@ async def _moved_routes(
         if row.get("removed")
     }
     brought_back = deleted - {
-        (s.model_id, s.route_id) for s in payload.provider_route_states if s.removed
+        key for key, state in _target_route_states(payload).items() if state.removed
     }
     moved: list[tuple[str, Any]] = []
     for domain, method, routes in (
@@ -1671,11 +1684,7 @@ async def _apply_operational_and_batch_stores(
             )
             for row in current_route_state_rows
         }
-        target_route_states = {
-            (s.model_id, s.route_id): RouteState(disabled=s.disabled, removed=s.removed)
-            for s in payload.provider_route_states
-            if s.disabled or s.removed
-        }
+        target_route_states = _target_route_states(payload)
         for key in current_route_states:
             if key not in target_route_states:
                 await _call_store(

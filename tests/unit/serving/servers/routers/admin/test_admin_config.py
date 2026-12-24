@@ -1802,8 +1802,9 @@ async def test_with_private_networks_off_a_restore_cannot_add_or_move_a_route_on
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed_twice", [False, True], ids=["not-listed", "listed-twice"])
 async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_route_on_one(
-    console_admin, monkeypatch
+    console_admin, monkeypatch, listed_twice
 ) -> None:
     """A deleted route brought back on its saved edit is checked as Restore in Admin checks it.
 
@@ -1835,7 +1836,9 @@ async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_r
     assert kept.status_code == 200, kept.text
     assert kept.json()["security_changes"] == []
 
-    back = {**bundle, "provider_route_states": []}
+    # Of two entries for one route the last counts: here it is only disabled.
+    twice = [deleted, {**deleted, "disabled": True, "removed": False}]
+    back = {**bundle, "provider_route_states": twice if listed_twice else []}
     for path, body in (
         ("/admin/config/restore/preview", back),
         (
