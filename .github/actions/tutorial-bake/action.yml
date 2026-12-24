@@ -1,0 +1,5 @@
+name: Build tutorial images
+description: Solve the two local Buildx targets together and load both images into Docker.
+runs:
+  using: node24
+  main: index.cjs

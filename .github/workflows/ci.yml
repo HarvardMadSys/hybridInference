@@ -994,18 +994,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      # Bake solves both independent targets together. The action supplies the
-      # runtime credentials for type=gha without exporting them to later steps.
+      # Bake solves both independent targets on this builder. Keep the GHA cache
+      # environment inside the local action and the images on this runner.
       - name: Build tutorial backend and same-origin frontend together
         id: tutorial-build
         continue-on-error: true
-        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with:
-          source: .
-          github-token: ""
-          files: ops/ci/tutorial-bake.json
-          push: false
-          load: true
+        uses: ./.github/actions/tutorial-bake
 
       # A failed solve can cancel its sibling. Retry both once on a fresh builder.
       - name: Set up Docker Buildx for tutorial retry
@@ -1014,13 +1008,7 @@ jobs:
 
       - name: Build both tutorial images (retry)
         if: steps.tutorial-build.outcome == 'failure'
-        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
-        with:
-          source: .
-          github-token: ""
-          files: ops/ci/tutorial-bake.json
-          push: false
-          load: true
+        uses: ./.github/actions/tutorial-bake
 
       # Compose could otherwise build a missing tag before the image ID checks.
       - name: Require both loaded tutorial images

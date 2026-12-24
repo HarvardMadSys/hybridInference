@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
+TUTORIAL_BAKE = "./.github/actions/tutorial-bake"
 
 #: The one ``runs-on`` that may name a self-hosted runner, ci.yml's verbatim: a
 #: ``pull_request`` from a fork or from Dependabot runs on a fresh GitHub-hosted
@@ -631,15 +633,10 @@ def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
     )
 
     build = next(step for step in job["steps"] if step.get("id") == "tutorial-build")
-    assert build["uses"].startswith("docker/bake-action@")
-    assert build["with"] == {
-        "source": ".",
-        "github-token": "",
-        "files": "ops/ci/tutorial-bake.json",
-        "push": False,
-        "load": True,
-    }
-    bake = json.loads((ROOT / build["with"]["files"]).read_text(encoding="utf-8"))
+    assert build["uses"] == TUTORIAL_BAKE
+    action = yaml.safe_load((ROOT / TUTORIAL_BAKE / "action.yml").read_text())
+    assert action["runs"] == {"using": "node24", "main": "index.cjs"}
+    bake = json.loads((ROOT / "ops/ci/tutorial-bake.json").read_text(encoding="utf-8"))
     assert bake["variable"] == {"COMPOSE_PROJECT_NAME": {"default": None}}
     assert bake["group"]["default"]["targets"] == ["backend", "frontend"]
     for image in ("backend", "frontend"):
@@ -658,11 +655,35 @@ def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
         assert bake["target"][image] == target
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node for the local action")
+@pytest.mark.parametrize("exit_code", [0, 17])
+def test_tutorial_bake_loads_both_targets_and_propagates_docker_status(tmp_path, exit_code):
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit "$BAKE_STATUS"\n')
+    docker.chmod(0o755)
+    result = subprocess.run(
+        ["node", str(ROOT / TUTORIAL_BAKE / "index.cjs")],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "BAKE_STATUS": str(exit_code)},
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.stdout.splitlines() == [
+        "buildx",
+        "bake",
+        "-f",
+        "ops/ci/tutorial-bake.json",
+        "--load",
+    ]
+    assert result.returncode == exit_code
+
+
 def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
     """Only the first failure is tolerated. Cancellation and a failed retry stop the run."""
     steps = _workflow("ci.yml")["jobs"]["tutorial-e2e"]["steps"]
     setup, fresh = [s for s in steps if "docker/setup-buildx-action@" in s.get("uses", "")]
-    build, retry = [s for s in steps if "docker/bake-action@" in s.get("uses", "")]
+    build, retry = [s for s in steps if s.get("uses") == TUTORIAL_BAKE]
     check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
     start = next(s for s in steps if s.get("id") == "tutorial-up")
     order = [steps.index(s) for s in (setup, build, fresh, retry, check, start)]
@@ -671,7 +692,7 @@ def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
     assert build["continue-on-error"] is True
     assert fresh["if"] == retry["if"] == f"steps.{build['id']}.outcome == 'failure'"
     assert retry["uses"] == build["uses"]
-    assert retry["with"] == build["with"]
+    assert "with" not in build and "with" not in retry
     for step in (setup, build, check, start):
         assert "if" not in step  # GitHub's implicit success() gate.
     for step in (setup, fresh, retry, check, start):
@@ -867,8 +888,11 @@ def test_every_buildx_use_sets_buildx_up_first() -> None:
         steps = job.get("steps") or []
         for index, step in enumerate(steps):
             run = str(step.get("run", ""))
-            if re.search(r"\bdocker buildx\b", run) or re.search(
-                r"docker/(?:build-push|bake)-action@", str(step.get("uses", ""))
+            uses = str(step.get("uses", ""))
+            if (
+                re.search(r"\bdocker buildx\b", run)
+                or "docker/build-push-action@" in uses
+                or uses == TUTORIAL_BAKE
             ):
                 uses_buildx += 1
                 assert any(
