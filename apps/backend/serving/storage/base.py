@@ -1402,10 +1402,16 @@ class OperationalStore(ABC):
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Insert a project owned by the user.
 
         ``budget_*_amount`` are the exact native budgets on a non-USD ledger.
+        ``max_active_projects`` caps the account's active projects, checked
+        atomically with the insert.
+
+        Raises:
+            ProjectLimitReachedError: The account already holds ``max_active_projects``.
         """
 
     @abstractmethod

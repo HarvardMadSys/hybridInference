@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.exceptions import AccountKeysSuspendedError
+from serving.exceptions import AccountKeysSuspendedError, ProjectLimitReachedError
 from serving.servers.deps import (
     get_current_user,
     get_embedding_adapters,
@@ -117,6 +117,16 @@ async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store):
 
     assert response.status_code == 409
     assert response.json()["detail"] == "A project with that name already exists."
+
+
+@pytest.mark.asyncio
+async def test_a_project_past_the_limit_is_a_409(client, op_store):
+    op_store.create_project.side_effect = ProjectLimitReachedError(100)
+
+    response = await client.post("/user/projects", json={"name": "One more"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "An account may hold at most 100 active projects."
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditTarget
-from serving.exceptions import AccountKeysSuspendedError
+from serving.exceptions import AccountKeysSuspendedError, ProjectLimitReachedError
 from serving.quota import native_limit
 from serving.schemas_auth import (
     ProjectCreateRequest,
@@ -194,11 +194,6 @@ async def create_project(
     if not name:
         raise HTTPException(status_code=422, detail="Project name is required.")
     existing = await op_store.list_projects(current_user["user_id"])
-    if len(existing) >= _MAX_PROJECTS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"An account may hold at most {_MAX_PROJECTS} active projects.",
-        )
     if any(row["name"].casefold() == name.casefold() for row in existing):
         raise HTTPException(status_code=409, detail="A project with that name already exists.")
     native = _native_budgets(payload)
@@ -231,8 +226,14 @@ async def create_project(
             budget_monthly_usd=payload.budget_monthly_usd,
             allowed_models=allowed_models,
             max_concurrent_requests=payload.max_concurrent_requests,
+            max_active_projects=_MAX_PROJECTS,
             **native,
         )
+    except ProjectLimitReachedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An account may hold at most {_MAX_PROJECTS} active projects.",
+        ) from exc
     except Exception as exc:
         if _is_duplicate_name(exc):
             raise HTTPException(
