@@ -371,9 +371,23 @@ def _application_secrets_validator(text: str) -> None:
 
 def _research_credentials_validator(text: str) -> None:
     """Refuse a research platform credential list the research API could not read."""
-    from serving.servers.routers.research_auth import validate_setting
+    from serving.servers.routers.research_auth import parse_credentials
 
-    validate_setting(text)
+    parse_credentials(text)
+
+
+def _history_readers_validator(text: str) -> None:
+    """Refuse a reader list the alert-history API could not read."""
+    from serving.servers.routers.alert_history_auth import parse_readers
+
+    parse_readers(text)
+
+
+def _history_writers_validator(text: str) -> None:
+    """Refuse a writer list the alert-history API could not read."""
+    from serving.servers.routers.alert_history_auth import parse_writers
+
+    parse_writers(text)
 
 
 def _shared_secret_validator(text: str) -> None:
@@ -1717,6 +1731,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         type="text",
         secret=True,
         one_time=True,
+        validator=_history_readers_validator,
     ),
     ConfigEntry(
         "ALERT_HISTORY_WRITER_CREDENTIALS",
@@ -1726,6 +1741,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         type="text",
         secret=True,
         one_time=True,
+        validator=_history_writers_validator,
     ),
     # --- integrations ------------------------------------------------------
     ConfigEntry(

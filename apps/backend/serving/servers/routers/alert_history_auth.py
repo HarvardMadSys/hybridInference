@@ -18,39 +18,39 @@ by the request. A writer token is accepted only by the ingestion endpoint and a
 reader token only by the history reads; neither is an admin credential, and
 neither is the internal dispatch token, so the other routes refuse them.
 
-**Fails closed.** A list that does not parse refuses every token of both kinds
-(the admin path is unaffected). So does a configuration this process cannot
-confirm is current: the table is re-read every 10 seconds, and when the last
-successful read is older than :data:`MAX_CONFIG_AGE_SEC` a revoked token might
-still look valid, so no history token is accepted until a read succeeds.
+A list that cannot be read, or a configuration that may be out of date, refuses
+every token of both kinds (:mod:`serving.servers.routers.digest_credentials`);
+the admin path is unaffected.
 """
 
 from __future__ import annotations
 
-import datetime as dt
-import hashlib
-import hmac
-import json
-import re
 from dataclasses import dataclass
-from typing import Annotated, Any, cast
+from functools import lru_cache
+from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import Field, field_validator
 
-from serving.config import app_config
 from serving.observability.alert_history.runtime import get_runtime
 from serving.servers.deps import get_operational_store, verify_admin_access
+from serving.servers.routers.digest_credentials import (
+    MIN_TOKEN_LENGTH,
+    CredentialsUnavailable,
+    DigestCredential,
+    load,
+    match,
+    parse_list,
+    require_distinct,
+)
 from serving.servers.routers.internal_auth import error
 from serving.storage.alert_history_store import Scope
 from serving.utils.bearer import bearer_token
 
 READ_SETTING = "ALERT_HISTORY_READ_CREDENTIALS"
 WRITE_SETTING = "ALERT_HISTORY_WRITER_CREDENTIALS"
-#: Longest a credential decision may rest on an unconfirmed configuration.
-MAX_CONFIG_AGE_SEC = 30.0
-#: Shorter tokens are refused before hashing; issued tokens are far longer.
-MIN_TOKEN_LENGTH = 32
+#: Entries each list may hold.
+MAX_CREDENTIALS = 64
 RESERVED_SOURCES = frozenset({"backend"})
 #: Silence after which a source is shown stale, unless its credential says
 #: otherwise. Also the backend's own, whose heartbeat is every 30 seconds.
@@ -58,34 +58,9 @@ DEFAULT_STALE_AFTER_SEC = 180
 MAX_STALE_AFTER_SEC = 86_400
 
 _LABEL = r"^[a-z0-9_.-]{1,64}$"
-_ID = r"^[A-Za-z0-9_.:@-]{1,64}$"
-_HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
-class _Credential(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    id: str = Field(pattern=_ID)
-    sha256: str
-    expires_at: dt.datetime
-
-    @field_validator("sha256")
-    @classmethod
-    def _hex(cls, value: str) -> str:
-        value = value.strip().lower()
-        if not _HEX.fullmatch(value):
-            raise ValueError("sha256 must be 64 lowercase hex characters")
-        return value
-
-    @field_validator("expires_at")
-    @classmethod
-    def _aware(cls, value: dt.datetime) -> dt.datetime:
-        if value.tzinfo is None:
-            raise ValueError("expires_at needs an explicit offset")
-        return value
-
-
-class ReaderCredential(_Credential):
+class ReaderCredential(DigestCredential):
     """A read-only token's scope."""
 
     deployment_ids: tuple[Annotated[str, Field(pattern=_LABEL)], ...] = Field(
@@ -107,7 +82,7 @@ class ReaderCredential(_Credential):
         )
 
 
-class WriterCredential(_Credential):
+class WriterCredential(DigestCredential):
     """A source token's binding."""
 
     source: str = Field(pattern=r"^[a-z0-9_]{1,40}$")
@@ -130,10 +105,6 @@ class WriterCredential(_Credential):
         return value
 
 
-class CredentialsUnavailable(Exception):
-    """The credential lists cannot be trusted right now; refuse every token."""
-
-
 @dataclass(frozen=True)
 class Credentials:
     """Both parsed lists."""
@@ -142,73 +113,36 @@ class Credentials:
     writers: tuple[WriterCredential, ...]
 
 
-_CACHE: dict[tuple[str, str], Credentials] = {}
+def parse_readers(raw: str) -> tuple[ReaderCredential, ...]:
+    """Parse :data:`READ_SETTING`; ``ValueError`` when it is not a list of reader credentials."""
+    return parse_list(raw, ReaderCredential, limit=MAX_CREDENTIALS)
 
 
-def _parse_list(raw: str, model: type[_Credential]) -> tuple[Any, ...]:
-    text = (raw or "").strip()
-    if not text:
-        return ()
-    data = json.loads(text)
-    if not isinstance(data, list) or len(data) > 64:
-        raise ValueError("credentials must be a JSON list of at most 64 entries")
-    return tuple(model.model_validate(item) for item in data)
-
-
-def load_credentials() -> Credentials:
-    """Parse both settings. Raises :class:`CredentialsUnavailable` to fail closed."""
-    age = app_config.seconds_since_read()
-    if age is not None and age > MAX_CONFIG_AGE_SEC:
-        raise CredentialsUnavailable("configuration_stale")
-    raw_read = app_config.config_value(READ_SETTING) or ""
-    raw_write = app_config.config_value(WRITE_SETTING) or ""
-    cached = _CACHE.get((raw_read, raw_write))
-    if cached is not None:
-        return cached
-    try:
-        readers = _parse_list(raw_read, ReaderCredential)
-        writers = _parse_list(raw_write, WriterCredential)
-    except (ValueError, ValidationError, TypeError) as exc:
-        raise CredentialsUnavailable("configuration_invalid") from exc
-    digests = [c.sha256 for c in (*readers, *writers)]
-    ids = [c.id for c in (*readers, *writers)]
-    if len(set(digests)) != len(digests) or len(set(ids)) != len(ids):
-        raise CredentialsUnavailable("configuration_invalid")
-    by_pair: dict[tuple[str, str], str] = {}
+def parse_writers(raw: str) -> tuple[WriterCredential, ...]:
+    """Parse :data:`WRITE_SETTING`; ``ValueError`` when it is not a list of writer credentials."""
+    writers = parse_list(raw, WriterCredential, limit=MAX_CREDENTIALS)
+    owners: dict[tuple[str, str], str] = {}
     for writer in writers:
-        previous = by_pair.setdefault(
-            (writer.source, writer.source_namespace), writer.deployment_id
-        )
-        if previous != writer.deployment_id:
-            # Two credentials for one source key space must agree on whose it is.
-            raise CredentialsUnavailable("configuration_invalid")
-    credentials = Credentials(readers=readers, writers=writers)
-    _CACHE.clear()
-    _CACHE[(raw_read, raw_write)] = credentials
+        source = (writer.source, writer.source_namespace)
+        if owners.setdefault(source, writer.deployment_id) != writer.deployment_id:
+            raise ValueError("credentials of one source and namespace must share a deployment_id")
+    return writers
+
+
+@lru_cache(maxsize=1)
+def _parse(raw_read: str, raw_write: str) -> Credentials:
+    credentials = Credentials(readers=parse_readers(raw_read), writers=parse_writers(raw_write))
+    require_distinct((*credentials.readers, *credentials.writers))
     return credentials
 
 
-def token_digest(token: str) -> str:
-    """SHA-256 hex of a presented token, as stored in the credential lists."""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def _match(token: str, candidates: tuple[_Credential, ...]) -> _Credential | None:
-    digest = token_digest(token)
-    found = None
-    # Compare against every entry, so timing does not reveal the position.
-    for candidate in candidates:
-        if hmac.compare_digest(candidate.sha256, digest):
-            found = candidate
-    return found
+def load_credentials() -> Credentials:
+    """Both lists. Raises :class:`CredentialsUnavailable` to fail closed."""
+    return load(_parse, READ_SETTING, WRITE_SETTING)
 
 
 def _bearer(authorization: str | None) -> str:
     return (bearer_token(authorization) or "").strip()
-
-
-def _expired(credential: _Credential) -> bool:
-    return credential.expires_at <= dt.datetime.now(dt.UTC)
 
 
 @dataclass(frozen=True)
@@ -233,13 +167,12 @@ async def require_history_reader(
         except CredentialsUnavailable:
             credentials = None
         if credentials is not None:
-            reader = _match(token, credentials.readers)
+            reader = match(token, credentials.readers)
             if reader is not None:
-                if _expired(reader):
+                if reader.expired:
                     raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Token expired.")
-                scoped = cast("ReaderCredential", reader)
-                return ReaderIdentity("reader", scoped.id, scoped.scope())
-            if _match(token, credentials.writers) is not None:
+                return ReaderIdentity("reader", reader.id, reader.scope())
+            if match(token, credentials.writers) is not None:
                 raise error(
                     status.HTTP_403_FORBIDDEN,
                     "wrong_credential_kind",
@@ -287,15 +220,15 @@ def require_history_writer(authorization: str | None = Header(None)) -> WriterCr
     token = _bearer(authorization)
     if len(token) < MIN_TOKEN_LENGTH:
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Invalid history token.")
-    writer = _match(token, credentials.writers)
+    writer = match(token, credentials.writers)
     if writer is None:
-        if _match(token, credentials.readers) is not None:
+        if match(token, credentials.readers) is not None:
             raise error(
                 status.HTTP_403_FORBIDDEN,
                 "wrong_credential_kind",
                 "A history reader credential cannot write history.",
             )
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Invalid history token.")
-    if _expired(writer):
+    if writer.expired:
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Token expired.")
-    return cast("WriterCredential", writer)
+    return writer

@@ -424,7 +424,6 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
     # The key the samples' cursors are sealed under is derived from it.
     monkeypatch.setenv("JWT_SECRET_KEY", JWT_SECRET)
     get_settings.cache_clear()
-    research_auth._CACHE.clear()
     rows: dict[str, dict[str, Any]] = {}
     op_store = _operational_store(rows)
     resolver = ExperimentResolver(op_store)
@@ -456,7 +455,6 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
             consent=consent,
         )
     control.SUMMARY_CACHE.clear()
-    research_auth._CACHE.clear()
     app_config.reset_state()
     get_settings.cache_clear()
 
