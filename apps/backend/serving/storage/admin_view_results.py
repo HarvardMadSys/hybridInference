@@ -16,7 +16,7 @@ requests' timestamps and sizes, so a user's hard delete must not leave them
 behind -- including a result a computation that read the rows before the delete
 publishes after it. So ``admin_view_state`` holds one generation:
 
-- the delete advances it and drops every stored result, in its own transaction
+- the delete advances it and drops every stored result, in its last transaction
   (:func:`clear`);
 - a computation reads it before reading any row (:func:`generation`), and its
   :func:`write` stores the result only if it is unchanged, under a share lock on

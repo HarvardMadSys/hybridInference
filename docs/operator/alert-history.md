@@ -68,7 +68,7 @@ Don't treat the API as a change feed. `recorded_at` is the insert time, not comm
 
 Timelines also return a `summary` of the whole timeline in your scope (`records`, `generation_count`, `trigger_recorded`, `end_recorded`) and up to 100 `generations` (`generations_truncated` beyond). `end_recorded: false` only means no end record was committed yet.
 
-If the database can't be read, list endpoints return `503 history_unavailable` and status says `database: unavailable`, never an empty history. Request evidence waits for any erasure of the request's owner and finds nothing afterwards; request logs have their own retention, so evidence can expire before the alert record.
+If the database can't be read, list endpoints return `503 history_unavailable` and status says `database: unavailable`, never an empty history. Once an erasure of the request's owner has begun, request evidence answers `unavailable_reason: erased`; request logs have their own retention, so evidence can expire before the alert record.
 
 ### Status
 
@@ -247,7 +247,7 @@ After the producers stop, shutdown waits up to 5 seconds for tasks still in or e
 
 ## Erasure
 
-Hard-deleting an account deletes every history row whose `subject_digests` include it, in the transaction that sets its erasure fence. Every history write checks the fence in its own transaction, so no record about an erased account is written afterwards, and writes during an erasure wait for it. Backups and restores treat history like any other table.
+Hard-deleting an account sets its erasure fence and then deletes every history row whose `subject_digests` include it. Every history write checks the fence in its own transaction, so no record about the account is written once the fence is set. Backups and restores treat history like any other table.
 
 ## Limitations
 

@@ -26,10 +26,12 @@ Only the last :data:`RETENTION_DAYS` days are kept: the series looks back 90.
 The user lists name accounts, so whatever deletes ``api_logs`` rows drops the
 stored days those rows were on in the same transaction (:func:`invalidate_days`):
 "Clear errors", and a user's hard delete, after which the days are counted
-again without the user. Every fill and invalidation holds one transaction-scoped
-advisory lock, as in :mod:`serving.storage.user_usage_rollup`. A transaction
-that takes both rollups' locks takes user usage's first: both deletes do, and
-the reverse order would deadlock against them.
+again without the user. A day whose rows were deleted before that, all or in
+part, keeps its totals: the hard delete only takes the user off its list
+(:func:`purge_user`). Every fill, invalidation and purge holds one
+transaction-scoped advisory lock, as in :mod:`serving.storage.user_usage_rollup`.
+A transaction that takes both rollups' locks takes user usage's first: both
+deletes do, and the reverse order would deadlock against them.
 """
 
 from __future__ import annotations
@@ -255,6 +257,20 @@ async def invalidate_days(conn: asyncpg.Connection, days: list[date]) -> None:
         return
     await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
     await conn.execute("DELETE FROM daily_activity WHERE day = ANY($1::date[])", days)
+
+
+async def purge_user(conn: asyncpg.Connection, user_id: str) -> None:
+    """Take *user_id* off every stored day, in the caller's transaction.
+
+    For the hard delete. The days whose ``api_logs`` rows are still there are
+    dropped and counted again (:func:`invalidate_days`); a day whose rows were
+    pruned, all or in part, cannot be, so it keeps its totals and loses the name.
+    """
+    await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
+    await conn.execute(
+        "UPDATE daily_activity SET user_ids = array_remove(user_ids, $1) WHERE $1 = ANY(user_ids)",
+        user_id,
+    )
 
 
 async def hourly_job(pool: asyncpg.Pool) -> None:

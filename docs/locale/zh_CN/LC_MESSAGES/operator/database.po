@@ -882,6 +882,13 @@ msgstr ""
 "关闭。"
 
 #: ../operator/database.md:194
+msgid ""
+"The fingerprint is written before anything is deleted. If the deletion "
+"fails after that, permanently delete the user again: it goes on from where"
+" it stopped, and the account can no longer be resumed."
+msgstr "指纹在删除任何内容之前写入。如果之后删除失败，请再次永久删除该用户：删除会从中断处继续，而该账号已不能再恢复。"
+
+#: ../operator/database.md:194
 msgid "Backup"
 msgstr "备份"
 

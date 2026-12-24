@@ -76,9 +76,10 @@ if TYPE_CHECKING:
 #          This blocks until every in-flight shared-lock holder COMMITs.
 #       3. INSERT INTO erasure_fence (account_digest) VALUES (fence_key)
 #          ON CONFLICT (account_digest) DO NOTHING.
-#       4. DELETE FROM api_logs WHERE user_id = $1
-#          OR metadata->>'credential_owner_id' = $1.
-#       5. COMMIT.
+#       4. COMMIT.
+#       5. DELETE the account's api_logs rows (user_id = $1 or
+#          metadata->>'credential_owner_id' = $1) a slice at a time, each slice
+#          a transaction of its own.
 #
 # Ordering proof:
 #   - Shared locks coexist with shared locks; exclusive locks wait for all
@@ -89,9 +90,10 @@ if TYPE_CHECKING:
 #     blocked on the fence row it can now see.
 #   - If the hard-delete holds the exclusive lock first, subsequent writers
 #     wait for it to COMMIT, then see the fence row and abort.
-#   - The hard-delete's INSERT and DELETE run in the same transaction, so
-#     once it COMMITs, no identifying row can exist and no new one can be
-#     inserted.
+#   - Once the hard-delete's INSERT COMMITs, no new identifying row can be
+#     inserted, so the slices empty a set that only shrinks. When the last one
+#     COMMITs, no identifying row exists. One that fails leaves the fence and
+#     what is already deleted in place, and a retry goes on from there.
 #
 # Why advisory locks instead of SELECT ... FOR UPDATE:
 #   ``SELECT ... FOR UPDATE`` only locks *existing* rows. When the fence row
@@ -557,8 +559,8 @@ async def establish_erasure_fence(
     conn: asyncpg.Connection,
     *,
     fence_key: str,
-) -> None:
-    """Create the erasure tombstone for one account.
+) -> bool:
+    """Create the erasure tombstone for one account; return whether it is new.
 
     Uses ``ON CONFLICT DO NOTHING`` so concurrent hard-delete calls for the
     same account are idempotent (no unique-violation error). A
@@ -576,14 +578,16 @@ async def establish_erasure_fence(
     # prevents new shared lockers from crossing the fence.
     _adv_key = fence_account_advisory_key(fence_key)
     await conn.execute("SELECT pg_advisory_xact_lock($1)", _adv_key)
-    await conn.execute(
+    is_new = await conn.fetchval(
         f"""
         INSERT INTO {ERASURE_FENCE_TABLE} (account_digest)
         VALUES ($1)
         ON CONFLICT (account_digest) DO NOTHING
+        RETURNING TRUE
         """,
         fence_key,
     )
+    return bool(is_new)
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +697,7 @@ async def validate_or_init_fingerprint(
     The validation sequence owns a transaction when the caller has not
     already opened one. Callers such as hard-delete that already hold the
     transaction keep that outer transaction, so the advisory lock remains
-    held through the fence write and purge.
+    held until the fence write commits.
 
     Raises :class:`ErasureFenceUnavailable` on mismatch.
     """

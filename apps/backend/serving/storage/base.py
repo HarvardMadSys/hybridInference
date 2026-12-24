@@ -3422,8 +3422,9 @@ class LogStore(ABC):
         Must establish the erasure fence (issue #1421) **before or atomically
         with** the destructive log purge, so once this method returns there is
         a durable fact saying that log rows identifying that account may no
-        longer be created. Implementations should run the fence establishment
-        and the DELETE in a single transaction.
+        longer be created. A large account's rows may take several
+        transactions to delete: commit the fence first, and let a call that
+        follows a failed one finish the work.
 
         Called by the admin hard-delete endpoint BEFORE the OperationalStore
         wipe so that a LogStore failure leaves the user row + audit untouched
@@ -3437,8 +3438,8 @@ class LogStore(ABC):
 
         Used by the admin resume endpoint to refuse reactivation of a
         hard-deleted (fenced) account. A fenced account cannot be resumed
-        because its erasure fence is permanent: the hard-delete already
-        purged its logs, and the fence prevents new identifying rows from
+        because its erasure fence is permanent: the hard-delete has begun to
+        purge its logs, and the fence prevents new identifying rows from
         being created. Reactivating it would produce an active account
         whose logs silently disappear.
         """

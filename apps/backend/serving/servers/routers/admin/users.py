@@ -2207,14 +2207,15 @@ async def hard_delete_user(
     erased.
 
     Failure modes:
-    - LogStore wipe fails: operational state and audit log are untouched;
-      the pre-fence claim is released when this request still owns it, the
-      user remains soft-deleted (``status='deleted'``), and the admin can
-      retry the hard-delete. The fence is NOT established (the whole
-      LogStore transaction is rolled back), so a retry can re-attempt both
-      the fence and the purge. A retry takes ownership with a fresh token,
-      so an older in-flight attempt cannot release or complete the newer
-      claim.
+    - LogStore wipe fails before its fence is committed: nothing is deleted
+      and operational state and audit log are untouched; the claim is
+      released when this request still owns it, the user remains soft-deleted
+      (``status='deleted'``), and the admin can retry or resume the account.
+    - LogStore wipe fails after that: the fence and what was deleted stay, so
+      the account can no longer be resumed; the claim is kept and the admin
+      retries, which goes on where the failed attempt stopped. A retry takes
+      ownership with a fresh token, so an older in-flight attempt cannot
+      release or complete the newer claim.
     - LogStore wipe succeeds but op_store wipe fails: log rows are gone and
       the fence is established, but the user row + prior audit entries
       remain — the user is still soft-deleted, so the admin can retry
@@ -2308,9 +2309,9 @@ async def hard_delete_user(
         )
     except Exception:
         if claim_token and not fence_established:
-            # A LogStore transaction normally rolls back its fence before
-            # raising. Check explicitly so an ambiguous post-commit failure
-            # cannot clear a claim that protects an already-erased account.
+            # The LogStore commits its fence before it deletes anything, so
+            # what failed may be either side of it. Check explicitly: a claim
+            # that protects a fenced account must not be cleared.
             if log_store is not None:
                 try:
                     fence_established = await log_store.account_has_erasure_fence(user_id)

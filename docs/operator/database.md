@@ -233,6 +233,10 @@ original value; never delete fence rows to get past it.
 Leave `ERASURE_FENCE_PROTOCOL_READY` off until every process that writes
 `api_logs` runs a version that checks the fence.
 
+The fingerprint is written before anything is deleted. If the deletion fails
+after that, permanently delete the user again: it goes on from where it
+stopped, and the account can no longer be resumed.
+
 ## Backup
 
 ```bash
