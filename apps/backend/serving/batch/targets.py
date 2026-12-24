@@ -53,6 +53,7 @@ from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.base import LOGPROB_TOKEN_IDS, logprob_token_ids_refusal
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
+from serving.batch.delivery import Pacer
 from serving.batch.profiles import AnthropicProfile, profile_violation
 from serving.config.batch_routes import (
     BATCH_ROUTE_UNAVAILABLE,
@@ -546,6 +547,17 @@ async def _admit_route_model(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(model), status=400, param="model"
         )
     return canonical, route
+
+
+def check_pacer() -> Pacer:
+    """Return the pacer of a loop that checks a batch's requests, one step for each.
+
+    A check costs what its request holds, so the event loop gets a turn by the
+    bytes checked, not by the number of requests: 128 KiB take 3 to 30 ms, the
+    longer the more messages are in them. A request counts 1 KiB more than it
+    holds, for the part of a check that is the same for every request.
+    """
+    return Pacer(128 * 1024, each=1024)
 
 
 @dataclass(frozen=True)

@@ -579,7 +579,8 @@ _CONTENT_PAGE_SQL = """
     WHERE page.running <= $3 OR page.position = 1
     ORDER BY page.id
 """
-# Stored JSON an administrator's page decodes between two yields to the loop.
+# Stored JSON an administrator's page or a retry decodes between two yields to
+# the loop.
 _CONTENT_YIELD_BYTES = 1024 * 1024
 # Filled by COPY in this order; every other column takes its default, and
 # ``id`` follows the order the rows arrive in.
@@ -2031,24 +2032,31 @@ class BatchStore:
 
         Returns:
             ``(items, skipped)``: the retryable items as
-            ``{"custom_id", "model_id", "request"}`` in submission order, and
-            how many of the batch's failed items are not among them.
+            ``{"custom_id", "model_id", "request", "bytes"}`` in submission
+            order (``bytes`` is the size of the request's stored JSON), and how
+            many of the batch's failed items are not among them.
         """
         error_codes = sorted(codes)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(_RETRYABLE_ITEMS_SQL, batch_id, error_codes)
             skipped = await conn.fetchval(_NON_RETRYABLE_FAILED_COUNT_SQL, batch_id, error_codes)
-        return (
-            [
+        items: list[dict[str, Any]] = []
+        decoded = 0
+        for row in rows:
+            size = len(row["request"] or "")
+            items.append(
                 {
                     "custom_id": row["custom_id"],
                     "model_id": row["model_id"],
                     "request": _load_json(row["request"]),
+                    "bytes": size,
                 }
-                for row in rows
-            ],
-            skipped or 0,
-        )
+            )
+            decoded += size
+            if decoded >= _CONTENT_YIELD_BYTES:
+                decoded = 0
+                await asyncio.sleep(0)
+        return items, skipped or 0
 
     async def result_page(
         self,
