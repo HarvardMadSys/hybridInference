@@ -782,7 +782,7 @@ class OpenAICompatAdapter(BaseAdapter):
             f"No active API keys for provider {provider!r} available to "
             f"role={role or 'unrestricted'}"
         )
-        if role is not None and target_pool.can_serve_role(None):
+        if role is not None and target_pool.can_serve_role(None, caller=req_ctx.caller()):
             return KeyPoolRoleRestricted(message)
         return KeyPoolExhausted(message)
 
@@ -1295,7 +1295,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         if not sent_any_upstream:
                             restart_pool_epoch = True
                         break
-                    if not lease_pool.is_key_usable_now(api_key, role=role):
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
                         slot.release(status_code=None)
                         slot_released = True
                         lease_pool.release(lease, status_code=None)
@@ -1568,7 +1568,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         if not sent_any_upstream:
                             restart_pool_epoch = True
                         break
-                    if not lease_pool.is_key_usable_now(api_key, role=role):
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
                         slot.release(status_code=None)
                         slot_released = True
                         lease_pool.release(lease, status_code=None)

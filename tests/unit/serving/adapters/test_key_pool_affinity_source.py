@@ -261,3 +261,56 @@ async def test_refusals_are_counted_per_account_not_per_api_key(stream):
     with req_ctx.push(user_id="bob"):
         assert adapter.has_capacity_for_role("free")
     await send("bob", 1, "hello")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_a_queued_request_skips_a_key_muted_for_its_account_meanwhile(stream):
+    """While it waits for a slot of a key, other requests of the account are refused on that key."""
+    adapter = _make_adapter(["k1", "k2"])
+    pool = adapter._key_pool
+    assert pool is not None
+    limiter = UpstreamConcurrencyLimiter(initial_limit=1, max_limit=1, acquire_timeout=5.0)
+    provider, base_url = adapter._key_pool_provider_label, adapter.config.base_url
+    adapter._acquire_upstream_slot = lambda api_key: limiter.acquire(
+        provider, api_key, base_url=base_url
+    )
+    adapter._try_upstream_slot = lambda api_key: limiter.try_acquire(
+        provider, api_key, base_url=base_url
+    )
+    sent_with: list[str] = []
+
+    async def json_post(url, json, headers, timeout):
+        sent_with.append(headers["Authorization"])
+        return _SUCCESS
+
+    async def stream_post(url, json, headers, **_kw):
+        sent_with.append(headers["Authorization"])
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    adapter.http = SimpleNamespace(json_post=json_post, stream_post=stream_post)
+
+    async def send() -> None:
+        messages = [{"role": "user", "content": "hello"}]
+        with req_ctx.push(user_id="alice", affinity_key="hash-of-alice"):
+            if stream:
+                assert [chunk async for chunk in adapter.stream_chat_completion(messages)]
+            else:
+                await adapter.chat_completion(messages)
+
+    held = [await limiter.acquire(provider, key, base_url=base_url) for key in ("k1", "k2")]
+    queued = asyncio.create_task(send())
+    while not any(entry["waiting"] for entry in limiter.snapshot().values()):
+        await asyncio.sleep(0)
+    with req_ctx.push(user_id="alice"):
+        alice = req_ctx.caller()
+    while pool.is_key_usable_now("k1", caller=alice):
+        _, lease = pool.acquire(None, exclude={1}, caller=alice)
+        pool.release(lease, status_code=403, tried={0, 1})
+    for slot in held:
+        slot.release(status_code=200)
+    await asyncio.wait_for(queued, timeout=5)
+
+    assert sent_with == ["Bearer k2"]
+    assert pool.is_key_usable_now("k1")
