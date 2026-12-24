@@ -2041,7 +2041,7 @@ describe('backup and restore', () => {
     await renderTab(config);
     const alerts = section('Alerts');
     expect(
-      await within(alerts).findByText('1 of 1 registered process has applied revision 7', {
+      await within(alerts).findByText('Revision 7 applied on 1 of 1 reporting processes', {
         exact: false,
       }),
     ).toBeInTheDocument();
