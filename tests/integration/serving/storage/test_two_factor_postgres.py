@@ -198,15 +198,17 @@ async def test_guesses_sent_together_are_let_through_one_run_at_a_time(store):
     """However many requests race, five are checked and the rest are held off."""
     await _enroll(store, "u-ann")
 
+    # Bracket the statement that starts the hold on PostgreSQL's own clock.
+    before = await store._pool.fetchval("SELECT NOW()")
     results = await asyncio.gather(
         *(store.begin_two_factor_attempt("u-ann", **LOCK) for _ in range(40))
     )
+    after = await store._pool.fetchval("SELECT NOW()")
 
     assert sum(1 for held_until in results if held_until is None) == 5
     count, locked_until = await _attempts(store, "u-ann")
     assert count == 5
-    hold = (locked_until - datetime.now(UTC)).total_seconds()
-    assert 880 < hold <= 900
+    assert before <= locked_until - timedelta(seconds=900) <= after
     # Every attempt that was held off was told when the hold ends.
     assert {held_until for held_until in results if held_until is not None} == {locked_until}
     # An account without an authenticator has nothing to attempt.
@@ -248,10 +250,12 @@ async def test_a_far_longer_run_than_any_real_one_does_not_overflow(store):
     async with store._pool.acquire() as conn:
         await conn.execute("UPDATE user_two_factor SET failed_attempts = 2000000004")
 
+    before = await store._pool.fetchval("SELECT NOW()")
     assert await store.begin_two_factor_attempt("u-ann", **LOCK) is None
+    after = await store._pool.fetchval("SELECT NOW()")
 
     _count, locked_until = await _attempts(store, "u-ann")
-    assert 86000 < (locked_until - datetime.now(UTC)).total_seconds() <= 86400
+    assert before <= locked_until - timedelta(seconds=86400) <= after
 
 
 async def test_a_recovery_code_is_spent_once_and_belongs_to_its_account(store):

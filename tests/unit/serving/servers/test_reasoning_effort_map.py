@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -35,12 +35,17 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
 from serving.config.runtime_settings import RuntimeSettings
-from serving.exceptions import scrub_error_for_user
+from serving.exceptions import (
+    scrub_error_for_user,
+    user_safe_error_for_log,
+    user_safe_upstream_error,
+)
 from serving.http import AsyncHTTPClient
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models, responses
+from serving.utils.errors import format_exception_for_db
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import VisibilityResolver
 from tests.fixtures.model_catalog import register_models_text
@@ -340,11 +345,20 @@ def test_a_refusal_names_a_long_level_by_its_start():
 
     message = refused.value.message
     assert len(message) < 200
-    assert message.endswith("is not supported by this model; supported: low, high, max")
-    started = time.thread_time()
-    shown = scrub_error_for_user(refused.value, "req_1", 400)
-    assert time.thread_time() - started < 0.2
+    assert message.startswith("reasoning effort ' ")
+    assert message.endswith("… is not supported by this model; supported: low, high, max")
+    row = format_exception_for_db(refused.value)
+    assert len(row) < 200
+
+    # Bound the actual work: both paths scrub only the short text, once each.
+    with patch(
+        "serving.exceptions.user_safe_upstream_error", wraps=user_safe_upstream_error
+    ) as scrub:
+        shown = scrub_error_for_user(refused.value, "req_1", 400)
+        logged = user_safe_error_for_log(row, 400)
+    assert [call.args[0] for call in scrub.call_args_list] == [message, row]
     assert shown.endswith("supported: low, high, max (request_id: req_1)")
+    assert shown == f"{logged} (request_id: req_1)"
 
 
 # -- the registry -------------------------------------------------------------

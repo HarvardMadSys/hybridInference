@@ -6,8 +6,8 @@ run on the event loop, for every failed request and for every row
 ``/user/recent-requests`` shows, and several of their patterns took time
 quadratic in a run of spaces or of dotted labels: one stored row of 4096 spaces
 held the loop for about a quarter of a second, a page of 200 for most of a
-minute, and a 64 KiB upstream body for longer. Each test times a scrub in the
-CPU time of this thread, so a busy machine does not fail it.
+minute, and a 64 KiB upstream body for longer. The cost checks measure this
+thread's CPU time without charging the scrubber for coverage tracing.
 
 The patterns that replaced them must remove exactly what the old ones removed;
 :mod:`tests.unit.serving.test_error_scrubbing` holds what each removes, and the
@@ -23,6 +23,7 @@ writer's cut pin that it shows the start of what the live answer showed.
 from __future__ import annotations
 
 import time
+from statistics import median
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -39,6 +40,7 @@ from serving.exceptions import (
 from serving.http import MAX_ERROR_BODY_BYTES
 from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
 from serving.utils.errors import TRUNCATED_SUFFIX, format_exception_for_db
+from tests.fixtures.timing import untraced
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -165,10 +167,15 @@ AFTER = " and the rest of what the upstream said"
 
 
 def _cpu_seconds(scrub: Callable[[], object]) -> float:
-    """The CPU time this thread spends in *scrub*."""
-    started = time.thread_time()
-    scrub()
-    return time.thread_time() - started
+    """A single outlier shouldn't fail a linear scan; a quadratic one stays slow."""
+    scrub()  # Keep every input covered and warm the regex caches before timing.
+    samples = []
+    with untraced():
+        for _ in range(3):
+            started = time.thread_time()
+            scrub()
+            samples.append(time.thread_time() - started)
+    return median(samples)
 
 
 def _filled(run: str, length: int) -> str:
