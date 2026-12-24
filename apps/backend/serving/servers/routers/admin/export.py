@@ -424,7 +424,10 @@ async def _export_response(
         if filters.research_consent
         else "u.user_name, u.email AS user_email"
     )
-    batch_size = 500
+    # A page is held in memory whole, and with content one row can be megabytes
+    # of conversation: 20 are few enough for that, and enough that an export of
+    # small requests does not spend its time on queries.
+    batch_size = 20 if include_content else 500
 
     start_str = filters.start_time.strftime("%Y%m%d")
     end_str = filters.end_time.strftime("%Y%m%d")
@@ -521,6 +524,8 @@ async def _export_response(
                 break
             cursor_ts = rows[-1]["timestamp"]
             cursor_id = rows[-1]["request_id"]
+            # Freed before the next page is read, not once it has arrived.
+            rows = row = None
 
     # Marked as the long-lived stream it is. ``TimeoutMiddleware`` ends a
     # response at ``REQUEST_TIMEOUT_SECONDS`` (120 s by default) even after its

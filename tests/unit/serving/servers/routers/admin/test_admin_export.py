@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -416,6 +417,47 @@ def test_export_sends_a_page_per_chunk_with_the_same_lines():
     assert [json.loads(line)["request_id"] for line in lines[:-1]] == [
         f"req-{i}" for i in range(502)
     ]
+
+
+class _Row(dict):
+    """A row a test can ask about after the export is done with it."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("include_content", "page_size"), [(True, 20), (False, 500)])
+async def test_a_page_is_short_with_content_and_freed_before_the_next_is_read(
+    include_content, page_size
+):
+    """A page is held in memory whole, and with content one row can be megabytes."""
+    pages = [[_Row(_make_mock_row(request_id=f"req-{i}")) for i in range(page_size)]]
+    sent = [weakref.ref(row) for row in pages[0]]
+    limits: list[int] = []
+    held: list[str] = []
+
+    async def fetch(_query: str, *params: Any) -> list[dict]:
+        limits.append(params[-1])
+        if pages:
+            return pages.pop()
+        held.extend(row["request_id"] for ref in sent if (row := ref()) is not None)
+        return []
+
+    pool = MagicMock()
+    conn = pool.acquire.return_value.__aenter__.return_value
+    conn.fetch = fetch
+    conn.transaction = MagicMock()
+
+    response = await export.admin_export_requests(
+        request=_request(),
+        filters=_filters(include_content=include_content),
+        actor=ADMIN_ACTOR,
+        pool=pool,
+        op_store=AsyncMock(),
+    )
+    lines = "".join([chunk async for chunk in response.body_iterator]).splitlines()
+
+    assert len(lines) == page_size
+    assert limits == [page_size, page_size]
+    assert held == []
 
 
 # --- the export never builds a page on the event loop (review M2) -----------
