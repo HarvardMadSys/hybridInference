@@ -265,7 +265,8 @@ class Settings(BaseSettings):
     # on this path is the larger cost of the two. Set false to spend nothing.
     auth_failure_identify_caller: bool = True
 
-    # Cloudflare Turnstile (signup captcha). The console has its own site key.
+    # Cloudflare Turnstile, the captcha of email sign-up and of each request for
+    # an SMS code. The console has its own site key.
     turnstile_secret_key: str = ""
 
     # Email (optional). Provider names are validated against the built-in
