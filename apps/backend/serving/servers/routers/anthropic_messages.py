@@ -2109,6 +2109,24 @@ def _relayed_output(response_acc: dict | None) -> bool:
     ) or bool(_accumulated_output_text(response_acc))
 
 
+#: Anthropic's counts of a prompt. They are disjoint: what was read from or
+#: written to the cache is not in ``input_tokens``.
+_PROMPT_COUNTS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _anthropic_prompt_counts(usage: dict[str, Any]) -> dict[str, int]:
+    """The prompt's counts in an OpenAI-shaped *usage*, as :data:`_PROMPT_COUNTS`."""
+    record = openai_usage_record(usage)
+    cache_read = record.get("cache_read_tokens")
+    cache_write = record.get("cache_write_tokens")
+    counts = {
+        "input_tokens": max(0, record["prompt_tokens"] - (cache_read or 0) - (cache_write or 0)),
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+    }
+    return {key: count for key, count in counts.items() if count is not None}
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
@@ -2116,6 +2134,7 @@ def _resolve_stream_usage(
     *,
     output_floor: int = 0,
     withheld_text: str = "",
+    reported_prompt: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -2135,7 +2154,9 @@ def _resolve_stream_usage(
          (``response_acc``'s ``message_start`` -- the native passthrough
          captures these even mid-stream). Not the estimate a translated
          stream seeded message_start with, which the adapter declares under
-         ``INPUT_SEED_SINK_KEY``: that is a guess, not a count.
+         ``INPUT_SEED_SINK_KEY``: that is a guess, not a count. Its adapter
+         may have read the count, though: *reported_prompt*, OpenAI-shaped
+         (``dispatch_watch.report_usage``).
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
@@ -2179,7 +2200,7 @@ def _resolve_stream_usage(
     seed = request_usage.get(INPUT_SEED_SINK_KEY)
     acc_usage = response_acc.get("usage") if isinstance(response_acc, dict) else None
     if isinstance(acc_usage, dict):
-        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        for key in _PROMPT_COUNTS:
             value = acc_usage.get(key)
             if key == "input_tokens":
                 if (
@@ -2193,10 +2214,13 @@ def _resolve_stream_usage(
                 cache_count = optional_token_count(value)
                 if cache_count is not None:
                     base[key] = cache_count
+    if reported_prompt:
+        base.update(_anthropic_prompt_counts(reported_prompt))
 
     # 2. Estimate input from the request when still unknown (translator path, or
-    #    a disconnect before message_start was forwarded).
-    if base["input_tokens"] == 0:
+    #    a disconnect before message_start was forwarded). A prompt read whole
+    #    from the cache is known: it has 0 input tokens.
+    if not any(base.get(key) for key in _PROMPT_COUNTS):
         est_in = _estimate_request_input_tokens(request_payload)
         if est_in > 0:
             base["input_tokens"] = est_in
@@ -4499,9 +4523,12 @@ async def execute_messages(
                     # not show, at least what the upstream can have generated
                     # (_hidden_reasoning_floor).
                     output_floor = NO_FLOOR
-                    reported_usage = None
+                    reported_usage = reported_prompt = None
                     if stream_cancelled and not stream_failed and upstream_dispatch.sent:
                         reported_usage = upstream_dispatch.reported_usage
+                        if reported_usage and "completion_tokens" not in reported_usage:
+                            # A Claude stream that has counted only its prompt yet.
+                            reported_usage, reported_prompt = None, reported_usage
                     if (
                         stream_cancelled
                         and upstream_dispatch.sent
@@ -4532,6 +4559,7 @@ async def execute_messages(
                                 request_payload_for_log,
                                 output_floor=output_floor.tokens,
                                 withheld_text=withheld_text,
+                                reported_prompt=reported_prompt,
                             )
                             usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:

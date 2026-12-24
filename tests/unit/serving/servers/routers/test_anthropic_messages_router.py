@@ -733,6 +733,16 @@ def test_a_count_the_upstream_reported_before_message_start_is_not_a_seed(one_sa
     assert estimated is True
 
 
+def test_a_prompt_read_whole_from_the_cache_is_not_estimated_too():
+    """Its count has 0 input tokens, which used to read as a count still missing."""
+    counted = {"input_tokens": 0, "cache_read_input_tokens": 9000, "output_tokens": 1}
+    payload = {"messages": [{"role": "user", "content": "alpha beta gamma " * 3000}]}
+
+    usage, _ = anthropic_messages._resolve_stream_usage({}, {"usage": counted}, payload)
+
+    assert usage == counted
+
+
 def test_a_request_cut_off_is_billed_for_its_tool_results():
     """A tool result is input as a message's text is, and most of a coding agent's prompt."""
     output = "def parse(line):\n    return line.split()\n" * 200

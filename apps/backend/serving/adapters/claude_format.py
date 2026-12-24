@@ -21,6 +21,7 @@ from serving.utils.token_utils import optional_token_count
 
 from .anthropic_translator import _normalize_tool_input
 from .base import UsageInfo, converts_client_body
+from .dispatch_watch import report_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -771,3 +772,26 @@ def build_final_usage(
     if cache_creation_input_tokens > 0:
         usage["cache_write_tokens"] = int(cache_creation_input_tokens)
     return usage
+
+
+#: The events of a stream that carry token counts.
+USAGE_EVENTS = ("message_start", "message_delta")
+
+
+def report_usage_so_far(event: dict[str, Any], usage: dict[str, Any]) -> None:
+    """Report *usage*, a stream's counts up to *event*, for billing it if it is cut off.
+
+    ``message_start`` counts the whole prompt, what was read from and written to
+    the cache included. What it says of the output is a placeholder: that is
+    counted when the answer ends (``message_delta``), so until then it is left
+    out and billing estimates it. *usage* is :func:`build_final_usage`'s.
+    """
+    if not usage["prompt_tokens"]:
+        return  # A server that knows the prompt's size only at the end.
+    if not _event_usage(event.get("usage")).get("output_tokens"):
+        usage = {
+            key: count
+            for key, count in usage.items()
+            if key not in ("completion_tokens", "total_tokens")
+        }
+    report_usage(usage)

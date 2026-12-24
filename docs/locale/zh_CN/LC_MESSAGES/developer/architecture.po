@@ -571,6 +571,13 @@ msgid ""
 "without frame usage it's estimated, without its thinking."
 msgstr "被中断的 Gemini 流按其帧最后报告的用量计费（包括思考），且至少按已转发输出的估算值计费；帧中没有用量时使用估算值，不含思考。"
 
+#: ../developer/architecture.md:216
+msgid ""
+"A Claude stream reports the size of its prompt as it starts. Cut off "
+"after that, it's billed that prompt, with cache reads and writes at their"
+" own prices, and an estimate of the output."
+msgstr "Claude 流在开始时就报告其提示词的大小。此后被中断时，按该提示词（缓存读取和写入按各自的价格）和输出的估算值计费。"
+
 #: ../developer/architecture.md:213
 msgid ""
 "The estimate includes `<think>` blocks the `think_block` processor "
