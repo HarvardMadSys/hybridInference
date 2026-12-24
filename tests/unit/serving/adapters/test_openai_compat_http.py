@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import aiohttp
@@ -167,6 +168,28 @@ async def test_the_request_url(upstream, base, chat_path, extra_query, path, que
     [request] = upstream.requests
     assert request["path"] == path
     assert request["query"] == query
+
+
+async def test_the_log_names_a_route_without_its_login(upstream, caplog):
+    host = upstream.base_url.removeprefix("http://")
+    caplog.set_level(logging.DEBUG, logger="serving")
+    adapter = _adapter(upstream, base_url=f"http://gateway:made-up@{host}/v1", api_key="")
+
+    await adapter.chat_completion(USER)
+    upstream.reply = {"data": [], "model": "upstream-model", "usage": {"prompt_tokens": 1}}
+    await adapter.embeddings("hi")
+    upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
+    await _stream(adapter)
+
+    assert all("authorization" in request["headers"] for request in upstream.requests)
+    for line in (
+        f"Initialized for local-model at http://{host}/v1",
+        f"POST http://{host}/v1/chat/completions ",
+        f"POST http://{host}/v1/embeddings ",
+        f"Connected to http://{host}/v1/chat/completions,",
+    ):
+        assert line in caplog.text
+    assert "made-up" not in caplog.text
 
 
 async def test_a_custom_auth_header_and_extra_headers(upstream):
