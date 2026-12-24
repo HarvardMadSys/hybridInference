@@ -154,6 +154,42 @@ async def test_admin_refuses_an_entry_the_other_list_already_has(config_env, set
     assert [c.id for c in auth.load_credentials().readers] == ["writer-1"]
 
 
+@pytest.mark.asyncio
+async def test_admin_checks_a_list_against_the_other_one_in_the_environment(config_env):
+    clashing = json.dumps([writer(id="reader-1")])
+    config_env.setenv(auth.READ_SETTING, json.dumps([reader()]))
+    store = FakeAppConfigStore([])
+    await app_config.load(store)
+    app_config.attach(store)
+    refused = pytest.raises(app_config.ConfigUpdateError, match="an id or hash in it")
+
+    with refused:
+        await app_config.update({auth.WRITE_SETTING: clashing}, updated_by="admin")
+
+    # Beside a stored reader list it fits, until a reset puts the environment's back.
+    readers = json.dumps([reader(id="reader-2")])
+    await app_config.update(
+        {auth.READ_SETTING: readers, auth.WRITE_SETTING: clashing}, updated_by="admin"
+    )
+    with refused:
+        await app_config.delete(auth.READ_SETTING, updated_by="admin")
+    assert [c.id for c in auth.load_credentials().readers] == ["reader-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_request_does_not_parse_the_lists_again(config_env, monkeypatch):
+    rows = [
+        row(auth.READ_SETTING, json.dumps([reader()])),
+        row(auth.WRITE_SETTING, json.dumps([writer()])),
+    ]
+    await app_config.load(FakeAppConfigStore(rows))
+    credentials = auth.load_credentials()
+
+    monkeypatch.setattr(auth, "parse_list", lambda *args, **options: pytest.fail("parsed again"))
+
+    assert auth.load_credentials() is credentials
+
+
 def test_writer_dependency_scopes_and_separates_kinds(config_env, monkeypatch):
     from serving.observability.alert_history import runtime as runtime_mod
 

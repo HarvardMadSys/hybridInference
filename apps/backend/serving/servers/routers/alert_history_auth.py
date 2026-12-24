@@ -113,11 +113,13 @@ class Credentials:
     writers: tuple[WriterCredential, ...]
 
 
+@lru_cache(maxsize=1)
 def parse_readers(raw: str) -> tuple[ReaderCredential, ...]:
     """Parse :data:`READ_SETTING`; ``ValueError`` when it is not a list of reader credentials."""
     return parse_list(raw, ReaderCredential, limit=MAX_CREDENTIALS)
 
 
+@lru_cache(maxsize=1)
 def parse_writers(raw: str) -> tuple[WriterCredential, ...]:
     """Parse :data:`WRITE_SETTING`; ``ValueError`` when it is not a list of writer credentials."""
     writers = parse_list(raw, WriterCredential, limit=MAX_CREDENTIALS)
