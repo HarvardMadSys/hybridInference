@@ -84,6 +84,9 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+`tools` takes `function` and `custom` tools, which your client runs. A tool of
+any other type, such as a provider's own web search, gets a `400`.
+
 ## Complete raw text
 
 `POST /v1/completions` is OpenAI's text-completions endpoint. The model continues
