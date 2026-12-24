@@ -68,7 +68,7 @@ async def usage_api(monkeypatch: pytest.MonkeyPatch):
 
 
 async def test_a_card_shows_each_limit(usage_api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-0123456789")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
 
     (card,) = await provider_quotas.gather_all()
 
@@ -78,8 +78,8 @@ async def test_a_card_shows_each_limit(usage_api: Any, monkeypatch: pytest.Monke
         True,
         None,
     )
-    assert card.key_ref == provider_quotas.key_ref("go-key-0123456789")
-    assert "go-key-0123456789" not in card.model_dump_json()
+    assert card.key_ref == provider_quotas.key_ref("go-key")
+    assert "go-key" not in card.model_dump_json()
     assert [(u.label, u.used, u.limit, u.unit) for u in card.usages] == [
         ("5-hour", 30, 100, "%"),
         ("Weekly", 100, 100, "%"),
@@ -87,13 +87,13 @@ async def test_a_card_shows_each_limit(usage_api: Any, monkeypatch: pytest.Monke
     ]
     assert card.usages[0].reset_at == datetime(2026, 11, 21, 15, tzinfo=UTC)
     (headers,) = usage_api.seen
-    assert headers["Authorization"] == "Bearer go-key-0123456789"
+    assert headers["Authorization"] == "Bearer go-key"
     assert headers["User-Agent"].startswith("hybridinference/")
 
 
 async def test_each_key_gets_a_card(usage_api: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-one-0123456")
-    monkeypatch.setenv("OPENCODE_GO_API_KEY2", "go-key-two-0123456")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-one")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY2", "go-key-two")
     cards = await provider_quotas.gather_all()
     assert [card.display_name for card in cards] == ["OpenCode Go #1", "OpenCode Go #2"]
 
@@ -119,7 +119,7 @@ async def test_without_a_key_nothing_is_read(usage_api: Any) -> None:
 async def test_a_failed_read_is_never_zero_usage(
     usage_api: Any, monkeypatch: pytest.MonkeyPatch, make: Any, error: str
 ) -> None:
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-0123456789")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
     usage_api(make)
     (card,) = await opencode_go_quota.fetch()
     assert (card.ok, card.error, card.usages) == (False, error, [])
@@ -128,7 +128,7 @@ async def test_a_failed_read_is_never_zero_usage(
 async def test_a_missing_percentage_is_unknown(
     usage_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-0123456789")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
     usage_api(
         lambda: web.json_response(
             {"usage": {"rolling": {"status": "ok"}, "weekly": {"status": "rate-limited"}}}
@@ -149,7 +149,7 @@ async def test_a_key_routes_send_elsewhere_is_not_sent_to_opencode(usage_api: An
             "name": "m",
             "provider": "opencode_go",
             "base_url": "https://proxy.example/v1",
-            "api_keys": ["proxy-key-0123456789"],
+            "api_keys": ["proxy-key"],
         },
     )
     dynamic_keys.register_adapter_for_provider("opencode_go", adapter)
@@ -163,7 +163,7 @@ async def test_a_key_routes_send_elsewhere_is_not_sent_to_opencode(usage_api: An
 async def test_an_extensions_fetcher_replaces_the_built_in_one(
     usage_api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key-0123456789")
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "go-key")
 
     async def fetch(operational_store: Any = None, services: Any = None) -> list[Any]:
         return []
