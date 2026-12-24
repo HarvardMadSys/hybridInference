@@ -53,6 +53,14 @@ def _unreachable() -> NoReturn:
         raise _Down from exc
 
 
+def _unreachable_unexplained() -> NoReturn:
+    """The same, for an error that names no cause: the first one is only its context."""
+    try:
+        _unreachable()
+    except _Down:
+        raise _Down from None
+
+
 def _declined() -> EngineDeclined:
     return EngineDeclined("declined_at_cutoff", ttft_left_ms=1.0, engine_request_id="r")
 
@@ -187,10 +195,11 @@ async def test_a_failed_over_request_releases_its_prompt(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
 @pytest.mark.parametrize("build", [_fixed, _hybrid, _routewise])
+@pytest.mark.parametrize("error", [_unreachable, _unreachable_unexplained])
 async def test_an_error_its_own_traceback_keeps_does_not_keep_the_prompt(
-    no_collector: None, build: Any, streaming: bool
+    no_collector: None, error: _Error, build: Any, streaming: bool
 ) -> None:
-    router = await build(_unreachable, None)
+    router = await build(error, None)
 
     served, prompt = await _request(router, streaming)
 

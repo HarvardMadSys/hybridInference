@@ -493,11 +493,12 @@ def release_errors(errors: Iterable[BaseException]) -> None:
     """
     if isinstance(sys.exception(), Exception):
         return
-    for error in errors:
-        link: BaseException | None = error
-        while link is not None and link.__traceback__ is not None:
+    links: list[BaseException | None] = [*errors]
+    while links:
+        link = links.pop()
+        if link is not None and link.__traceback__ is not None:
             link.__traceback__ = None
-            link = link.__cause__
+            links += (link.__cause__, link.__context__)
 
 
 def _reported_attempts(attempts: Sequence[_RouteAttempt]) -> list[_RouteAttempt]:

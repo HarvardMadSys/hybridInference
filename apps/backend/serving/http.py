@@ -37,7 +37,7 @@ from serving.utils.upstream_errors import mask_secrets
 logger = get_logger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 
 # SGLang answers a request whose image, audio or video it cannot decode with a
 # 500 -- "An exception occurred while loading IMAGE data at index 0: ... cannot
@@ -55,6 +55,21 @@ _UNDECODABLE_MEDIA_RE = re.compile(
 
 
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def tries(count: int) -> Iterator[tuple[int, list[BaseException]]]:
+    """Number the tries of one request, with a list for the errors of those that failed.
+
+    The list is emptied when the loop over the tries ends, however it ends. An error
+    leads back, through its traceback or its cause's, to the frame that kept it: the
+    two would hold the request there until a full garbage collection.
+    """
+    failed: list[BaseException] = []
+    try:
+        for index in range(count):
+            yield index, failed
+    finally:
+        failed.clear()
 
 
 def _dump_json(payload: Any) -> str:
@@ -832,21 +847,20 @@ class AsyncHTTPClient:
         max_attempts = 1 if single_attempt else 2
         cm: Any = None
         resp: Any = None
-        last_socket_err: BaseException | None = None
-        for attempt in range(max_attempts):
+        for attempt, stale in tries(max_attempts):
             if before_attempt is not None:
                 try:
                     before_attempt()
                 except BaseException as policy_exc:
-                    if attempt > 0 and last_socket_err is not None:
+                    if stale:
                         policy_exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
                         from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 
                         if isinstance(policy_exc, TargetUnavailableError) and not isinstance(
                             policy_exc, AllCircuitsOpenError
                         ):
-                            raise last_socket_err from policy_exc
-                        policy_exc.prior_upstream_error = last_socket_err  # type: ignore[attr-defined]
+                            raise stale[-1] from policy_exc
+                        policy_exc.prior_upstream_error = stale[-1]  # type: ignore[attr-defined]
                     raise
             cm = session.post(url, json=json, headers=headers, timeout=timeout)
             try:
@@ -862,8 +876,7 @@ class AsyncHTTPClient:
                 # failure. Don't retry it, and give up after the last attempt.
                 if isinstance(err, aiohttp.ClientConnectorError) or attempt == max_attempts - 1:
                     raise
-                # Without its traceback, which holds this frame (see phase 2).
-                last_socket_err = err.with_traceback(None)
+                stale.append(err)
                 ctx = req_ctx.get()
                 logger.info(
                     "http_retry",
