@@ -24,6 +24,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.app_config_store import CONFIG_WRITE_LOCK_SQL, AppConfigStore
+from serving.config.provider_names import current_provider_name, stored_provider_names
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
@@ -336,6 +337,11 @@ WHERE provider IS NOT NULL
   )
 ORDER BY provider
 """
+
+
+def _with_current_provider(row: asyncpg.Record) -> Row:
+    """A stored row as a dict, its ``provider`` under the name it goes by now."""
+    return {**row, "provider": current_provider_name(row["provider"])}
 
 
 def _preferences_subset(column: str, *keys: str) -> str:
@@ -5053,12 +5059,19 @@ class PostgresOperationalStore(
         return [dict(r) for r in rows]
 
     async def list_disabled_providers(self) -> list[Row]:
-        """Return all disabled-provider rows ordered by provider."""
+        """Return all disabled-provider rows ordered by provider.
+
+        One row per provider, under its current name: a provider switched off
+        under a name it no longer goes by stays off.
+        """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT provider, updated_at, updated_by FROM disabled_providers ORDER BY provider"
             )
-        return [dict(r) for r in rows]
+        by_provider: dict[str, Row] = {}
+        for row in map(_with_current_provider, rows):
+            by_provider.setdefault(row["provider"], row)
+        return [by_provider[provider] for provider in sorted(by_provider)]
 
     async def set_provider_disabled(self, provider: str, updated_by: str | None) -> None:
         """Mark an upstream provider disabled (upsert)."""
@@ -5068,16 +5081,20 @@ class PostgresOperationalStore(
                 "VALUES ($1, NOW(), $2) "
                 "ON CONFLICT (provider) DO UPDATE SET "
                 "updated_at = NOW(), updated_by = EXCLUDED.updated_by",
-                provider,
+                current_provider_name(provider),
                 updated_by,
             )
 
     async def clear_provider_disabled(self, provider: str) -> bool:
-        """Re-enable a provider by deleting its row. Returns True if removed."""
+        """Re-enable a provider by deleting its row. Returns True if removed.
+
+        A row stored under a former name of the provider goes too, or the
+        provider would stay off.
+        """
         async with self._pool.acquire() as conn:
             tag = await conn.execute(
-                "DELETE FROM disabled_providers WHERE provider = $1",
-                provider,
+                "DELETE FROM disabled_providers WHERE provider = ANY($1::text[])",
+                stored_provider_names(provider),
             )
         return _parse_command_tag_count(tag) > 0
 
@@ -5243,7 +5260,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_configs WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_configs(self) -> list[Row]:
         """Return all provider route override rows ordered by model_id and route_id."""
@@ -5254,7 +5271,7 @@ class PostgresOperationalStore(
                 "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def _guard_nimbus_target(
         self,
@@ -5378,7 +5395,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_candidates WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_candidates(self) -> list[Row]:
         """Return all runtime provider route candidate rows ordered by model and route."""
@@ -5389,7 +5406,7 @@ class PostgresOperationalStore(
                 "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def upsert_provider_route_candidate(
         self,

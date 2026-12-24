@@ -48,6 +48,7 @@ from serving.config.app_config import cleared_by_admin, config_value
 from serving.config.app_config_registry import static_entry
 from serving.config.lab_machines import LAB_MACHINE_ID_PATTERN, is_valid_machine_id
 from serving.config.provider_labels import DISPLAY_NAME_METADATA_KEY
+from serving.config.provider_names import assign_kind_to_provider, current_provider_name
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.model_access import default_required_role_for_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
@@ -316,12 +317,18 @@ def register_adapter_factory(
     factory: Callable[[dict[str, Any]], Any],
     *,
     override: bool = False,
+    provider: str | None = None,
 ) -> None:
     """Register a trusted startup extension's adapter factory.
 
     Factories receive ModelConfig keyword arguments before built-in defaults.
     A built-in kind requires an explicit override; an extension kind can only
     be registered once. The kind also becomes a reserved provider label.
+
+    *provider* names the provider the kind's routes belong to when that is not
+    the kind itself: they carry its label, draw on its keys and are switched off
+    with it, and a route stored under the kind's name is read as its. Only an
+    extension's own kind can be given one.
     """
     if not isinstance(kind, str) or not _PROVIDER_LABEL_RE.fullmatch(kind):
         raise ValueError("Adapter kind must be a lowercase slug (max 64 characters)")
@@ -333,6 +340,12 @@ def register_adapter_factory(
         raise ValueError(f"Adapter kind is reserved: {kind}")
     if kind in _BUILT_IN_ADAPTER_KINDS and not override:
         raise ValueError(f"Overriding built-in adapter kind {kind!r} requires override=True")
+    if provider is not None and provider != kind:
+        if not isinstance(provider, str) or not _PROVIDER_LABEL_RE.fullmatch(provider):
+            raise ValueError("Provider must be a lowercase slug (max 64 characters)")
+        if kind in _BUILT_IN_ADAPTER_KINDS:
+            raise ValueError(f"Built-in adapter kind {kind!r} is its own provider")
+        assign_kind_to_provider(kind, provider)
     ADAPTER_FACTORIES[kind] = factory
     RESERVED_PROVIDER_LABELS.add(kind)
     logger.info(
@@ -959,7 +972,8 @@ def _check_provider_label(
     canonical = (
         "openai" if kind == "openai_compat" and model.get("provider") == "openai" else base_kind
     )
-    if label != canonical and label in RESERVED_PROVIDER_LABELS:
+    canonical = current_provider_name(canonical)
+    if current_provider_name(label) != canonical and label in RESERVED_PROVIDER_LABELS:
         raise RegistryConfigError(
             f"provider is reserved by a built-in provider; pick a distinct label such as "
             f"{canonical}-1 ({where})"
@@ -1139,6 +1153,8 @@ def parse_route_provider_label(
             f"Route provider label {raw_label!r} for model {model_id!r} must use "
             f"lowercase letters, numbers, dashes, or underscores (max 64 chars)"
         )
+    # A label written while the kind was a provider of its own.
+    raw_label = current_provider_name(raw_label)
     if raw_label != canonical_provider and raw_label in RESERVED_PROVIDER_LABELS:
         raise ValueError(
             f"Route provider label {raw_label!r} for model {model_id!r} is reserved "
@@ -1235,7 +1251,7 @@ def route_key_provider(model: dict[str, Any], route: dict[str, Any]) -> str:
     if kind == "openai_compat" and model.get("provider") == "openai":
         canonical_provider = "openai"
     else:
-        canonical_provider = provider_for_cfg
+        canonical_provider = current_provider_name(provider_for_cfg)
     provider_label, _ = parse_route_provider_label(route, canonical_provider, str(model.get("id")))
     route_metadata = dict(model.get("route_metadata") or {})
     if isinstance(route.get("route_metadata"), dict):
@@ -1614,7 +1630,7 @@ def register_from_models_document(
                 if kind == "openai_compat" and top_cfg.get("provider") == "openai":
                     canonical_provider = "openai"
                 else:
-                    canonical_provider = provider_for_cfg
+                    canonical_provider = current_provider_name(provider_for_cfg)
                 # A route may relabel itself so that endpoints sharing a kind
                 # (e.g. two local GPU boxes on vLLM) stay separate cohorts in
                 # api_logs and every provider-scoped dashboard view.

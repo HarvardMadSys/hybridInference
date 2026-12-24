@@ -42,6 +42,7 @@ from serving.config.batch_routes import (
 from serving.config.nimbus_catalog import validate_override, validate_target
 from serving.config.nimbus_instances import load_document as load_nimbus_document
 from serving.config.offload_routes import decode_offload_policy, offload_route_setting_key
+from serving.config.provider_names import current_provider_name
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import VALID_ROLES
@@ -924,7 +925,7 @@ def _target_provider_from_request(
     upstream_provider: str,
     openrouter_provider: str | None,
 ) -> str:
-    provider = upstream_provider.strip()
+    provider = current_provider_name(upstream_provider.strip())
     pin = openrouter_provider.strip().lower() if openrouter_provider else None
     if not provider:
         raise HTTPException(status_code=422, detail="upstream_provider must not be blank")

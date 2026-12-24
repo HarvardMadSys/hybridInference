@@ -23,6 +23,7 @@ from serving.adapters.key_pool import KeyPool
 from serving.adapters.openrouter import openrouter_attribution_headers
 from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map
 from serving.adapters.upstream_limiter import is_local_endpoint
+from serving.config.provider_names import current_provider_name
 from serving.config.settings import ROUTE_TYPE_ORDER, get_settings, parse_provider_route_types
 from serving.servers.registry import (
     ADAPTER_FACTORIES,
@@ -174,7 +175,12 @@ _SAME_PROVIDER_PROTOCOL_FIELDS: frozenset[str] = frozenset(
 
 def route_type_policy() -> dict[str, frozenset[str]]:
     """Return the parsed provider-to-allowed-route-types policy from settings."""
-    return parse_provider_route_types(get_settings().provider_route_types)
+    policy = parse_provider_route_types(get_settings().provider_route_types)
+    # An entry that names an adapter kind now belonging to a provider limits that
+    # provider, unless the provider has an entry of its own.
+    return {current_provider_name(name): allowed for name, allowed in policy.items()} | {
+        name: allowed for name, allowed in policy.items() if name == current_provider_name(name)
+    }
 
 
 def allowed_route_types(provider: str, policy: Mapping[str, frozenset[str]]) -> list[str]:
@@ -1193,6 +1199,8 @@ def _validate_endpoint_target_and_admission(spec: EndpointSpec, target: Provider
     elif (
         base_kind != target_base_kind
         and base_kind != "openai_compat"
+        # A provider may have a second kind, and a route keeps the one it was built with.
+        and current_provider_name(base_kind) != target.provider
         and not (
             spec.origin == "catalog_override"
             and base_kind not in ADAPTER_FACTORIES

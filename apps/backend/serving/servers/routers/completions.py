@@ -45,6 +45,7 @@ from serving.config.batch_routes import (
     batch_route_refusal,
     batch_scope_paused,
 )
+from serving.config.provider_names import current_provider_name
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.experiments.edge import capture_for
@@ -1620,6 +1621,8 @@ async def execute_chat(
     pin_provider = ctx.origin.headers.get("X-Route-Pin")
     if pin_provider and not user_ctx.get("is_admin", False):
         pin_provider = None  # silently ignore for non-admin
+    if pin_provider:
+        pin_provider = current_provider_name(pin_provider)
 
     # Typed routing context. Enriched once the adapter response surfaces its
     # ``_routing`` dict via ``merge_adapter_routing``. Frozen — every
