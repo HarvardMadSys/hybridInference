@@ -4,6 +4,17 @@ import type { ConsentCopy } from './site-config-document.server';
 
 export interface RuntimeSiteConfig {
   consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
+  reportPanels?: Partial<
+    Record<
+      | 'usage_insights'
+      | 'user_portraits'
+      | 'automation_score'
+      | 'duplicate_accounts'
+      | 'content_export'
+      | 'research_export',
+      string
+    >
+  >;
   identityClients?: Readonly<Record<string, string>>;
   accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;

@@ -82,6 +82,22 @@ const runtimeDocument = {
 };
 
 describe('resolveRuntimeSiteConfig', () => {
+  it('accepts known report labels and drops malformed or unknown report options', () => {
+    expect(resolveRuntimeSiteConfig(runtimeDocument).reportPanels).toBeUndefined();
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        report_panels: { user_portraits: 'History', unknown_panel: 'Ignore' },
+      }).reportPanels,
+    ).toEqual({ user_portraits: 'History' });
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        report_panels: { automation_score: { enabled: true } },
+      }).reportPanels,
+    ).toBeUndefined();
+  });
+
   it('reads a phone-input policy only while the gateway publishes one', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).phoneAuthPolicy).toBeUndefined();
     expect(

@@ -737,7 +737,7 @@ export function RequestsTab({
   const [exportIncludeContent, setExportIncludeContent] = useState(false);
   // Offered while the deployment asks for research consent: the export then
   // takes only what accounts sent after consenting.
-  const { features } = useSiteConfig();
+  const { reportPanels } = useSiteConfig();
   const [exportResearchOnly, setExportResearchOnly] = useState(false);
   const [exportLoading, setExportLoading] = useState(false);
   const clearConfirmation = useConfirmAction();
@@ -1257,16 +1257,18 @@ export function RequestsTab({
                 className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
               />
             </label>
-            <label className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={exportIncludeContent}
-                onChange={(e) => setExportIncludeContent(e.target.checked)}
-                className="rounded border-gray-300"
-              />
-              Include prompt &amp; response
-            </label>
-            {features.researchConsent && (
+            {reportPanels?.content_export && (
+              <label className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportIncludeContent}
+                  onChange={(e) => setExportIncludeContent(e.target.checked)}
+                  className="rounded border-gray-300"
+                />
+                {reportPanels.content_export}
+              </label>
+            )}
+            {reportPanels?.research_export && (
               <label
                 className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none"
                 title="Only requests sent after their account consented to research use, with accounts named by id alone (no name or email). Accounts that never consented are left out."
@@ -1277,7 +1279,7 @@ export function RequestsTab({
                   onChange={(e) => setExportResearchOnly(e.target.checked)}
                   className="rounded border-gray-300"
                 />
-                Research consent only
+                {reportPanels.research_export}
               </label>
             )}
             <div className="ml-auto flex items-center gap-2 pb-2">
@@ -1318,9 +1320,10 @@ export function RequestsTab({
                       requestType: reqType === 'all' ? undefined : reqType,
                       source,
                       batchId: (isBatch && reqBatchFilter) || undefined,
-                      includeContent: exportIncludeContent || undefined,
+                      includeContent:
+                        (reportPanels?.content_export && exportIncludeContent) || undefined,
                       researchConsent:
-                        (features.researchConsent && exportResearchOnly) || undefined,
+                        (reportPanels?.research_export && exportResearchOnly) || undefined,
                     });
                     setShowExportPanel(false);
                     // The browser takes the download from here, and the console

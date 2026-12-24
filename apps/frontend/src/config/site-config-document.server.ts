@@ -5,6 +5,7 @@
 
 import { z } from 'zod';
 import { branding as buildTimeBranding, type Branding } from './branding';
+import reportManifest from '@/report-ui/active/manifest.json';
 import { buildTimeSiteConfig, type RuntimeSiteConfig } from './site-config';
 import { SiteConfigLoadError } from './site-config-error';
 
@@ -266,6 +267,17 @@ const versionedSiteConfigDocumentSchema = z
     sso: ssoStateSchema.nullish(),
     accounting: accountingSchema,
     consent_terms: consentTerms.optional(),
+    report_panels: z
+      .object({
+        usage_insights: text.optional(),
+        user_portraits: text.optional(),
+        automation_score: text.optional(),
+        duplicate_accounts: text.optional(),
+        content_export: text.optional(),
+        research_export: text.optional(),
+      })
+      .optional()
+      .catch(undefined),
     identity_clients: z.record(z.string(), text).optional(),
   })
   // Unknown *top-level* keys are ignored rather than refused, and the asymmetry
@@ -352,6 +364,7 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
     ...(document.features.research_consent && document.consent_terms
       ? { consentTerms: document.consent_terms }
       : {}),
+    ...(document.report_panels ? { reportPanels: document.report_panels } : {}),
     ...(document.identity_clients ? { identityClients: document.identity_clients } : {}),
     agentsUrl: '',
     openinfraUrl: '',
@@ -367,7 +380,7 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       // explicit public URL or a configured local proxy.
       agents: false,
       // Opt-in only: publishing usage stats needs an explicit true.
-      publicStats: document.features.public_stats === true,
+      publicStats: reportManifest.publicStats && document.features.public_stats === true,
       // Opt-in only, the same way: publishing server metrics needs an explicit true.
       openinfra: document.features.openinfra === true,
       // Opt-out: only an explicit false turns organizations off.

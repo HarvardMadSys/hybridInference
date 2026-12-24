@@ -18,14 +18,14 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { hasRole } from '@/components/providers/AuthProvider';
+import type { RowScore, RowLabels } from '@/report-ui/contract';
+import { useReports } from '@/report-ui/useReports';
 import { useMoney } from '@/lib/hooks/useMoney';
 import type {
   AdminModelVisibilityItem,
   AdminUser,
   UpdateUserData,
   UserAskQuestionFraction,
-  UserAutomationScore,
-  UserLabels,
   UserDetail,
   UserTurnAverages,
 } from '@/lib/api/admin';
@@ -43,9 +43,9 @@ interface UserTableProps {
   costHistories: Record<string, CostHistoryPoint[]>;
   turnAverages: Record<string, UserTurnAverages>;
   askQuestionFractions: Record<string, UserAskQuestionFraction>;
-  automationScores: Record<string, UserAutomationScore>;
+  automationScores: Record<string, RowScore>;
   /** Each account's model-written labels (Users → Portraits); not tags. */
-  userLabels?: Record<string, UserLabels>;
+  userLabels?: Record<string, RowLabels>;
   scoreState: 'idle' | 'loading' | 'loaded';
   scoreSortDir: 'desc' | 'asc' | null;
   onScoreHeader: () => void;
@@ -221,6 +221,8 @@ export function UserTable(props: UserTableProps) {
   // Metric columns actually rendered, in table order. The 7-day trend also
   // needs the comfortable density.
   const hidden = new Set(hiddenColumns);
+  const { automation } = useReports();
+  if (!automation) hidden.add('automation');
   const visibleGroups = COLUMN_GROUPS.map((g) => ({
     label: g.label === 'Spend (USD)' ? `Spend (${money.currency})` : g.label,
     ids: g.columns

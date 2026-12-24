@@ -6989,62 +6989,6 @@
     "source": "Nickname updated successfully!",
     "text": "昵称已更新！"
   },
-  "stats.active_per_week": {
-    "source": "Active per week",
-    "text": "每周活跃数"
-  },
-  "stats.agents.all": {
-    "source": "All agents",
-    "text": "全部 Agent"
-  },
-  "stats.agents.also_seen_one": {
-    "source": "Also seen: {count} chat app ({names}).",
-    "text": "另外还出现了 {count} 个聊天应用（{names}）。"
-  },
-  "stats.agents.also_seen_other": {
-    "source": "Also seen: {count} chat apps ({names}).",
-    "text": "另外还出现了 {count} 个聊天应用（{names}）。"
-  },
-  "stats.agents.col_accounts": {
-    "source": "Accounts",
-    "text": "账户数"
-  },
-  "stats.agents.col_agent": {
-    "source": "Agent",
-    "text": "Agent"
-  },
-  "stats.agents.col_kind": {
-    "source": "Kind",
-    "text": "类型"
-  },
-  "stats.agents.intro": {
-    "source": "Requests named {clients} distinct clients in their User-Agent header, counting each name once across versions and platforms. Matching those names and system prompts against known tools gives {products} agent products.",
-    "text": "请求的 User-Agent 头里出现了 {clients} 个不同的客户端，同一个名字的不同版本和平台只算一次。把这些名字和系统提示词与已知工具对照，可以识别出 {products} 个 Agent 产品。"
-  },
-  "stats.agents.kind_coding": {
-    "source": "Coding",
-    "text": "编程"
-  },
-  "stats.agents.kind_general": {
-    "source": "General-purpose",
-    "text": "通用"
-  },
-  "stats.agents.known": {
-    "source": "Known agent products",
-    "text": "已识别的 Agent 产品"
-  },
-  "stats.agents.products": {
-    "source": "Agent products",
-    "text": "Agent 产品"
-  },
-  "stats.agents.share": {
-    "source": "Share of tokens by kind of client",
-    "text": "各类客户端的 token 占比"
-  },
-  "stats.agents.title": {
-    "source": "Agents calling the API",
-    "text": "调用 API 的 Agent"
-  },
   "stats.continent.af": {
     "source": "Africa",
     "text": "非洲"
@@ -7073,70 +7017,6 @@
     "source": "South America",
     "text": "南美洲"
   },
-  "stats.countries.all": {
-    "source": "Every country and territory seen",
-    "text": "出现过的所有国家和地区"
-  },
-  "stats.countries.any": {
-    "source": "Any traffic",
-    "text": "有请求"
-  },
-  "stats.countries.fewer": {
-    "source": "Fewer requests",
-    "text": "请求较少"
-  },
-  "stats.countries.intro": {
-    "source": "Requests came from {count} countries and territories on {continents} continents.",
-    "text": "请求来自 {continents} 个大洲的 {count} 个国家和地区。"
-  },
-  "stats.countries.intro_and_since": {
-    "source": "{intro} {since}",
-    "text": "{intro}{since}"
-  },
-  "stats.countries.legend": {
-    "source": "Hover or tap a country on the map, or hover a code, for its name.",
-    "text": "把鼠标移到或点按地图上的国家，或把鼠标移到代码上，可以看到名称。"
-  },
-  "stats.countries.map": {
-    "source": "World map of the {count} countries and territories requests came from, shaded by how many requests each sent. The list below names them all.",
-    "text": "世界地图，标出了发出请求的 {count} 个国家和地区，并按各自的请求数着色。下面的列表列出了全部名称。"
-  },
-  "stats.countries.map_share": {
-    "source": "{share} of requests",
-    "text": "占请求的 {share}"
-  },
-  "stats.countries.min": {
-    "source": "{min}+ requests",
-    "text": "请求 {min} 次以上"
-  },
-  "stats.countries.min_week": {
-    "source": "{min}+ requests that week",
-    "text": "当周请求 {min} 次以上"
-  },
-  "stats.countries.more": {
-    "source": "More requests",
-    "text": "请求较多"
-  },
-  "stats.countries.none": {
-    "source": "No requests",
-    "text": "没有请求"
-  },
-  "stats.countries.since": {
-    "source": "Country counts start on {date}.",
-    "text": "国家和地区的统计从 {date} 开始。"
-  },
-  "stats.countries.title": {
-    "source": "Countries and territories",
-    "text": "国家和地区"
-  },
-  "stats.countries.top": {
-    "source": "Share of requests, top {count}",
-    "text": "请求占比，前 {count} 名"
-  },
-  "stats.error": {
-    "source": "Usage stats could not be loaded. Try again in a few minutes.",
-    "text": "使用统计加载失败，过几分钟再试试。"
-  },
   "stats.kind.chat": {
     "source": "Chat apps",
     "text": "聊天应用"
@@ -7157,38 +7037,6 @@
     "source": "General-purpose agents",
     "text": "通用 Agent"
   },
-  "stats.languages.accounts": {
-    "source": "Accounts writing in each language",
-    "text": "使用各语言的账户数"
-  },
-  "stats.languages.intro": {
-    "source": "We detected {count} languages in the messages people send. English comes first, but {non_english} of the {classified} accounts we could classify also wrote in another language. The count comes from a sample of {sampled} messages, so it is a lower bound.",
-    "text": "我们在用户发送的消息里识别出 {count} 种语言。英语排第一，但在 {classified} 个能识别语言的账户中，有 {non_english} 个也用过其他语言。这个数字来自 {sampled} 条消息的抽样，所以只是下限。"
-  },
-  "stats.languages.show_all": {
-    "source": "Show all {count} languages",
-    "text": "显示全部 {count} 种语言"
-  },
-  "stats.languages.show_top": {
-    "source": "Show the top {count}",
-    "text": "只显示前 {count} 种"
-  },
-  "stats.languages.title": {
-    "source": "Languages people write in",
-    "text": "大家用什么语言写作"
-  },
-  "stats.languages.weekly": {
-    "source": "Languages detected per week",
-    "text": "每周识别出的语言数"
-  },
-  "stats.loading": {
-    "source": "Loading usage stats…",
-    "text": "正在加载使用统计…"
-  },
-  "stats.measure": {
-    "source": "Measure",
-    "text": "统计口径"
-  },
   "stats.meta_description": {
     "source": "Tokens served, countries, languages and agents on {app_name}, refreshed daily.",
     "text": "{app_name} 处理的 token、请求来源国家、写作语言和调用 Agent，每天更新。"
@@ -7197,153 +7045,9 @@
     "source": "Usage stats | {app_name}",
     "text": "使用统计 | {app_name}"
   },
-  "stats.method.accounts": {
-    "source": "Accounts.",
-    "text": "账户。"
-  },
-  "stats.method.accounts_body": {
-    "source": "Approved users are accounts that have been let in; the waiting list is sign-ups still waiting for review. Both are counted when the snapshot is made.",
-    "text": "“已通过的用户”是已经放行的账户；“等待审核”是还在排队审核的注册申请。两者都按生成快照那一刻的数字计算。"
-  },
-  "stats.method.agents": {
-    "source": "Agents.",
-    "text": "Agent。"
-  },
-  "stats.method.agents_body": {
-    "source": "A client is the product name at the start of the User-Agent header, ignoring version and platform; generic HTTP libraries, SDKs and browsers are not counted. A client or product needs {min_requests} successful requests to count. Account counts below {min_accounts} are shown as “{withheld}”.",
-    "text": "客户端指 User-Agent 头开头的产品名，忽略版本和平台；通用的 HTTP 库、SDK 和浏览器不计入。一个客户端或产品至少要有 {min_requests} 次成功请求才会被统计。账户数少于 {min_accounts} 时显示为“{withheld}”。"
-  },
-  "stats.method.countries": {
-    "source": "Countries.",
-    "text": "国家和地区。"
-  },
-  "stats.method.countries_body": {
-    "source": "Each request's IP address is geolocated when it is logged; only the country is kept. Addresses that cannot be placed are left out.",
-    "text": "每个请求在记录日志时会根据 IP 地址定位，只保留国家或地区。无法定位的地址不计入。"
-  },
-  "stats.method.languages": {
-    "source": "Languages.",
-    "text": "语言。"
-  },
-  "stats.method.languages_body": {
-    "source": "Each week we sample up to 8 distinct messages per account, strip code and markup, and identify the language of each sentence with fastText's lid.176 model. A language counts for an account when at least two sampled messages are mainly in it. Romanized writing, such as Hindi in Latin script, cannot be detected.",
-    "text": "每周从每个账户最多抽取 8 条不同的消息，去掉代码和标记后，用 fastText 的 lid.176 模型逐句识别语言。一个账户至少有两条抽样消息主要使用某种语言，才算这个账户用了这种语言。用拉丁字母书写的语言（比如用拉丁字母写的印地语）无法识别。"
-  },
-  "stats.method.models": {
-    "source": "Models.",
-    "text": "模型。"
-  },
-  "stats.method.models_body": {
-    "source": "Each request counts under the model it named, so an alias counts as its model and an auto model as itself, not the model chosen to serve it. Models not offered to the public, and models since retired, are counted together as “{other}”.",
-    "text": "每个请求都记在它指定的模型名下：别名记在对应的模型上，自动模型记在它自己名下，而不是实际处理请求的那个模型。没有对外开放的模型和已经下线的模型，统一算作“{other}”。"
-  },
-  "stats.method.title": {
-    "source": "How these numbers are counted",
-    "text": "这些数字是怎么统计的"
-  },
-  "stats.method.tokens": {
-    "source": "Tokens.",
-    "text": "Token。"
-  },
-  "stats.method.tokens_body": {
-    "source": "Successful requests only, excluding our own health checks. Input counts the whole prompt, including cached prefixes. Weeks start on Monday (UTC).",
-    "text": "只统计成功的请求，不包括我们自己的健康检查。输入 token 按完整的提示词计算，缓存命中的前缀也算在内。每周从周一开始（UTC）。"
-  },
-  "stats.model": {
-    "source": "Model",
-    "text": "模型"
-  },
-  "stats.models.bars_requests": {
-    "source": "{model}, requests per day. Busiest day {date}: {value} requests.",
-    "text": "{model}，每日请求数。最忙的一天是 {date}：{value} 次请求。"
-  },
-  "stats.models.bars_tokens": {
-    "source": "{model}, tokens per day. Busiest day {date}: {value} tokens.",
-    "text": "{model}，每日 token 数。最忙的一天是 {date}：{value} 个 token。"
-  },
-  "stats.models.footnote": {
-    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn fainter. Hover or focus a row's bars for a day's value.",
-    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，画得淡一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
-  },
-  "stats.models.intro": {
-    "source": "Requests and tokens per day for each of the {count} models we offer.",
-    "text": "我们提供的 {count} 个模型每天的请求数和 token 数。"
-  },
-  "stats.models.intro_and_top": {
-    "source": "{intro} {top}",
-    "text": "{intro}{top}"
-  },
-  "stats.models.intro_with_other": {
-    "source": "Requests and tokens per day for each of the {count} models we offer, with every other model counted together.",
-    "text": "我们提供的 {count} 个模型每天的请求数和 token 数，其余模型合并统计。"
-  },
-  "stats.models.other": {
-    "source": "Other models",
-    "text": "其他模型"
-  },
-  "stats.models.per_day": {
-    "source": "Per day",
-    "text": "每日"
-  },
-  "stats.models.requests_per_day": {
-    "source": "Requests per day, by model",
-    "text": "各模型每日请求数"
-  },
-  "stats.models.share": {
-    "source": "Share",
-    "text": "占比"
-  },
-  "stats.models.title": {
-    "source": "Traffic by model",
-    "text": "各模型的流量"
-  },
-  "stats.models.tokens_per_day": {
-    "source": "Tokens per day, by model",
-    "text": "各模型每日 token 数"
-  },
-  "stats.models.top": {
-    "source": "{model} served {share} of all tokens.",
-    "text": "其中 {model} 处理了全部 token 的 {share}。"
-  },
-  "stats.models.value_request_one": {
-    "source": "{value} request",
-    "text": "{value} 次请求"
-  },
-  "stats.models.value_request_other": {
-    "source": "{value} requests",
-    "text": "{value} 次请求"
-  },
-  "stats.models.value_token_one": {
-    "source": "{value} token",
-    "text": "{value} 个 token"
-  },
-  "stats.models.value_token_other": {
-    "source": "{value} tokens",
-    "text": "{value} 个 token"
-  },
   "stats.partial_day": {
     "source": "{date} · partial day",
     "text": "{date} · 不完整的一天"
-  },
-  "stats.partial_note": {
-    "source": "The first and last days are partial and drawn fainter.",
-    "text": "第一天和最后一天的数据不完整，画得淡一些。"
-  },
-  "stats.partial_week": {
-    "source": "Partial week",
-    "text": "不完整的一周"
-  },
-  "stats.requests": {
-    "source": "Requests",
-    "text": "请求"
-  },
-  "stats.requests_per_day": {
-    "source": "Requests per day",
-    "text": "每日请求数"
-  },
-  "stats.subtitle": {
-    "source": "Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.",
-    "text": "谁在用、我们提供了多少服务、请求来自哪里、大家用什么语言写作、又是哪些 Agent 在发请求。只展示汇总数据，每天更新。"
   },
   "stats.tile.agents": {
     "source": "Agent clients",
@@ -7353,14 +7057,6 @@
     "source": "{multi} used by more than one account; {products} known agent products",
     "text": "{multi} 个被多个账户使用；已识别 {products} 个 Agent 产品"
   },
-  "stats.tile.approved": {
-    "source": "Approved users",
-    "text": "已通过的用户"
-  },
-  "stats.tile.approved_note": {
-    "source": "Accounts with access to the API",
-    "text": "有权使用 API 的账户"
-  },
   "stats.tile.countries": {
     "source": "Countries & territories",
     "text": "国家和地区"
@@ -7369,18 +7065,6 @@
     "source": "{count} with {min}+ requests, on {continents} continents",
     "text": "其中 {count} 个请求数达到 {min} 次以上，分布在 {continents} 个大洲"
   },
-  "stats.tile.languages": {
-    "source": "Languages",
-    "text": "语言"
-  },
-  "stats.tile.languages_none": {
-    "source": "Not measured on this deployment",
-    "text": "这个部署没有统计这一项"
-  },
-  "stats.tile.languages_note": {
-    "source": "{count} of {classified} classified accounts also write in a language other than English",
-    "text": "在 {classified} 个能识别语言的账户中，有 {count} 个还会用英语以外的语言"
-  },
   "stats.tile.tokens": {
     "source": "Tokens served",
     "text": "已处理的 token"
@@ -7388,42 +7072,6 @@
   "stats.tile.tokens_note": {
     "source": "{requests} requests from {accounts} accounts",
     "text": "来自 {accounts} 个账户的 {requests} 次请求"
-  },
-  "stats.tile.waiting": {
-    "source": "Waiting list",
-    "text": "等待审核"
-  },
-  "stats.tile.waiting_none": {
-    "source": "No sign-ups are waiting for review",
-    "text": "目前没有待审核的注册申请"
-  },
-  "stats.tile.waiting_note": {
-    "source": "Sign-ups waiting for review",
-    "text": "等待审核的注册申请"
-  },
-  "stats.tiles.since": {
-    "source": "Totals since {since}. The charts below cover the last {days} days.",
-    "text": "自 {since} 起的累计数字。下方图表只显示最近 {days} 天。"
-  },
-  "stats.title": {
-    "source": "{app_name} usage stats",
-    "text": "{app_name} 使用统计"
-  },
-  "stats.tokens": {
-    "source": "Tokens",
-    "text": "Token"
-  },
-  "stats.tokens.intro": {
-    "source": "{tokens} tokens over {days} days: {input} input and {output} output. Agents resend their whole conversation on every turn, so input dominates, and at least {cached} of it was served from the prompt cache.",
-    "text": "{days} 天里共处理 {tokens} 个 token：输入 {input}，输出 {output}。Agent 每一轮都会把整段对话重新发一遍，所以输入占了大头，其中至少 {cached} 来自提示词缓存。"
-  },
-  "stats.tokens_per_day": {
-    "source": "Tokens per day",
-    "text": "每日 token 数"
-  },
-  "stats.tooltip_tokens": {
-    "source": "{total} ({input} in, {output} out)",
-    "text": "{total}（输入 {input}，输出 {output}）"
   },
   "stats.unavailable": {
     "source": "Usage stats are not published for this site yet.",
@@ -7436,14 +7084,6 @@
   "stats.week_of_partial": {
     "source": "Week of {date} · partial",
     "text": "{date} 这一周 · 不完整"
-  },
-  "stats.window": {
-    "source": "{start} – {end} · {days} days · updated {updated}",
-    "text": "{start} – {end} · 共 {days} 天 · 更新于 {updated}"
-  },
-  "stats.withheld": {
-    "source": "fewer than {count}",
-    "text": "少于 {count}"
   },
   "team.avatar_label": {
     "source": "Placeholder avatar for {name}",
