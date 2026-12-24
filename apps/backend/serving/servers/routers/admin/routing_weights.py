@@ -29,7 +29,6 @@ from serving.servers.routers.admin._common import (
     nimbus_engine,
     raw_route_entries,
 )
-from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 
 router = APIRouter(prefix="/admin")
 
@@ -286,7 +285,9 @@ async def _change_route_weight(
             strategy = _strategy_for_model(services, model_id)
             overrides = await _overrides_for_model(op_store, model_id)
         else:
-            snapshot = await StrategySnapshot.read(store, op_store, model_id)
+            snapshot = await provider_routes.read_strategy_snapshot(
+                services, store, op_store, model_id
+            )
             view, _ = await provider_routes._strategy_view(
                 services, op_store, snapshot, strict=False
             )

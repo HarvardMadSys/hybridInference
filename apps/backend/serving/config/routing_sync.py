@@ -261,11 +261,16 @@ class RoutingSynchronizer:
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
                 return False
             if is_initial_pass and failed:
+                # A model that published, now or while boot restored it, serves
+                # under its stored policy and is only tried again.
+                gate = reconciler.security_gate
                 fenced = (
                     sorted(self._known_canonical_models())
                     if PROVIDERS in failed
                     else sorted(
-                        mid for mid in failed if mid not in _META_SCOPES and mid not in unresolved
+                        mid
+                        for mid in failed
+                        if mid not in _META_SCOPES and not gate.has_stored_policy(mid)
                     )
                 )
                 if fenced:

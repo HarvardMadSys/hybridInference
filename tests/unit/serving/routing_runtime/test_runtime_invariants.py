@@ -10,14 +10,16 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException
 
 from routing.config import Deployment, RoutingConfig, RoutingParameter
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.manager import RoutingManager
 from routing.routewise.hedging import HedgedAdapter
 from routing.routewise.router import RouteWiseRouter
-from serving.adapters import dynamic_keys, provider_registry
+from serving.adapters import ModelConfig, dynamic_keys, provider_registry
 from serving.adapters.provider_registry import RuntimeProviderDefinition
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.audit import AuditActor
 from serving.config import app_config
 from serving.config.route_states import RouteState, RouteStateResolver
@@ -34,8 +36,11 @@ from tests.fixtures.routing_runtime import (
     KEY,
     MESSAGES_PATH,
     MODEL_ID,
+    PRICING,
     ControlledAdapter,
+    FakeConfigStore,
     FakeSyncPool,
+    InMemoryVersionedRoutingDB,
     activate_nimbus,
     chat_request,
     completions_client,
@@ -128,6 +133,273 @@ async def test_startup_fence_fails_closed_until_authoritative_publish(
     async with completions_client(services) as client:
         ok_resp = await client.post(CHAT_PATH, json=chat_request())
     assert (ok_resp.status_code, cloud.chat_calls) == (200, 1)
+
+
+async def _start(
+    services: Any, db: InMemoryVersionedRoutingDB, store: Any, rec: Any
+) -> RoutingSynchronizer:
+    """Restore the stored rows and check them once, as a process does before it serves."""
+    await rec.reconcile_all(op_store=store, start_managed=True, is_cold_start=True)
+    sync = RoutingSynchronizer(services, FakeSyncPool(db))
+    await sync.refresh()
+    return sync
+
+
+def _catalog_plan(name: str, port: int) -> ControlledAdapter:
+    return ControlledAdapter(
+        ModelConfig(
+            name=MODEL_ID,
+            id=MODEL_ID,
+            endpoint_id=name,
+            provider="chutes",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key=KEY,
+            deployment_type="provider_api",
+            pricing=PRICING,
+            provider_type="concurrency",
+            concurrency={"limit": 4},
+        )
+    )
+
+
+def _stored_address(route_id: str, port: int) -> dict[str, Any]:
+    return {
+        "model_id": MODEL_ID,
+        "route_id": route_id,
+        "provider": "chutes",
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "api_key_id": "k-cloud",
+        "provider_model_id": "upstream/qwen3",
+    }
+
+
+def _calls(adapter: Any) -> int:
+    return adapter.chat_calls + adapter.stream_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_row", ["host", "strategy"])
+async def test_a_row_that_cannot_be_applied_leaves_the_model_serving_with_the_others(
+    monkeypatch: pytest.MonkeyPatch, bad_row: str
+) -> None:
+    """The first request after a start is served, and every other stored row holds for it."""
+    services, db, store, rec = make_default_world()
+    strategy_key = f"model_router_strategy:{MODEL_ID}"
+    del db.settings[strategy_key]
+    moved = make_catalog_endpoint("moved", 9101)
+    disabled = make_catalog_endpoint("disabled", 9102)
+    zeroed = make_catalog_endpoint("zeroed", 9103)
+    excluded = make_catalog_endpoint("excluded", 9104)
+    excluded.config.provider = "excluded-cloud"
+    routes = [moved, disabled, zeroed, excluded]
+
+    if bad_row == "host":
+        # A route added in Admin; its name does not resolve while the process starts.
+        # Nor does the new one of a route that was moved and given a weight of zero.
+        seed_cloud_candidate(db, route_id="added", base_url="http://gpu-box.invalid:9201/v1")
+        parked = make_catalog_endpoint("parked", 9106)
+        routes.append(parked)
+        db.configs[(MODEL_ID, "parked")] = {
+            **_stored_address("parked", 9302),
+            "base_url": "http://gpu-box.invalid:9302/v1",
+        }
+        db.weights[(MODEL_ID, f"{MODEL_ID}:chutes-api")] = 0.0
+        lookup = socket.getaddrinfo
+
+        def no_gpu_box(host: str, *args: Any, **kwargs: Any) -> Any:
+            if host == "gpu-box.invalid":
+                raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+            return lookup(host, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "getaddrinfo", no_gpu_box)
+    else:
+        # Switched to fixed in Admin; the catalog has a plan route since.
+        services.model_router_registry._configs[MODEL_ID] = {"router": "routewise"}
+        db.settings[strategy_key] = "fixed"
+        plan = _catalog_plan("plan", 9105)
+        db.route_states[(MODEL_ID, "plan")] = (True, False)
+        routes.append(plan)
+    services.router.register_route(MODEL_ID, [(adapter, 1.0) for adapter in routes])
+
+    db.configs[(MODEL_ID, "moved")] = _stored_address("moved", 9301)
+    db.route_states[(MODEL_ID, "disabled")] = (True, False)
+    db.weights[(MODEL_ID, "zeroed")] = 0.0
+    db.disabled_providers.add("excluded-cloud")
+    db.visibility_overrides[MODEL_ID] = "internal"
+    db.bump(MODEL_ID)
+    rec.seed_from_services()
+
+    sync = await _start(services, db, store, rec)
+    try:
+        async with completions_client(services, role="free") as client:
+            assert (await client.post(CHAT_PATH, json=chat_request())).status_code != 200
+        bundle = rec.live_table.resolve(MODEL_ID)
+        assert bundle is not None
+        now_at = next(ep.adapter for ep in bundle.endpoints if ep.spec.route_id == "moved")
+        assert now_at.config.base_url == "http://127.0.0.1:9301/v1"
+        assert _calls(now_at) == 0
+        assert bundle.route_table.eligible_adapters(MODEL_ID) == [(now_at, 1.0)]
+
+        async with completions_client(services, role="internal") as client:
+            answers = [
+                (await client.post(CHAT_PATH, json=chat_request())).status_code for _ in range(8)
+            ]
+        assert answers == [200] * 8
+        assert _calls(now_at) == 8
+        assert [_calls(adapter) for adapter in routes] == [0] * len(routes)
+
+        if bad_row == "host":
+            # Given its weight back, the moved route has its catalog address stand in.
+            del db.weights[(MODEL_ID, f"{MODEL_ID}:chutes-api")]
+            db.bump(MODEL_ID)
+            await sync.refresh()
+            bundle = rec.live_table.resolve(MODEL_ID)
+            assert (parked, 1.0) in bundle.route_table.eligible_adapters(MODEL_ID)
+    finally:
+        for managed in list(services.managed_routers):
+            await managed.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_nimbus_model_keeps_its_policy_when_its_stored_strategy_does_not_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model runs on its configured strategy, so the gate holds that one's cloud limit."""
+
+    async def decline(*_args: Any) -> Any:
+        raise EngineDeclined("declined_at_cutoff", ttft_left_ms=420.0, engine_request_id="r1")
+
+    async def decline_stream(*_args: Any) -> Any:
+        raise EngineDeclined("declined_at_cutoff", ttft_left_ms=420.0, engine_request_id="r1")
+        yield
+
+    services, db, store, rec = make_default_world()
+    services.model_router_registry._configs[MODEL_ID] = {
+        "router": "nimbus",
+        "router_params": {
+            "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+            "cloud_max_input_tokens": 1,
+            "routewise": {},
+        },
+    }
+    engine = ControlledAdapter(
+        ModelConfig(
+            name=MODEL_ID,
+            id=MODEL_ID,
+            endpoint_id="engine",
+            provider="sglang",
+            base_url="http://127.0.0.1:30000/v1",
+            deployment_type="self_hosted",
+            admission="nimbus",
+            admission_lease_socket="/tmp/nimbus-start.sock",
+            pricing=PRICING,
+        ),
+        on_chat=decline,
+        on_stream=decline_stream,
+    )
+    plan = _catalog_plan("plan", 9101)
+    services.router.register_route(MODEL_ID, [(engine, 1.0), (plan, 1.0)])
+    rec.seed_from_services()
+
+    await _start(services, db, store, rec)
+    try:
+        policy = rec.security_gate.policy_for(MODEL_ID)
+        assert policy is not None
+        assert (policy.nimbus_active, policy.cloud_max_input_tokens) == (True, 1)
+        async with completions_client(services) as client:
+            assert (await client.post(CHAT_PATH, json=chat_request())).status_code != 200
+        # The engine was asked and declined; the prompt is over the limit for the cloud.
+        assert (_calls(engine), _calls(plan)) == (1, 0)
+
+        # Admin judges an edit by the same strategy: Nimbus keeps a cloud route.
+        monkeypatch.setattr(app_config, "attached_store", lambda: FakeConfigStore(db))
+        view, strategy, _snapshot = await provider_routes._committed_view(services, store, MODEL_ID)
+        assert strategy == "nimbus"
+        with pytest.raises(HTTPException, match="Keep at least one enabled cloud route"):
+            provider_routes._ensure_not_last_usable_route(
+                view,
+                MODEL_ID,
+                view.router.routes[MODEL_ID],
+                "plan",
+                "disable",
+                strategy=strategy,
+            )
+    finally:
+        for managed in list(services.managed_routers):
+            await managed.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_provider_step_at_start_holds_back_published_models_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the provider keys and switches, no model's stored policy is complete."""
+    services, db, store, rec = make_default_world()
+    cloud = make_catalog_endpoint("cloud", 9101)
+    services.router.register_route(MODEL_ID, [(cloud, 1.0)])
+    rec.seed_from_services()
+    monkeypatch.setattr(
+        store, "list_provider_definitions", AsyncMock(side_effect=ConnectionError("reset"))
+    )
+
+    failed = await rec.reconcile_all(op_store=store, start_managed=False, is_cold_start=True)
+    assert PROVIDERS_SCOPE in failed
+    assert rec.security_gate.policy_for(MODEL_ID).epoch is not None
+    async with completions_client(services) as client:
+        assert (await client.post(CHAT_PATH, json=chat_request())).status_code == 503
+        assert cloud.chat_calls == 0
+
+        monkeypatch.undo()
+        monkeypatch.setattr(app_config, "attached_store", lambda: None)
+        assert await RoutingSynchronizer(services, FakeSyncPool(db)).refresh() is True
+        assert (await client.post(CHAT_PATH, json=chat_request())).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_admin_can_edit_a_model_whose_stored_strategy_does_not_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stale row blocks no edit, while a strategy the routes do not allow stays refused."""
+    services, db, store, rec = make_default_world()
+    services.model_router_registry._configs[MODEL_ID] = {"router": "routewise"}
+    cloud, plan = make_catalog_endpoint("cloud", 9101), _catalog_plan("plan", 9102)
+    services.router.register_route(MODEL_ID, [(cloud, 1.0), (plan, 1.0)])
+    rec.seed_from_services()
+    await _start(services, db, store, rec)
+    services.route_state_resolver = RouteStateResolver(store)
+    await services.route_state_resolver.load_all()
+    monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+
+    # A gateway always has a configuration store: Admin reads the stored routes from it.
+    snapshot = await provider_routes.StrategySnapshot.read(FakeConfigStore(db), store, MODEL_ID)
+    assert snapshot.settings[f"model_router_strategy:{MODEL_ID}"] == "fixed"
+    view, created = await provider_routes._strategy_view(services, store, snapshot)
+    rec._discard_unused_adapters(created)
+    assert {adapter for adapter, _w in view.router.routes[MODEL_ID].adapters} == {cloud, plan}
+
+    admin = {
+        "admin_id": "admin-1",
+        "actor": AuditActor(type="admin", id="admin-1"),
+        "services": services,
+        "op_store": store,
+    }
+    try:
+        await provider_routes.update_provider_route_state(
+            f"{MODEL_ID}/plan", UpdateProviderRouteStateRequest(disabled=True), **admin
+        )
+        assert db.route_states[(MODEL_ID, "plan")] == (True, False)
+        async with completions_client(services) as client:
+            assert (await client.post(CHAT_PATH, json=chat_request())).status_code == 200
+        assert (_calls(cloud), _calls(plan)) == (1, 0)
+
+        with pytest.raises(HTTPException) as refused:
+            await provider_routes.update_provider_route_strategy(
+                MODEL_ID, SimpleNamespace(strategy="fixed"), **admin
+            )
+        assert refused.value.status_code == 422
+    finally:
+        for managed in list(services.managed_routers):
+            await managed.stop()
 
 
 @pytest.mark.asyncio
