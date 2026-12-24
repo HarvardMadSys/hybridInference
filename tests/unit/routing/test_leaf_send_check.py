@@ -96,6 +96,9 @@ async def test_a_connection_does_not_keep_the_prompt_it_was_opened_for(how: str)
 
     assert len(adapter.kept) == 1
     assert prompt() is None
+    # Without the prompt nothing can be checked, so nothing may be sent.
+    with pytest.raises(RuntimeError, match="the attempt has ended"):
+        adapter.kept[0].run(req_ctx.validate_upstream_send, adapter)
 
 
 class _Rotates(_Opens):

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from serving.utils import context as req_ctx
+from serving.utils import context as req_ctx, tokens
 from tests.fixtures.routing_runtime import (
     KEY,
     MESSAGES_PATH,
@@ -32,7 +32,11 @@ PROMPT = "the prompt of one request to the Messages endpoint"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_a_connection_does_not_keep_the_prompt_it_was_opened_for(stream: bool) -> None:
+async def test_a_connection_does_not_keep_the_prompt_it_was_opened_for(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A failed load is logged, and pytest keeps the record with the request in its traceback.
+    monkeypatch.setattr(tokens, "_get_tiktoken_encoding", lambda: None)
     connections: list[contextvars.Context] = []
 
     def opens(adapter: ControlledAdapter) -> None:

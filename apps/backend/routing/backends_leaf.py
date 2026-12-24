@@ -53,12 +53,14 @@ class _SendCheck:
         messages: list[dict[str, Any]],
         params: Mapping[str, Any],
     ) -> None:
-        self._leaf = leaf
+        self._leaf: LeafBackend | None = leaf
         self._messages = messages
         self._params = params
         self._outer = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
 
     def __call__(self, adapter: Any, selected_api_key: str | None = None) -> None:
+        if self._leaf is None:
+            raise RuntimeError("the attempt has ended, so its sends cannot be checked")
         if callable(self._outer):
             self._outer(adapter, selected_api_key)
         self._leaf._check_dispatch(
@@ -70,8 +72,8 @@ class _SendCheck:
         )
 
     def end(self) -> None:
-        """Let the prompt go; the attempt sends nothing more."""
-        self._messages, self._params, self._outer = [], {}, None
+        """Let the prompt go, and refuse any later send."""
+        self._leaf, self._messages, self._params, self._outer = None, [], {}, None
 
 
 class _GuardedStreamIterator:
