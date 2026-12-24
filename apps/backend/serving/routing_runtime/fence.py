@@ -26,14 +26,11 @@ from typing import TYPE_CHECKING, Any
 from routing.endpoints import route_id_for_adapter
 from routing.prefill_load import estimate_prefill_tokens
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
-from serving.adapters import dynamic_keys
 from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.upstream_limiter import is_local_endpoint
 from serving.config import nimbus_routes
 from serving.config.settings import ROLE_RANK, VALID_ROLES
 from serving.utils import context as req_ctx
-
-from .provider_specs import credential_owner
 
 if TYPE_CHECKING:
     from .seeding import CatalogModelSeed
@@ -118,26 +115,6 @@ def _cap_tightened(old_cap: int | None, new_cap: int | None) -> bool:
     if old_cap is None:
         return True
     return new_cap < old_cap
-
-
-def _adapter_providers(adapter: Any) -> set[str]:
-    cfg = getattr(adapter, "config", None)
-    meta = getattr(cfg, "route_metadata", None) or {}
-    names: set[str] = set()
-    for raw in (
-        getattr(cfg, "provider", None),
-        meta.get("route_provider"),
-        meta.get("upstream_provider"),
-        meta.get("key_provider"),
-    ):
-        if isinstance(raw, str) and raw.strip():
-            cleaned = raw.strip()
-            names.add(cleaned)
-            names.add(dynamic_keys.normalize_key_provider(cleaned))
-            names.add(credential_owner(cleaned))
-    if getattr(cfg, "openrouter_pinned_provider", None):
-        names.add("openrouter")
-    return names
 
 
 def _extract_policy_from_snapshot(
@@ -818,12 +795,10 @@ class RoutingSecurityGate:
                     f"Model {canonical} now requires role {policy.required_role}"
                 )
 
-        if disabled_providers:
-            adapter_provs = _adapter_providers(adapter)
-            if adapter_provs & disabled_providers:
-                raise _EndpointPolicyBlockedError(
-                    f"Provider for endpoint {endpoint_id} is disabled"
-                )
+        # The label the route carries, as everywhere else: a route labelled apart from the
+        # provider it talks to has a switch of its own.
+        if getattr(getattr(adapter, "config", None), "provider", None) in disabled_providers:
+            raise _EndpointPolicyBlockedError(f"Provider for endpoint {endpoint_id} is disabled")
 
         if policy is not None:
             route_id = route_id_for_adapter(adapter)
