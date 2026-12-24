@@ -234,6 +234,15 @@ _LOG_UNNEST_TYPES = (
     "text",
 )
 _LOG_JSONB_COLUMNS = frozenset({"request_payload", "metadata", "tools"})
+#: How much text the rows of one write hold before the next row starts another.
+#: Preparing and sending rows holds the event loop in proportion to their text,
+#: so large conversations are written one at a time; small rows share a write.
+#: The newest user message counts on its own too: it is read in full for its
+#: figures, also where conversations are not stored.
+_LOG_WRITE_MAX_CHARS = 1 << 20
+_NEWEST_MESSAGE_CHARS = [col.strip() for col in _LOG_COLUMNS.split(",")].index(
+    "last_user_msg_chars"
+)
 if len([col.strip() for col in _LOG_COLUMNS.split(",") if col.strip()]) != len(_LOG_UNNEST_TYPES):
     raise RuntimeError("_LOG_COLUMNS and _LOG_UNNEST_TYPES must stay aligned")
 
@@ -661,15 +670,32 @@ class PostgresLogStore(LogStore):
         await self._write_single_prepared(*prepared)
 
     async def log_requests(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Insert a batch of request log rows in one pool checkout and transaction.
+        """Insert a batch of request log rows, many to a pool checkout and transaction.
 
         Applies the exact same per-row sanitization, pricing, derived metadata
         and erasure-fence semantics as :meth:`log_request`, amortizing pool
-        acquisition, advisory shared locks and WAL commit across the batch.
+        acquisition, advisory shared locks and WAL commit across the rows of a
+        write. A batch with more text than ``_LOG_WRITE_MAX_CHARS`` takes
+        several writes: when one fails, the rows of those before it are stored.
         """
         if not rows or isolation.breach(isolation.API_LOG):
             return
-        prepared = [shaped for row in rows if (shaped := self._prepare_log_row(**row)) is not None]
+        prepared: list[tuple[str, tuple[Any, ...], list[str]]] = []
+        chars = 0
+        for row in rows:
+            shaped = self._prepare_log_row(**row)
+            if shaped is None:
+                continue
+            prepared.append(shaped)
+            chars += sum(len(value) for value in shaped[1] if isinstance(value, str))
+            chars += shaped[1][_NEWEST_MESSAGE_CHARS] or 0
+            if chars >= _LOG_WRITE_MAX_CHARS:
+                await self._write_prepared(prepared)
+                prepared, chars = [], 0
+        await self._write_prepared(prepared)
+
+    async def _write_prepared(self, prepared: list[tuple[str, tuple[Any, ...], list[str]]]) -> None:
+        """Insert the rows of :meth:`_prepare_log_row` in one pool checkout and transaction."""
         if not prepared:
             return
         if len(prepared) == 1:
