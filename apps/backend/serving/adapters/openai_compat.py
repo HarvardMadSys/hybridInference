@@ -1228,6 +1228,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 err = self._no_usable_key_error(provider, role, pool=lease_pool)
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise err
+            # Without its traceback, which holds this frame: the two would keep the
+            # request until a full garbage collection.
             last_error: BaseException | None = None
             tried: set[int] = set()
             sent_any_upstream = False
@@ -1283,7 +1285,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            last_error = saturated.with_traceback(None)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1353,7 +1355,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        last_error = e.with_traceback(None)
                         continue
                     else:
                         slot.release(status_code=200)
@@ -1499,6 +1501,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 err = self._no_usable_key_error(provider, role, pool=lease_pool)
                 err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                 raise err
+            # Without its traceback, as in _post_with_pool.
             last_error: BaseException | None = None
             tried: set[int] = set()
             sent_any_upstream = False
@@ -1556,7 +1559,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            last_error = saturated.with_traceback(None)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1637,7 +1640,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        last_error = e.with_traceback(None)
                         continue
                     except (TimeoutError, aiohttp.ClientError):
                         slot.release(status_code=None)

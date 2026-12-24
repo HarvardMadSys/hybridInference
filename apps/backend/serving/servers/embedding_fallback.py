@@ -33,7 +33,7 @@ from typing import Any
 
 import aiohttp
 
-from routing.routers import AllCircuitsOpenError
+from routing.routers import AllCircuitsOpenError, release_errors
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -222,6 +222,8 @@ class FallbackEmbeddingAdapter:
             # validation per request and avoids coupling this wrapper to the
             # response schema; revisit if degraded-but-200 backends become a
             # real failure mode.
+            if last_exc is not None:
+                release_errors([last_exc])
             return response
         # The loop always runs at least once (non-empty adapters), so a failure
         # path here guarantees last_exc is set.

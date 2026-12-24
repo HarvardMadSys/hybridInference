@@ -8,6 +8,8 @@ in order and falls through on failure.
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -166,6 +168,35 @@ async def test_any_other_failure_falls_back_to_the_next_route(make_failure):
     assert primary.calls == 1
     assert secondary.calls == 1
     assert wrapper.serving_config.provider == "staging"
+
+
+@pytest.mark.asyncio
+async def test_a_request_a_fallback_served_releases_its_input():
+    """The first route's error, kept, would hold the input until a full garbage collection."""
+
+    class _Input(list):
+        """An input a weak reference can follow."""
+
+    class _Down(_StubAdapter):
+        async def embeddings(self, input_data, **params):
+            raise _upstream_error(503)
+
+    wrapper = FallbackEmbeddingAdapter(
+        [_Down(provider="primary"), _StubAdapter(provider="staging")]
+    )
+
+    async def request():
+        input_data = _Input(["hello"])
+        await wrapper.embeddings(input_data)
+        return weakref.ref(input_data)
+
+    gc.collect()
+    gc.disable()
+    try:
+        input_data = await request()
+        assert input_data() is None
+    finally:
+        gc.enable()
 
 
 @pytest.mark.asyncio

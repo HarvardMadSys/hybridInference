@@ -65,6 +65,7 @@ from routing.routers import (
     adapter_supports_modalities,
     describe_route_refusals,
     exceeds_context_window,
+    release_errors,
     request_refusals_end_fallback,
 )
 from routing.streaming import close_stream, has_non_empty_content
@@ -3732,6 +3733,11 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+            # Their tracebacks hold this frame; kept, they would keep the whole
+            # request until a full garbage collection.
+            last_error = None
+            release_errors(error for _, error in failures)
+            failures.clear()
 
     async def stream_chat_completion(
         self,
@@ -3911,6 +3917,11 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+            # Their tracebacks hold this frame; kept, they would keep the whole
+            # request until a full garbage collection.
+            last_error = None
+            release_errors(error for _, error in failures)
+            failures.clear()
 
     @staticmethod
     def _validate_routing_options(

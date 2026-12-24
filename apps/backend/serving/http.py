@@ -12,7 +12,6 @@ import codecs
 import json as jsonlib
 import logging
 import re
-import sys
 from contextlib import aclosing, asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
@@ -858,12 +857,13 @@ class AsyncHTTPClient:
                 aiohttp.ClientOSError,
                 ConnectionResetError,
             ) as err:
-                last_socket_err = err
                 # ClientConnectorError (subclass of ClientOSError) means we
                 # never had a connection to go stale — a real connectivity
                 # failure. Don't retry it, and give up after the last attempt.
                 if isinstance(err, aiohttp.ClientConnectorError) or attempt == max_attempts - 1:
                     raise
+                # Without its traceback, which holds this frame (see phase 2).
+                last_socket_err = err.with_traceback(None)
                 ctx = req_ctx.get()
                 logger.info(
                     "http_retry",
@@ -881,18 +881,18 @@ class AsyncHTTPClient:
         # Phase 2: stream body. Manual __aexit__ because __aenter__ ran inside
         # the retry loop above. Surface any in-flight exception to __aexit__
         # so aiohttp can abort the connection rather than release it back to
-        # the pool.
-        exc_type: type[BaseException] | None = None
-        exc_val: BaseException | None = None
-        exc_tb: Any = None
+        # the pool. No local may keep that exception: its traceback holds this
+        # frame, and the two would keep the request body until a full garbage
+        # collection, for as long as a router still held the error of a refused
+        # attempt while another one streamed.
         try:
             async for chunk in self._iterate_response_body(resp, mode, url, headers):
                 yield chunk
-        except BaseException:
-            exc_type, exc_val, exc_tb = sys.exc_info()
+        except BaseException as exc:
+            await cm.__aexit__(type(exc), exc, exc.__traceback__)
             raise
-        finally:
-            await cm.__aexit__(exc_type, exc_val, exc_tb)
+        else:
+            await cm.__aexit__(None, None, None)
 
     async def _iterate_response_body(
         self, resp: Any, mode: str, url: str, headers: dict[str, str] | None
