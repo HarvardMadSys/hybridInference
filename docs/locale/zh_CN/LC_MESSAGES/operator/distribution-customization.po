@@ -97,9 +97,9 @@ msgstr "Admin Routing、`MODEL_CATALOG` 和 `ROUTING_POLICY`（见[配置](confi
 
 #: ../operator/distribution-customization.md
 msgid ""
-"Catalog and policy changes need a backend restart; route edits apply "
+"Catalog and policy changes need a gateway restart; route edits apply "
 "online"
-msgstr "目录和策略的修改需要重启后端；路由编辑在线生效"
+msgstr "目录和策略的修改需要重启网关；路由编辑在线生效"
 
 #: ../operator/distribution-customization.md
 msgid "Cloud Agent link and `/agents` proxy"

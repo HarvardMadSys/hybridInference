@@ -393,13 +393,13 @@ msgstr "实时配置组"
 
 #: ../glossary.md:145
 msgid ""
-"Settings that every backend process validates and applies together, "
+"Settings that every gateway process validates and applies together, "
 "without a restart, when an operator activates the group. `alerts.runtime`"
 " is the only one. See [Settings that apply without a "
 "restart](operator/configuration.md#settings-that-apply-"
 "without-a-restart)."
 msgstr ""
-"运营者启用这个组时，每个后端进程无需重启即可一起校验并应用的一组设置项。目前只有 "
+"运营者启用这个组时，每个网关进程无需重启即可一起校验并应用的一组设置项。目前只有 "
 "`alerts.runtime`。见[无需重启即可生效的设置项](operator/configuration.md#settings-that-"
 "apply-without-a-restart)。"
 
@@ -410,11 +410,11 @@ msgstr "首次运行设置（first-run setup）"
 #: ../glossary.md:151
 msgid ""
 "Creating a new deployment's first administrator by entering the one-time "
-"setup code from the backend log at the console's `/setup` page. See "
+"setup code from the gateway log at the console's `/setup` page. See "
 "[First-run setup](operator/installation.md#first-run-setup)."
 msgstr ""
 "在控制台的 `/setup` "
-"页面输入后端日志里的一次性设置码，为新部署创建第一位管理员。见[首次运行设置](operator/installation.md#first-"
+"页面输入网关日志里的一次性设置码，为新部署创建第一位管理员。见[首次运行设置](operator/installation.md#first-"
 "run-setup)。"
 
 #: ../glossary.md:154

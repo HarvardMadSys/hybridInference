@@ -569,10 +569,9 @@ async def _get_cached_performance_metrics(
 async def warm_performance_caches(pool: asyncpg.Pool) -> None:
     """Prepare Routing → Performance's cached views before the first admin asks.
 
-    First the admin views' background indexes on api_logs -- the performance
-    distributions' covering index and the request lists' source index -- each
-    built concurrently if missing: minutes on a large api_logs, during which
-    the stored results are served. Then each view, one after the other, so a
+    First build any missing admin indexes on api_logs concurrently. This can
+    take minutes on a large table, during which the stored results are served.
+    Then refresh each view, one after the other, so a
     starting gateway adds one heavy scan at a time. A failure is logged and
     left to the next start; the views work without the indexes, only slower.
     """

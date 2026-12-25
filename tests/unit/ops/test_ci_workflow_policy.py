@@ -34,9 +34,9 @@ SELF_HOSTED_X64 = (
 SELF_HOSTED_TRIGGERS = frozenset({"pull_request", "push", "schedule", "workflow_dispatch"})
 #: ci.yml's release pipeline: per image, two native halves and the stitch.
 PUBLISH_JOBS = (
-    "publish-backend-arm64",
-    "publish-backend-amd64",
-    "publish-backend",
+    "publish-gateway-arm64",
+    "publish-gateway-amd64",
+    "publish-gateway",
     "publish-console-arm64",
     "publish-console-amd64",
     "publish-console",
@@ -56,10 +56,13 @@ def _triggers(workflow: dict) -> dict:
 def test_manual_candidate_cannot_be_mistaken_for_lock_input() -> None:
     steps = _workflow("build-candidates.yml")["jobs"]["build"]["steps"]
     tags = next(
-        step["with"]["tags"] for step in steps if step.get("name") == "Build and push backend"
+        step["with"]["tags"] for step in steps if step.get("name") == "Build and push gateway"
     )
     summary = next(step["run"] for step in steps if step.get("name") == "Candidate summary")
 
+    names = next(step["run"] for step in steps if step.get("id") == "names")
+    assert "gateway=ghcr.io/${owner}/hybridinference-gateway" in names
+    assert "steps.names.outputs.gateway" in tags
     assert "manual-${{ github.sha }}" in tags
     assert "dev-" not in tags
     assert "sha-" not in tags
@@ -122,7 +125,7 @@ def test_images_are_published_only_for_releases(job_name: str) -> None:
     assert "pull_request" not in condition
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_publish_stitch_requires_both_native_halves(image: str) -> None:
     """The sha-<sha> tag is the completeness signal; only the stitch mints it.
 
@@ -160,10 +163,11 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 
     assert "--sort=-v:refname" in drill
     assert "creatordate" not in drill
-    assert "for prefix in sha dev" in drill
+    assert "for ref in gateway:sha backend:sha backend:dev" in drill
+    assert "hybridinference-${ref}-${sha}" in drill
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     """Release images carry sha-<sha>.
 
@@ -173,12 +177,16 @@ def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     jobs = _workflow("ci.yml")["jobs"]
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
 
+    for arch in ("arm64", "amd64"):
+        steps = jobs[f"publish-{image}-{arch}"]["steps"]
+        build = next(step["with"] for step in steps if step.get("id") == "push")
+        assert f"name=ghcr.io/harvardmadsys/hybridinference-{image}," in build["outputs"]
     assert ':sha-${GITHUB_SHA}"' in stitch["run"]
     assert ':sha-${short}"' in stitch["run"]
     assert "dev-" not in stitch["run"]
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_a_release_run_never_adopts_an_image_already_under_its_tag(image: str) -> None:
     """Every release run builds both halves from source and tags its own build.
 
@@ -264,7 +272,7 @@ STITCHED_INDEX = (
 )
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     """A tag already there is moved to this run's build, with a warning.
 
@@ -285,7 +293,7 @@ def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     assert output == f"digest={STITCHED_INDEX}\n"
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     tmp_path: Path, image: str
 ) -> None:
@@ -303,7 +311,7 @@ def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     )
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> None:
     """A revision label is whatever its builder wrote; a signature says who built it.
 
@@ -316,16 +324,29 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
     workflow = _workflow("ci.yml")
     job = workflow["jobs"][f"publish-{image}"]
     steps = job["steps"]
-    (sign,) = [
+    signatures = [
         step for step in steps if "actions/attest-build-provenance@" in str(step.get("uses"))
     ]
     stitch = next(step for step in steps if step.get("id") == "stitch")
 
-    assert sign["with"] == {
-        "subject-name": f"ghcr.io/harvardmadsys/hybridinference-{image}",
-        "subject-digest": "${{ steps.stitch.outputs.digest }}",
-    }
-    assert steps.index(sign) > steps.index(stitch)
+    names = ["gateway", "backend"] if image == "gateway" else ["console"]
+    assert [sign["with"] for sign in signatures] == [
+        {
+            "subject-name": f"ghcr.io/harvardmadsys/hybridinference-{name}",
+            "subject-digest": "${{ steps.stitch.outputs.digest }}",
+        }
+        for name in names
+    ]
+    assert steps.index(signatures[0]) > steps.index(stitch)
+    if image == "gateway":
+        legacy = next(step for step in steps if step.get("id") == "legacy")
+        assert steps.index(signatures[0]) < steps.index(legacy) < steps.index(signatures[1])
+        assert legacy["env"]["INDEX"] == "${{ steps.stitch.outputs.digest }}"
+        assert 'legacy="ghcr.io/harvardmadsys/hybridinference-backend"' in legacy["run"]
+        assert '-t "${legacy}:sha-${GITHUB_SHA}"' in legacy["run"]
+        assert '-t "${legacy}:sha-${GITHUB_SHA:0:8}"' in legacy["run"]
+        assert 'hybridinference-gateway@${INDEX}"' in legacy["run"]
+        assert 'inspect --raw "${legacy}@${INDEX}"' in legacy["run"]
     assert job["permissions"]["id-token"] == "write"
     assert job["permissions"]["attestations"] == "write"
     signers = sorted(
@@ -333,7 +354,7 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
         for name, other in workflow["jobs"].items()
         if {"id-token", "attestations"} & set(other.get("permissions") or {})
     )
-    assert signers == ["publish-backend", "publish-console"]
+    assert signers == ["publish-console", "publish-gateway"]
 
 
 def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
@@ -487,7 +508,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
             platforms = str((step.get("with") or {}).get("platforms", ""))
             assert "," not in platforms, f"{workflow}:{name}: emulated multi-platform build"
     jobs = _workflow("ci.yml")["jobs"]
-    for image in ("backend", "console"):
+    for image in ("gateway", "console"):
         assert jobs[f"publish-{image}-arm64"]["runs-on"] == "ubuntu-24.04-arm"
         assert jobs[f"publish-{image}-amd64"]["runs-on"] == "ubuntu-latest"
     diagnostic = _workflow("build-candidates.yml")["jobs"]["build"]["runs-on"]

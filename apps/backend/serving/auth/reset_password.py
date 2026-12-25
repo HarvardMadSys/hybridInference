@@ -9,7 +9,7 @@ account: it has no email address, so there is no reset link to send. It works
 for any account. Run it where the backend runs, for example in the standard
 container::
 
-    docker exec -it hybridinference-backend python -m serving.auth.reset_password admin
+    docker exec -it hybridinference-gateway python -m serving.auth.reset_password admin
 
 It reads only the database connection settings (``DB_HOST``, ``DB_PORT``,
 ``DB_NAME``, ``DB_USER``, ``DB_PASSWORD``), prompts twice for the new password

@@ -23,6 +23,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,12 @@ const (
 	histB0End        = 1000      // [0, 100) ms @ 0.1 ms
 	histB1End        = 1900      // [100, 1000) ms @ 1 ms
 	histBuckets      = 13800     // [1000, 120000] ms @ 10 ms (~110 KiB fixed RAM)
+)
+
+var (
+	engineBuildVersion = "dev"
+	engineSourceSHA256 = ""
+	engineGitCommit    = "unknown"
 )
 
 type latencyHistogram struct {
@@ -1174,9 +1181,20 @@ func runLoad(args []string) error {
 	})
 }
 
+func runVersion() error {
+	return json.NewEncoder(os.Stdout).Encode(map[string]string{
+		"build_version": engineBuildVersion,
+		"source_sha256": engineSourceSHA256,
+		"git_commit":    engineGitCommit,
+		"go_version":    runtime.Version(),
+		"goos":          runtime.GOOS,
+		"goarch":        runtime.GOARCH,
+	})
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: gateway_bench_engine <mock|load|requests> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: gateway_bench_engine <mock|load|requests|version> [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -1187,8 +1205,10 @@ func main() {
 		err = runRequests(os.Args[2:])
 	case "load":
 		err = runLoad(os.Args[2:])
+	case "version":
+		err = runVersion()
 	default:
-		err = fmt.Errorf("unknown subcommand %q (expected mock, load or requests)", os.Args[1])
+		err = fmt.Errorf("unknown subcommand %q (expected mock, load, requests or version)", os.Args[1])
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
