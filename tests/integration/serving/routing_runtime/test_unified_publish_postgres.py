@@ -1567,14 +1567,17 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
                         "max_output_length": 4096,
                         "input_modalities": ["text"],
                         "supports_tools": True,
-                        "reasoning_effort_map": {"low": "low", "high": "high"},
+                        "reasoning_effort_map": {"low": "low", "high": "high", "none": "none"},
+                        "reasoning_off_mode": "thinking_disabled",
                     },
                 )
                 assert resp_a.status_code == 200, resp_a.text
                 assert resp_a.json()["capabilities"]["reasoning_effort_map"] == {
                     "low": "low",
                     "high": "high",
+                    "none": "none",
                 }
+                assert resp_a.json()["capabilities"]["reasoning_off_mode"] == "thinking_disabled"
 
                 # Worker B has NOT synced yet, and edits only max_output_length (no effort field).
                 resp_b = await client_b.put(
@@ -1591,7 +1594,9 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
                 assert resp_b.json()["capabilities"]["reasoning_effort_map"] == {
                     "low": "low",
                     "high": "high",
+                    "none": "none",
                 }
+                assert resp_b.json()["capabilities"]["reasoning_off_mode"] == "thinking_disabled"
 
                 # DB row and both synced workers preserve the effort map alongside the new cap.
                 from serving.adapters.reasoning_effort import read_effort_map
@@ -1607,7 +1612,9 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
                 assert read_effort_map(stored_caps["reasoning_effort_map"]) == {
                     "low": "low",
                     "high": "high",
+                    "none": "none",
                 }
+                assert stored_caps["reasoning_off_mode"] == "thinking_disabled"
                 assert await sync_a.refresh() is True
                 assert await sync_b.refresh() is True
                 for w in (worker_a, worker_b):
@@ -1616,7 +1623,9 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
                     assert list(ep_cfg.reasoning_effort_map.items()) == [
                         ("low", "low"),
                         ("high", "high"),
+                        ("none", "none"),
                     ]
+                    assert ep_cfg.reasoning_off_mode == "thinking_disabled"
         finally:
             for worker in (worker_a, worker_b):
                 await _stop_worker(worker)

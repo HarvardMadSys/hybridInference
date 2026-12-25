@@ -10823,6 +10823,31 @@ def test_coverage_uses_deployment_ownership_and_excludes_lab_and_disabled_routes
 
 
 @pytest.mark.asyncio
+async def test_capability_edit_cannot_remove_the_last_configured_default(admin_client):
+    client, store, router, _, _ = admin_client
+    services = client.app.state.services
+    model = "minimax-fast"
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+        level = "high" if cfg.endpoint_id == FEATHERLESS else "low"
+        cfg.reasoning_effort_map = {level: level}
+    _resync_catalog_seeds(services)
+    original = services.live_routing_table.resolve(model)
+    assert original.reasoning_policy.endpoints["high"] == {FEATHERLESS}
+    response = await client.put(
+        EFFORT_CAPABILITIES_PATH,
+        json=_with_effort_map(DEFAULT_CAPABILITIES, {"low": "low"}),
+        headers=AUTH,
+    )
+    assert response.status_code == 422, response.text
+    assert "default_reasoning_effort" in response.text
+    store.upsert_route_capability_override.assert_not_awaited()
+    assert services.live_routing_table.resolve(model) is original
+
+
+@pytest.mark.asyncio
 async def test_strict_admin_save_returns_coverage_from_the_new_publication(admin_client):
     client, _, router, _, _ = admin_client
     for adapter, _weight in router.routes["minimax-fast"].adapters:
@@ -11927,3 +11952,45 @@ async def test_admin_strategy_update_returns_404_when_runtime_model_deleted_conc
     assert len(audit_calls) == 1
     assert audit_calls[0]["action"] == "routing.provider_routes.strategy.update"
     assert audit_calls[0].get("refresh_error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_weight_cannot_activate_an_unmapped_strict_route(admin_client, method):
+    """A stopped route may lack a map, but cannot become live by changing its weight."""
+    from serving.config.weight_overrides import WeightOverrideResolver
+
+    client, store, router, _, _ = admin_client
+    store.log_admin_action = AsyncMock()
+    services = client.app.state.services
+    model = "minimax-fast"
+    resolver = WeightOverrideResolver(store)
+    services.weight_override_resolver = router.weight_override_resolver = resolver
+    resolver.set_override(model, FEATHERLESS, 0.0)
+    store.list_weight_overrides_for_model.return_value = [
+        {"model_id": model, "endpoint_id": FEATHERLESS, "weight": 0.0}
+    ]
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+        cfg.reasoning_effort_map = {} if cfg.endpoint_id == FEATHERLESS else {"high": "high"}
+    _resync_catalog_seeds(services)
+    original = services.live_routing_table.resolve(model)
+    assert original.reasoning_policy.supported_efforts == ("high",)
+    assert FEATHERLESS not in original.reasoning_policy.enabled
+    before = await store.list_weight_overrides_for_model(model)
+    path = f"/admin/routing/weights/{model}/{FEATHERLESS}"
+    if method == "DELETE":
+        result = await client.delete(path, headers=AUTH)
+    else:
+        result = await client.put(path, json={"weight": 1}, headers=AUTH)
+
+    assert result.status_code == 422, result.text
+    assert "reasoning_effort_map" in result.text
+    store.upsert_weight_override.assert_not_awaited()
+    store.delete_weight_override.assert_not_awaited()
+    assert await store.list_weight_overrides_for_model(model) == before
+    assert resolver.get_snapshot_for_model(model) == {FEATHERLESS: 0.0}
+    assert services.live_routing_table.resolve(model) is original
+    assert model not in services.routing_retry_models
