@@ -869,6 +869,63 @@ def strict_gateway(gateway):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    ("choice", "offline", "status", "rows"),
+    [("off", True, 503, 1), ("off", False, 503, 0), ("unavailable", False, 400, 0)],
+)
+async def test_auto_preserves_offline_rejection_logging(
+    strict_gateway, monkeypatch, surface, choice, offline, status, rows
+):
+    from unittest.mock import Mock
+
+    from serving import spend_ledger
+    from serving.observability import detached_tasks
+    from serving.servers.routers.completions_cost import CostTracker
+
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap"}])
+    services = gw.app.state.services
+    services.runtime_settings = RuntimeSettings(_SettingsStore({"log_rejected_requests": True}))
+    bundle = services.live_routing_table.resolve("overlap")
+    # The second endpoint is online only for the early reasoning refusals.
+    admitted = [] if offline else [bundle.route.adapters[1]]
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: admitted)
+    charge = Mock()
+    monkeypatch.setattr(CostTracker, "charge", charge)
+    monkeypatch.setattr(spend_ledger, "charge", charge)
+    pending = []
+    schedule = detached_tasks.rejection_log
+
+    def capture(coro):
+        task = schedule(coro)
+        pending.append(task)
+        return task
+
+    monkeypatch.setattr(detached_tasks, "rejection_log", capture)
+    response = await gw.post(*_intent_request(surface, "auto-intelligence", choice, False))
+    for task in pending:
+        await task
+    await services.completions_logger.stop()
+    assert response.status_code == status, response.text
+    assert "overlap" not in response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+    charge.assert_not_called()
+    writes = services.log_store.log_request.await_args_list
+    assert len(writes) == rows, response.text
+    if rows:
+        row = writes[0].kwargs
+        assert row["model_id"] == "auto-intelligence"
+        assert row["status_code"] == 503
+        assert row["usage"] is None and row.get("pricing") is None
+        assert not row.get("cost_usd")
+    code = "reasoning_unavailable" if status == 503 else "unsupported_reasoning"
+    assert code in response.text
+    if surface == "chat" and status == 503:
+        assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", STREAM)
 async def test_strict_messages_disabled_wins_over_output_effort(strict_gateway, stream):
     gw = strict_gateway
@@ -1727,4 +1784,93 @@ async def test_auto_offline_tool_capable_level_is_retryable(strict_gateway, monk
     assert response.status_code == 503, response.text
     assert "reasoning_unavailable" in response.text
     assert "overlap" not in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_offline", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    ("limit", "detail"), [("tools", "supports tools"), ("context", "too long")]
+)
+async def test_auto_offline_level_still_checks_hard_limits(
+    strict_gateway, monkeypatch, all_offline, explicit, limit, detail
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": level} for level in ("high", "max")])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    # Only the second endpoint maps Max. With an explicit Max, even a
+    # capable High endpoint must not make the request look retryable.
+    first_cfg, second_cfg = first[0].config, second[0].config
+    path, body = _request("chat", "auto-intelligence", "max" if explicit else None, stream=False)
+    if limit == "tools":
+        body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+        first_cfg.supports_tools = explicit
+        second_cfg.supports_tools = False
+    else:
+        body["max_tokens"] = 128
+        if not explicit:
+            first_cfg.context_length = 64
+        second_cfg.context_length = 64
+    admitted = [] if all_offline else [first]
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: admitted)
+    response = await gw.post(path, body)
+    assert response.status_code == 400, response.text
+    assert detail in response.text and "overlap" not in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["tools", "context"])
+async def test_auto_offline_max_recovers_on_the_capable_endpoint(
+    strict_gateway, monkeypatch, limit
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": "high"}])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    path, body = _request("chat", "auto-intelligence", "max", stream=False)
+    if limit == "tools":
+        body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+        first[0].config.supports_tools = False
+        second[0].config.supports_tools = True
+    else:
+        body["max_tokens"] = 128
+        first[0].config.context_length = 64
+    with monkeypatch.context() as patch:
+        patch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [first])
+        response = await gw.post(path, body)
+        assert response.status_code == 503, response.text
+        assert "reasoning_unavailable" in response.text and "overlap" not in response.text
+        assert not gw.healthy.bodies and not gw.primary.bodies
+    response = await gw.post(path, body)
+    assert response.status_code == 200, response.text
+    assert gw.healthy.efforts() == ["max"] and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+async def test_auto_offline_high_cannot_combine_limits_across_endpoints(
+    strict_gateway, monkeypatch
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": "high"}])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    first[0].config.supports_tools = False
+    second[0].config.supports_tools = True
+    window = second[0].config.context_length
+    second[0].config.context_length = 64
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [])
+    path, body = _request("chat", "auto-intelligence", None, stream=False)
+    body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+    body["max_tokens"] = 128
+    response = await gw.post(path, body)
+    assert response.status_code == 400, response.text
+    assert "overlap" not in response.text
+    # Now a single High endpoint meets both limits, but it is still offline.
+    second[0].config.context_length = window
+    response = await gw.post(path, body)
+    assert response.status_code == 503, response.text
+    assert "reasoning_unavailable" in response.text
     assert not gw.healthy.bodies and not gw.primary.bodies
