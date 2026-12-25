@@ -86,6 +86,7 @@ from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
 from serving.utils import email_scheduler
 from serving.utils.logging import get_logger, setup_logging
+from serving.utils.workers import configured_worker_count
 
 from .concurrency import UserConcurrencyLimiter
 from .deps import AppServices, database_enabled
@@ -1114,12 +1115,10 @@ def _apply_routing_manager(router: FixedRouter) -> RoutingManager | None:
         otherwise None.
     """
     try:
-        from routing.config import routing_config_from_data
-
         stored_routing = get_document("routing")
         if stored_routing:
             manager = RoutingManager(router)
-            manager.load_config(routing_config_from_data(stored_routing))
+            manager.load_config(app_config.routing_config_from_serving_data(stored_routing))
             updated = manager.apply()
             if updated:
                 logger.info(
@@ -1251,6 +1250,7 @@ async def initialize() -> AppServices:
         dispatch_gate=security_gate,
         quota_fetcher_resolver=resolve_serving_quota_fetcher,
         task_tracker=detached_tasks.track,
+        worker_count=configured_worker_count(),
     )
     router = FixedRouter(
         health_registry=endpoint_health_registry,
@@ -1545,11 +1545,11 @@ async def initialize() -> AppServices:
     # there must not change the default router.
     default_router_name = "fixed"
     try:
-        from routing.config import routing_config_from_data
-
         stored_routing = get_document("routing")
         if stored_routing is not None:
-            default_router_name = routing_config_from_data(stored_routing).default_router
+            default_router_name = app_config.routing_config_from_serving_data(
+                stored_routing
+            ).default_router
 
     except Exception as exc:
         logger.warning(

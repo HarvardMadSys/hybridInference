@@ -49,13 +49,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from serving.config.app_config import config_value, on_change
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -64,18 +64,17 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def _env_int(name: str, default: int) -> int:
-    """Read a non-negative int setting, falling back on bad input.
+def _parse_non_negative_int(name: str, raw: str | None, default: int) -> int:
+    """Parse a non-negative int setting, falling back on bad input.
 
     Args:
-        name: Setting (environment variable) name, resolved through
-            ``config_value``: the database-backed value, then the environment.
+        name: Setting (environment variable) name for warning logs.
+        raw: Raw string value, or ``None`` when unset.
         default: Value to use when unset, unparseable, or negative.
 
     Returns:
         The configured integer, or ``default``.
     """
-    raw = config_value(name)
     if raw is None:
         return default
     try:
@@ -87,6 +86,21 @@ def _env_int(name: str, default: int) -> int:
         logger.warning("negative %s=%d; using %d", name, value, default)
         return default
     return value
+
+
+@dataclass(frozen=True, slots=True)
+class PrefillLoadSettings:
+    """Typed configuration for prefill-aware routing and priority tiers."""
+
+    prefill_aware_enabled: bool = True
+    elephant_tokens: int = 200_000
+    elephant_limit: int = 1
+    intervene_tokens: int = 50_000
+    affinity_backlog_ceiling: int = 150_000
+    priority_interactive: int = 20
+    priority_large: int = 15
+    priority_elephant: int = 0
+    prefix_hint_ttl_sec: float = float(20 * 60)
 
 
 # The knobs below are module constants on the routing path, re-read from the
@@ -161,24 +175,91 @@ _PREFIX_HINT_TTL_SEC: float = float(20 * 60)
 _PREFIX_HINT_MAX_ENTRIES: int = 50_000
 
 
-def _load_settings() -> None:
-    """Read the ``ROUTING_PREFILL_*`` and ``ROUTING_PRIORITY_*`` settings."""
+def load_prefill_settings_from_lookup(
+    lookup: Callable[[str], str | None],
+) -> PrefillLoadSettings:
+    """Build :class:`PrefillLoadSettings` from a ``key -> raw str | None`` lookup."""
+    enabled_raw = lookup("ROUTING_PREFILL_AWARE_ENABLED")
+    return PrefillLoadSettings(
+        prefill_aware_enabled=(enabled_raw if enabled_raw is not None else "1") != "0",
+        elephant_tokens=_parse_non_negative_int(
+            "ROUTING_PREFILL_ELEPHANT_TOKENS",
+            lookup("ROUTING_PREFILL_ELEPHANT_TOKENS"),
+            200_000,
+        ),
+        elephant_limit=_parse_non_negative_int(
+            "ROUTING_PREFILL_ELEPHANT_LIMIT",
+            lookup("ROUTING_PREFILL_ELEPHANT_LIMIT"),
+            1,
+        ),
+        intervene_tokens=_parse_non_negative_int(
+            "ROUTING_PREFILL_INTERVENE_TOKENS",
+            lookup("ROUTING_PREFILL_INTERVENE_TOKENS"),
+            50_000,
+        ),
+        affinity_backlog_ceiling=_parse_non_negative_int(
+            "ROUTING_PREFILL_AFFINITY_CEILING",
+            lookup("ROUTING_PREFILL_AFFINITY_CEILING"),
+            150_000,
+        ),
+        priority_interactive=_parse_non_negative_int(
+            "ROUTING_PRIORITY_INTERACTIVE",
+            lookup("ROUTING_PRIORITY_INTERACTIVE"),
+            20,
+        ),
+        priority_large=_parse_non_negative_int(
+            "ROUTING_PRIORITY_LARGE",
+            lookup("ROUTING_PRIORITY_LARGE"),
+            15,
+        ),
+        priority_elephant=_parse_non_negative_int(
+            "ROUTING_PRIORITY_ELEPHANT",
+            lookup("ROUTING_PRIORITY_ELEPHANT"),
+            0,
+        ),
+        prefix_hint_ttl_sec=float(
+            _parse_non_negative_int(
+                "ROUTING_PREFILL_HINT_TTL_SEC",
+                lookup("ROUTING_PREFILL_HINT_TTL_SEC"),
+                20 * 60,
+            )
+        ),
+    )
+
+
+def apply_prefill_settings(settings: PrefillLoadSettings) -> None:
+    """Apply *settings* to the module-level prefill and priority knobs."""
     global PREFILL_AWARE_ENABLED, ELEPHANT_TOKENS, ELEPHANT_LIMIT, INTERVENE_TOKENS
     global AFFINITY_BACKLOG_CEILING, PRIORITY_INTERACTIVE, PRIORITY_LARGE, PRIORITY_ELEPHANT
     global _PREFIX_HINT_TTL_SEC
-    PREFILL_AWARE_ENABLED = config_value("ROUTING_PREFILL_AWARE_ENABLED", "1") != "0"
-    ELEPHANT_TOKENS = _env_int("ROUTING_PREFILL_ELEPHANT_TOKENS", 200_000)
-    ELEPHANT_LIMIT = _env_int("ROUTING_PREFILL_ELEPHANT_LIMIT", 1)
-    INTERVENE_TOKENS = _env_int("ROUTING_PREFILL_INTERVENE_TOKENS", 50_000)
-    AFFINITY_BACKLOG_CEILING = _env_int("ROUTING_PREFILL_AFFINITY_CEILING", 150_000)
-    PRIORITY_INTERACTIVE = _env_int("ROUTING_PRIORITY_INTERACTIVE", 20)
-    PRIORITY_LARGE = _env_int("ROUTING_PRIORITY_LARGE", 15)
-    PRIORITY_ELEPHANT = _env_int("ROUTING_PRIORITY_ELEPHANT", 0)
-    _PREFIX_HINT_TTL_SEC = float(_env_int("ROUTING_PREFILL_HINT_TTL_SEC", 20 * 60))
+    PREFILL_AWARE_ENABLED = settings.prefill_aware_enabled
+    ELEPHANT_TOKENS = settings.elephant_tokens
+    ELEPHANT_LIMIT = settings.elephant_limit
+    INTERVENE_TOKENS = settings.intervene_tokens
+    AFFINITY_BACKLOG_CEILING = settings.affinity_backlog_ceiling
+    PRIORITY_INTERACTIVE = settings.priority_interactive
+    PRIORITY_LARGE = settings.priority_large
+    PRIORITY_ELEPHANT = settings.priority_elephant
+    _PREFIX_HINT_TTL_SEC = settings.prefix_hint_ttl_sec
 
 
-_load_settings()
-on_change(_load_settings)
+def _load_settings_from_env() -> PrefillLoadSettings:
+    """Read initial ``ROUTING_PREFILL_*`` and ``ROUTING_PRIORITY_*`` env values."""
+    env_values = {
+        "ROUTING_PREFILL_AWARE_ENABLED": os.getenv("ROUTING_PREFILL_AWARE_ENABLED"),
+        "ROUTING_PREFILL_ELEPHANT_TOKENS": os.getenv("ROUTING_PREFILL_ELEPHANT_TOKENS"),
+        "ROUTING_PREFILL_ELEPHANT_LIMIT": os.getenv("ROUTING_PREFILL_ELEPHANT_LIMIT"),
+        "ROUTING_PREFILL_INTERVENE_TOKENS": os.getenv("ROUTING_PREFILL_INTERVENE_TOKENS"),
+        "ROUTING_PREFILL_AFFINITY_CEILING": os.getenv("ROUTING_PREFILL_AFFINITY_CEILING"),
+        "ROUTING_PRIORITY_INTERACTIVE": os.getenv("ROUTING_PRIORITY_INTERACTIVE"),
+        "ROUTING_PRIORITY_LARGE": os.getenv("ROUTING_PRIORITY_LARGE"),
+        "ROUTING_PRIORITY_ELEPHANT": os.getenv("ROUTING_PRIORITY_ELEPHANT"),
+        "ROUTING_PREFILL_HINT_TTL_SEC": os.getenv("ROUTING_PREFILL_HINT_TTL_SEC"),
+    }
+    return load_prefill_settings_from_lookup(env_values.get)
+
+
+apply_prefill_settings(_load_settings_from_env())
 
 # Bytes per token for the cheap estimator. Deliberately coarse -- see
 # estimate_prefill_tokens for why precision is not worth the CPU here -- but

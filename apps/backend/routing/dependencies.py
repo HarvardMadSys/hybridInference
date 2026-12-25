@@ -21,3 +21,4 @@ class RouterBuildDependencies:
     dispatch_gate: OutboundDispatchGate | None = None
     quota_fetcher_resolver: QuotaFetcherResolver | None = None
     task_tracker: TaskTracker = noop_task_tracker
+    worker_count: int | None = None

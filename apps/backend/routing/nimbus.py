@@ -399,6 +399,7 @@ class NimbusRouter:
         task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: Any = None,
         stage_runtime_state: bool = False,
+        worker_count: int | None = None,
     ) -> None:
         self._health_registry = health_registry
         self._dispatch_gate = dispatch_gate
@@ -406,6 +407,7 @@ class NimbusRouter:
         self._task_tracker = task_tracker
         self._runtime_state = runtime_state
         self._stage_runtime_state = bool(stage_runtime_state)
+        self._worker_count = worker_count
         self._params = params
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
@@ -521,6 +523,7 @@ class NimbusRouter:
                 dispatch_gate=self._dispatch_gate,
                 quota_fetcher_resolver=self._quota_fetcher_resolver,
                 task_tracker=self._task_tracker,
+                worker_count=self._worker_count,
             )
             if self._health_registry is not None
             else None
@@ -541,6 +544,7 @@ class NimbusRouter:
                 task_tracker=self._task_tracker,
                 runtime_state=self._runtime_state,
                 stage_runtime_state=self._stage_runtime_state,
+                worker_count=self._worker_count,
             )
         else:
             router = cast(
@@ -561,6 +565,8 @@ class NimbusRouter:
                 and getattr(router, "_task_tracker", noop_task_tracker) is noop_task_tracker
             ):
                 router._task_tracker = self._task_tracker
+            if self._worker_count is not None and getattr(router, "_worker_count", None) is None:
+                router._worker_count = self._worker_count
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BACKEND_ROOT = REPO_ROOT / "apps" / "backend"
 OPS_ROOT = REPO_ROOT / "ops"
+ROUTING_DIR = BACKEND_ROOT / "routing"
 ROUTING_RUNTIME_DIR = BACKEND_ROOT / "serving" / "routing_runtime"
 CONFIG_DIR = BACKEND_ROOT / "serving" / "config"
 ROUTING_RUNTIME_SUBMODULES = (
@@ -38,6 +40,42 @@ FORBIDDEN_SERVER_HTTP_MODULES = (
     "serving.servers.app",
 )
 FORBIDDEN_HTTP_PACKAGES = {"fastapi", "starlette"}
+FORBIDDEN_ROUTING_SERVING_PREFIXES = (
+    "serving.servers",
+    "serving.admin",
+    "serving.schemas_admin",
+    "serving.observability",
+    "serving.config",
+    "serving.routing_runtime",
+    "serving.storage",
+    "serving.batch",
+    "serving.experiments",
+    "serving.shared_spend",
+    "serving.utils.context",
+    "serving.utils.workers",
+)
+ALLOWED_ROUTING_SERVING_PREFIXES = (
+    "serving.adapters",
+    "serving.exceptions",
+    "serving.pricing",
+    "serving.stream",
+    "serving.utils.logging",
+    "serving.utils.tokens",
+)
+FORBIDDEN_ROUTING_RUNTIME_LOADED_PREFIXES = (
+    "serving.admin",
+    "serving.schemas_admin",
+    "serving.observability",
+    "serving.routing_runtime",
+    "serving.batch",
+    "serving.experiments",
+    "serving.shared_spend",
+    "serving.utils.workers",
+    "serving.servers.routers",
+    "serving.servers.deps",
+    "serving.servers.bootstrap",
+    "serving.servers.app",
+)
 
 
 def _module_name_for_file(path: Path) -> str:
@@ -439,6 +477,107 @@ assert not loaded, f"unexpected HTTP/server modules loaded: {loaded}"
     proc = subprocess.run(
         [sys.executable, "-c", code],
         cwd=str(BACKEND_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def _matches_any_prefix(module: str, prefixes: tuple[str, ...]) -> bool:
+    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _import_targets(path: Path) -> list[tuple[int, str]]:
+    """Return every concrete import target (including TYPE_CHECKING blocks)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                targets.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            resolved = _resolve_import_from(path, node)
+            if not resolved:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    targets.append((node.lineno, resolved))
+                else:
+                    targets.append((node.lineno, f"{resolved}.{alias.name}"))
+    return targets
+
+
+def test_routing_package_only_imports_whitelisted_serving_modules() -> None:
+    """Static AST gate enforcing DIP boundaries across ``apps/backend/routing/``."""
+    py_files = sorted(ROUTING_DIR.rglob("*.py"))
+    assert py_files, "expected routing modules"
+    violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(BACKEND_ROOT)
+        for lineno, target in _import_targets(path):
+            top = target.split(".", 1)[0]
+            if top in FORBIDDEN_HTTP_PACKAGES:
+                violations.append(f"{rel}:{lineno} imports forbidden HTTP package {target!r}")
+                continue
+            if _matches_any_prefix(target, FORBIDDEN_ROUTING_SERVING_PREFIXES):
+                violations.append(f"{rel}:{lineno} imports forbidden serving module {target!r}")
+                continue
+            if (target == "serving" or target.startswith("serving.")) and not _matches_any_prefix(
+                target, ALLOWED_ROUTING_SERVING_PREFIXES
+            ):
+                violations.append(
+                    f"{rel}:{lineno} imports non-whitelisted serving module {target!r}"
+                )
+    assert not violations, "routing/ violates serving layer boundary:\n" + "\n".join(violations)
+
+
+def test_routing_imports_load_no_upper_serving_layers_or_config_listeners_in_clean_subprocess() -> (
+    None
+):
+    """Clean-subprocess gate keeping upper serving layers and routing ``on_change`` hooks unloaded."""
+    modules_to_import = (
+        "routing",
+        "routing.config",
+        "routing.endpoint_health",
+        "routing.prefill_load",
+        "routing.routers",
+        "routing.nimbus",
+        "routing.hybrid",
+        "routing.backends_leaf",
+        "routing.routewise.quota",
+        "routing.routewise.hedging",
+        "routing.routewise.router",
+    )
+    code = f"""
+import importlib
+import sys
+
+for mod_name in {modules_to_import!r}:
+    importlib.import_module(mod_name)
+
+forbidden = {FORBIDDEN_ROUTING_RUNTIME_LOADED_PREFIXES!r}
+loaded = sorted(
+    m for m in sys.modules
+    if any(m == p or m.startswith(p + ".") for p in forbidden)
+)
+assert not loaded, f"importing routing modules transitively loaded upper serving layers: {{loaded}}"
+
+app_config = sys.modules.get("serving.config.app_config")
+if app_config is not None:
+    routing_listeners = [
+        f"{{getattr(fn, '__module__', '')}}.{{getattr(fn, '__qualname__', repr(fn))}}"
+        for fn in getattr(app_config, "_LISTENERS", ())
+        if getattr(fn, "__module__", "").startswith("routing")
+    ]
+    assert not routing_listeners, (
+        f"importing routing modules registered app_config on_change listeners: {{routing_listeners}}"
+    )
+"""
+    env = {**os.environ, "PYTHONPATH": str(BACKEND_ROOT)}
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

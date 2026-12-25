@@ -369,6 +369,26 @@ class TestRouteWiseRouterScaffold:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
         assert _bound_adapter(router._select_decision("test-model", {}).adapter) is api_adapter
 
+    def test_injected_worker_count_enforces_stateful_guard_without_env(self, monkeypatch):
+        """Explicit worker_count overrides env detection when validating stateful routes."""
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS", "WORKERS"):
+            monkeypatch.delenv(key, raising=False)
+
+        conc_adapter = _make_adapter(
+            provider_type="concurrency",
+            concurrency={"limit": 2},
+        )
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(conc_adapter, 1.0)])
+
+        with pytest.raises(RuntimeError, match="single backend worker"):
+            RouteWiseRouter(route_table=fr, config=RouteWiseConfig(), worker_count=2)
+
+        # Explicitly injecting worker_count=1 overrides multi-worker env vars.
+        monkeypatch.setenv("WEB_CONCURRENCY", "4")
+        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig(), worker_count=1)
+        assert "test-model" in router.route_candidates
+
     def _two_model_table(self):
         """Return a shared table holding this router's model plus a foreign one."""
         mine = _make_adapter(model_id="mine", endpoint_id="mine:api")

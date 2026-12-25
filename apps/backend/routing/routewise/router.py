@@ -81,7 +81,29 @@ from serving.adapters.key_pool import KeyPoolEmpty
 from serving.exceptions import operator_safe_error
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens_bounded
-from serving.utils.workers import configured_worker_count
+
+_WORKER_COUNT_ENV_KEYS = (
+    "WEB_CONCURRENCY",
+    "UVICORN_WORKERS",
+    "GUNICORN_WORKERS",
+    "WORKERS",
+)
+
+
+def _default_worker_count() -> int | None:
+    """Fallback worker-count detection using process-wiring env vars."""
+    for key in _WORKER_COUNT_ENV_KEYS:
+        raw = os.getenv(key)
+        if raw is None:
+            continue
+        try:
+            count = int(raw)
+        except ValueError:
+            continue
+        if count > 0:
+            return count
+    return None
+
 
 from .candidates import (
     CandidatePricing,
@@ -602,6 +624,7 @@ class RouteWiseRouter:
         task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: RouteWiseRuntimeState | None = None,
         stage_runtime_state: bool = False,
+        worker_count: int | None = None,
     ) -> None:
         self._health_registry = (
             health_registry if health_registry is not None else EndpointHealthRegistry()
@@ -609,6 +632,7 @@ class RouteWiseRouter:
         self._dispatch_gate = dispatch_gate
         self._quota_fetcher_resolver = quota_fetcher_resolver
         self._task_tracker = task_tracker
+        self._worker_count = worker_count
         self._staged_runtime_state = bool(stage_runtime_state)
         self._staged_concurrency_limits: dict[str, int] = {}
         self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
@@ -1887,7 +1911,9 @@ class RouteWiseRouter:
             self._validate_stateful_provider_worker_scope()
 
     def _validate_stateful_provider_worker_scope(self) -> None:
-        worker_count = configured_worker_count()
+        worker_count = (
+            self._worker_count if self._worker_count is not None else _default_worker_count()
+        )
         if worker_count is not None and worker_count > 1:
             if self.config.stateful_providers_single_worker_only:
                 raise RuntimeError(

@@ -465,6 +465,60 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     assert anthropic_messages._MAX_STREAM_IDLE == 240
 
 
+def test_endpoint_health_settings_sync_from_app_config_and_fallback_to_env(
+    config_env, monkeypatch
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "4")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "15")
+
+    app_config._apply(
+        {
+            "CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "7"),
+            "ROUTER_HEALTH_EWMA_ALPHA": row("ROUTER_HEALTH_EWMA_ALPHA", "0.25"),
+        },
+        boot=True,
+    )
+
+    cb = endpoint_health._CircuitBreaker("ep:1")
+    health = endpoint_health._ProviderHealth("ep:1")
+    # DB-backed row wins over environment; unset DB key still falls back to live env.
+    assert cb.failure_threshold == 7
+    assert cb.cooldown_seconds == 15.0
+    assert health.alpha == 0.25
+
+    app_config.reset_state()
+
+    cb_after_reset = endpoint_health._CircuitBreaker("ep:1")
+    health_after_reset = endpoint_health._ProviderHealth("ep:1")
+    assert cb_after_reset.failure_threshold == 4
+    assert cb_after_reset.cooldown_seconds == 15.0
+    assert health_after_reset.alpha == 0.1
+
+
+def test_routing_config_from_serving_data_uses_db_and_static_defaults(
+    config_env, monkeypatch
+) -> None:
+    monkeypatch.delenv("CHUTES_BASE_URL", raising=False)
+    monkeypatch.setenv("ZAI_BASE_URL", "https://env.example")
+    app_config._apply({"ZAI_BASE_URL": row("ZAI_BASE_URL", "https://db.example")}, boot=True)
+
+    cfg = app_config.routing_config_from_serving_data(
+        {
+            "remote_deployment": [
+                {"endpoint": "${CHUTES_BASE_URL}", "models": ["glm-4.7"]},
+                {"endpoint": "${ZAI_BASE_URL}", "models": ["glm-4.6"]},
+            ]
+        }
+    )
+
+    assert [d.endpoint for d in cfg.remote_deployment] == [
+        "https://llm.chutes.ai/v1",
+        "https://db.example",
+    ]
+
+
 def test_log_level_and_format_follow_the_stored_value(config_env, monkeypatch) -> None:
     from serving.utils.logging import JsonFormatter
 

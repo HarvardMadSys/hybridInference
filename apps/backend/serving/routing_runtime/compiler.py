@@ -27,6 +27,7 @@ from serving.servers.routewise_compat import (
     routewise_router_for,
 )
 from serving.utils.logging import get_logger
+from serving.utils.workers import configured_worker_count
 
 from . import specs as runtime_specs
 from .bundle import (
@@ -1323,12 +1324,14 @@ def _build_strategy_router_offline(
         if registry_task_tracker is not None and registry_task_tracker is not noop_task_tracker
         else detached_tasks.track
     )
+    worker_count = configured_worker_count()
     deps = (
         RouterBuildDependencies(
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
             quota_fetcher_resolver=quota_fetcher_resolver,
             task_tracker=task_tracker,
+            worker_count=worker_count,
         )
         if health_reg is not None
         else None
@@ -1461,6 +1464,7 @@ def _build_strategy_router_offline(
             task_tracker=task_tracker,
             runtime_state=existing_rw_state,
             stage_runtime_state=True,
+            worker_count=worker_count,
         )
         rw_router.attach_route_table(bundle_table, model_scope={ctx.model_id})
         rw_router.attach_operational_store(ctx.op_store)
@@ -1495,6 +1499,7 @@ def _build_strategy_router_offline(
             task_tracker=task_tracker,
             runtime_state=existing_rw_state if validated_np.routewise is not None else None,
             stage_runtime_state=validated_np.routewise is not None,
+            worker_count=worker_count,
         )
         nimbus_router.attach_route_table(bundle_table, model_scope={ctx.model_id})
         cloud_rw = nimbus_router.cloud_routewise_router
