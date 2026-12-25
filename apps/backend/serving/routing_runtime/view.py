@@ -10,12 +10,14 @@ None of the objects exposed here carry an executable ``BaseAdapter``,
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
+from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
 from serving.protocols.text_completions import serves_text_completions
 
@@ -316,8 +318,21 @@ class ReadOnlyRoutingSnapshot:
         return tuple(entries)
 
 
+def _seed_has_capability_baseline(seed: CatalogModelSeed) -> bool:
+    for r_seed in seed.routes:
+        meta = getattr(r_seed.adapter.config, "route_metadata", None)
+        if isinstance(meta, Mapping) and "capability_baseline" in meta:
+            return True
+    return False
+
+
 def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineView:
     """Project a boot-time ``CatalogModelSeed`` into an adapter-free immutable view."""
+    cacheable = not _seed_has_capability_baseline(seed)
+    if cacheable:
+        cached = getattr(seed, "_cached_baseline_view", None)
+        if cached is not None:
+            return cached
     routes: list[CatalogRouteBaselineView] = []
     for r_seed in seed.routes:
         cfg = r_seed.adapter.config
@@ -343,7 +358,7 @@ def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineV
                 config=_redacted_model_config(cfg),
             )
         )
-    return CatalogModelBaselineView(
+    view = CatalogModelBaselineView(
         model_id=seed.model_id,
         model_type=seed.model_type,
         aliases=tuple(seed.aliases),
@@ -352,6 +367,23 @@ def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineV
         router_params=seed.router_params,
         routes=tuple(routes),
     )
+    if cacheable:
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(seed, "_cached_baseline_view", view)
+    return view
+
+
+def _redacted_config_for_bundle_adapter(bundle: PublishedModelBundle, adapter: Any) -> ModelConfig:
+    cache = getattr(bundle, "_redacted_configs_by_adapter_id", None)
+    if cache is None:
+        return _redacted_model_config(adapter.config)
+    adapter_id = id(adapter)
+    cached = cache.get(adapter_id)
+    if cached is not None:
+        return cached
+    redacted = _redacted_model_config(adapter.config)
+    cache[adapter_id] = redacted
+    return redacted
 
 
 def _endpoint_view_from_compiled(
@@ -360,6 +392,7 @@ def _endpoint_view_from_compiled(
     configured_weight: float,
     effective_weight: float,
     admitted: bool,
+    redacted_config: ModelConfig | None = None,
 ) -> PublishedEndpointView:
     adapter = ep.adapter
     cfg = adapter.config
@@ -384,7 +417,7 @@ def _endpoint_view_from_compiled(
         is_lab_route=bool(is_lab_route(adapter)),
         serves_text_completions=bool(serves_text_completions(adapter)),
         forwards_reasoning_effort=bool(getattr(adapter, "forwards_reasoning_effort", False)),
-        config=_redacted_model_config(cfg),
+        config=redacted_config if redacted_config is not None else _redacted_model_config(cfg),
         forwards_logprob_token_ids=getattr(adapter, "forwards_logprob_token_ids", False) is True,
     )
 
@@ -395,6 +428,7 @@ def _endpoint_view_from_adapter(
     configured_weight: float,
     effective_weight: float,
     admitted: bool,
+    redacted_config: ModelConfig | None = None,
 ) -> PublishedEndpointView:
     cfg = adapter.config
     meta = getattr(cfg, "route_metadata", None) or {}
@@ -425,7 +459,7 @@ def _endpoint_view_from_adapter(
         is_lab_route=bool(is_lab_route(adapter)),
         serves_text_completions=bool(serves_text_completions(adapter)),
         forwards_reasoning_effort=bool(getattr(adapter, "forwards_reasoning_effort", False)),
-        config=_redacted_model_config(cfg),
+        config=redacted_config if redacted_config is not None else _redacted_model_config(cfg),
         forwards_logprob_token_ids=getattr(adapter, "forwards_logprob_token_ids", False) is True,
     )
 
@@ -447,13 +481,21 @@ def _collect_embedding_leaf_adapters(embedding_adapter: Any) -> tuple[Any, ...]:
     return tuple(leaves)
 
 
-def _collect_embedding_backend_configs(embedding_adapter: Any) -> tuple[ModelConfig, ...]:
-    configs: list[ModelConfig] = []
-    for leaf in _collect_embedding_leaf_adapters(embedding_adapter):
-        cfg = getattr(leaf, "config", None)
-        if cfg is not None:
-            configs.append(_redacted_model_config(cfg))
-    return tuple(configs)
+def _embedding_backend_configs_for_bundle(bundle: PublishedModelBundle) -> tuple[ModelConfig, ...]:
+    cached = getattr(bundle, "_cached_embedding_configs", None)
+    if cached is not None:
+        return cached
+    if bundle.embedding_adapter is None:
+        configs: tuple[ModelConfig, ...] = ()
+    else:
+        configs = tuple(
+            _redacted_config_for_bundle_adapter(bundle, leaf)
+            for leaf in _collect_embedding_leaf_adapters(bundle.embedding_adapter)
+            if getattr(leaf, "config", None) is not None
+        )
+    if hasattr(bundle, "_cached_embedding_configs"):
+        bundle._cached_embedding_configs = configs
+    return configs
 
 
 def _project_bundle(
@@ -475,7 +517,6 @@ def _project_bundle(
 
     effective_weight_by_id: dict[int, float] = {}
     eligible_pairs: list[tuple[Any, float]] = []
-    eligible_ids: set[int] = set()
 
     if bundle.model_type != "embedding":
         effective_route = bundle.route_table.effective_route_for_model(canonical)
@@ -484,7 +525,6 @@ def _project_bundle(
                 effective_weight_by_id[id(adapter)] = float(eff_w)
         if not transition_blocked:
             eligible_pairs = list(bundle.route_table.eligible_adapters(canonical))
-            eligible_ids = {id(adapter) for adapter, _w in eligible_pairs}
     else:
         weight_res = bundle.route_table.weight_override_resolver
         weight_snap = (
@@ -512,8 +552,39 @@ def _project_bundle(
                 effective_weight_by_id[id(ep.adapter)] = eff_w
                 if not transition_blocked:
                     eligible_pairs.append((ep.adapter, eff_w))
-                    eligible_ids.add(id(ep.adapter))
 
+    admin_only = bool(bundle.route.admin_only)
+    published = bool(getattr(bundle.route, "published", True))
+    nimbus_policy_blocked = bool(getattr(bundle.route, "nimbus_policy_blocked", False))
+    cache_key = (
+        policy,
+        transition_blocked,
+        disabled_providers,
+        effective_required_role,
+        enforced_required_role,
+        admin_only,
+        published,
+        nimbus_policy_blocked,
+        tuple(
+            (
+                id(ep.adapter),
+                float(ep.spec.weight),
+                bool(ep.spec.disabled),
+                effective_weight_by_id.get(id(ep.adapter), 0.0),
+            )
+            for ep in bundle.endpoints
+        ),
+        tuple(
+            (id(a), float(w), effective_weight_by_id.get(id(a), 0.0))
+            for a, w in bundle.route.adapters
+        ),
+        tuple((id(a), float(w)) for a, w in eligible_pairs),
+    )
+    cached = getattr(bundle, "_cached_projected_view", None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+
+    eligible_ids = {id(adapter) for adapter, _w in eligible_pairs}
     compiled_by_adapter_id = {id(ep.adapter): ep for ep in bundle.endpoints}
     endpoints: list[PublishedEndpointView] = []
     for ep in bundle.endpoints:
@@ -524,6 +595,7 @@ def _project_bundle(
                 configured_weight=float(ep.spec.weight),
                 effective_weight=eff_w,
                 admitted=(id(ep.adapter) in eligible_ids),
+                redacted_config=_redacted_config_for_bundle_adapter(bundle, ep.adapter),
             )
         )
 
@@ -551,6 +623,7 @@ def _project_bundle(
         eff_w = effective_weight_by_id.get(id(adapter), 0.0)
         admitted = id(adapter) in eligible_ids
         comp = compiled_by_adapter_id.get(id(adapter))
+        redacted_cfg = _redacted_config_for_bundle_adapter(bundle, adapter)
         if comp is not None:
             active_endpoints.append(
                 _endpoint_view_from_compiled(
@@ -558,6 +631,7 @@ def _project_bundle(
                     configured_weight=float(route_w),
                     effective_weight=eff_w,
                     admitted=admitted,
+                    redacted_config=redacted_cfg,
                 )
             )
         else:
@@ -567,12 +641,14 @@ def _project_bundle(
                     configured_weight=float(route_w),
                     effective_weight=eff_w,
                     admitted=admitted,
+                    redacted_config=redacted_cfg,
                 )
             )
 
     eligible_endpoints: list[PublishedEndpointView] = []
     for adapter, eff_w in eligible_pairs:
         comp = compiled_by_adapter_id.get(id(adapter))
+        redacted_cfg = _redacted_config_for_bundle_adapter(bundle, adapter)
         if comp is not None:
             eligible_endpoints.append(
                 _endpoint_view_from_compiled(
@@ -580,6 +656,7 @@ def _project_bundle(
                     configured_weight=float(comp.spec.weight),
                     effective_weight=float(eff_w),
                     admitted=True,
+                    redacted_config=redacted_cfg,
                 )
             )
         else:
@@ -589,12 +666,11 @@ def _project_bundle(
                     configured_weight=float(eff_w),
                     effective_weight=float(eff_w),
                     admitted=True,
+                    redacted_config=redacted_cfg,
                 )
             )
 
-    from routing.routers import FixedRouter
-
-    return PublishedModelView(
+    view = PublishedModelView(
         model_id=canonical,
         model_type=bundle.model_type,
         origin=bundle.origin,
@@ -602,7 +678,7 @@ def _project_bundle(
         declared_required_role=bundle.required_role,
         effective_required_role=effective_required_role,
         enforced_required_role=enforced_required_role,
-        admin_only=bool(bundle.route.admin_only),
+        admin_only=admin_only,
         strategy=bundle.strategy,
         stamp=bundle.stamp,
         endpoints=tuple(endpoints),
@@ -611,20 +687,23 @@ def _project_bundle(
         has_embedding_adapter=(
             bundle.model_type == "embedding" and bundle.embedding_adapter is not None
         ),
-        embedding_backend_configs=_collect_embedding_backend_configs(bundle.embedding_adapter),
+        embedding_backend_configs=_embedding_backend_configs_for_bundle(bundle),
         capability_overrides=bundle.capability_overrides,
         removed_routes=bundle.removed_routes,
         nimbus_params=bundle.nimbus_params,
         nimbus_local_pending=bundle.nimbus_local_pending,
         transition_blocked=transition_blocked,
-        published=bool(getattr(bundle.route, "published", True)),
-        nimbus_policy_blocked=bool(getattr(bundle.route, "nimbus_policy_blocked", False)),
+        published=published,
+        nimbus_policy_blocked=nimbus_policy_blocked,
         security_gate_required_role=(policy.required_role if policy is not None else None),
         reasoning_policy=getattr(bundle, "reasoning_policy", None),
         uses_hybrid_composition=(
             bundle.strategy == "fixed" and not isinstance(bundle.router, FixedRouter)
         ),
     )
+    if hasattr(bundle, "_cached_projected_view"):
+        bundle._cached_projected_view = (cache_key, view)
+    return view
 
 
 def build_readonly_routing_snapshot(
