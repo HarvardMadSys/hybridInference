@@ -11,7 +11,6 @@ from serving.config.model_visibility import ModelVisibilityResolver
 from serving.servers.deps import AppServices
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin.provider_routes import (
-    BASELINE_ENTRIES_ATTR,
     retire_models_removed_from_catalog,
 )
 from tests.fixtures.app_config_store import RoutingConfigStore, row
@@ -62,14 +61,19 @@ def test_without_model_leaves_a_catalog_that_does_not_list_the_model():
 @pytest.mark.unit
 async def test_an_empty_catalog_retires_config_models_and_keeps_runtime_models():
     router = _register(_model("gone", alias="gone-alias"), _model("runtime-one"))
-    setattr(router.routes["runtime-one"], BASELINE_ENTRIES_ATTR, [])
+    for adapter, _w in router.routes["runtime-one"].adapters:
+        meta = dict(getattr(adapter.config, "route_metadata", None) or {})
+        meta["runtime_candidate"] = True
+        adapter.config.route_metadata = meta
     await _load(encode({"models": None}))
 
-    await retire_models_removed_from_catalog(_namespace(router))
+    services = _namespace(router)
+    await retire_models_removed_from_catalog(services)
 
-    assert "gone" not in router.routes
-    assert "gone-alias" not in router.routes
-    assert "runtime-one" in router.routes
+    assert services.live_routing_table.resolve("gone") is None
+    assert services.live_routing_table.resolve("gone-alias") is None
+    assert services.live_routing_table.is_model_retired("gone")
+    assert services.live_routing_table.resolve("runtime-one") is not None
 
 
 @pytest.mark.unit
@@ -78,10 +82,12 @@ async def test_an_invalid_catalog_does_not_retire_config_models():
     await _load("not-json")
     assert app_config.validation_problem("MODEL_CATALOG")
 
-    await retire_models_removed_from_catalog(_namespace(router))
+    services = _namespace(router)
+    await retire_models_removed_from_catalog(services)
 
     assert "keep-me" in router.routes
     assert "keep-alias" in router.routes
+    assert not services.live_routing_table.is_model_retired("keep-me")
 
 
 class _Store(FakeOperationalStore):
@@ -120,7 +126,8 @@ async def test_retirement_deletes_an_override_that_opened_the_model_to_more_acco
 
     await retire_models_removed_from_catalog(services)
 
-    assert "gone" not in router.routes
+    assert services.live_routing_table.resolve("gone") is None
+    assert services.live_routing_table.is_model_retired("gone")
     assert store.overrides == {"keep-me": "pro"}
     assert (
         await services.model_visibility_resolver.get_effective_required_role("gone", "admin")
@@ -141,9 +148,11 @@ async def test_retirement_keeps_an_override_that_did_not_widen_the_model(catalog
     store = _Store({"gone": override})
     await _load(encode({"models": []}))
 
-    await retire_models_removed_from_catalog(_with_store(router, store))
+    services = _with_store(router, store)
+    await retire_models_removed_from_catalog(services)
 
-    assert "gone" not in router.routes
+    assert services.live_routing_table.resolve("gone") is None
+    assert services.live_routing_table.is_model_retired("gone")
     assert store.overrides == {"gone": override}
 
 
@@ -153,9 +162,11 @@ async def test_retirement_keeps_the_override_of_a_model_created_in_admin_under_t
     store = _Store({"gone": "free"}, {"model_required_role:gone": "free"})
     await _load(encode({"models": []}), store)
 
-    await retire_models_removed_from_catalog(_with_store(router, store))
+    services = _with_store(router, store)
+    await retire_models_removed_from_catalog(services)
 
-    assert "gone" not in router.routes
+    assert services.live_routing_table.resolve("gone") is None
+    assert services.live_routing_table.is_model_retired("gone")
     assert store.overrides == {"gone": "free"}
 
 
@@ -168,8 +179,9 @@ async def test_retirement_survives_a_store_that_cannot_be_read(caplog):
     router = _register({**_model("gone"), "required_role": "admin"}, _model("also-gone"))
     await _load(encode({"models": []}))
 
-    await retire_models_removed_from_catalog(_with_store(router, Broken({})))
+    services = _with_store(router, Broken({}))
+    await retire_models_removed_from_catalog(services)
 
-    assert "gone" not in router.routes
-    assert "also-gone" not in router.routes
+    assert services.live_routing_table.resolve("gone") is None
+    assert services.live_routing_table.resolve("also-gone") is None
     assert "Failed to delete the visibility override" in caplog.text

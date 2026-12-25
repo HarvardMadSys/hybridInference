@@ -60,9 +60,26 @@ async def worker():
     try:
         yield services
     finally:
-        for managed in services.managed_routers:
-            await managed.stop()
+        services.live_routing_table.retire_idle_routers_for_shutdown(
+            extra_routers=services.managed_routers
+        )
+        await services.live_routing_table.await_drain_tasks()
         dynamic_keys.reset()
+
+
+def _live_bundle(worker, model_id: str = "chat"):
+    bundle = worker.live_routing_table.resolve(model_id)
+    assert bundle is not None
+    return bundle
+
+
+def _live_uses_routewise(worker, model_id: str = "chat") -> bool:
+    bundle = _live_bundle(worker, model_id)
+    return bool(
+        bundle.strategy == "nimbus"
+        and bundle.nimbus_params is not None
+        and bundle.nimbus_params.get("routewise") is not None
+    )
 
 
 def _model():
@@ -85,17 +102,17 @@ async def _apply(worker, model, strategy="fixed"):
 async def test_live_nimbus_switch_preserves_cloud_and_excludes_warm_engines(worker, remote):
     model = _model()
     model["remote_strategy"] = remote
-    registry = worker.model_router_registry
     table = worker.router.routes["chat"]
     cloud = table.adapters[0][0]
     assert routes.nimbus_model_defaults(worker, "chat")["cloud_ttft"] is None
     await routes.validate_nimbus_model(worker, worker.operational_store, "chat", model, "nimbus")
     assert table.adapters == [(cloud, 1.0)]
     await _apply(worker, model, remote)
-    owner = registry.get_router("chat")
-    table = worker.router.routes["chat"]
-    assert registry.get_router_name("chat") == "nimbus"
-    assert registry.nimbus_uses_routewise("chat") == (remote == "routewise")
+    bundle = _live_bundle(worker)
+    owner = bundle.router
+    table = bundle.route
+    assert bundle.strategy == "nimbus"
+    assert _live_uses_routewise(worker) == (remote == "routewise")
     local = table.adapters[1][0]
     assert local.config.admission == "nimbus"
     assert local.config.admission_lease_socket == "/tmp/external.sock"
@@ -105,12 +122,13 @@ async def test_live_nimbus_switch_preserves_cloud_and_excludes_warm_engines(work
     assert not dynamic_keys.get_pools_for_provider("sglang")
     assert not owner.route_problems()
     await _apply(worker, model, remote)
-    assert registry.get_router("chat") is owner
+    assert _live_bundle(worker).router is owner
     model["cloud_ttft"]["fixed_ms"] = 333
     await _apply(worker, model, remote)
-    assert registry.get_router("chat") is not owner
-    assert registry.get_router("chat").params.cloud_ttft.fixed_ms == 333
-    table = worker.router.routes["chat"]
+    bundle = _live_bundle(worker)
+    assert bundle.router is not owner
+    assert bundle.router.params.cloud_ttft.fixed_ms == 333
+    table = bundle.route
     assert table.adapters[1][0] is local
     with pytest.raises(HTTPException, match="Nimbus settings"):
         routes._split_model_route_path(worker, "chat/" + model["engines"][0]["route_id"])
@@ -118,15 +136,17 @@ async def test_live_nimbus_switch_preserves_cloud_and_excludes_warm_engines(work
         routes._ensure_not_last_usable_route(worker, "chat", table, "cloud", "disable")
     model["active"] = False
     await _apply(worker, model, remote)
-    table = worker.router.routes["chat"]
-    assert registry.get_router_name("chat") == remote
+    bundle = _live_bundle(worker)
+    table = bundle.route
+    assert bundle.strategy == remote
     assert table.adapters == [(cloud, 1.0)]
     assert [a for a, _, _ in table.raw_adapters] == [cloud]
     model["active"] = True
     await _apply(worker, model, remote)
-    table = worker.router.routes["chat"]
+    bundle = _live_bundle(worker)
+    table = bundle.route
     assert len(table.adapters) == 2
-    assert not registry.get_router("chat").route_problems()
+    assert not bundle.router.route_problems()
 
 
 async def test_no_engine_or_invalid_ttft_never_changes_live_view(worker):
@@ -152,9 +172,9 @@ async def test_no_engine_or_invalid_ttft_never_changes_live_view(worker):
 async def test_failed_exit_never_publishes_fixed_with_a_live_local_engine(worker, monkeypatch):
     model = _model()
     await _apply(worker, model)
-    owner = worker.model_router_registry.get_router("chat")
-    table = worker.router.routes["chat"]
-    previous = table.adapters
+    before = _live_bundle(worker)
+    owner = before.router
+    previous = before.route.adapters
 
     def fail(*args, **kwargs):
         raise RuntimeError("table failed")
@@ -164,8 +184,9 @@ async def test_failed_exit_never_publishes_fixed_with_a_live_local_engine(worker
     with pytest.raises(HTTPException) as exc:
         await _apply(worker, model)
     assert exc.value.status_code == 503
-    assert worker.model_router_registry.get_router("chat") is owner
-    assert worker.router.routes["chat"].adapters == previous
+    after = _live_bundle(worker)
+    assert after.router is owner
+    assert after.route.adapters == previous
 
 
 async def test_disable_and_weight_zero_exclude_engine_from_ordinary_admin_edits(worker):
@@ -174,7 +195,7 @@ async def test_disable_and_weight_zero_exclude_engine_from_ordinary_admin_edits(
     model = _model()
     engine = model["engines"][0]
     await _apply(worker, model)
-    table = worker.router.routes["chat"]
+    table = _live_bundle(worker).route
     assert len(table.adapters) == 2
     assert len(routing_weights._raw_route_entries(table)) == 1
     with pytest.raises(HTTPException):
@@ -182,14 +203,14 @@ async def test_disable_and_weight_zero_exclude_engine_from_ordinary_admin_edits(
     model["active"] = False
     engine["disabled"] = True
     await _apply(worker, model)
-    assert len(worker.router.routes["chat"].adapters) == 1
+    assert len(_live_bundle(worker).route.adapters) == 1
     engine.update(disabled=False, weight=0)
     await _apply(worker, model)
-    assert len(worker.router.routes["chat"].adapters) == 1
+    assert len(_live_bundle(worker).route.adapters) == 1
     model["active"] = True
     engine["weight"] = 3.0
     await _apply(worker, model)
-    table = worker.router.routes["chat"]
+    table = _live_bundle(worker).route
     assert len(table.adapters) == 2
     assert table.adapters[-1][1] == pytest.approx(0.75)
 
@@ -197,16 +218,18 @@ async def test_disable_and_weight_zero_exclude_engine_from_ordinary_admin_edits(
 async def test_swapping_remote_strategy_only_rebuilds_the_owner(worker):
     model = _model()
     await _apply(worker, model)
-    owner = worker.model_router_registry.get_router("chat")
-    local = worker.router.routes["chat"].adapters[1][0]
+    before = _live_bundle(worker)
+    owner = before.router
+    local = before.route.adapters[1][0]
     model["remote_strategy"] = "routewise"
     await _apply(worker, model, "routewise")
-    assert worker.model_router_registry.get_router("chat") is not owner
-    assert worker.model_router_registry.nimbus_uses_routewise("chat")
-    assert worker.router.routes["chat"].adapters[1][0] is local
+    after_rw = _live_bundle(worker)
+    assert after_rw.router is not owner
+    assert _live_uses_routewise(worker)
+    assert after_rw.route.adapters[1][0] is local
     model["remote_strategy"] = "fixed"
     await _apply(worker, model)
-    assert not worker.model_router_registry.nimbus_uses_routewise("chat")
+    assert not _live_uses_routewise(worker)
 
 
 async def test_clearing_runtime_override_restores_catalog_nimbus_params(worker):
@@ -229,10 +252,10 @@ async def test_clearing_runtime_override_restores_catalog_nimbus_params(worker):
     model = _model()
     model["cloud_ttft"] = {"fixed_ms": 500.0, "per_input_token_ms": 0.08}
     await _apply(worker, model)
-    assert worker.model_router_registry.get_nimbus_params("chat")["cloud_ttft"]["fixed_ms"] == 500.0
+    assert _live_bundle(worker).nimbus_params["cloud_ttft"]["fixed_ms"] == 500.0
     worker.operational_store.list_settings.return_value = []
     await routes.refresh_nimbus_model(worker, worker.operational_store, "chat")
-    assert worker.model_router_registry.get_nimbus_params("chat")["cloud_ttft"]["fixed_ms"] == 120.0
+    assert _live_bundle(worker).nimbus_params["cloud_ttft"]["fixed_ms"] == 120.0
 
 
 async def test_reenabling_catalog_nimbus_routewise_from_fixed_enforces_canary_weight_guard(worker):
@@ -269,7 +292,7 @@ async def test_reenabling_catalog_nimbus_routewise_from_fixed_enforces_canary_we
         {"key": "model_router_strategy:chat", "value": "fixed"}
     ]
     await worker.routing_reconciler.reconcile_model("chat", op_store=worker.operational_store)
-    assert worker.model_router_registry.get_router_name("chat") == "fixed"
+    assert _live_bundle(worker).strategy == "fixed"
 
     reenable = {
         "active": True,
@@ -286,8 +309,10 @@ async def test_reenabling_catalog_nimbus_routewise_from_fixed_enforces_canary_we
 
     # Equal cloud weights pass even if the local Nimbus route carries a different YAML weight.
     worker.router.register_route("chat", [(prod, 10.0), (staging, 10.0), (static_local, 1.0)])
-    worker.routing_reconciler._catalog_seeds.pop("chat", None)
-    worker.live_routing_table._bundles.pop("chat", None)
+    worker.routing_reconciler._catalog_seeds.clear()
+    worker.routing_reconciler._initial_seed_completed = False
+    worker.live_routing_table._bundles.clear()
+    worker.routing_reconciler.seed_from_services()
     await worker.routing_reconciler.reconcile_model("chat", op_store=worker.operational_store)
     await routes.validate_nimbus_model(worker, worker.operational_store, "chat", reenable, "nimbus")
 

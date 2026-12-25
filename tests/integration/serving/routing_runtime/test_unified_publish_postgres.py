@@ -75,6 +75,13 @@ def _make_worker(store: PostgresOperationalStore) -> AppServices:
     )
 
 
+async def _stop_worker(worker: AppServices) -> None:
+    worker.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=worker.managed_routers,
+    )
+    await worker.live_routing_table.await_drain_tasks()
+
+
 async def _seed_model(
     store: PostgresOperationalStore,
     *,
@@ -200,8 +207,7 @@ async def test_cold_start_admin_commit_and_two_worker_sync_converge(
             assert policy_b is not None and policy_b.required_role == "admin"
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -280,12 +286,10 @@ async def test_backup_restore_epoch_rotation_rejects_inflight_and_retires_remove
                 assert restored_a.stamp.epoch == new_version.epoch
                 assert restored_a.required_role == "admin"
                 assert worker.live_routing_table.resolve(MODEL_B) is None
-                assert MODEL_B not in worker.router.routes
                 assert worker.live_routing_table.security_gate.is_model_retired(MODEL_B) is True
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -359,8 +363,7 @@ async def test_repeatable_read_check_stamp_fresh_rejects_stale_build_on_concurre
             overrides = updated.route_table.weight_override_resolver.get_snapshot_for_model(MODEL_A)
             assert overrides[f"{MODEL_A}:r1"] == 5.0
         finally:
-            for managed in list(worker.managed_routers):
-                await managed.stop()
+            await _stop_worker(worker)
             await pool.close()
 
 
@@ -376,7 +379,7 @@ async def test_nimbus_routewise_slo_inheritance_converges_across_two_workers(
         monkeypatch.setattr(app_config, "attached_store", lambda: cfg_store)
         worker_a = _make_worker(store)
         worker_a.routewise_settings_resolver = RouteWiseSettingsResolver(
-            store, None, worker_a.model_router_registry
+            store, None, worker_a.model_router_registry, live_table=worker_a.live_routing_table
         )
         worker_b: AppServices | None = None
         try:
@@ -474,8 +477,7 @@ async def test_nimbus_routewise_slo_inheritance_converges_across_two_workers(
         finally:
             for worker in (worker_a, worker_b):
                 if worker is not None:
-                    for managed in list(worker.managed_routers):
-                        await managed.stop()
+                    await _stop_worker(worker)
             await pool.close()
 
 
@@ -557,8 +559,7 @@ async def test_per_model_route_state_reads_and_catalog_routewise_stale_offload_i
             assert bundle_cat.route_table.offload_policy_resolver is None
             assert worker.live_routing_table.security_gate.transition_block_for(cat_model) is None
         finally:
-            for managed in list(worker.managed_routers):
-                await managed.stop()
+            await _stop_worker(worker)
             await pool.close()
 
 
@@ -740,8 +741,7 @@ async def test_pr3_uncalibrated_routewise_rejects_disable_remove_delete_before_d
                 assert await sync.refresh() is True
                 assert sync.state == "applied"
         finally:
-            for managed in list(worker.managed_routers):
-                await managed.stop()
+            await _stop_worker(worker)
             await pool.close()
 
 
@@ -871,8 +871,7 @@ async def test_pr3_concurrent_model_and_candidate_create_fenced_with_409(
                 assert float(cands[created_rid]["weight"]) == 9.0
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -937,9 +936,11 @@ async def test_pr3_reenable_preserves_other_worker_canary_weight_sequential_and_
                 }
                 assert db_weights[r2] == pytest.approx(0.01)
                 for w in (worker_a, worker_b):
+                    bundle_w = w.live_routing_table.resolve(MODEL_A)
+                    assert bundle_w is not None and bundle_w.route_table is not None
                     eff = {
                         a.config.endpoint_id: weight
-                        for a, weight in w.router.eligible_adapters(MODEL_A)
+                        for a, weight in bundle_w.route_table.eligible_adapters(MODEL_A)
                     }
                     assert eff[r2] == pytest.approx(0.01)
                     assert eff[r1] == pytest.approx(1.0)
@@ -984,8 +985,7 @@ async def test_pr3_reenable_preserves_other_worker_canary_weight_sequential_and_
                 assert db_weights_after[r2] == pytest.approx(0.01)
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1071,8 +1071,7 @@ async def test_pr3_candidate_create_rolls_back_capability_override_cleanup_in_sa
             assert len(remaining_caps) == 1
             assert remaining_caps[0]["route_id"] == target_rid
         finally:
-            for managed in list(worker.managed_routers):
-                await managed.stop()
+            await _stop_worker(worker)
             await pool.close()
 
 
@@ -1179,8 +1178,7 @@ async def test_pr3_post_commit_refresh_failure_records_audit_and_returns_503_unt
                 assert dup.status_code == 409, dup.text
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1293,9 +1291,9 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
                 assert dis_resp.status_code == 200, dis_resp.text
 
                 # Worker B has NOT synced cloud_rid yet -> hits _delete_unserved_candidate.
-                b_live_ids = {
-                    ep_id for _a, _w, ep_id in worker_b.router.routes[cat_model].raw_adapters
-                }
+                b_bundle = worker_b.live_routing_table.resolve(cat_model)
+                assert b_bundle is not None and b_bundle.route is not None
+                b_live_ids = {ep_id for _a, _w, ep_id in b_bundle.route.raw_adapters}
                 assert cloud_rid not in b_live_ids
 
                 del_b = await client_b.delete(
@@ -1346,8 +1344,7 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
                 assert {c["route_id"] for c in cands_after} == {cloud_rid}
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1474,8 +1471,7 @@ async def test_pr3_catalog_model_removal_fenced_against_concurrent_route_add(
         finally:
             app_config.reset_state()
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1529,8 +1525,7 @@ async def test_pr3_offload_delete_protection_reads_db_snapshot_on_unsynced_worke
             assert {c["route_id"] for c in cands} == {r1, r2}
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1633,8 +1628,7 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
                     assert ep_cfg.reasoning_off_mode == "thinking_disabled"
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1725,8 +1719,7 @@ async def test_pr3_post_commit_refresh_conflict_returns_503_not_409(
             assert len(worker_b.live_routing_table.resolve(MODEL_A).endpoints) == 2
         finally:
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -1815,7 +1808,9 @@ async def test_pr3_lagged_worker_cannot_add_orphan_route_after_model_delete(
                     f"/admin/routing/provider-route-candidates/{rt_model}/{rt_r1}"
                 )
                 assert del_rt.status_code == 200, del_rt.text
-                assert rt_model in worker_a.router.routes  # A has not synced yet.
+                assert (
+                    worker_a.live_routing_table.resolve(rt_model) is not None
+                )  # A has not synced yet.
 
                 add_rt_orphan = await client_a.post(
                     f"/admin/routing/provider-route-candidates/{rt_model}",
@@ -1868,7 +1863,9 @@ async def test_pr3_lagged_worker_cannot_add_orphan_route_after_model_delete(
                     json={"password": "confirmed"},
                 )
                 assert del_cat.status_code == 200, del_cat.text
-                assert cat_model in worker_a.router.routes  # A has not synced/retired yet.
+                assert (
+                    worker_a.live_routing_table.resolve(cat_model) is not None
+                )  # A has not synced/retired yet.
 
                 add_cat_orphan = await client_a.post(
                     f"/admin/routing/provider-route-candidates/{cat_model}",
@@ -1918,8 +1915,7 @@ async def test_pr3_lagged_worker_cannot_add_orphan_route_after_model_delete(
         finally:
             app_config.reset_state()
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()
 
 
@@ -2016,7 +2012,6 @@ async def test_pr3_catalog_model_delete_post_commit_reload_timeout_retires_and_a
             assert await store.list_weight_overrides_for_model(cat_model) == []
 
             # Current worker immediately retired the deleted model and queued retry.
-            assert cat_model not in worker.router.routes
             assert worker.live_routing_table.resolve(cat_model) is None
             assert cat_model in worker.routing_retry_models
 
@@ -2042,8 +2037,7 @@ async def test_pr3_catalog_model_delete_post_commit_reload_timeout_retires_and_a
             assert worker.live_routing_table.resolve(cat_model) is None
         finally:
             app_config.reset_state()
-            for managed in list(worker.managed_routers):
-                await managed.stop()
+            await _stop_worker(worker)
             await pool.close()
 
 
@@ -2161,10 +2155,10 @@ async def test_pr3_lagged_worker_cannot_edit_deleted_catalog_model(
                             {"MODEL_CATALOG": encode(empty[catalog_change])}, updated_by="admin"
                         )
                     await provider_routes.retire_models_removed_from_catalog(worker_b)
-                    assert (cat_model in worker_b.router.routes) == (
+                    assert (worker_b.live_routing_table.resolve(cat_model) is not None) == (
                         catalog_change == "reset_to_env"
                     )
-                assert cat_model in worker_a.router.routes
+                assert worker_a.live_routing_table.resolve(cat_model) is not None
 
                 if stale_edit == "strategy_fixed":
                     resp = await client_a.patch(
@@ -2237,6 +2231,5 @@ async def test_pr3_lagged_worker_cannot_edit_deleted_catalog_model(
         finally:
             app_config.reset_state()
             for worker in (worker_a, worker_b):
-                for managed in list(worker.managed_routers):
-                    await managed.stop()
+                await _stop_worker(worker)
             await pool.close()

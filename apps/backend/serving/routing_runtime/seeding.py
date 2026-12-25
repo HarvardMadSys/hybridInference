@@ -14,8 +14,6 @@ from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.routewise_compat import routewise_router_for
 
 from .bundle import (
-    BASELINE_ENTRIES_ATTR,
-    CAPABILITY_OVERRIDES_ATTR,
     LiveRoutingTable,
     PublishedModelBundle,
 )
@@ -46,7 +44,6 @@ __all__ = [
     "SingleModelOffloadPolicySource",
     "capture_catalog_inputs",
     "declared_capabilities_from_adapter",
-    "ensure_catalog_seed",
     "seed_from_catalog_inputs",
     "seed_from_services",
     "spec_from_existing_adapter",
@@ -316,27 +313,18 @@ def _capture_chat_model_input(
             for adapter, weight in route.adapters
         ]
     )
-    explicit_baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    is_runtime_only = explicit_baseline == [] or (
-        explicit_baseline is None
-        and bool(live_entries)
-        and all(
-            (getattr(a.config, "route_metadata", None) or {}).get("runtime_candidate") is True
-            for a, _, _ in live_entries
-        )
+    is_runtime_only = bool(live_entries) and all(
+        (getattr(a.config, "route_metadata", None) or {}).get("runtime_candidate") is True
+        for a, _, _ in live_entries
     )
-    baseline_entries = (
-        ()
-        if is_runtime_only
-        else tuple(explicit_baseline if explicit_baseline is not None else live_entries)
-    )
+    baseline_entries = () if is_runtime_only else live_entries
     model_type: Literal["chat", "completion"] = (
         "completion"
         if is_completion_model(a.config for a, _, _ in (baseline_entries or live_entries))
         else "chat"
     )
     role_for_route = route.required_role or ("admin" if route.admin_only else "free")
-    route_cap_overrides = getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}
+    route_cap_overrides: dict[str, Any] = {}
     if model_info is not None and getattr(model_info, "router", None) is not None:
         cfg_strategy = str(model_info.router)
     elif registry is not None and callable(getattr(registry, "get_configured_router_name", None)):
@@ -402,8 +390,7 @@ def _capture_embedding_model_input(
     emb_adapters: Mapping[str, Any],
 ) -> CatalogModelInput:
     raw_entries = tuple(
-        getattr(route, BASELINE_ENTRIES_ATTR, None)
-        or route.raw_adapters
+        route.raw_adapters
         or [
             (adapter, weight, endpoint_id_for_adapter(adapter))
             for adapter, weight in route.adapters
@@ -651,10 +638,7 @@ def _seed_one_chat_input(
     boot_table.routes[canonical] = boot_route
     for alias in aliases:
         boot_table.routes[alias] = boot_route
-    setattr(boot_route, BASELINE_ENTRIES_ATTR, list(baseline_entries))
     boot_route._catalog_or_runtime_baseline_role = role_for_route
-    if route_cap_overrides:
-        setattr(boot_route, CAPABILITY_OVERRIDES_ATTR, dict(route_cap_overrides))
 
     if item.initial_router is None:
         active_router: Any = boot_table
@@ -691,6 +675,7 @@ def _seed_one_chat_input(
         bind_lease = getattr(rw, "bind_bundle_lease_source", None)
         if callable(bind_lease):
             bind_lease(boot_bundle._try_acquire_active_lease)
+    boot_bundle.set_lease_zero_callback(live_table._notify_lease_zero)
     with live_table._lock:
         live_table._capture_running_loop_locked()
         previous = live_table._bundles.get(canonical)
@@ -715,15 +700,6 @@ def _seed_one_chat_input(
         if previous is not None and previous is not boot_bundle:
             live_table._retiring_bundles.add(previous)
             previous.mark_retired(live_table._on_bundle_drained)
-    if shared_router is not None:
-        with shared_router._lock:
-            shared_router.embedding_routes.pop(canonical, None)
-            shared_router.routes[canonical] = boot_route
-            for alias in aliases:
-                if live_table._alias_to_canonical.get(alias) == canonical:
-                    shared_router.routes[alias] = boot_route
-    if isinstance(embedding_adapters, dict):
-        embedding_adapters.pop(canonical, None)
 
 
 def _seed_one_embedding_input(
@@ -846,7 +822,6 @@ def _seed_one_embedding_input(
     emb_boot_route.published = item.published
     emb_boot_route.nimbus_local_pending = item.nimbus_local_pending
     emb_boot_route.nimbus_policy_blocked = item.nimbus_policy_blocked
-    setattr(emb_boot_route, BASELINE_ENTRIES_ATTR, list(raw_entries))
     emb_boot_route._catalog_or_runtime_baseline_role = seed.required_role
     boot_bundle = PublishedModelBundle(
         model_id=canonical,
@@ -863,6 +838,7 @@ def _seed_one_embedding_input(
         embedding_adapter=emb_adapter,
         nimbus_local_pending=item.nimbus_local_pending,
     )
+    boot_bundle.set_lease_zero_callback(live_table._notify_lease_zero)
     with live_table._lock:
         live_table._capture_running_loop_locked()
         previous = live_table._bundles.get(canonical)
@@ -886,18 +862,6 @@ def _seed_one_embedding_input(
         if previous is not None and previous is not boot_bundle:
             live_table._retiring_bundles.add(previous)
             previous.mark_retired(live_table._on_bundle_drained)
-    if shared_router is not None:
-        with shared_router._lock:
-            shared_router.routes.pop(canonical, None)
-            shared_router.embedding_routes[canonical] = emb_boot_route
-            for alias in aliases:
-                if live_table._alias_to_canonical.get(alias) == canonical:
-                    shared_router.embedding_routes[alias] = emb_boot_route
-    if isinstance(embedding_adapters, dict) and emb_adapter is not None:
-        embedding_adapters[canonical] = emb_adapter
-        for alias in aliases:
-            if live_table._alias_to_canonical.get(alias) == canonical:
-                embedding_adapters[alias] = emb_adapter
 
 
 def seed_from_catalog_inputs(
@@ -1016,125 +980,3 @@ def seed_from_services(
         retired_aliases=retired_aliases,
         embedding_adapters=emb_adapters if isinstance(emb_adapters, dict) else None,
     )
-
-
-def ensure_catalog_seed(
-    services: Any,
-    model_id: str,
-    *,
-    live_table: LiveRoutingTable,
-    security_gate: RoutingSecurityGate,
-    catalog_seeds: dict[str, CatalogModelSeed],
-    alias_to_catalog: dict[str, str],
-    retired_models: Collection[str] = (),
-    retired_aliases: Collection[str] = (),
-) -> None:
-    """Capture an unseeded catalog route on ``services.router`` lazily before reconciling."""
-    with live_table._lock:
-        already_published = model_id in live_table._bundles
-    if (
-        model_id in catalog_seeds
-        or already_published
-        or _is_retired_for_seeding(
-            model_id,
-            live_table=live_table,
-            security_gate=security_gate,
-            retired_models=retired_models,
-            retired_aliases=retired_aliases,
-        )
-    ):
-        return
-    shared_router = getattr(services, "router", None)
-    if not isinstance(shared_router, FixedRouter):
-        return
-
-    route = shared_router.routes.get(model_id)
-    if route is not None:
-        canonical = route.canonical_model_id or (
-            route.adapters[0][0].config.id if route.adapters else model_id
-        )
-        with live_table._lock:
-            canonical_published = canonical in live_table._bundles
-        if (
-            canonical in catalog_seeds
-            or canonical_published
-            or _is_retired_for_seeding(
-                canonical,
-                live_table=live_table,
-                security_gate=security_gate,
-                retired_models=retired_models,
-                retired_aliases=retired_aliases,
-            )
-        ):
-            return
-        aliases = tuple(
-            sorted(
-                k
-                for k, r in list(shared_router.routes.items())
-                if k != canonical and (r is route or (r.canonical_model_id or k) == canonical)
-            )
-        )
-        registry = getattr(services, "model_router_registry", None)
-        item = _capture_chat_model_input(
-            canonical,
-            route,
-            aliases,
-            shared_router=shared_router,
-            registry=registry,
-        )
-        if not item.is_runtime_only:
-            seed_from_catalog_inputs(
-                (item,),
-                shared_router=shared_router,
-                live_table=live_table,
-                security_gate=security_gate,
-                catalog_seeds=catalog_seeds,
-                alias_to_catalog=alias_to_catalog,
-                retired_models=retired_models,
-                retired_aliases=retired_aliases,
-            )
-        return
-
-    emb_route = shared_router.embedding_routes.get(model_id)
-    if emb_route is not None:
-        canonical = emb_route.canonical_model_id or (
-            emb_route.adapters[0][0].config.id if emb_route.adapters else model_id
-        )
-        with live_table._lock:
-            canonical_published = canonical in live_table._bundles
-        if (
-            canonical in catalog_seeds
-            or canonical_published
-            or _is_retired_for_seeding(
-                canonical,
-                live_table=live_table,
-                security_gate=security_gate,
-                retired_models=retired_models,
-                retired_aliases=retired_aliases,
-            )
-        ):
-            return
-        aliases = tuple(
-            sorted(
-                k
-                for k, r in list(shared_router.embedding_routes.items())
-                if k != canonical and (r is emb_route or (r.canonical_model_id or k) == canonical)
-            )
-        )
-        emb_adapters = getattr(services, "embedding_adapters", None) or {}
-        item = _capture_embedding_model_input(
-            canonical,
-            emb_route,
-            aliases,
-            emb_adapters=emb_adapters,
-        )
-        seed_from_catalog_inputs(
-            (item,),
-            shared_router=shared_router,
-            live_table=live_table,
-            security_gate=security_gate,
-            catalog_seeds=catalog_seeds,
-            alias_to_catalog=alias_to_catalog,
-            retired_models=retired_models,
-            retired_aliases=retired_aliases,
-        )

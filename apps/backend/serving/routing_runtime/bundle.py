@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import inspect
 import threading
+import time
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -20,12 +22,12 @@ from serving.utils.logging import get_logger
 from .errors import RoutingConflictError
 from .fence import RoutingSecurityGate, stricter_role
 from .reasoning import compile_policy
-from .snapshot import freeze_value, thaw_value
+from .snapshot import freeze_value
 from .view import ReadOnlyRoutingSnapshot, RemovedRouteRecord, build_readonly_routing_snapshot
 
 if TYPE_CHECKING:
     import concurrent.futures
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable
 
     from routing.protocols import RouterProtocol
     from routing.routewise.router import RouteWiseRuntimeState
@@ -36,19 +38,11 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
-    "BASELINE_ENTRIES_ATTR",
-    "CAPABILITY_OVERRIDES_ATTR",
-    "REMOVED_ENTRIES_ATTR",
     "LiveRoutingTable",
     "PublishedModelBundle",
     "close_exclusive_adapter",
     "wrap_stream_with_bundle_lease",
 ]
-
-#: Compatibility attributes read by Admin GET endpoints on RouteConfig.
-BASELINE_ENTRIES_ATTR = "_provider_route_baseline_entries"
-CAPABILITY_OVERRIDES_ATTR = "_provider_route_capability_overrides"
-REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
 
 
 _FALLBACK_BG_TASKS: set[asyncio.Task[Any]] = set()
@@ -76,12 +70,128 @@ def _schedule_coro_safe(coro: Any) -> None:
 class _BundleLease:
     """Idempotent in-flight reference lease keeping a ``PublishedModelBundle`` alive."""
 
-    __slots__ = ("_bundle", "_released")
+    __slots__ = (
+        "_bundle",
+        "_force_close_event",
+        "_force_closed",
+        "_reader_closing_depth",
+        "_released",
+        "_streams",
+        "_task_refs",
+    )
 
     def __init__(self, bundle: PublishedModelBundle) -> None:
         """Bind a new active lease to *bundle*."""
         self._bundle = bundle
         self._released = False
+        self._force_closed = False
+        self._force_close_event: asyncio.Event | None = None
+        self._reader_closing_depth = 0
+        self._streams: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._task_refs: list[weakref.ReferenceType[asyncio.Task[Any]]] = []
+        self.bind_current_task()
+
+    def bind_task(self, task: asyncio.Task[Any] | None, *, replace: bool = False) -> None:
+        """Record *task* as an active holder of this lease, optionally replacing prior owners."""
+        if self._released or task is None:
+            return
+        if replace:
+            self._task_refs = [weakref.ref(task)]
+            return
+        live_refs: list[weakref.ReferenceType[asyncio.Task[Any]]] = []
+        already_bound = False
+        for ref in self._task_refs:
+            existing = ref()
+            if existing is None or existing.done():
+                continue
+            if existing is task:
+                already_bound = True
+            live_refs.append(ref)
+        if not already_bound:
+            live_refs.append(weakref.ref(task))
+        self._task_refs = live_refs
+
+    def bind_current_task(self) -> None:
+        """Record the running asyncio task holding or advancing this lease, if any."""
+        if self._released:
+            return
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        self.bind_task(task)
+
+    def attach_stream(self, stream_wrapper: Any) -> None:
+        """Associate an active stream wrapper with this lease for graceful shutdown abort."""
+        if not self._released:
+            self._streams.add(stream_wrapper)
+
+    def shutdown_force_close_event(self) -> asyncio.Event:
+        """Return an event signaled only when Stage-3 shutdown force-interrupts wedged closes."""
+        if self._force_close_event is None:
+            self._force_close_event = asyncio.Event()
+            if self._force_closed:
+                self._force_close_event.set()
+        return self._force_close_event
+
+    def force_close_for_shutdown(self) -> None:
+        """Signal shielded stream reader waits to abandon wedged upstream closes in Stage 3."""
+        self._force_closed = True
+        if self._force_close_event is not None:
+            self._force_close_event.set()
+        for stream in list(self._streams):
+            abort_fn = getattr(stream, "abort_for_shutdown", None)
+            if callable(abort_fn):
+                with contextlib.suppress(Exception):
+                    abort_fn()
+
+    def enter_reader_close(self) -> None:
+        """Mark that an owner task is actively awaiting cancelled reader teardown."""
+        if not self._released:
+            self._reader_closing_depth += 1
+
+    def exit_reader_close(self) -> None:
+        """Clear one active cancelled-reader teardown wait on this lease."""
+        if self._reader_closing_depth > 0:
+            self._reader_closing_depth -= 1
+
+    def collect_abort_targets(
+        self,
+        *,
+        include_closing_owners: bool = False,
+    ) -> tuple[
+        list[asyncio.Task[Any]],
+        list[asyncio.Task[Any]],
+        list[asyncio.Task[Any]],
+        list[Any],
+    ]:
+        """Return ``(owner_tasks, reader_tasks, closing_tasks, streams)`` bound to this lease."""
+        raw_owners = [
+            task for ref in self._task_refs if (task := ref()) is not None and not task.done()
+        ]
+        owner_tasks = (
+            raw_owners if (include_closing_owners or self._reader_closing_depth == 0) else []
+        )
+        streams = list(self._streams)
+        reader_tasks: list[asyncio.Task[Any]] = []
+        closing_tasks: list[asyncio.Task[Any]] = []
+        for stream in streams:
+            reader_fn = getattr(stream, "reader_task", None)
+            if callable(reader_fn):
+                rt = reader_fn()
+                if rt is not None and not rt.done():
+                    reader_tasks.append(rt)
+            closing_fn = getattr(stream, "closing_task", None)
+            if callable(closing_fn):
+                ct = closing_fn()
+                if ct is not None and not ct.done():
+                    closing_tasks.append(ct)
+        # Standalone stream readers whose checkout task already exited still need
+        # cooperative cancellation in Stage 1; when an owner task is live (or
+        # already waiting inside await_cancelled_reader), do not promote reader_tasks.
+        if not owner_tasks and reader_tasks and self._reader_closing_depth == 0:
+            owner_tasks = list(reader_tasks)
+        return owner_tasks, reader_tasks, closing_tasks, streams
 
     @property
     def bundle(self) -> PublishedModelBundle:
@@ -99,7 +209,10 @@ class _BundleLease:
         if self._released:
             return
         self._released = True
-        self._bundle._release_lease()
+        self._reader_closing_depth = 0
+        self._streams.clear()
+        self._task_refs.clear()
+        self._bundle._release_lease(self)
 
     def __enter__(self) -> PublishedModelBundle:
         return self._bundle
@@ -114,19 +227,78 @@ class _BundleLeaseAsyncIterator:
     def __init__(self, inner: Any, lease: Any) -> None:
         self._inner = inner.__aiter__()
         self._lease = lease
+        self._aborted = False
+        self._closed = False
+        self._reader_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+        self._closing_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+        attach = getattr(lease, "attach_stream", None)
+        if callable(attach):
+            attach(self)
+
+    def abort_for_shutdown(self) -> None:
+        """Signal this stream wrapper to stop advancing during graceful shutdown."""
+        self._aborted = True
+
+    def shutdown_force_close_event(self) -> asyncio.Event | None:
+        """Return the bound lease's Stage-3 shutdown force-close event, if available."""
+        fn = getattr(self._lease, "shutdown_force_close_event", None)
+        return fn() if callable(fn) else None
+
+    def enter_reader_close(self) -> None:
+        """Notify the bound lease that cancelled reader teardown is in progress."""
+        fn = getattr(self._lease, "enter_reader_close", None)
+        if callable(fn):
+            fn()
+
+    def exit_reader_close(self) -> None:
+        """Notify the bound lease that cancelled reader teardown has finished."""
+        fn = getattr(self._lease, "exit_reader_close", None)
+        if callable(fn):
+            fn()
+
+    def reader_task(self) -> asyncio.Task[Any] | None:
+        """Return the live asyncio task iterating this stream, if any."""
+        task = self._reader_task_ref() if self._reader_task_ref is not None else None
+        return task if task is not None and not task.done() else None
+
+    def closing_task(self) -> asyncio.Task[Any] | None:
+        """Return the live asyncio task currently awaiting ``aclose()``, if any."""
+        task = self._closing_task_ref() if self._closing_task_ref is not None else None
+        return task if task is not None and not task.done() else None
 
     def __aiter__(self) -> _BundleLeaseAsyncIterator:
         return self
 
     async def __anext__(self) -> Any:
-        with req_ctx.push_bundle_lease(self._lease):
+        if self._aborted:
+            raise StopAsyncIteration
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            self._reader_task_ref = weakref.ref(task)
+        with req_ctx.push_bundle_lease(self._lease, bind_task=False):
             return await self._inner.__anext__()
 
     async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         close = getattr(self._inner, "aclose", None)
-        if callable(close):
-            with req_ctx.push_bundle_lease(self._lease):
+        if not callable(close):
+            return
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        if task is not None:
+            self._closing_task_ref = weakref.ref(task)
+        try:
+            with req_ctx.push_bundle_lease(self._lease, bind_task=False):
                 await close()
+        finally:
+            self._closing_task_ref = None
 
 
 def wrap_stream_with_bundle_lease(stream: Any, lease: Any | None) -> Any:
@@ -200,9 +372,18 @@ class PublishedModelBundle:
 
         self._lock = threading.Lock()
         self._active_leases = 0
+        self._active_lease_objs: set[_BundleLease] = set()
         self._retired = False
         self._drained = False
         self._on_drained: Any | None = None
+        self._on_lease_zero: Callable[[PublishedModelBundle], None] | None = None
+
+    def set_lease_zero_callback(
+        self, callback: Callable[[PublishedModelBundle], None] | None
+    ) -> None:
+        """Register an event-driven hook notified whenever active leases drop to zero."""
+        with self._lock:
+            self._on_lease_zero = callback
 
     @property
     def active_leases(self) -> int:
@@ -224,36 +405,83 @@ class PublishedModelBundle:
 
     def acquire_lease(self) -> _BundleLease:
         """Acquire an in-flight lease on this bundle."""
+        lease = _BundleLease(self)
         with self._lock:
             self._active_leases += 1
-        return _BundleLease(self)
+            self._active_lease_objs.add(lease)
+        return lease
 
     def _try_acquire_active_lease(self) -> _BundleLease | None:
         with self._lock:
             if self._retired:
                 return None
+            lease = _BundleLease(self)
             self._active_leases += 1
-        return _BundleLease(self)
+            self._active_lease_objs.add(lease)
+        return lease
 
     def try_fork_inflight_lease(self) -> _BundleLease | None:
         """Fork an in-flight child lease while this bundle has not yet drained."""
         with self._lock:
             if self._drained:
                 return None
+            lease = _BundleLease(self)
             self._active_leases += 1
-        return _BundleLease(self)
+            self._active_lease_objs.add(lease)
+        return lease
 
-    def _release_lease(self) -> None:
-        callback = None
+    def collect_inflight_abort_targets(
+        self,
+        *,
+        include_closing_owners: bool = False,
+    ) -> tuple[
+        list[asyncio.Task[Any]],
+        list[asyncio.Task[Any]],
+        list[asyncio.Task[Any]],
+        list[Any],
+    ]:
+        """Collect live owner/reader/closing tasks and stream wrappers holding leases."""
         with self._lock:
+            leases = list(self._active_lease_objs)
+        owner_tasks: list[asyncio.Task[Any]] = []
+        reader_tasks: list[asyncio.Task[Any]] = []
+        closing_tasks: list[asyncio.Task[Any]] = []
+        streams: list[Any] = []
+        for lease in leases:
+            l_owners, l_readers, l_closing, l_streams = lease.collect_abort_targets(
+                include_closing_owners=include_closing_owners
+            )
+            owner_tasks.extend(l_owners)
+            reader_tasks.extend(l_readers)
+            closing_tasks.extend(l_closing)
+            streams.extend(l_streams)
+        return owner_tasks, reader_tasks, closing_tasks, streams
+
+    def force_close_inflight_leases_for_shutdown(self) -> None:
+        """Trigger Stage-3 shutdown force-close on every still-active lease of this bundle."""
+        with self._lock:
+            leases = list(self._active_lease_objs)
+        for lease in leases:
+            lease.force_close_for_shutdown()
+
+    def _release_lease(self, lease: _BundleLease | None = None) -> None:
+        callback = None
+        lease_zero_cb = None
+        with self._lock:
+            if lease is not None:
+                self._active_lease_objs.discard(lease)
             if self._active_leases > 0:
                 self._active_leases -= 1
-            if self._retired and self._active_leases == 0 and not self._drained:
-                self._drained = True
-                callback = self._on_drained
-                self._on_drained = None
+            if self._active_leases == 0:
+                lease_zero_cb = self._on_lease_zero
+                if self._retired and not self._drained:
+                    self._drained = True
+                    callback = self._on_drained
+                    self._on_drained = None
         if callback is not None:
             callback(self)
+        if lease_zero_cb is not None:
+            lease_zero_cb(self)
 
     def mark_retired(self, on_drained: Any | None = None) -> None:
         """Mark this bundle retired; run *on_drained* immediately if idle, else upon drain."""
@@ -336,9 +564,13 @@ class LiveRoutingTable:
     _alias_to_canonical: dict[str, str] = field(default_factory=dict)
     _routewise_states: dict[str, RouteWiseRuntimeState] = field(default_factory=dict)
     _baseline_adapter_ids: set[int] = field(default_factory=set)
+    _baseline_adapters: dict[int, tuple[Any, str | None]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _retiring_bundles: set[PublishedModelBundle] = field(default_factory=set)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _generation_seq: int = field(default=0, init=False, repr=False)
+    _initial_seed_completed: bool = field(default=False, init=False, repr=False)
     _model_generations: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _retired_models: set[str] = field(default_factory=set, init=False, repr=False)
     _retired_routers: weakref.WeakSet[Any] = field(
@@ -357,18 +589,385 @@ class LiveRoutingTable:
     _active_adapter_futures: set[concurrent.futures.Future[Any]] = field(
         default_factory=set, init=False, repr=False
     )
+    _lease_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = field(
+        default_factory=list, init=False, repr=False
+    )
+
+    def _inflight_bundle_leases_locked(self) -> list[tuple[str, str, int]]:
+        seen: set[int] = set()
+        active: list[tuple[str, str, int]] = []
+        for bundle in (*self._bundles.values(), *self._retiring_bundles):
+            bid = id(bundle)
+            if bid in seen:
+                continue
+            seen.add(bid)
+            leases = bundle.active_leases
+            if leases > 0:
+                active.append((bundle.model_id, str(bundle.stamp), leases))
+        return active
+
+    def inflight_bundle_leases(self) -> list[tuple[str, str, int]]:
+        """Return ``(model_id, stamp, active_leases)`` for every bundle still holding leases."""
+        with self._lock:
+            return self._inflight_bundle_leases_locked()
+
+    def _notify_lease_zero(self, _bundle: PublishedModelBundle) -> None:
+        with self._lock:
+            if not self._lease_waiters:
+                return
+            if self._inflight_bundle_leases_locked():
+                return
+            waiters = list(self._lease_waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
+
+    async def pause_active_maintenance(self, *, extra_routers: Iterable[Any] = ()) -> None:
+        """Pause background probe/quota loops on active routers without calling ``stop()``."""
+        from serving.servers.routewise_compat import routewise_router_for
+
+        with self._lock:
+            candidates = [
+                *(b.router for b in self._bundles.values()),
+                *(b.router for b in self._retiring_bundles),
+                *extra_routers,
+            ]
+        seen_ids: set[int] = set()
+        for router in candidates:
+            if router is None:
+                continue
+            rid = id(router)
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            pause_fn = getattr(router, "pause_maintenance", None)
+            if callable(pause_fn):
+                res = pause_fn()
+                if inspect.isawaitable(res):
+                    await res
+                inner = routewise_router_for(router)
+                if inner is not None:
+                    seen_ids.add(id(inner))
+                continue
+            inner = routewise_router_for(router)
+            if inner is not None and id(inner) not in seen_ids:
+                seen_ids.add(id(inner))
+                inner_pause = getattr(inner, "pause_maintenance", None)
+                if callable(inner_pause):
+                    res = inner_pause()
+                    if inspect.isawaitable(res):
+                        await res
+
+    async def await_inflight_leases(self, *, timeout: float | None) -> bool:
+        """Event-driven wait until all in-flight bundle leases drain or *timeout* expires.
+
+        Returns ``True`` when every bundle reaches zero leases, or ``False`` after
+        logging ``(model_id, stamp, active_leases)`` for any remaining leases.
+        """
+        running_loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        while True:
+            ev = asyncio.Event()
+            entry = (running_loop, ev)
+            with self._lock:
+                self._capture_running_loop_locked()
+                remaining = self._inflight_bundle_leases_locked()
+                if not remaining:
+                    return True
+                self._lease_waiters.append(entry)
+            try:
+                if deadline is None:
+                    await ev.wait()
+                else:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError
+                    await asyncio.wait_for(ev.wait(), timeout=left)
+            except TimeoutError:
+                with self._lock:
+                    with contextlib.suppress(ValueError):
+                        self._lease_waiters.remove(entry)
+                    remaining = self._inflight_bundle_leases_locked()
+                if not remaining:
+                    return True
+                summary = ", ".join(
+                    f"(model_id={mid!r}, stamp={st!r}, active_leases={cnt})"
+                    for mid, st, cnt in remaining
+                )
+                logger.warning(
+                    "Shutdown lease drain timed out with active in-flight leases: %s",
+                    summary,
+                    extra={
+                        "event": "routing_shutdown_lease_drain_timeout",
+                        "remaining_leases": [
+                            {"model_id": mid, "stamp": st, "active_leases": cnt}
+                            for mid, st, cnt in remaining
+                        ],
+                    },
+                )
+                return False
+            finally:
+                with self._lock, contextlib.suppress(ValueError):
+                    self._lease_waiters.remove(entry)
+
+    def _collect_active_abort_targets(
+        self,
+        *,
+        current_task: asyncio.Task[Any] | None,
+        include_closing_owners: bool = False,
+    ) -> tuple[
+        set[asyncio.Task[Any]],
+        set[asyncio.Task[Any]],
+        set[asyncio.Task[Any]],
+        list[Any],
+    ]:
+        with self._lock:
+            bundles = list(
+                {id(b): b for b in (*self._bundles.values(), *self._retiring_bundles)}.values()
+            )
+        owner_tasks: set[asyncio.Task[Any]] = set()
+        reader_tasks: set[asyncio.Task[Any]] = set()
+        closing_tasks: set[asyncio.Task[Any]] = set()
+        streams_to_abort: list[Any] = []
+        for bundle in bundles:
+            b_owners, b_readers, b_closing, b_streams = bundle.collect_inflight_abort_targets(
+                include_closing_owners=include_closing_owners
+            )
+            for task in b_owners:
+                if task is not current_task and not task.done():
+                    owner_tasks.add(task)
+            for task in b_readers:
+                if task is not current_task and not task.done():
+                    reader_tasks.add(task)
+            for task in b_closing:
+                if task is not current_task and not task.done():
+                    closing_tasks.add(task)
+            streams_to_abort.extend(b_streams)
+        return owner_tasks, reader_tasks, closing_tasks, streams_to_abort
+
+    async def abort_inflight_for_shutdown(
+        self,
+        *,
+        timeout: float,
+        late_close_timeout: float | None = None,
+        finalize_timeout: float | None = None,
+    ) -> bool:
+        """Abort remaining in-flight leased streams/tasks in bounded stages before Phase 2 teardown.
+
+        Bounded timeout contract:
+        1. **Cooperative cancel & initial close grace** (*timeout*): signal attached
+           stream iterators to stop and cancel owner tasks holding active leases
+           (never cancelling the shutdown task itself, and never double-cancelling a
+           ``pump_stream`` reader whose live owner task already cancels it once in
+           ``finally:``), then wait up to *timeout* for leases to drain.
+        2. **Late upstream close grace** (*late_close_timeout*): if leases remain because
+           cancelled streams are still finishing upstream ``aclose()`` before reaching
+           synchronous cancellation logging/billing (e.g. ``pump_stream`` -> ``StreamSession``),
+           keep loggers and ledgers open for up to *late_close_timeout* without sending
+           extra cancellations so delayed closes complete naturally in their original
+           ``contextvars.Context``.
+        3. **Force-interrupt wedged closes & finalization settle** (*finalize_timeout*):
+           if leases still remain after ``timeout + late_close_timeout``, first cancel
+           any reader/closing tasks still stuck in ``aclose()`` so stream finalizers
+           run synchronously without interrupting the request task; if leases still
+           persist (e.g. ``aclose()`` swallowed ``CancelledError`` or a derived cleanup
+           task is wedged), issue a second cancellation to remaining owner tasks so
+           ``with suppress(CancelledError): await reader_task`` unwinds into
+           ``_finalize_cancelled()`` and releases leases within a bounded settle window,
+           before logging any orphaned leases and returning ``False``.
+        """
+        current_task = asyncio.current_task()
+        initial_budget = max(0.0, float(timeout))
+        late_budget = (
+            initial_budget if late_close_timeout is None else max(0.0, float(late_close_timeout))
+        )
+        settle_budget = (
+            min(1.0, max(0.1, initial_budget))
+            if finalize_timeout is None
+            else max(0.1, float(finalize_timeout))
+        )
+
+        # Stage 1: cooperative owner cancel + initial close grace.
+        owner_tasks, _, _, streams_to_abort = self._collect_active_abort_targets(
+            current_task=current_task
+        )
+        for stream in streams_to_abort:
+            abort_fn = getattr(stream, "abort_for_shutdown", None)
+            if callable(abort_fn):
+                with contextlib.suppress(Exception):
+                    abort_fn()
+        for task in owner_tasks:
+            task.cancel()
+        if await self.await_inflight_leases(timeout=initial_budget):
+            return True
+
+        # Stage 2: bounded wait for delayed upstream aclose() calls to finish
+        # naturally before Phase 2 stops CompletionsLogger and SpendLedger.
+        if late_budget > 0.0 and await self.await_inflight_leases(timeout=late_budget):
+            return True
+
+        # Stage 3a: cancel reader/closing tasks still stuck in upstream aclose()
+        # so StreamSession / MessagesStream unwinds cleanly to _finalize_cancelled().
+        _, remaining_readers, remaining_closing, _ = self._collect_active_abort_targets(
+            current_task=current_task
+        )
+        for task in remaining_closing | remaining_readers:
+            task.cancel()
+        step3a = max(0.05, settle_budget * 0.5)
+        if await self.await_inflight_leases(timeout=step3a):
+            return True
+
+        # Stage 3b: signal shielded stream reader waits to abandon wedged closes,
+        # then cancel any remaining owner/cleanup tasks (e.g. a stream whose
+        # reader swallowed CancelledError in aclose() or a wedged hedge cleanup task).
+        with self._lock:
+            bundles_to_force = [*self._bundles.values(), *self._retiring_bundles]
+        for bundle in bundles_to_force:
+            if bundle.active_leases > 0:
+                bundle.force_close_inflight_leases_for_shutdown()
+        remaining_owners, remaining_readers, remaining_closing, _ = (
+            self._collect_active_abort_targets(
+                current_task=current_task,
+                include_closing_owners=True,
+            )
+        )
+        for task in remaining_owners | remaining_closing | remaining_readers:
+            task.cancel()
+        step3b = max(0.05, settle_budget - step3a)
+        if await self.await_inflight_leases(timeout=step3b):
+            return True
+
+        remaining = self.inflight_bundle_leases()
+        if not remaining:
+            return True
+        summary = ", ".join(
+            f"(model_id={mid!r}, stamp={st!r}, active_leases={cnt})" for mid, st, cnt in remaining
+        )
+        logger.warning(
+            "Shutdown abort window exhausted with active in-flight leases: %s",
+            summary,
+            extra={
+                "event": "routing_shutdown_lease_abort_incomplete",
+                "remaining_leases": [
+                    {"model_id": mid, "stamp": st, "active_leases": cnt}
+                    for mid, st, cnt in remaining
+                ],
+            },
+        )
+        return False
+
+    @staticmethod
+    def _adapter_key_provider(adapter: Any) -> str | None:
+        cfg = getattr(adapter, "config", None)
+        meta = getattr(cfg, "route_metadata", None)
+        if isinstance(meta, Mapping):
+            kp = meta.get("key_provider")
+            if isinstance(kp, str) and kp:
+                return kp
+        provider = getattr(cfg, "provider", None)
+        return provider if isinstance(provider, str) and provider else None
+
+    def retire_idle_routers_for_shutdown(self, *, extra_routers: Iterable[Any] = ()) -> None:
+        """Retire published bundles and schedule deduplicated stops for idle routers.
+
+        Releases boot baseline adapter ownership so idle or detached baseline adapters
+        unregister from ``dynamic_keys`` and close once. Bundles still holding in-flight
+        leases remain in ``_retiring_bundles`` so their routers and adapters close once
+        automatically when those leases release.
+        """
+        detached_baselines: list[tuple[Any, str | None]] = []
+        with self._lock:
+            self._capture_running_loop_locked()
+            detached_baselines = list(self._baseline_adapters.values())
+            self._baseline_adapters.clear()
+            self._baseline_adapter_ids.clear()
+            current_bundles = list(self._bundles.values())
+            self._bundles.clear()
+            self._alias_to_canonical.clear()
+            # Register every bundle into _retiring_bundles BEFORE marking any retired
+            # so a shared router used by a still-leased bundle is never stopped early
+            # while an idle sibling drains synchronously.
+            for bundle in current_bundles:
+                self._retired_models.add(bundle.model_id)
+                self._bump_model_generation_locked(bundle.model_id)
+                self._retiring_bundles.add(bundle)
+            for bundle in current_bundles:
+                bundle.mark_retired(self._on_bundle_drained)
+            still_referenced = self.live_adapter_ids()
+            for retiring in self._retiring_bundles:
+                for ep in retiring.endpoints:
+                    still_referenced.add(id(ep.adapter))
+                if retiring.embedding_adapter is not None:
+                    still_referenced.add(id(retiring.embedding_adapter))
+                    for backend in getattr(retiring.embedding_adapter, "backends", ()):
+                        still_referenced.add(id(backend))
+            for model_id, state in list(self._routewise_states.items()):
+                if not any(b.model_id == model_id for b in self._retiring_bundles):
+                    owner, _ = state.relinquish_owner()
+                    self._routewise_states.pop(model_id, None)
+                    if owner is not None and not self._is_router_managed_by_any_bundle_locked(
+                        owner
+                    ):
+                        self._register_router_stop_locked(
+                            owner,
+                            model_id=model_id,
+                            stamp="shutdown",
+                        )
+            for router in extra_routers:
+                if router is None:
+                    continue
+                if not isinstance(router, ManagedRouter) and not callable(
+                    getattr(router, "stop", None)
+                ):
+                    continue
+                if not self._is_router_managed_by_any_bundle_locked(router):
+                    self._register_router_stop_locked(
+                        router,
+                        model_id="shutdown",
+                        stamp="shutdown",
+                    )
+
+        unregistered_providers: set[str] = set()
+        for adapter, key_provider in detached_baselines:
+            if id(adapter) not in still_referenced:
+                self.close_adapter(adapter, key_provider)
+                if key_provider:
+                    unregistered_providers.add(key_provider)
+        if unregistered_providers and callable(self.on_adapter_unregistered):
+            for provider in unregistered_providers:
+                with contextlib.suppress(Exception):
+                    self.on_adapter_unregistered(provider)
 
     def register_baseline_adapters(self, adapters: tuple[Any, ...] | list[Any]) -> None:
         """Remember catalog boot adapters so retiring an override never closes a baseline object."""
         with self._lock:
             for adapter in adapters:
+                if adapter is None:
+                    continue
                 self._baseline_adapter_ids.add(id(adapter))
+                self._baseline_adapters[id(adapter)] = (
+                    adapter,
+                    self._adapter_key_provider(adapter),
+                )
+                for backend in getattr(adapter, "backends", ()):
+                    self._baseline_adapter_ids.add(id(backend))
+                    self._baseline_adapters[id(backend)] = (
+                        backend,
+                        self._adapter_key_provider(backend),
+                    )
 
     def unregister_baseline_adapters(self, adapters: tuple[Any, ...] | list[Any]) -> None:
         """Release catalog boot adapters when their catalog model is permanently retired."""
         with self._lock:
             for adapter in adapters:
+                if adapter is None:
+                    continue
                 self._baseline_adapter_ids.discard(id(adapter))
+                self._baseline_adapters.pop(id(adapter), None)
+                for backend in getattr(adapter, "backends", ()):
+                    self._baseline_adapter_ids.discard(id(backend))
+                    self._baseline_adapters.pop(id(backend), None)
 
     def _can_register_alias_locked(self, canonical_model_id: str, alias: str) -> bool:
         return (
@@ -468,6 +1067,17 @@ class LiveRoutingTable:
         """Return the monotonic publication/retirement generation for *canonical_model_id*."""
         with self._lock:
             return self._model_generations.get(canonical_model_id, 0)
+
+    @property
+    def initial_seed_completed(self) -> bool:
+        """Return whether initial catalog seeding has completed on this table."""
+        with self._lock:
+            return self._initial_seed_completed
+
+    def mark_initial_seed_completed(self) -> None:
+        """Record that initial catalog seeding has completed, even if zero bundles were published."""
+        with self._lock:
+            self._initial_seed_completed = True
 
     @property
     def has_published_history(self) -> bool:
@@ -953,6 +1563,19 @@ class LiveRoutingTable:
                 self.close_adapter(ep.adapter, ep.spec.key_provider)
                 if ep.spec.key_provider:
                     unregistered_providers.add(ep.spec.key_provider)
+        emb = old_bundle.embedding_adapter
+        if emb is not None:
+            for backend in getattr(emb, "backends", ()):
+                if id(backend) not in still_live:
+                    kp = self._adapter_key_provider(backend)
+                    self.close_adapter(backend, kp)
+                    if kp:
+                        unregistered_providers.add(kp)
+            if id(emb) not in still_live:
+                kp = self._adapter_key_provider(emb)
+                self.close_adapter(emb, kp)
+                if kp:
+                    unregistered_providers.add(kp)
 
         if unregistered_providers and callable(self.on_adapter_unregistered):
             for provider in unregistered_providers:
@@ -1041,6 +1664,7 @@ class LiveRoutingTable:
                     disabled_route_ids=disabled_rids,
                 )
             self._alias_to_canonical.pop(bundle.model_id, None)
+            bundle.set_lease_zero_callback(self._notify_lease_zero)
             self._bundles[bundle.model_id] = bundle
             self._bump_model_generation_locked(bundle.model_id)
             registered_aliases: list[str] = []
@@ -1049,14 +1673,6 @@ class LiveRoutingTable:
                     self._alias_to_canonical[alias] = bundle.model_id
                     registered_aliases.append(alias)
             self.security_gate.replace_aliases(bundle.model_id, tuple(registered_aliases))
-
-            if services is not None:
-                self._mirror_publish_to_services_locked(
-                    bundle,
-                    previous,
-                    services,
-                    unbundled_prior_router=unbundled_prior_router,
-                )
 
             if previous is not None and previous is not bundle:
                 self._retiring_bundles.add(previous)
@@ -1094,6 +1710,7 @@ class LiveRoutingTable:
         unbundled_prior_router: Any | None = None,
     ) -> PublishedModelBundle | None:
         """Atomically unlink *canonical_model_id* and drain in-flight leases before closing."""
+        _ = services
         relinquished_owner: Any | None = None
         with self._lock:
             self._capture_running_loop_locked()
@@ -1126,13 +1743,6 @@ class LiveRoutingTable:
                 for alias in previous.aliases:
                     if self._alias_to_canonical.get(alias) == canonical_model_id:
                         self._alias_to_canonical.pop(alias, None)
-            if services is not None:
-                self._mirror_retire_to_services_locked(
-                    canonical_model_id,
-                    previous,
-                    services,
-                    unbundled_prior_router=unbundled_prior_router,
-                )
             if previous is not None:
                 self._retiring_bundles.add(previous)
                 previous.mark_retired(self._on_bundle_drained)
@@ -1155,212 +1765,3 @@ class LiveRoutingTable:
                     stamp=previous.stamp if previous is not None else "retire",
                 )
         return previous
-
-    def _mirror_publish_to_services_locked(
-        self,
-        bundle: PublishedModelBundle,
-        previous: PublishedModelBundle | None,
-        services: Any,
-        *,
-        unbundled_prior_router: Any | None = None,
-    ) -> None:
-        shared_router = getattr(services, "router", None)
-        if shared_router is not None and hasattr(shared_router, "_lock"):
-            with shared_router._lock:
-                if previous is not None:
-                    for old_alias in previous.aliases:
-                        if old_alias != bundle.model_id and old_alias not in self._bundles:
-                            if shared_router.routes.get(old_alias) is previous.route:
-                                shared_router.routes.pop(old_alias, None)
-                            if shared_router.embedding_routes.get(old_alias) is previous.route:
-                                shared_router.embedding_routes.pop(old_alias, None)
-                if bundle.model_type == "embedding":
-                    shared_router.routes.pop(bundle.model_id, None)
-                    if bundle.embedding_adapter is not None:
-                        shared_router.embedding_routes[bundle.model_id] = bundle.route
-                        for alias in bundle.aliases:
-                            if self._alias_to_canonical.get(alias) == bundle.model_id:
-                                shared_router.embedding_routes[alias] = bundle.route
-                    else:
-                        shared_router.embedding_routes.pop(bundle.model_id, None)
-                else:
-                    shared_router.embedding_routes.pop(bundle.model_id, None)
-                    shared_router.routes[bundle.model_id] = bundle.route
-                    for alias in bundle.aliases:
-                        if self._alias_to_canonical.get(alias) == bundle.model_id:
-                            shared_router.routes[alias] = bundle.route
-
-        emb_map = getattr(services, "embedding_adapters", None)
-        if bundle.model_type == "embedding":
-            if emb_map is None and bundle.embedding_adapter is not None:
-                emb_map = {}
-                services.embedding_adapters = emb_map
-            if isinstance(emb_map, dict):
-                if previous is not None:
-                    for old_alias in previous.aliases:
-                        if (
-                            old_alias != bundle.model_id
-                            and old_alias not in self._bundles
-                            and emb_map.get(old_alias) is previous.embedding_adapter
-                        ):
-                            emb_map.pop(old_alias, None)
-                if bundle.embedding_adapter is not None:
-                    emb_map[bundle.model_id] = bundle.embedding_adapter
-                    for alias in bundle.aliases:
-                        if self._alias_to_canonical.get(alias) == bundle.model_id:
-                            emb_map[alias] = bundle.embedding_adapter
-                else:
-                    emb_map.pop(bundle.model_id, None)
-        elif isinstance(emb_map, dict):
-            emb_map.pop(bundle.model_id, None)
-
-        prior_cached_router: Any | None = None
-        registry = getattr(services, "model_router_registry", None)
-        if (
-            registry is not None
-            and bundle.model_type == "embedding"
-            and isinstance(getattr(registry, "_alias_to_model", None), dict)
-            and isinstance(getattr(registry, "_cache", None), dict)
-        ):
-            registry._alias_to_model.pop(bundle.model_id, None)
-            registry._cache.pop(bundle.model_id, None)
-        elif (
-            registry is not None
-            and bundle.model_type != "embedding"
-            and isinstance(getattr(registry, "_router_overrides", None), dict)
-            and isinstance(getattr(registry, "_cache", None), dict)
-        ):
-            prior_cached_router = registry._cache.get(bundle.model_id)
-            configured = registry.get_configured_router_name(bundle.model_id)
-            if bundle.strategy == configured and bundle.strategy != "nimbus":
-                registry._router_overrides.pop(bundle.model_id, None)
-                registry._nimbus_overrides.pop(bundle.model_id, None)
-            elif bundle.strategy == "nimbus":
-                catalog_nimbus = registry.get_catalog_nimbus_params(bundle.model_id)
-                nimbus_dict = (
-                    thaw_value(bundle.nimbus_params) if bundle.nimbus_params is not None else None
-                )
-                if configured == "nimbus" and nimbus_dict == catalog_nimbus:
-                    registry._router_overrides.pop(bundle.model_id, None)
-                    registry._nimbus_overrides.pop(bundle.model_id, None)
-                else:
-                    registry._router_overrides[bundle.model_id] = "nimbus"
-                    if nimbus_dict is not None:
-                        registry._nimbus_overrides[bundle.model_id] = nimbus_dict
-            else:
-                registry._router_overrides[bundle.model_id] = bundle.strategy
-                registry._nimbus_overrides.pop(bundle.model_id, None)
-
-            if previous is not None:
-                for old_alias in previous.aliases:
-                    if (
-                        old_alias != bundle.model_id
-                        and old_alias not in self._bundles
-                        and registry._alias_to_model.get(old_alias) == bundle.model_id
-                    ):
-                        registry._alias_to_model.pop(old_alias, None)
-                        registry._cache.pop(old_alias, None)
-
-            registry._alias_to_model.pop(bundle.model_id, None)
-            for alias in bundle.aliases:
-                if self._alias_to_canonical.get(alias) == bundle.model_id:
-                    registry._alias_to_model[alias] = bundle.model_id
-            registry._invalidate_router_cache(bundle.model_id)
-            cached_router = (
-                shared_router
-                if (
-                    bundle.strategy == "fixed"
-                    and type(bundle.router) is FixedRouter
-                    and shared_router is not None
-                )
-                else bundle.router
-            )
-            registry._cache[bundle.model_id] = cached_router
-            for alias in bundle.aliases:
-                if self._alias_to_canonical.get(alias) == bundle.model_id:
-                    registry._cache[alias] = cached_router
-
-        managed = getattr(services, "managed_routers", None)
-        if isinstance(managed, list):
-            stale_managed = [
-                r
-                for r in (
-                    previous.router if previous is not None else None,
-                    prior_cached_router,
-                    unbundled_prior_router,
-                )
-                if r is not None
-                and r is not bundle.router
-                and not self._is_router_referenced_by_active_bundles_locked(r)
-            ]
-            if stale_managed:
-                managed[:] = [r for r in managed if all(r is not s for s in stale_managed)]
-            if isinstance(bundle.router, ManagedRouter) and all(
-                r is not bundle.router for r in managed
-            ):
-                managed.append(bundle.router)
-
-    def _mirror_retire_to_services_locked(
-        self,
-        canonical_model_id: str,
-        previous: PublishedModelBundle | None,
-        services: Any,
-        *,
-        unbundled_prior_router: Any | None = None,
-    ) -> None:
-        shared_router = getattr(services, "router", None)
-        aliases = previous.aliases if previous is not None else ()
-        if shared_router is not None and hasattr(shared_router, "_lock"):
-            with shared_router._lock:
-                shared_router.routes.pop(canonical_model_id, None)
-                shared_router.embedding_routes.pop(canonical_model_id, None)
-                for alias in aliases:
-                    if alias not in self._bundles and self._alias_to_canonical.get(alias) is None:
-                        if previous is None or shared_router.routes.get(alias) is previous.route:
-                            shared_router.routes.pop(alias, None)
-                        if (
-                            previous is None
-                            or shared_router.embedding_routes.get(alias) is previous.route
-                        ):
-                            shared_router.embedding_routes.pop(alias, None)
-
-        emb_map = getattr(services, "embedding_adapters", None)
-        if isinstance(emb_map, dict):
-            emb_map.pop(canonical_model_id, None)
-            for alias in aliases:
-                if (
-                    alias not in self._bundles
-                    and self._alias_to_canonical.get(alias) is None
-                    and (previous is None or emb_map.get(alias) is previous.embedding_adapter)
-                ):
-                    emb_map.pop(alias, None)
-
-        registry = getattr(services, "model_router_registry", None)
-        if registry is not None:
-            clear_override = getattr(registry, "clear_router_override", None)
-            if callable(clear_override):
-                clear_override(canonical_model_id)
-            if isinstance(getattr(registry, "_alias_to_model", None), dict) and isinstance(
-                getattr(registry, "_cache", None), dict
-            ):
-                for alias in aliases:
-                    if (
-                        alias not in self._bundles
-                        and self._alias_to_canonical.get(alias) is None
-                        and registry._alias_to_model.get(alias) in (None, canonical_model_id)
-                    ):
-                        registry._alias_to_model.pop(alias, None)
-                        registry._cache.pop(alias, None)
-
-        managed = getattr(services, "managed_routers", None)
-        if isinstance(managed, list):
-            stale_managed = [
-                r
-                for r in (
-                    previous.router if previous is not None else None,
-                    unbundled_prior_router,
-                )
-                if r is not None and not self._is_router_referenced_by_active_bundles_locked(r)
-            ]
-            if stale_managed:
-                managed[:] = [r for r in managed if all(r is not s for s in stale_managed)]

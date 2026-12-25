@@ -310,11 +310,15 @@ def get_bundle_lease() -> Any | None:
 
 
 @contextmanager
-def push_bundle_lease(lease: Any | None) -> Iterator[None]:
+def push_bundle_lease(lease: Any | None, *, bind_task: bool = True) -> Iterator[None]:
     """Bind *lease* into its own ContextVar without touching ``req_ctx``."""
     if lease is None:
         yield
         return
+    if bind_task:
+        bind = getattr(lease, "bind_current_task", None)
+        if callable(bind):
+            bind()
     token = _bundle_lease.set(lease)
     try:
         yield

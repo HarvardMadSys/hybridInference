@@ -294,23 +294,30 @@ tags or inference grant, so callers can't probe by comparing `403` and `404`.
 
 ### 4. Router selection
 
-`ModelRouterRegistry` (`apps/backend/routing/model_router_registry.py`) builds
-and caches each model's router from `router` (default: `default_router` in
-`ROUTING_POLICY`) and `router_params`. The `fixed` router skips routes with
-weight `0` (including admin-disabled providers), routes that can't take the
-request's media and open circuits, then draws by weight, avoiding endpoints
-busy with prefill. A 5-minute per-caller affinity keeps a conversation on the
-endpoint holding its prefix cache. Admins can pin a request with
-`X-Route-Pin: <provider-or-endpoint-id>`; pinned requests never fall back.
-See [How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
+Each request checks out the model's current `PublishedModelBundle` from
+`LiveRoutingTable` (`apps/backend/serving/routing_runtime/`) under a
+reference-counted lease. When a bundle is compiled, `ModelRouterRegistry`
+(`apps/backend/routing/model_router_registry.py`) builds its router from
+`router` (default: `default_router` in `ROUTING_POLICY`) and `router_params`.
+The `fixed` router keeps its own `route_table`: it skips routes with weight
+`0` (including admin-disabled providers), routes that can't take the request's
+media and open circuits, then draws by weight, avoiding endpoints busy with
+prefill. A 5-minute per-caller affinity keeps a conversation on the endpoint
+holding its prefix cache. Admins can pin a request with
+`X-Route-Pin: <provider-or-endpoint-id>` through the bundle's `pin_router`;
+pinned requests never fall back. See
+[How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
 
 ### 5. Dispatch, fallback, and the circuit breaker
 
-A thin wrapper around the chosen adapter keeps admin edits from redirecting a
-request in flight. Success adds an internal `_routing` block (provider, base
-URL, `endpoint_id`). On failure the router tries the model's other routes in
-order, recording each in `failed_attempts`; if all fail, the client gets the
-*primary* error.
+Execution, streaming, retries, and `RoutingObservation` feedback stay bound to
+the request's leased bundle and its `EndpointBinding` leaf. Live Admin or sync
+updates publish a new bundle for subsequent requests while in-flight requests
+finish on their leased version; retired routers and adapters drain and close
+only after their active leases drop to zero. Success adds an internal
+`_routing` block (provider, base URL, `endpoint_id`). On failure the router
+tries the model's other routes in order, recording each in `failed_attempts`;
+if all fail, the client gets the *primary* error.
 
 Each `endpoint_id` has a circuit breaker
 (`apps/backend/routing/endpoint_health.py`). Client errors don't trip it except

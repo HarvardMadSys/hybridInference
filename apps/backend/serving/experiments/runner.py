@@ -633,6 +633,7 @@ class ExperimentRunner:
                 target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
+        dispatch.bind_task(task)
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1

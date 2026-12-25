@@ -36,9 +36,13 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
+from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.routing_runtime.bundle import PublishedModelBundle
+from serving.routing_runtime.seeding import spec_from_existing_adapter
+from serving.routing_runtime.snapshot import SnapshotStamp
+from serving.routing_runtime.specs import CompiledEndpoint
 from serving.servers.auth import generate_api_key, hash_api_key
-from serving.servers.routers.admin.provider_routes import BASELINE_ENTRIES_ATTR
 from tests.fixtures.auth_helpers import seed_test_user
 
 if TYPE_CHECKING:
@@ -259,11 +263,47 @@ async def test_held_streams_keep_no_pad_they_do_not_forward(
             pricing={"prompt": "0.1", "completion": "0.2"},
         )
     )
-    router = auth_app.state.services.router
-    router.register_route(MODEL, [(upstream, 1.0)])
-    # A model created at runtime: the route refresh retires, within seconds, a
-    # catalog model the stored catalog lacks.
-    setattr(router.routes[MODEL], BASELINE_ENTRIES_ATTR, [])
+    services = auth_app.state.services
+    ep_id = f"{MODEL}:held"
+    bundle_table = FixedRouter(
+        health_registry=services.router.endpoint_health_registry,
+        dispatch_gate=services.live_routing_table.security_gate,
+    )
+    bundle_table.register_route(MODEL, [(upstream, 1.0)])
+    route = bundle_table.routes[MODEL]
+    ep_spec = spec_from_existing_adapter(
+        model_id=MODEL,
+        model_type="chat",
+        route_id=ep_id,
+        endpoint_id=ep_id,
+        weight=1.0,
+        adapter=upstream,
+        origin="runtime_candidate",
+    )
+    # Publish as a runtime model so the route refresh does not retire it for
+    # lacking a stored catalog entry.
+    services.live_routing_table.publish(
+        PublishedModelBundle(
+            model_id=MODEL,
+            model_type="chat",
+            origin="runtime",
+            aliases=(),
+            required_role="free",
+            strategy="fixed",
+            stamp=SnapshotStamp("runtime-test", 1, 0, 0),
+            endpoints=(
+                CompiledEndpoint(
+                    spec=ep_spec,
+                    fingerprint=ep_spec.adapter_fingerprint(),
+                    adapter=upstream,
+                    reused=False,
+                ),
+            ),
+            route=route,
+            route_table=bundle_table,
+            router=bundle_table,
+        )
+    )
     added = {}
     transport = ASGITransport(app=auth_app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://test", timeout=300) as client:

@@ -34,9 +34,11 @@ from serving.servers.routers.admin import (
     model_visibility as admin_model_visibility,
     offload_routes as admin_offload_routes,
     provider_routes as admin_provider_routes,
+    providers as admin_providers,
     routing_weights as admin_routing_weights,
     stats as admin_stats,
     user_tags as admin_user_tags,
+    users as admin_users,
 )
 from serving.servers.routers.completions_cost import PricingLookup
 from serving.servers.routers.routing_info import RoutingInfo
@@ -123,6 +125,7 @@ def _build_admin_and_obs_world():
         provider="provider-a",
         pricing={"prompt": "2.0", "completion": "6.0"},
     )
+    chat_primary.config.route_metadata["provider_display_name"] = "Primary"
     chat_backup = _make_adapter(
         "obs-chat",
         "r-backup",
@@ -384,3 +387,41 @@ async def test_admin_routers_read_live_table_with_cleared_mirrors() -> None:
         live_table=services.live_routing_table,
     )
     assert rw_resolver.canonical_model_id("obs-chat-alias") == "obs-chat"
+
+
+@pytest.mark.asyncio
+async def test_admin_provider_lists_follow_published_routes_after_retirement() -> None:
+    services, db, store, reconciler = _build_admin_and_obs_world()
+    await reconciler.reconcile_all(op_store=store, start_managed=False)
+    services.router.routes.clear()
+    services.router.register_route(
+        "stale", [(_make_adapter("stale", "old", 13199, provider="ghost"), 1.0)]
+    )
+    db.disabled_providers.add("provider-b")
+
+    async def listed():
+        response = await admin_providers.admin_list_routable_providers(
+            _admin_id="admin", services=services, op_store=store
+        )
+        return {p.provider: p for p in response.providers}
+
+    providers = await listed()
+    assert set(providers) == {"provider-a", "provider-b", "lab-prov"}
+    # The alias must not duplicate the model or the endpoint.
+    assert (providers["provider-a"].model_count, providers["provider-a"].endpoint_count) == (1, 1)
+    assert providers["provider-a"].display_name == "Primary"
+    assert providers["provider-b"].disabled and providers["provider-b"].endpoint_count == 1
+
+    logs = SimpleNamespace(list_user_activity_providers=AsyncMock(return_value=["historical"]))
+    filters = await admin_users.list_user_filter_providers(
+        _admin_id="admin", services=services, op_store=logs
+    )
+    assert {p.provider for p in filters.providers if p.routable} == set(providers)
+    assert {p.provider for p in filters.providers if p.in_logs} == {"historical"}
+
+    services.live_routing_table.retire("obs-chat")
+    services.live_routing_table.retire("obs-embed")
+    await services.live_routing_table.await_drain_tasks()
+    remaining = await listed()
+    assert set(remaining) == {"provider-b"}
+    assert remaining["provider-b"].disabled and remaining["provider-b"].model_count == 0

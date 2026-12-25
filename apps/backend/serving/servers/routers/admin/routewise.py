@@ -121,11 +121,18 @@ async def _routewise_settings_resolver(
             rt,
             registry,
             live_table=getattr(services, "live_routing_table", None),
+            app_services=services,
         )
         await resolver.load_all()
         services.routewise_settings_resolver = resolver
-    elif getattr(resolver, "_live_table", None) is None and hasattr(resolver, "attach_live_table"):
-        resolver.attach_live_table(getattr(services, "live_routing_table", None))
+    elif (
+        getattr(resolver, "_live_table", None) is None
+        or getattr(resolver, "_app_services", None) is None
+    ) and hasattr(resolver, "attach_live_table"):
+        resolver.attach_live_table(
+            getattr(resolver, "_live_table", None) or getattr(services, "live_routing_table", None),
+            app_services=services,
+        )
     return resolver
 
 

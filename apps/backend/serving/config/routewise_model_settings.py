@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
@@ -104,32 +105,59 @@ class RouteWiseSettingsResolver:
         registry: ModelRouterRegistry,
         *,
         live_table: Any | None = None,
+        app_services: Any | None = None,
     ) -> None:
         self._store = store
         self._runtime_settings = runtime_settings
         self._registry = registry
         self._live_table = live_table
+        self._app_services = app_services
         self._snapshots: dict[str, dict[str, bool | int | float]] = {}
         self._snapshot_generation = 0
         self._global_lkg: dict[str, bool | int | float] = {}
         self._global_refresh_generation = 0
         self._lock = RLock()
 
-    def attach_live_table(self, live_table: Any | None) -> None:
-        """Bind the active ``LiveRoutingTable`` for runtime model/alias resolution."""
+    def attach_live_table(
+        self,
+        live_table: Any | None,
+        *,
+        app_services: Any | None = None,
+    ) -> None:
+        """Bind the active ``LiveRoutingTable`` (and owning ``AppServices``) for model resolution."""
         self._live_table = live_table
+        if app_services is not None:
+            self._app_services = app_services
+
+    def _active_live_table(self) -> Any | None:
+        if self._app_services is not None:
+            from serving.routing_runtime.view import resolve_active_live_routing_table
+
+            return resolve_active_live_routing_table(
+                self._app_services,
+                getattr(self._app_services, "router", None),
+            )
+        live_table = self._live_table
+        if live_table is not None and (
+            bool(getattr(live_table, "initial_seed_completed", False))
+            or live_table.has_published_history
+            or live_table.has_any_bundle()
+        ):
+            return live_table
+        return None
 
     def canonical_model_id(self, model_id: str) -> str:
         """Resolve an alias and reject unknown models without constructing one."""
-        live_table = self._live_table
-        if live_table is not None and (
-            live_table.has_published_history or live_table.has_any_bundle()
-        ):
+        live_table = self._active_live_table()
+        if live_table is not None:
             bundle = live_table.resolve(model_id)
-            if bundle is not None and not live_table.is_model_retired(bundle.model_id):
-                return bundle.model_id
-            if live_table.is_model_retired(model_id):
+            if (
+                bundle is None
+                or bundle.model_type == "embedding"
+                or live_table.is_model_retired(bundle.model_id)
+            ):
                 raise KeyError(f"unknown model: {model_id}")
+            return bundle.model_id
         canonical_model_id = self._registry.canonical_model_id(model_id)
         if not self._registry.has_model(canonical_model_id):
             raise KeyError(f"unknown model: {model_id}")
@@ -208,7 +236,21 @@ class RouteWiseSettingsResolver:
     ) -> dict[str, ResolvedRouteWiseSetting]:
         """Return all effective settings for one canonical model."""
         canonical_model_id = self.canonical_model_id(model_id)
-        configured_params = self._registry.get_configured_routewise_params(canonical_model_id)
+        if self._registry.has_model(canonical_model_id):
+            configured_params = self._registry.get_configured_routewise_params(canonical_model_id)
+        else:
+            configured_params = {}
+            bundle = (
+                self._live_table.resolve(canonical_model_id)
+                if self._live_table is not None
+                else None
+            )
+            if (
+                bundle is not None
+                and isinstance(bundle.nimbus_params, Mapping)
+                and isinstance(bundle.nimbus_params.get("routewise"), Mapping)
+            ):
+                configured_params = dict(bundle.nimbus_params["routewise"])
         await self._refresh_global_defaults(force=False)
         with self._lock:
             overrides = dict(self._snapshots.get(canonical_model_id, {}))
@@ -268,7 +310,12 @@ class RouteWiseSettingsResolver:
         """Remove one local snapshot value after its database delete succeeds."""
         if key not in ROUTEWISE_SETTING_FIELDS:
             raise KeyError(f"unknown RouteWise setting: {key}")
-        canonical_model_id = self._registry.canonical_model_id(model_id)
+        live_table = self._active_live_table()
+        canonical_model_id = (
+            live_table.canonical_model_id(model_id)
+            if live_table is not None
+            else self._registry.canonical_model_id(model_id)
+        )
         with self._lock:
             model_snapshot = dict(self._snapshots.get(canonical_model_id, {}))
             model_snapshot.pop(key, None)
@@ -280,7 +327,12 @@ class RouteWiseSettingsResolver:
 
     def clear_model(self, model_id: str) -> None:
         """Remove all local state for a deleted model and fence in-flight loads."""
-        canonical_model_id = self._registry.canonical_model_id(model_id)
+        live_table = self._active_live_table()
+        canonical_model_id = (
+            live_table.canonical_model_id(model_id)
+            if live_table is not None
+            else self._registry.canonical_model_id(model_id)
+        )
         with self._lock:
             self._snapshots.pop(canonical_model_id, None)
             self._snapshot_generation += 1
@@ -354,7 +406,11 @@ async def apply_routewise_settings_to_router(
     router: RouteWiseRouter,
 ) -> dict[str, ResolvedRouteWiseSetting]:
     """Atomically replace the four effective settings on one RouteWise router."""
-    canonical_model_id = registry.canonical_model_id(model_id)
+    canonical_model_id = (
+        resolver.canonical_model_id(model_id)
+        if resolver._active_live_table() is not None
+        else registry.canonical_model_id(model_id)
+    )
     resolved = await resolver.resolve_model(canonical_model_id)
     router.apply_runtime_overrides(
         **{field_name: resolved[key].value for key, field_name in ROUTEWISE_SETTING_FIELDS.items()}

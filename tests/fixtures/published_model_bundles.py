@@ -21,6 +21,7 @@ def make_test_route_adapter(
     provider: str = "openai_compat",
     model_type: str = "chat",
     pricing: dict[str, str] | None = None,
+    on_chat: Any | None = None,
     on_stream: Any | None = None,
 ) -> ControlledAdapter:
     cfg = ModelConfig(
@@ -45,7 +46,7 @@ def make_test_route_adapter(
             "adapter_kind": "openai_compat",
         },
     )
-    return ControlledAdapter(cfg, on_stream=on_stream)
+    return ControlledAdapter(cfg, on_chat=on_chat, on_stream=on_stream)
 
 
 def build_test_model_bundle(

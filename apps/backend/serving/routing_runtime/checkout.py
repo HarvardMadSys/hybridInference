@@ -29,6 +29,7 @@ from serving.reserved_models import is_model_reserved_for
 from serving.utils import context as req_ctx
 
 from .bundle import LiveRoutingTable, PublishedModelBundle, wrap_stream_with_bundle_lease
+from .view import resolve_active_live_routing_table
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -98,8 +99,8 @@ class _BoundLeaseScope:
         self._lease = lease
 
     def push_context(self) -> AbstractContextManager[None]:
-        """Push the bound lease into ``req_ctx`` for synchronous or awaited dispatch."""
-        return req_ctx.push_bundle_lease(self._lease)
+        """Push the bound lease into ``req_ctx`` without binding helper tasks as lease owners."""
+        return req_ctx.push_bundle_lease(self._lease, bind_task=False)
 
     def wrap_stream(self, stream: Any) -> Any:
         """Wrap *stream* so each step executes with the bound lease in ``req_ctx``."""
@@ -145,6 +146,40 @@ class _StreamLeaseOwner:
         self._route = route
         self._effective_router_exec = effective_router_exec
         self._released = False
+
+    def bind_current_task(self) -> None:
+        """Record the currently running task as driving this handed-off stream lease."""
+        if not self._released and self._lease is not None:
+            bind = getattr(self._lease, "bind_current_task", None)
+            if callable(bind):
+                bind()
+
+    def wrap_stream(self, stream: Any) -> Any:
+        """Wrap *stream* with the handed-off bundle lease while it remains active."""
+        if self._released or self._lease is None:
+            return stream
+        return wrap_stream_with_bundle_lease(stream, self._lease)
+
+    def shutdown_force_close_event(self) -> Any | None:
+        """Return the bound lease's Stage-3 shutdown force-close event while active."""
+        if self._released or self._lease is None:
+            return None
+        fn = getattr(self._lease, "shutdown_force_close_event", None)
+        return fn() if callable(fn) else None
+
+    def enter_reader_close(self) -> None:
+        """Notify the bound lease that cancelled reader teardown is in progress."""
+        if not self._released and self._lease is not None:
+            fn = getattr(self._lease, "enter_reader_close", None)
+            if callable(fn):
+                fn()
+
+    def exit_reader_close(self) -> None:
+        """Notify the bound lease that cancelled reader teardown has finished."""
+        if self._lease is not None:
+            fn = getattr(self._lease, "exit_reader_close", None)
+            if callable(fn):
+                fn()
 
     def release(self) -> None:
         """Idempotently release the handed-off bundle lease."""
@@ -500,32 +535,30 @@ def checkout_model(
 ) -> BoundRequestExecution:
     """Check out a version-pinned chat/completion execution for *model_id*."""
     lookup_key = alias_normalizer(model_id) if alias_normalizer is not None else model_id
-    live_table = resolve_live_routing_table(app_services, router_exec)
+    active_table = resolve_active_live_routing_table(app_services, router_exec)
+    live_table = (
+        active_table
+        if active_table is not None
+        else resolve_live_routing_table(app_services, router_exec)
+    )
     bound_bundle: PublishedModelBundle | None = None
     bundle_lease: Any | None = None
-    wrong_model_type = False
-    routes = getattr(router_exec, "routes", None)
-    if live_table is not None:
-        cand_bundle, cand_lease = live_table.acquire(lookup_key)
+    if active_table is not None:
+        cand_bundle, cand_lease = active_table.acquire(lookup_key)
         if cand_bundle is not None and cand_lease is not None:
-            if cand_bundle.model_type == "embedding":
-                wrong_model_type = True
-                cand_lease.release()
-            elif isinstance(routes, dict) and routes.get(lookup_key) is cand_bundle.route:
+            if cand_bundle.model_type != "embedding":
                 bound_bundle = cand_bundle
                 bundle_lease = cand_lease
             else:
                 cand_lease.release()
-    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
-    route = (
-        bound_bundle.route
-        if bound_bundle is not None
-        else (
-            None
-            if wrong_model_type
-            else (routes.get(lookup_key) if isinstance(routes, dict) else None)
+        effective_router_exec = (
+            bound_bundle.route_table if bound_bundle is not None else router_exec
         )
-    )
+        route = bound_bundle.route if bound_bundle is not None else None
+    else:
+        routes = getattr(router_exec, "routes", None)
+        effective_router_exec = router_exec
+        route = routes.get(lookup_key) if isinstance(routes, dict) else None
     return BoundRequestExecution(
         requested_model=model_id,
         lookup_key=lookup_key,
@@ -548,42 +581,32 @@ def checkout_embedding_model(
     app_services: Any | None = None,
 ) -> BoundRequestExecution:
     """Check out a version-pinned embedding execution for *model_id*."""
-    live_table = resolve_live_routing_table(app_services, router_exec)
+    active_table = resolve_active_live_routing_table(app_services, router_exec)
+    live_table = (
+        active_table
+        if active_table is not None
+        else resolve_live_routing_table(app_services, router_exec)
+    )
     bound_bundle: PublishedModelBundle | None = None
     bundle_lease: Any | None = None
-    wrong_model_type = False
-    embedding_routes = getattr(router_exec, "embedding_routes", None)
-    if live_table is not None:
-        cand_bundle, cand_lease = live_table.acquire(model_id)
+    if active_table is not None:
+        cand_bundle, cand_lease = active_table.acquire(model_id)
         if cand_bundle is not None and cand_lease is not None:
-            if cand_bundle.model_type != "embedding":
-                wrong_model_type = True
-                cand_lease.release()
-            elif (
-                cand_bundle.embedding_adapter is not None
-                and embedding_adapters.get(model_id) is cand_bundle.embedding_adapter
-                and isinstance(embedding_routes, dict)
-                and embedding_routes.get(model_id) is cand_bundle.route
-            ):
+            if cand_bundle.model_type == "embedding" and cand_bundle.embedding_adapter is not None:
                 bound_bundle = cand_bundle
                 bundle_lease = cand_lease
             else:
                 cand_lease.release()
-    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
-    route = (
-        bound_bundle.route
-        if bound_bundle is not None
-        else (
-            None
-            if wrong_model_type
-            else (embedding_routes.get(model_id) if isinstance(embedding_routes, dict) else None)
+        effective_router_exec = (
+            bound_bundle.route_table if bound_bundle is not None else router_exec
         )
-    )
-    adapter = (
-        bound_bundle.embedding_adapter
-        if bound_bundle is not None
-        else (None if wrong_model_type else embedding_adapters.get(model_id))
-    )
+        route = bound_bundle.route if bound_bundle is not None else None
+        adapter = bound_bundle.embedding_adapter if bound_bundle is not None else None
+    else:
+        embedding_routes = getattr(router_exec, "embedding_routes", None)
+        effective_router_exec = router_exec
+        route = embedding_routes.get(model_id) if isinstance(embedding_routes, dict) else None
+        adapter = embedding_adapters.get(model_id)
     return BoundRequestExecution(
         requested_model=model_id,
         lookup_key=model_id,
@@ -668,15 +691,23 @@ def acquire_shadow_target_lease(
         )
     elif router is not None:
         routes = getattr(router, "routes", None)
+        is_fixed_plain = (
+            cand_bundle.strategy == "fixed"
+            and type(cand_bundle.router) is type(cand_bundle.route_table)
+            and type(router) is type(cand_bundle.route_table)
+        )
         matched = cand_bundle.model_type != "embedding" and (
             cand_bundle.router is router
+            or cand_bundle.route_table is router
             or (
-                cand_bundle.strategy == "fixed"
-                and type(cand_bundle.router) is type(cand_bundle.route_table)
-                and isinstance(routes, dict)
+                is_fixed_plain
                 and (
-                    routes.get(cand_bundle.model_id) is cand_bundle.route
-                    or routes.get(target_model) is cand_bundle.route
+                    type(routes) is not dict
+                    or (
+                        (cand_bundle.model_id not in routes and target_model not in routes)
+                        or routes.get(cand_bundle.model_id) is cand_bundle.route
+                        or routes.get(target_model) is cand_bundle.route
+                    )
                 )
             )
         )

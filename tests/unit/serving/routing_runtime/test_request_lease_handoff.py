@@ -271,17 +271,27 @@ async def test_checkout_model_and_embedding_alias_and_mirror_fallback() -> None:
         assert chat_bundle.active_leases == 1
     assert chat_bundle.active_leases == 0
 
-    # Section 4 compatibility: a direct route-table mutation falls back without leaking.
+    # PR 5b sole production source: mutating services.router.routes directly is ignored
+    # whenever LiveRoutingTable is active; the published bundle remains authoritative.
     override_route = RouteConfig(adapters=[(chat_adapter, 1.0)], published=True)
     services.router.routes["chat-alias"] = override_route
     async with checkout_model(
         "chat-alias", router_exec=services.router, app_services=services
-    ) as fallback_exec:
-        assert fallback_exec.bundle is None
-        assert fallback_exec.route is override_route
+    ) as sole_source_exec:
+        assert sole_source_exec.bundle is chat_bundle
+        assert sole_source_exec.route is chat_bundle.route
+        assert chat_bundle.active_leases == 1
+    assert chat_bundle.active_leases == 0
+
+    # Explicit standalone test router injection (no active LiveRoutingTable) still works.
+    async with checkout_model(
+        "chat-alias", router_exec=services.router, app_services=None
+    ) as standalone_exec:
+        assert standalone_exec.bundle is None
+        assert standalone_exec.route is override_route
         assert chat_bundle.active_leases == 0
 
-    # Embedding checkout & fallback.
+    # Embedding checkout holds a lease directly from LiveRoutingTable (even when mirrors empty).
     emb_adapter = _make_adapter("emb-m1", location="e1")
     emb_bundle = _publish_bundle(
         table,
@@ -294,7 +304,7 @@ async def test_checkout_model_and_embedding_alias_and_mirror_fallback() -> None:
     async with checkout_embedding_model(
         "emb-m1",
         router_exec=services.router,
-        embedding_adapters=services.embedding_adapters,
+        embedding_adapters={},
         app_services=services,
     ) as emb_exec:
         assert emb_exec.bundle is emb_bundle
@@ -1690,9 +1700,9 @@ async def test_shadow_fixed_router_mode_binds_leased_version_across_hot_reload(
     )
     table.security_gate.observe_local_role_tightening("tgt-m", "admin")
 
-    # Plain Fixed caches the shared router in ModelRouterRegistry._cache.
-    found_v1 = live_router(services.router, registry, "tgt-m")
-    assert found_v1 is services.router
+    # Live table resolves plain Fixed targets to the published bundle's own route_table/router.
+    found_v1 = live_router(services.router, registry, "tgt-m", live_table=table)
+    assert found_v1 is tgt_bundle_v1.router
     plan_v1 = ServingPlan("tgt-m", "router:tgt-m", router=found_v1)
     ok_v1, lease_v1 = acquire_shadow_target_lease(table, target_model="tgt-m", router=found_v1)
     assert ok_v1 is True and lease_v1 is not None
@@ -1717,6 +1727,11 @@ async def test_shadow_fixed_router_mode_binds_leased_version_across_hot_reload(
     assert tgt_bundle_v1.retired is True
     assert tgt_bundle_v1.drained is False
     assert tgt_v1.aclose_calls == 0
+    # Stale V1 router plan must not bind a lease against V2 after hot-reload.
+    assert acquire_shadow_target_lease(table, target_model="tgt-m", router=found_v1) == (
+        False,
+        None,
+    )
 
     live = LiveServices(
         router=services.router,
@@ -1994,7 +2009,7 @@ async def test_shadow_route_mode_leased_fixed_without_planner_ignores_v2_nimbus_
         strategy="nimbus",
         router=v2_nimbus,
     )
-    assert registry.get_cached_router("tgt-m") is v2_nimbus
+    assert table.resolve("tgt-m").router is v2_nimbus
 
     live = LiveServices(
         router=services.router,
@@ -2152,7 +2167,7 @@ async def test_auto_mode_reachable_filters_retired_model_referenced_by_alias() -
     services, table = _make_light_services()
     retired_adapter = _make_adapter("canon-retired", location="1")
     live_adapter = _make_adapter("canon-live", location="2")
-    _publish_bundle(
+    retired_bundle = _publish_bundle(
         table,
         services,
         model_id="canon-retired",
@@ -2169,7 +2184,7 @@ async def test_auto_mode_reachable_filters_retired_model_referenced_by_alias() -
     )
 
     # Retire the canonical model while a stale legacy mirror still holds the alias route.
-    stale_alias_route = services.router.routes["alias-retired"]
+    stale_alias_route = retired_bundle.route
     table.retire("canon-retired", services=services)
     services.router.routes["alias-retired"] = stale_alias_route
 

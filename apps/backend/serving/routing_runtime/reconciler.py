@@ -54,7 +54,6 @@ from .refresh import model_router_transition_lock, reload_effective_route_resolv
 from .seeding import (
     CatalogModelInput,
     CatalogModelSeed,
-    ensure_catalog_seed,
     seed_from_catalog_inputs,
     seed_from_services,
 )
@@ -130,7 +129,9 @@ class RoutingReconciler:
                         self._explicit_alias_to_catalog[alias] = item.model_id
         self._retired_catalog_models: set[str] = set()
         self._retired_catalog_aliases: set[str] = set()
-        self._initial_seed_completed: bool = False
+        self._initial_seed_completed: bool = bool(
+            getattr(self.live_table, "initial_seed_completed", False)
+        )
         self._bound_db_keys_lock = threading.Lock()
         self._bound_db_keys_cache: tuple[str, int, frozenset[str]] | None = None
         if seed:
@@ -169,6 +170,14 @@ class RoutingReconciler:
             }
         )
 
+    def release_catalog_seeds_for_shutdown(self) -> None:
+        """Drop strong references to catalog baseline seeds and inputs during process shutdown."""
+        self._catalog_seeds.clear()
+        self._alias_to_catalog.clear()
+        self._explicit_alias_to_catalog.clear()
+        if self._explicit_catalog_inputs is not None:
+            self._explicit_catalog_inputs.clear()
+
     def catalog_route_baseline(
         self, model_id: str, route_id: str
     ) -> CatalogRouteBaselineView | None:
@@ -196,6 +205,7 @@ class RoutingReconciler:
     def seed_from_services(self) -> None:
         """Capture initial boot catalog routes and publish boot bundles into ``LiveRoutingTable``."""
         self._initial_seed_completed = True
+        self.live_table.mark_initial_seed_completed()
         if self._explicit_catalog_inputs is not None:
             shared_router = getattr(self.services, "router", None)
             emb_map = getattr(self.services, "embedding_adapters", None)
@@ -264,19 +274,12 @@ class RoutingReconciler:
                 extra_reserved_canonicals=reserved_canonicals,
             )
             return
-        if not self._initial_seed_completed and not self.live_table.has_published_history:
+        if (
+            not self._initial_seed_completed
+            and not bool(getattr(self.live_table, "initial_seed_completed", False))
+            and not self.live_table.has_published_history
+        ):
             self.seed_from_services()
-            return
-        ensure_catalog_seed(
-            self.services,
-            model_id,
-            live_table=self.live_table,
-            security_gate=self.security_gate,
-            catalog_seeds=self._catalog_seeds,
-            alias_to_catalog=self._alias_to_catalog,
-            retired_models=self._retired_catalog_models,
-            retired_aliases=self._retired_catalog_aliases,
-        )
 
     def _resolve_alias_owner(self, model_id: str) -> str:
         """Resolve a non-canonical alias using active live ownership before static boot seeds."""
@@ -718,23 +721,6 @@ class RoutingReconciler:
         retired = self.live_table.retire(canonical_id, services=self.services)
         if drop_catalog_seed and seed is not None:
             self._close_detached_seed_adapters(seed, retired)
-        shared_router = getattr(self.services, "router", None)
-        if shared_router is not None:
-            with self.live_table._lock:
-                removable_aliases = [
-                    alias
-                    for alias in owned_aliases
-                    if alias not in self.live_table._bundles
-                    and self.live_table._alias_to_canonical.get(alias) is None
-                ]
-            for alias in removable_aliases:
-                if prior_bundle is None or shared_router.routes.get(alias) is prior_bundle.route:
-                    shared_router.routes.pop(alias, None)
-                if (
-                    prior_bundle is None
-                    or shared_router.embedding_routes.get(alias) is prior_bundle.route
-                ):
-                    shared_router.embedding_routes.pop(alias, None)
         for resolver_attr in (
             "route_state_resolver",
             "weight_override_resolver",
@@ -832,28 +818,18 @@ class RoutingReconciler:
         canonical_id = self.canonical_model_id(model_id)
         seed = self._catalog_seeds.get(canonical_id)
         prior_bundle = self.live_table.resolve(canonical_id)
-        shared_router = getattr(self.services, "router", None)
-        shared_route = (
-            (
-                getattr(shared_router, "routes", {}).get(canonical_id)
-                or getattr(shared_router, "embedding_routes", {}).get(canonical_id)
-            )
-            if shared_router is not None
-            else None
-        )
 
         base_role: str | None = None
         if seed is not None:
             base_role = seed.required_role
-        else:
-            route_obj = prior_bundle.route if prior_bundle is not None else shared_route
-            if route_obj is not None:
-                raw_base = getattr(route_obj, "_catalog_or_runtime_baseline_role", None)
-                base_role = (
-                    raw_base
-                    if isinstance(raw_base, str) and raw_base
-                    else baseline_required_role(route_obj)
-                )
+        elif prior_bundle is not None:
+            route_obj = prior_bundle.route
+            raw_base = getattr(route_obj, "_catalog_or_runtime_baseline_role", None)
+            base_role = (
+                raw_base
+                if isinstance(raw_base, str) and raw_base
+                else baseline_required_role(route_obj)
+            )
 
         retired = self.tombstone_model_fail_closed(
             canonical_id,
@@ -1043,16 +1019,19 @@ class RoutingReconciler:
 
                 previous_bundle = self.live_table.resolve(canonical_id)
                 registry_for_pre = getattr(self.services, "model_router_registry", None)
-                pre_existing_managed = (
-                    registry_for_pre.get_cached_router(canonical_id)
-                    if (
-                        previous_bundle is None
-                        and registry_for_pre is not None
-                        and self.live_table.model_generation(canonical_id) == 0
-                        and not self.live_table.is_model_retired(canonical_id)
-                    )
-                    else None
-                )
+                if (
+                    previous_bundle is None
+                    and registry_for_pre is not None
+                    and self.live_table.model_generation(canonical_id) == 0
+                    and not self.live_table.is_model_retired(canonical_id)
+                ):
+                    reg_cache = getattr(registry_for_pre, "_cache", None)
+                    if isinstance(reg_cache, Mapping):
+                        pre_existing_managed = reg_cache.get(canonical_id)
+                    else:
+                        pre_existing_managed = registry_for_pre.get_cached_router(canonical_id)
+                else:
+                    pre_existing_managed = None
                 if bundle is None:
                     self._discard_unused_adapters(newly_created)
                     newly_created = []

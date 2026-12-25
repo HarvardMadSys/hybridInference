@@ -72,6 +72,7 @@ from serving.routing_runtime.checkout import (
     resolve_live_routing_table,
 )
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -449,26 +450,30 @@ class AutoMode:
                     view.model_id, info, bool(view.eligible_endpoints)
                 )
             return reachable_from_snapshot
-        live_table = resolve_live_routing_table(app_services, router_exec)
+        active_table = resolve_active_live_routing_table(app_services, router_exec)
+        live_table = (
+            active_table
+            if active_table is not None
+            else resolve_live_routing_table(app_services, router_exec)
+        )
         reachable: dict[str, _Reachable] = {}
         by_model: dict[str, list[Candidate]] = {}
         for candidate in profile.candidates:
             by_model.setdefault(candidate.model_id, []).append(candidate)
         for model_id, candidates in by_model.items():
             cand_bundle = None
-            if live_table is not None:
-                if live_table.security_gate.is_model_retired(model_id):
+            if active_table is not None:
+                if active_table.is_model_retired(model_id):
                     continue
-                resolved_bundle = live_table.resolve(model_id)
-                if (
-                    resolved_bundle is not None
-                    and resolved_bundle.model_type != "embedding"
-                    and router_exec.routes.get(model_id) is resolved_bundle.route
-                ):
-                    cand_bundle = resolved_bundle
-            route = (
-                cand_bundle.route if cand_bundle is not None else router_exec.routes.get(model_id)
-            )
+                resolved_bundle = active_table.resolve(model_id)
+                if resolved_bundle is None or resolved_bundle.model_type == "embedding":
+                    continue
+                cand_bundle = resolved_bundle
+                route = cand_bundle.route
+            else:
+                if live_table is not None and live_table.is_model_retired(model_id):
+                    continue
+                route = router_exec.routes.get(model_id)
             if route is None or not route.adapters or completion_model(route):
                 continue
             canonical = (

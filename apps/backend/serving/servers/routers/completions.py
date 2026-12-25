@@ -106,7 +106,11 @@ from serving.servers.routers.routing_refusal import (
     unsupported_modality_refusal,
 )
 from serving.servers.routewise_compat import routewise_router_for
-from serving.servers.streaming_response import ClosingStreamingResponse, close_body
+from serving.servers.streaming_response import (
+    ClosingStreamingResponse,
+    await_cancelled_reader,
+    close_body,
+)
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
 from serving.servers.surface_http import (
     ClientDisconnectedError,
@@ -288,6 +292,7 @@ async def _streaming_response_with_keepalive(
     request_id: str,
     model: str,
     request_headers: Any,
+    force_close_source: Any = None,
 ) -> Any:
     """Buffer a streaming response while yielding whitespace keepalive bytes.
 
@@ -413,8 +418,7 @@ async def _streaming_response_with_keepalive(
     finally:
         keepalive_timer.close()
         reader_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reader_task
+        await await_cancelled_reader(reader_task, force_close_source)
         await _close_stream_quietly(stream_chunks)
 
     message: dict[str, Any] = {
@@ -823,8 +827,9 @@ class ChatStream:
         self._stream_lease = owner
 
     def _release_stream_lease(self) -> None:
-        if self._stream_lease is not None:
-            self._stream_lease.release()
+        stream_lease = getattr(self, "_stream_lease", None)
+        if stream_lease is not None:
+            stream_lease.release()
             self._stream_lease = None
 
     async def prime(self) -> StreamChunk | None:
@@ -889,6 +894,10 @@ class ChatStream:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
+        stream_lease = getattr(self, "_stream_lease", None)
+        bind_task = getattr(stream_lease, "bind_current_task", None)
+        if callable(bind_task):
+            bind_task()
         shape = self.frame_shape
         try:
             if self._head is not None:
@@ -907,7 +916,12 @@ class ChatStream:
             finally:
                 self._release_stream_lease()
 
-    async def _session_stream(self) -> AsyncIterator[StreamChunk]:
+    async def _session_stream(self, *, bind_task: bool = True) -> AsyncIterator[StreamChunk]:
+        if bind_task:
+            stream_lease = getattr(self, "_stream_lease", None)
+            bind_current = getattr(stream_lease, "bind_current_task", None)
+            if callable(bind_current):
+                bind_current()
         try:
             async with contextlib.aclosing(self.session.stream(self.adapter_chunks)) as stream:
                 async for item in stream:
@@ -915,9 +929,9 @@ class ChatStream:
         finally:
             self._release_stream_lease()
 
-    def session_stream(self) -> AsyncIterator[StreamChunk]:
+    def session_stream(self, *, bind_task: bool = True) -> AsyncIterator[StreamChunk]:
         """The session's structured items from the start, for a forced (buffered) stream."""
-        return self._session_stream()
+        return self._session_stream(bind_task=bind_task)
 
     async def close_if_unstarted(self) -> None:
         """Close a stream read ahead whose response body never started; else nothing.
@@ -985,10 +999,11 @@ async def _render_chat_stream(
 ) -> Response:
     if stream.buffered:
         keepalive_gen = _streaming_response_with_keepalive(
-            stream.session_stream(),
+            stream.session_stream(bind_task=False),
             request_id=stream.request_id,
             model=stream.model,
             request_headers=stream.request_headers,
+            force_close_source=stream.adapter_chunks,
         )
         first_chunk: bytes | None = None
         try:

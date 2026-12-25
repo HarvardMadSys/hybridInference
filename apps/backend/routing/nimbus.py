@@ -682,6 +682,15 @@ class NimbusRouter:
             self._started = True
             return True
 
+    async def pause_maintenance(self) -> None:
+        """Pause cloud background maintenance loops without stopping this router."""
+        async with self._lifecycle_lock:
+            cloud_rw = self.cloud_routewise_router
+            if cloud_rw is not None:
+                pause_fn = getattr(cloud_rw, "pause_maintenance", None)
+                if callable(pause_fn):
+                    await pause_fn()
+
     async def stop(self) -> bool:
         """Stop this router and its owned cloud work once."""
         async with self._lifecycle_lock:

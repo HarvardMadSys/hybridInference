@@ -8,6 +8,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Add project root to Python path
@@ -18,22 +19,27 @@ from pathlib import Path
 
 import pytest
 
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, RouteConfig
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.config import app_config
 from serving.config.model_visibility import ModelVisibilityResolver
+from serving.routing_runtime.bundle import LiveRoutingTable, PublishedModelBundle
 from serving.routing_runtime.refresh import (
     _reload_effective_route_state,
     reload_effective_route_resolvers,
 )
+from serving.routing_runtime.seeding import spec_from_existing_adapter
+from serving.routing_runtime.snapshot import SnapshotStamp
+from serving.routing_runtime.specs import CompiledEndpoint
 from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.registry import ModelRegistrationInfo
 from tests.fixtures import postgres
 from tests.fixtures.app_config_store import RoutingConfigStore, with_empty_routing_reads
 from tests.fixtures.application_documents import seed_models
+from tests.fixtures.routing_runtime import make_catalog_endpoint
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +66,81 @@ def _mock_routewise(*, config: RouteWiseConfig | None = None) -> MagicMock:
     router = MagicMock(spec=RouteWiseRouter)
     router.config = config or RouteWiseConfig()
     return router
+
+
+def _published_routewise_bundle(
+    model_id: str,
+    router_obj: Any,
+    *,
+    aliases: tuple[str, ...] = (),
+    port: int = 15390,
+) -> PublishedModelBundle:
+    """Build a representative published RouteWise bundle for startup restore tests."""
+    ep = make_catalog_endpoint(f"r-{model_id}", port, model_id=model_id)
+    route = RouteConfig(
+        adapters=[(ep, 1.0)],
+        canonical_model_id=model_id,
+        required_role="free",
+        published=True,
+    )
+    route_table = FixedRouter()
+    route_table.register_route(
+        model_id,
+        [(ep, 1.0)],
+        aliases=list(aliases),
+        required_role="free",
+        published=True,
+    )
+    spec = spec_from_existing_adapter(
+        model_id=model_id,
+        model_type="chat",
+        route_id=f"r-{model_id}",
+        endpoint_id=ep.config.endpoint_id,
+        weight=1.0,
+        adapter=ep,
+        origin="runtime_candidate",
+    )
+    return PublishedModelBundle(
+        model_id=model_id,
+        model_type="chat",
+        origin="runtime",
+        aliases=aliases,
+        required_role="free",
+        strategy="routewise",
+        stamp=SnapshotStamp(
+            epoch="boot-restore-test",
+            model_revision=1,
+            provider_revision=1,
+            routewise_defaults_revision=0,
+        ),
+        endpoints=(
+            CompiledEndpoint(
+                spec=spec,
+                fingerprint=spec.adapter_fingerprint(),
+                adapter=ep,
+                reused=False,
+            ),
+        ),
+        route=route,
+        route_table=route_table,
+        router=router_obj,
+    )
+
+
+def _register_catalog_model(info: Any, *, port: int = 15391) -> Any:
+    """Build a fake ``_init_router_and_models`` that stages a published route for *info*."""
+
+    async def _init(router: FixedRouter, *_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], Any]:
+        ep = make_catalog_endpoint(f"r-{info.model_id}", port, model_id=info.model_id)
+        router.register_route(
+            info.model_id,
+            [(ep, 1.0)],
+            aliases=list(getattr(info, "aliases", ()) or ()),
+            published=True,
+        )
+        return {}, [info]
+
+    return _init
 
 
 @contextmanager
@@ -381,10 +462,13 @@ class TestBootstrapInitialization:
         ):
             services = await bootstrap.initialize()
 
-            # Check that routes were registered
-            assert len(services.router.routes) > 0
-            assert "test-model-1" in services.router.routes
-            assert "test-alias-1" in services.router.routes
+            # Cold-start routes live solely in LiveRoutingTable; legacy mirrors stay empty.
+            assert services.router.routes == {}
+            assert services.router.embedding_routes == {}
+            assert services.embedding_adapters == {}
+            bundle = services.live_routing_table.resolve("test-model-1")
+            assert bundle is not None
+            assert services.live_routing_table.resolve("test-alias-1") is bundle
 
     @pytest.mark.asyncio
     async def test_initialize_aliases_share_routewise_router_instance(
@@ -469,8 +553,12 @@ models:
         with patch.object(bootstrap, "_init_db_pools", return_value=None):
             services = await bootstrap.initialize()
             try:
-                assert set(services.embedding_adapters) == {"good", "good-alias"}
-                assert set(services.router.embedding_routes) == {"good", "good-alias"}
+                assert services.embedding_adapters == {}
+                assert services.router.embedding_routes == {}
+                snap = services.routing_reconciler.readonly_snapshot()
+                assert set(dict(snap.embedding_entries())) == {"good", "good-alias"}
+                assert services.live_routing_table.resolve("bad") is None
+                assert services.live_routing_table.resolve("bad-alias") is None
                 for name in ("bad", "bad-alias"):
                     assert not services.model_router_registry.has_model(name)
                 entry = next(
@@ -632,7 +720,9 @@ models:
 
         # A spec-backed instance keeps the production isinstance boundary honest.
         registry_instance = MagicMock()
+        registry_instance._cache = {"m": mock_routewise}
         registry_instance.get_router = MagicMock(return_value=mock_routewise)
+        registry_instance.get_cached_router.side_effect = registry_instance._cache.get
         registry_instance.get_router_name.return_value = "routewise"
         registry_instance.managed_routers.return_value = []
         registry_instance.runtime_override_for_router.return_value = None
@@ -641,7 +731,7 @@ models:
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
-                new=AsyncMock(return_value=({}, [info])),
+                side_effect=_register_catalog_model(info),
             ),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
             patch(
@@ -748,6 +838,10 @@ models:
             assert _kwargs.get("start_managed") is False
             assert _kwargs.get("is_cold_start") is True
             events.append("reconcile_all")
+            self_rec.live_table.publish(
+                _published_routewise_bundle("runtime-m", runtime_routewise),
+                services=self_rec.services,
+            )
             return set()
 
         with (
@@ -794,6 +888,214 @@ models:
         runtime_routewise.attach_operational_store.assert_called_once_with(cached_store)
         runtime_routewise.bootstrap_from_probe_rows.assert_called_once_with([])
         runtime_routewise.set_probe_sample_watermark.assert_called_once_with(0)
+
+    @pytest.mark.asyncio
+    async def test_initialize_does_not_start_zero_weight_or_unbundled_registry_routewise_routers(
+        self, mock_env, monkeypatch
+    ):
+        """After seeding, zero-weight and unbundled registry-only routers must never be started."""
+        # Part A: Real all-zero-weight catalog model beside a served RouteWise model.
+        catalog = {
+            "models": [
+                {
+                    "id": "zero-rw",
+                    "aliases": ["zero-rw-alias"],
+                    "provider": "vllm",
+                    "router": "routewise",
+                    "route": [
+                        {
+                            "kind": "vllm",
+                            "weight": 0.0,
+                            "base_url": "http://127.0.0.1:15393/v1",
+                            "deployment_type": "self_hosted",
+                        }
+                    ],
+                },
+                {
+                    "id": "served-rw",
+                    "aliases": ["served-rw-alias"],
+                    "provider": "vllm",
+                    "router": "routewise",
+                    "route": [
+                        {
+                            "kind": "vllm",
+                            "weight": 1.0,
+                            "base_url": "http://127.0.0.1:15394/v1",
+                            "deployment_type": "self_hosted",
+                        }
+                    ],
+                },
+            ]
+        }
+        monkeypatch.setenv("MODEL_CATALOG", json.dumps(catalog))
+        started: list[RouteWiseRouter] = []
+
+        async def _record_start(router_self: RouteWiseRouter) -> bool:
+            started.append(router_self)
+            return True
+
+        with (
+            patch.object(bootstrap, "_init_db_pools", return_value=None),
+            patch.object(bootstrap, "_apply_routing_manager", return_value=None),
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_logs", new_callable=AsyncMock
+            ) as logs_mock,
+            patch.object(
+                bootstrap, "_bootstrap_routewise_from_probe_samples", new_callable=AsyncMock
+            ) as probes_mock,
+            patch.object(RouteWiseRouter, "start", new=_record_start),
+            patch.object(RouteWiseRouter, "stop", new_callable=AsyncMock),
+        ):
+            services = await bootstrap.initialize()
+            try:
+                registry = services.model_router_registry
+                assert registry is not None
+                zero_router = registry.get_cached_router("zero-rw")
+                served_bundle = services.live_routing_table.resolve("served-rw")
+                assert isinstance(zero_router, RouteWiseRouter)
+                assert served_bundle is not None
+                served_router = served_bundle.router
+                assert isinstance(served_router, RouteWiseRouter)
+                assert zero_router is not served_router
+                assert services.live_routing_table.resolve("zero-rw") is None
+                assert services.live_routing_table.resolve("zero-rw-alias") is None
+                assert services.managed_routers == [served_router]
+                assert started == [served_router]
+                assert zero_router not in services.managed_routers
+                assert logs_mock.await_args.args[1] == [served_router]
+                assert probes_mock.await_args.args[1] == [served_router]
+            finally:
+                await bootstrap.shutdown(services)
+
+        # Part B: Unbundled registry-only runtime router must stay idle while two published
+        # models sharing one RouteWiseRouter deduplicate replay, settings, and start().
+        events: list[str] = []
+        shared_rw = _mock_routewise()
+        shared_rw.start = AsyncMock(side_effect=lambda: events.append("start"))
+        shared_rw.bootstrap_from_probe_rows.return_value = {
+            "rows": 0,
+            "latency_events": 0,
+            "latency_prior_samples": 0,
+        }
+        shared_rw.apply_runtime_overrides.side_effect = lambda **_kwargs: events.append("settings")
+
+        orphan_rw = _mock_routewise()
+        orphan_rw.start = AsyncMock(side_effect=lambda: events.append("orphan-start"))
+        orphan_rw.apply_runtime_overrides.side_effect = lambda **_kwargs: events.append(
+            "orphan-settings"
+        )
+
+        registry_b = MagicMock()
+        cache_b = {"live-a": shared_rw, "live-b": shared_rw, "orphan-m": orphan_rw}
+        registry_b._cache = cache_b
+        registry_b.get_router.side_effect = cache_b.__getitem__
+        registry_b.get_cached_router.side_effect = cache_b.get
+        registry_b.get_router_name.return_value = "routewise"
+        registry_b.managed_routers.return_value = [shared_rw, orphan_rw]
+        registry_b.configured_model_ids.return_value = ["orphan-m"]
+        registry_b.registered_models.return_value = {
+            "live-a": "RouteWiseRouter",
+            "live-b": "RouteWiseRouter",
+            "orphan-m": "RouteWiseRouter",
+        }
+        registry_b.canonical_model_id.side_effect = lambda mid: mid
+        registry_b.has_model.side_effect = lambda mid: mid in cache_b
+        registry_b.get_configured_routewise_params.return_value = {}
+        registry_b.runtime_override_for_router.return_value = None
+
+        db_pools = _mock_db_pools()
+        pg_store = AsyncMock()
+        cached_store = MagicMock()
+        cached_store.list_settings = AsyncMock(return_value=[])
+        cached_store.get_setting = AsyncMock(return_value=None)
+        cached_store.list_routewise_probe_samples = AsyncMock(return_value=[])
+        log_store = MagicMock()
+
+        async def record_bootstrap(_log_store, routers, model_ids_by_router, *_):
+            assert routers == [shared_rw]
+            events.append(
+                "bootstrap:" + ",".join(sorted(model_ids_by_router.get(id(shared_rw), set())))
+            )
+
+        async def publish_only_live(self_rec, **_kwargs):
+            events.append("reconcile_all")
+            self_rec.live_table.publish(
+                _published_routewise_bundle("live-a", shared_rw, port=15395),
+                services=self_rec.services,
+            )
+            self_rec.live_table.publish(
+                _published_routewise_bundle("live-b", shared_rw, port=15396),
+                services=self_rec.services,
+            )
+            return set()
+
+        with (
+            patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
+            patch(
+                "serving.servers.bootstrap._init_router_and_models",
+                new=AsyncMock(return_value=({}, [])),
+            ),
+            patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
+            patch("serving.servers.bootstrap.ModelRouterRegistry", return_value=registry_b),
+            patch("serving.servers.bootstrap.PostgresOperationalStore", return_value=pg_store),
+            patch("serving.servers.bootstrap.CachedOperationalStore", return_value=cached_store),
+            patch("serving.servers.bootstrap.PostgresLogStore", return_value=log_store),
+            patch("serving.servers.bootstrap.ResponseStore", return_value=AsyncMock()),
+            patch("serving.servers.bootstrap.BatchStore", return_value=AsyncMock()),
+            patch("serving.servers.bootstrap.email_scheduler.start_scheduler"),
+            patch(
+                "serving.servers.bootstrap.email_scheduler.rehydrate_scheduled_broadcasts",
+                new=AsyncMock(),
+            ),
+            patch("serving.servers.bootstrap.email_scheduler.get_scheduler", return_value=None),
+            patch("serving.adapters.dynamic_keys.apply_db_keys_at_boot", new=AsyncMock()),
+            patch(
+                "serving.routing_runtime.reconciler.RoutingReconciler.reconcile_all",
+                new=publish_only_live,
+            ),
+            patch(
+                "serving.servers.bootstrap._bootstrap_routewise_from_logs",
+                new=AsyncMock(side_effect=record_bootstrap),
+            ),
+        ):
+            services_b = await bootstrap.initialize()
+
+        try:
+            assert services_b.managed_routers == [shared_rw]
+            assert orphan_rw not in services_b.managed_routers
+            orphan_rw.attach_operational_store.assert_not_called()
+            orphan_rw.apply_runtime_overrides.assert_not_called()
+            orphan_rw.start.assert_not_awaited()
+            shared_rw.start.assert_awaited_once()
+            assert events == [
+                "reconcile_all",
+                "bootstrap:live-a,live-b",
+                "settings",
+                "settings",
+                "start",
+            ]
+        finally:
+            if services_b.completions_logger is not None:
+                await services_b.completions_logger.stop()
+            await services_b.live_routing_table.await_drain_tasks()
+
+        # Part C: Unseeded static injection remains supported before initial seeding completes.
+        static_rw = _mock_routewise()
+        static_registry = MagicMock()
+        static_registry.get_router.return_value = static_rw
+        static_registry.get_router_name.return_value = "routewise"
+        static_registry.configured_model_ids.return_value = ["static-m"]
+        static_registry.registered_models.return_value = {"static-m": "RouteWiseRouter"}
+        static_managed: list[Any] = []
+        collected, collected_ids, _donors = bootstrap._collect_routewise_from_published(
+            LiveRoutingTable(),
+            static_registry,
+            [ModelRegistrationInfo(model_id="static-m", aliases=["static-a"], router="routewise")],
+            static_managed,
+        )
+        assert collected == [static_rw]
+        assert static_managed == [static_rw]
+        assert collected_ids == {id(static_rw): {"static-m", "static-a"}}
 
     @pytest.mark.asyncio
     async def test_routewise_db_bootstrap_replays_recent_logs(self):
@@ -990,7 +1292,9 @@ models:
         info.router_params = None
 
         registry_instance = MagicMock()
+        registry_instance._cache = {"m": mock_routewise}
         registry_instance.get_router = MagicMock(return_value=mock_routewise)
+        registry_instance.get_cached_router.side_effect = registry_instance._cache.get
         registry_instance.get_router_name.return_value = "routewise"
         registry_instance.managed_routers.return_value = []
         registry_instance.runtime_override_for_router.return_value = None
@@ -999,7 +1303,7 @@ models:
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
-                new=AsyncMock(return_value=({}, [info])),
+                side_effect=_register_catalog_model(info),
             ),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
             patch(
@@ -1032,7 +1336,9 @@ models:
 
         override = SimpleNamespace(canonical_model_id="m", configured_strategy="fixed")
         registry = MagicMock()
+        registry._cache = {"m": managed_router}
         registry.get_router = MagicMock(return_value=managed_router)
+        registry.get_cached_router.side_effect = registry._cache.get
         registry.get_router_name.return_value = "routewise"
         registry.managed_routers.return_value = []
         registry.runtime_override_for_router.return_value = override
@@ -1041,7 +1347,7 @@ models:
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
             patch(
                 "serving.servers.bootstrap._init_router_and_models",
-                new=AsyncMock(return_value=({}, [info])),
+                side_effect=_register_catalog_model(info),
             ),
             patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
             patch("serving.servers.bootstrap.ModelRouterRegistry", return_value=registry),
@@ -1243,7 +1549,10 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     assert resolver.ready is True
     assert services.routing_sync.late_route_removals is None
 
-    assert [entry[2] for entry in services.router.routes["m"].raw_adapters] == ["m:first-api"]
+    assert services.router.routes == {}
+    live_bundle = services.live_routing_table.resolve("m")
+    assert live_bundle is not None
+    assert [entry[2] for entry in live_bundle.route.raw_adapters] == ["m:first-api"]
     assert [
         ep.endpoint_id
         for ep in services.routing_reconciler.readonly_snapshot().models["m"].endpoints

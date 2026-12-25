@@ -88,8 +88,10 @@ async def _assert_catalog(services, levels, *, strict=True):
     expected = {"supported_efforts": levels}
     if strict:
         expected["default_effort"] = "max"
-        route = services.router.routes[MODEL_ID]
-        coverage = _reasoning_coverage(route, route.reasoning_policy)
+        bundle = services.live_routing_table.resolve(MODEL_ID)
+        assert bundle is not None
+        route = bundle.route
+        coverage = _reasoning_coverage(route, bundle.reasoning_policy)
         assert coverage.default_effort == "max"
         assert [(c.effort, c.local, c.cloud) for c in coverage.levels] == [
             (level, 0, 1) for level in levels
@@ -162,7 +164,10 @@ async def test_auto_boot_accepts_a_level_served_by_one_endpoint(reconcile, caplo
         auto = _startup(services, rec)
     assert f"{ALIAS}@max: model accepts" not in caplog.text
     catalog = _registered_catalog_from_snapshot(snapshot)
-    assert catalog == _registered_catalog(services.router.routes)
+    published_bundle = services.live_routing_table.resolve(MODEL_ID)
+    assert published_bundle is not None
+    ref_routes = {MODEL_ID: published_bundle.route, ALIAS: published_bundle.route}
+    assert catalog == _registered_catalog(ref_routes)
     await _assert_catalog(services, ["none", "max"])
     assert (
         catalog[ALIAS].reasoning_efforts == catalog[MODEL_ID].reasoning_efforts == {"none", "max"}
@@ -235,7 +240,8 @@ async def test_recreated_runtime_model_does_not_inherit_catalog_efforts():
     await rec.live_table.await_drain_tasks()
     rec.seed_from_services()
     assert not _registered_catalog_from_snapshot(rec.readonly_snapshot())
-    assert not _registered_catalog(services.router.routes)
+    assert rec.live_table.resolve(MODEL_ID) is None
+    assert rec.live_table.resolve(ALIAS) is None
     await _assert_catalog(services, [])
 
     seed_cloud_candidate(db, model_id=MODEL_ID, route_id="deep", port=9122)
