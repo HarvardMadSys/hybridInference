@@ -57,6 +57,7 @@ from starlette.exceptions import HTTPException
 
 from serving.config.experiments import SURFACE_MESSAGES
 from serving.experiments.prompts import change_prompt
+from serving.routing_runtime.checkout import acquire_shadow_target_lease
 from serving.servers.routers.anthropic_messages import (
     MessagesConstraints,
     MessagesError,
@@ -124,6 +125,8 @@ class LiveServices:
     runtime_settings: Any
     #: Where the user's Responses conversations are kept; None when nowhere.
     response_store: Any
+    #: Live routing table for leasing source and target bundles during shadows.
+    live_routing_table: Any = None
 
 
 class RouterView:
@@ -186,10 +189,14 @@ class ShadowAppServices:
     """The application services a shadow's execution reads: no auto mode.
 
     A request naming an auto model is never sampled (an experiment copies a
-    routed model's requests), so nothing here selects a model.
+    routed model's requests), so nothing here selects a model. Carries the live
+    router and routing table when present so shadow replays still check out
+    published bundles instead of bypassing ``LiveRoutingTable``.
     """
 
     auto_mode: None = None
+    router: Any = None
+    live_routing_table: Any = None
 
 
 SHADOW_APP_SERVICES = ShadowAppServices()
@@ -276,6 +283,14 @@ def shadow_services(
         surface: The API the request came in through.
     """
     logger = CapturingLogger()
+    app_services = (
+        SHADOW_APP_SERVICES
+        if live.live_routing_table is None
+        else ShadowAppServices(
+            router=live.router,
+            live_routing_table=live.live_routing_table,
+        )
+    )
     if surface == SURFACE_MESSAGES:
         return ShadowServices(
             chat=None,
@@ -290,7 +305,7 @@ def shadow_services(
                 op_store=None,
                 visibility=live.visibility,
                 completions_logger=logger,
-                app_services=SHADOW_APP_SERVICES,
+                app_services=app_services,
                 dispatch=dispatch,
             ),
         )
@@ -306,7 +321,7 @@ def shadow_services(
             completions_logger=logger,
             pricing_lookup=live.pricing_lookup,
             cost_tracker=CostTracker(op_store=None, pricing=live.pricing_lookup),
-            app_services=SHADOW_APP_SERVICES,
+            app_services=app_services,
         ),
         response_store=response_store,
         runtime_settings=live.runtime_settings,
@@ -349,32 +364,86 @@ async def replay(
     )
     if request.surface == SURFACE_MESSAGES:
         assert services.messages is not None
-        answer = await execute_messages(body, ctx, services.messages, MessagesConstraints.online())
-        if isinstance(answer, MessagesStream):
-            await _drain_messages(answer)
-        elif isinstance(answer, MessagesError):
-            # Its own failure, if the target failed it, is the dispatch's
-            # ``target_error``; a model's queue is this answer's.
-            raise HTTPException(answer.status, answer.message) from answer.queued
+        dispatch = services.messages.dispatch
+        live_table = getattr(services.messages.app_services, "live_routing_table", None)
+        acquired_here = False
+        if (
+            live_table is not None
+            and dispatch is not None
+            and not getattr(dispatch, "has_bundle_lease", False)
+            and hasattr(dispatch, "plan")
+            and callable(getattr(dispatch, "bind_bundle_lease", None))
+        ):
+            plan = dispatch.plan
+            target_ok, target_lease = acquire_shadow_target_lease(
+                live_table,
+                target_model=plan.target_model,
+                adapter=plan.route.adapter if plan.route is not None else None,
+                router=plan.router,
+            )
+            if not target_ok:
+                raise HTTPException(503, "Shadow target unavailable")
+            if target_lease is not None:
+                dispatch.bind_bundle_lease(target_lease)
+                acquired_here = True
+        try:
+            answer = await execute_messages(
+                body, ctx, services.messages, MessagesConstraints.online()
+            )
+            if isinstance(answer, MessagesStream):
+                await _drain_messages(answer)
+            elif isinstance(answer, MessagesError):
+                # Its own failure, if the target failed it, is the dispatch's
+                # ``target_error``; a model's queue is this answer's.
+                raise HTTPException(answer.status, answer.message) from answer.queued
+        finally:
+            if acquired_here and callable(getattr(dispatch, "release", None)):
+                dispatch.release()
         return
     assert services.chat is not None
-    if request.surface == SURFACE_RESPONSES:
-        result = await execute_responses(
-            body,
-            ctx,
-            ResponsesServices(chat=services.chat, response_store=services.response_store),
+    dispatch = getattr(services.chat.model_router_registry, "_dispatch", None)
+    live_table = getattr(services.chat.app_services, "live_routing_table", None)
+    acquired_here = False
+    if (
+        live_table is not None
+        and dispatch is not None
+        and not getattr(dispatch, "has_bundle_lease", False)
+        and hasattr(dispatch, "plan")
+        and callable(getattr(dispatch, "bind_bundle_lease", None))
+    ):
+        plan = dispatch.plan
+        target_ok, target_lease = acquire_shadow_target_lease(
+            live_table,
+            target_model=plan.target_model,
+            adapter=plan.route.adapter if plan.route is not None else None,
+            router=plan.router,
         )
-        if isinstance(result, ResponsesStream):
-            await _drain_responses(result)
-        return
-    options = (
-        ChatOptions.batch()
-        if request.batch is not None
-        else ChatOptions.online(services.runtime_settings)
-    )
-    outcome = await execute_chat(body, ctx, services.chat, options)
-    if isinstance(outcome, ChatStream):
-        await _drain_chat(outcome)
+        if not target_ok:
+            raise HTTPException(503, "Shadow target unavailable")
+        if target_lease is not None:
+            dispatch.bind_bundle_lease(target_lease)
+            acquired_here = True
+    try:
+        if request.surface == SURFACE_RESPONSES:
+            result = await execute_responses(
+                body,
+                ctx,
+                ResponsesServices(chat=services.chat, response_store=services.response_store),
+            )
+            if isinstance(result, ResponsesStream):
+                await _drain_responses(result)
+            return
+        options = (
+            ChatOptions.batch()
+            if request.batch is not None
+            else ChatOptions.online(services.runtime_settings)
+        )
+        outcome = await execute_chat(body, ctx, services.chat, options)
+        if isinstance(outcome, ChatStream):
+            await _drain_chat(outcome)
+    finally:
+        if acquired_here and callable(getattr(dispatch, "release", None)):
+            dispatch.release()
 
 
 async def _drain_chat(stream: ChatStream) -> None:

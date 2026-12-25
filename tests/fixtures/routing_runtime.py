@@ -18,6 +18,7 @@ from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter
 from serving.config import nimbus_routes, revisions
 from serving.reserved_models import KEY_APPLICATION_KEY
+from serving.routing_runtime import checkout as runtime_checkout
 from serving.routing_runtime.bundle import LiveRoutingTable
 from serving.routing_runtime.fence import RoutingSecurityGate
 from serving.routing_runtime.reconciler import RoutingReconciler
@@ -603,14 +604,14 @@ async def activate_nimbus(
 
 def pause_auth(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, asyncio.Event]:
     entered, resume = asyncio.Event(), asyncio.Event()
-    original = completions.model_access_denial
+    original = runtime_checkout.model_access_denial
 
     async def paused(*args: Any, **kwargs: Any) -> Any:
         entered.set()
         await asyncio.wait_for(resume.wait(), 5)
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(completions, "model_access_denial", paused)
+    monkeypatch.setattr(runtime_checkout, "model_access_denial", paused)
     return entered, resume
 
 

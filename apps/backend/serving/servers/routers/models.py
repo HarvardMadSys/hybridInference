@@ -135,6 +135,8 @@ async def _auto_models_for(
     router_exec: Any,
     model_visibility_resolver: Any | None,
     user_ctx: dict[str, Any] | None,
+    *,
+    app_services: Any | None = None,
 ) -> list[tuple[str, str, list[Any]]]:
     """Return ``(id, tier, configs)`` for each auto model listed to ``user_ctx``.
 
@@ -149,7 +151,12 @@ async def _auto_models_for(
     listed: list[tuple[str, str, list[Any]]] = []
     for name in names:
         reachable = await auto_mode.reachable(
-            name, router_exec, user_ctx, model_visibility_resolver, grant_scope=False
+            name,
+            router_exec,
+            user_ctx,
+            model_visibility_resolver,
+            grant_scope=False,
+            app_services=app_services,
         )
         if not reachable:
             continue
@@ -203,6 +210,8 @@ async def _format_anthropic_model_list(
     model_visibility_resolver: Any | None = None,
     user_ctx: dict[str, Any] | None = None,
     auto_mode: AutoMode | None = None,
+    *,
+    app_services: Any | None = None,
 ) -> dict:
     """Build the Anthropic GET /v1/models response shape from the model registry.
 
@@ -236,7 +245,11 @@ async def _format_anthropic_model_list(
             entry["capabilities"] = capabilities
         data.append(entry)
     for model_id, tier, _configs in await _auto_models_for(
-        auto_mode, router_exec, model_visibility_resolver, user_ctx
+        auto_mode,
+        router_exec,
+        model_visibility_resolver,
+        user_ctx,
+        app_services=app_services,
     ):
         data.append(
             {
@@ -275,10 +288,15 @@ async def list_models(
     response shape instead.  The ``/models`` and ``/openrouter/models`` paths
     always return the OpenAI/OpenRouter shape.
     """
+    app_services = getattr(request.app.state, "services", None)
     if request.url.path == "/v1/models" and _is_anthropic_client(request):
         return JSONResponse(
             await _format_anthropic_model_list(
-                router_exec, model_visibility_resolver, user_ctx, auto_mode
+                router_exec,
+                model_visibility_resolver,
+                user_ctx,
+                auto_mode,
+                app_services=app_services,
             )
         )
     return await _build_model_list_async(
@@ -287,11 +305,13 @@ async def list_models(
         model_visibility_resolver,
         user_ctx=user_ctx,
         auto_mode=auto_mode,
+        app_services=app_services,
     )
 
 
 @router.get("/anthropic/v1/models")
 async def list_models_anthropic(
+    request: Request,
     router_exec=Depends(get_router),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
     user_ctx: dict | None = Depends(optional_verify_api_key),
@@ -304,7 +324,11 @@ async def list_models_anthropic(
     """
     return JSONResponse(
         await _format_anthropic_model_list(
-            router_exec, model_visibility_resolver, user_ctx, auto_mode
+            router_exec,
+            model_visibility_resolver,
+            user_ctx,
+            auto_mode,
+            app_services=getattr(request.app.state, "services", None),
         )
     )
 
@@ -315,6 +339,8 @@ async def _build_model_list_async(
     model_visibility_resolver: Any | None = None,
     user_ctx: dict[str, Any] | None = None,
     auto_mode: AutoMode | None = None,
+    *,
+    app_services: Any | None = None,
 ) -> ModelList:
     """Build the model catalog visible to ``user_ctx``, with runtime overrides if any.
 
@@ -396,7 +422,11 @@ async def _build_model_list_async(
         models.append(model_entry)
 
     for auto_id, tier, configs in await _auto_models_for(
-        auto_mode, router_exec, model_visibility_resolver, user_ctx
+        auto_mode,
+        router_exec,
+        model_visibility_resolver,
+        user_ctx,
+        app_services=app_services,
     ):
         models.append(_auto_model_item(auto_id, tier, configs))
 

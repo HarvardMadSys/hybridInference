@@ -451,10 +451,7 @@ def _seed_one_chat_model(
     if rw is not None:
         bind_lease = getattr(rw, "bind_bundle_lease_source", None)
         if callable(bind_lease):
-            bind_lease(
-                boot_bundle._try_acquire_active_lease,
-                inflight_fork_source=boot_bundle.try_fork_inflight_lease,
-            )
+            bind_lease(boot_bundle._try_acquire_active_lease)
     with live_table._lock:
         live_table._bundles[canonical] = boot_bundle
         live_table._bump_model_generation_locked(canonical)

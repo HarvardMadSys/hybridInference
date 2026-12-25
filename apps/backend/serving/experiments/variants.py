@@ -82,6 +82,7 @@ from serving.protocols.responses_translator import (
 from serving.protocols.structured_output import requested_format
 from serving.protocols.text_completions import is_completion_model
 from serving.reserved_models import reserved_models
+from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
@@ -652,6 +653,8 @@ def route_admission_terms(
     required_modalities: Iterable[str],
     session_id: str | None,
     request_id: str | None,
+    has_bundle_lease: bool = False,
+    leased_planner: Any | None = None,
 ) -> Any:
     """The terms for the admission process at *route*, if it has one.
 
@@ -659,12 +662,17 @@ def route_admission_terms(
     requests to the route are; a route whose model has none is sent no terms,
     which the adapter reads as no cloud time to beat.
     """
-    if getattr(route.adapter.config, "admission", None) is None or registry is None:
+    if getattr(route.adapter.config, "admission", None) is None:
         return None
-    try:
-        planner = registry.get_cached_router(route.model_id)
-    except Exception:
-        return None
+    if has_bundle_lease:
+        planner = leased_planner
+    else:
+        if registry is None:
+            return None
+        try:
+            planner = registry.get_cached_router(route.model_id)
+        except Exception:
+            return None
     plan = getattr(planner, "surface_plan", None)
     if not callable(plan):
         return None
@@ -693,13 +701,24 @@ class EngineDispatch:
     shadow serves elsewhere.
     """
 
-    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+    def __init__(
+        self,
+        plan: ServingPlan,
+        *,
+        experiment_id: str,
+        registry: Any = None,
+        bundle_lease: Any | None = None,
+    ) -> None:
         """Dispatch to *plan*'s target; *registry* plans an admission process's terms."""
         if plan.decline is not None or (plan.route is None) == (plan.router is None):
             raise ValueError("an engine dispatch needs a route or a router to send to")
         self._plan = plan
         self._experiment_id = experiment_id
         self._registry = registry
+        self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
+        self._target_router: Any = plan.router
+        self._sync_router_from_lease(bundle_lease)
         self._leaf = (
             None
             if plan.route is None
@@ -719,6 +738,36 @@ class EngineDispatch:
         """Where the shadow goes."""
         return self._plan
 
+    @property
+    def has_bundle_lease(self) -> bool:
+        """Whether this dispatch currently holds an explicit target bundle lease."""
+        return self._bundle_lease is not None
+
+    def _sync_router_from_lease(self, lease: Any | None) -> None:
+        """Bind router-mode execution to the leased bundle's own router instance."""
+        if lease is None:
+            return
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
+        if self._plan.router is None:
+            return
+        leased_router = getattr(leased_bundle, "router", None)
+        if leased_router is not None:
+            self._target_router = leased_router
+
+    def bind_bundle_lease(self, lease: Any | None) -> None:
+        """Bind a target bundle lease owned by this shadow dispatch."""
+        self._bundle_lease = lease
+        self._sync_router_from_lease(lease)
+
+    def release(self) -> None:
+        """Idempotently release the target bundle lease held by this shadow dispatch."""
+        lease = self._bundle_lease
+        self._bundle_lease = None
+        if lease is not None:
+            lease.release()
+
     # -- the router protocol the replay calls -----------------------------------
 
     async def chat_completion(
@@ -726,12 +775,13 @@ class EngineDispatch:
     ) -> Any:
         """Send one non-streaming call to the target."""
         self.calls += 1
-        target_router = self._plan.router
+        target_router = self._target_router
         if target_router is not None:
             try:
-                return await target_router.chat_completion(
-                    self._plan.target_model, messages, **self._router_params(params)
-                )
+                with req_ctx.push_bundle_lease(self._bundle_lease):
+                    return await target_router.chat_completion(
+                        self._plan.target_model, messages, **self._router_params(params)
+                    )
             except Exception as exc:
                 self.target_error = exc
                 raise
@@ -739,7 +789,10 @@ class EngineDispatch:
         leaf_params = self._leaf_params(params)
         routing = self._routing()
         try:
-            with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+            with (
+                req_ctx.push_bundle_lease(self._bundle_lease),
+                req_ctx.push(**self._dispatch_context(messages, params, leaf_params)),
+            ):
                 reply = await self._leaf.chat_completion(messages, **leaf_params)
         except Exception as exc:
             self.target_error = exc
@@ -758,7 +811,7 @@ class EngineDispatch:
     ) -> AsyncIterator[Any]:
         """Open one streaming call to the target, which starts when first read."""
         self.calls += 1
-        if self._plan.router is not None:
+        if self._target_router is not None:
             return self._router_stream(messages, params)
         return self._route_stream(messages, params)
 
@@ -767,7 +820,7 @@ class EngineDispatch:
 
         In route and model mode no router chose the route, so none learns from it.
         """
-        target_router = self._plan.router
+        target_router = self._target_router
         if target_router is None:
             return
         target_router.record_observation(
@@ -782,11 +835,15 @@ class EngineDispatch:
         assert self._leaf is not None
         leaf_params = self._leaf_params(params)
         routing = self._routing()
-        with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+        with (
+            req_ctx.push_bundle_lease(self._bundle_lease),
+            req_ctx.push(**self._dispatch_context(messages, params, leaf_params)),
+        ):
             # First, as a router's stream does, so the replay's row names the
             # target and its price whatever the stream carries.
             yield {"choices": [], "_routing": routing}
-            stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            raw_stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
             try:
                 async for chunk in stream:
                     yield chunk
@@ -860,6 +917,8 @@ class EngineDispatch:
             required_modalities=getattr(options, "required_modalities", None) or (),
             session_id=leaf_params.get("session_id"),
             request_id=leaf_params.get("request_id"),
+            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            leased_planner=getattr(self._leased_bundle, "router", None),
         )
 
     # -- router mode ------------------------------------------------------------------
@@ -888,10 +947,12 @@ class EngineDispatch:
     async def _router_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
-        target_router = self._plan.router
-        stream = target_router.stream_chat_completion(
-            self._plan.target_model, messages, **self._router_params(params)
-        )
+        target_router = self._target_router
+        with req_ctx.push_bundle_lease(self._bundle_lease):
+            raw_stream = target_router.stream_chat_completion(
+                self._plan.target_model, messages, **self._router_params(params)
+            )
+        stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
         try:
             async for chunk in stream:
                 yield chunk
@@ -972,15 +1033,32 @@ class MessagesTarget:
     has none (``EngineVariant.surfaces``).
     """
 
-    __slots__ = ("_experiment_id", "_plan", "_registry", "health", "prefill")
+    __slots__ = (
+        "_bundle_lease",
+        "_experiment_id",
+        "_leased_bundle",
+        "_plan",
+        "_registry",
+        "health",
+        "prefill",
+    )
 
-    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+    def __init__(
+        self,
+        plan: ServingPlan,
+        *,
+        experiment_id: str,
+        registry: Any = None,
+        bundle_lease: Any | None = None,
+    ) -> None:
         """Send to *plan*'s route; *registry* plans an admission process's terms."""
         if plan.decline is not None or plan.route is None:
             raise ValueError("a Messages shadow needs a route to send to")
         self._plan = plan
         self._experiment_id = experiment_id
         self._registry = registry
+        self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         #: The health registry the execution claims and reports through.
         self.health = ShadowHealth()
         #: The prefill accounting the execution charges, apart from every router's.
@@ -990,6 +1068,25 @@ class MessagesTarget:
     def plan(self) -> ServingPlan:
         """Where the shadow goes."""
         return self._plan
+
+    @property
+    def has_bundle_lease(self) -> bool:
+        """Whether this target currently holds an explicit target bundle lease."""
+        return self._bundle_lease is not None
+
+    def bind_bundle_lease(self, lease: Any | None) -> None:
+        """Bind a target bundle lease owned by this shadow target."""
+        self._bundle_lease = lease
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
+
+    def release(self) -> None:
+        """Idempotently release the target bundle lease held by this shadow target."""
+        lease = self._bundle_lease
+        self._bundle_lease = None
+        if lease is not None:
+            lease.release()
 
     @property
     def adapter(self) -> Any:
@@ -1028,5 +1125,7 @@ class MessagesTarget:
             required_modalities=required_modalities,
             session_id=namespaced(self._experiment_id, session_id) if session_id else None,
             request_id=request_id,
+            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            leased_planner=getattr(self._leased_bundle, "router", None),
         )
         return {} if terms is None else admission_context(terms)

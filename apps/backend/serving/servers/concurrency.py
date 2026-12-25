@@ -414,7 +414,11 @@ async def _auto_candidates(
             return None
         try:
             reachable = await auto_mode.reachable(
-                model, router, user, getattr(services, "model_visibility_resolver", None)
+                model,
+                router,
+                user,
+                getattr(services, "model_visibility_resolver", None),
+                app_services=services,
             )
         except Exception:
             logger.debug("user_concurrency: auto candidates unread", exc_info=True)

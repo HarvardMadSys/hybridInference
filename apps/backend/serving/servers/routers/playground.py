@@ -664,7 +664,11 @@ async def playground_chat(
         ChatOptions.online(runtime_settings),
     )
     if isinstance(outcome, ChatStream):
-        _streams.append(outcome)
+        try:
+            _streams.append(outcome)
+        except BaseException:
+            await outcome.aclose()
+            raise
     response = await render_chat_http(outcome, request, http_response)
     if isinstance(outcome, ChatStream) and isinstance(response, StreamingResponse):
         return _with_route_frame(response, outcome, show_host=is_admin)
@@ -784,5 +788,9 @@ async def playground_messages(
         MessagesConstraints.online(),
     )
     if isinstance(outcome, MessagesStream):
-        _streams.append(outcome)
+        try:
+            _streams.append(outcome)
+        except BaseException:
+            await outcome.aclose()
+            raise
     return render_messages_http(outcome)

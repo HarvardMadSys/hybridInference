@@ -608,7 +608,6 @@ class RouteWiseRouter:
         self._staged_concurrency_limits: dict[str, int] = {}
         self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
         self._bundle_lease_source: Callable[[], Any] | None = None
-        self._inflight_bundle_lease_fork: Callable[[], Any] | None = None
 
         if config is None and params is not None:
             from .config import RouteWiseConfig as _RWC
@@ -1429,12 +1428,9 @@ class RouteWiseRouter:
     def bind_bundle_lease_source(
         self,
         source: Callable[[], Any] | None,
-        *,
-        inflight_fork_source: Callable[[], Any] | None = None,
     ) -> None:
-        """Bind active and in-flight bundle-lease factories for probes and detached hedges."""
+        """Bind active bundle-lease factory for background probes."""
         self._bundle_lease_source = source
-        self._inflight_bundle_lease_fork = inflight_fork_source or source
 
     async def _probe_endpoint(
         self,
@@ -3140,7 +3136,7 @@ class RouteWiseRouter:
                         fork_bundle_lease = (
                             request_bundle_lease.fork
                             if callable(getattr(request_bundle_lease, "fork", None))
-                            else self._inflight_bundle_lease_fork
+                            else None
                         )
                         decision.adapter = HedgedAdapter(
                             primary=leaf,
