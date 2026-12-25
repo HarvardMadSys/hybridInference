@@ -539,9 +539,61 @@ async def test_messages_native_schema_passes_through_without_reasking(
     assert "response_format" not in sent["json"]
 
 
+@pytest.mark.parametrize(
+    ("limit", "forwards", "expected"), [(4000, True, 1), (8000, True, 2), (4000, False, 2)]
+)
+async def test_messages_rechecks_offload_limit_for_the_enlarged_retry(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, limit, forwards, expected
+):
+    from routing.backends import LeafBackend
+    from routing.endpoints import route_id_for_adapter
+    from routing.offload import OffloadPolicy
+    from serving.servers.routers import anthropic_messages
+
+    router = anthropic_compat_router
+    adapter = router.routes["glm-4.7"].adapters[0][0]
+    adapter.config.supports_structured_output = forwards
+    router.offload_policy_resolver = MagicMock()
+    router.offload_policy_resolver.get_offload_policy.return_value = OffloadPolicy(
+        route_id=route_id_for_adapter(adapter), wait_seconds=1, max_input_tokens=limit
+    )
+    schema = {**_MESSAGES_SCHEMA, "description": "abc " * 3000}
+    config = {"format": {"type": "json_schema", "schema": schema}}
+    calls = []
+    via_leaf = []
+    original = LeafBackend.chat_completion
+
+    async def track(leaf, messages, **params):
+        via_leaf.append(messages)
+        return await original(leaf, messages, **params)
+
+    async def post(url, payload, **kwargs):
+        calls.append(payload)
+        content = "wrong" if len(calls) == 1 else '{"answer":42}'
+        return {
+            "choices": [
+                {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        }
+
+    monkeypatch.setattr(LeafBackend, "chat_completion", track)
+    monkeypatch.setattr(adapter, "_post_with_pool", post)
+    charge = MagicMock(return_value=None)
+    monkeypatch.setattr(anthropic_messages.spend_ledger, "charge", charge)
+    response = await _post_messages(anthropic_test_client, output_config=config)
+    assert response.status_code == 200, response.text
+    assert len(calls) == expected
+    assert len(via_leaf) == expected
+    assert response.json()["content"][0]["text"] == ("wrong" if expected == 1 else '{"answer":42}')
+    charge.assert_called_once()
+    assert charge.call_args.args[2]["prompt_tokens"] == 10 * expected
+
+
+@pytest.mark.parametrize("forwards", [False, True])
 @pytest.mark.parametrize("sent", [False, True])
 async def test_cancelled_messages_retry_bills_completed_generation_and_only_sent_prompt(
-    monkeypatch, anthropic_test_client, anthropic_compat_router, sent
+    monkeypatch, anthropic_test_client, anthropic_compat_router, sent, forwards
 ):
     import asyncio
 
@@ -549,12 +601,12 @@ async def test_cancelled_messages_retry_bills_completed_generation_and_only_sent
     from serving.servers.routers import anthropic_messages
 
     adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
-    calls = 0
+    adapter.config.supports_structured_output = forwards
+    calls = []
 
     async def post(url, payload, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        calls.append(payload)
+        if len(calls) == 1:
             report_sent()
             return {
                 "choices": [
@@ -571,12 +623,21 @@ async def test_cancelled_messages_retry_bills_completed_generation_and_only_sent
     monkeypatch.setattr(anthropic_messages.spend_ledger, "charge", charge)
     with pytest.raises(asyncio.CancelledError):
         await _post_messages(anthropic_test_client)
-    assert calls == 2
+    assert len(calls) == 2
     charge.assert_called_once()
     billed = charge.call_args.args[2]
     assert billed["completion_tokens"] == 3
     if sent:
-        assert billed["prompt_tokens"] > 10
+        retry = calls[1]
+        assert ("response_format" in retry) is forwards
+        assert "JSON Schema" in retry["messages"][-1]["content"]
+        expected = anthropic_messages._estimate_request_input_tokens(
+            {
+                "messages": retry["messages"],
+                "output_config": _messages()["output_config"] if forwards else {},
+            }
+        )
+        assert billed["prompt_tokens"] == 10 + expected
     else:
         assert billed["prompt_tokens"] == 10
 
@@ -612,4 +673,5 @@ async def test_routed_messages_reask_preserves_options_and_final_route(anthropic
     assert retry.kwargs["response_format"]["json_schema"]["schema"] == _MESSAGES_SCHEMA
     assert response["content"][0]["text"] == '{"answer":42}'
     assert sink["_routing"]["provider"] == "two"
-    assert sink["openai_usage"]["total_tokens"] == 18
+    assert sink["openai_usage"]["total_tokens"] == 9
+    assert sink["billing_usage"]["total_tokens"] == 18

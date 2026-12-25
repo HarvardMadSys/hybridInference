@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from typing import Any
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -314,6 +314,65 @@ async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_
         assert profile.total_count(now) == 1
     else:
         assert profile.untimed_success_count(now) == 1
+
+
+@pytest.mark.asyncio
+async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_last(monkeypatch):
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    adapter, calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:cheap",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.000081,
+        reply_text="wrong",
+    )
+    post = adapter._post_with_pool
+
+    async def answer(*args, **kwargs):
+        result = await post(*args, **kwargs)
+        if calls["count"] == 2:
+            result["choices"][0]["message"]["content"] = "{}"
+        return result
+
+    monkeypatch.setattr(adapter, "_post_with_pool", answer)
+    table = FixedRouter()
+    table.register_route(MODEL, [(adapter, 1.0)])
+    registry = ModelRouterRegistry({MODEL: {"router": "routewise"}}, shared_fixed_router=table)
+    log_store, op_store = AsyncMock(), AsyncMock()
+    app, logger, _ = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+
+    observation = MagicMock(wraps=logger.record_routing_observation)
+    monkeypatch.setattr(logger, "record_routing_observation", observation)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "output_config": {
+                        "format": {"type": "json_schema", "schema": {"type": "object"}}
+                    },
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["content"][0]["text"] == "{}"
+            await ledger_for(op_store).flush()
+    finally:
+        await logger.stop()
+
+    assert calls["count"] == 2
+    op_store.increment_user_cost.assert_awaited_once_with(
+        "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+    )
+    observation.assert_called_once()
+    assert observation.call_args.kwargs["prompt_tokens"] == 100
+    assert observation.call_args.kwargs["completion_tokens"] == 50
 
 
 @pytest.mark.asyncio

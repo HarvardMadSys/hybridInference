@@ -31,7 +31,7 @@ import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from routing.backends import CloudBackend
+from routing.backends import CloudBackend, LeafBackend
 from routing.endpoint_health import failure_may_lose_prefix_cache
 from routing.endpoints import endpoint_id_for_adapter
 from routing.nimbus import NimbusRouter
@@ -796,6 +796,41 @@ def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRo
     except Exception:  # pragma: no cover
         return None
     return router if isinstance(router, RouteWiseRouter) else None
+
+
+def _fixed_chat_sender(
+    leaf: LeafBackend, router: Any, canonical: str, *, batch: bool
+) -> Callable[..., Awaitable[Any]]:
+    """Keep a Fixed Messages request on its claimed endpoint across re-asks.
+
+    The original prompt passed admission in _resolve. A re-ask adds a schema
+    instruction and may no longer fit. If the endpoint is no longer eligible,
+    conform_reply returns the last answer without sending another request.
+    An experiment's shadow has its own dispatch and no route table here.
+    """
+    first = True
+
+    async def send(messages: list[dict[str, Any]], **params: Any) -> Any:
+        nonlocal first
+        if not first and router is not None:
+            eligible = router.eligible_adapters(
+                canonical,
+                endpoint_scope=frozenset({leaf.endpoint_id}),
+                size_prompt=lambda candidate: estimate_prefill_tokens(
+                    messages,
+                    tools=params.get("tools"),
+                    response_format=candidate.forwarded_response_format(
+                        params.get("response_format")
+                    ),
+                ),
+                batch=batch,
+            )
+            if not any(candidate is leaf.adapter for candidate, _ in eligible):
+                raise TargetUnavailableError("Messages endpoint cannot take the retry prompt")
+        first = False
+        return await leaf.chat_completion(messages, **params)
+
+    return send
 
 
 class _RoutedMessagesDispatcher:
@@ -1948,8 +1983,10 @@ def _bounded_text_tokens(text: str) -> int:
     return estimate_text_tokens(text)
 
 
-def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> int:
-    """Estimate prompt tokens from a stored Anthropic request payload.
+def _estimate_request_input_tokens(
+    request_payload: dict[str, Any] | None, *, chat: bool = False
+) -> int:
+    """Estimate prompt tokens from a stored Anthropic request or a translated chat retry.
 
     Folds the top-level ``system`` prompt into the message list (Anthropic keeps
     it separate from ``messages``) and adds a coarse estimate for tool schemas,
@@ -1975,7 +2012,12 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     if isinstance(tools, list) and tools:
         with contextlib.suppress(TypeError, ValueError):
             tool_texts = (json.dumps(tools, ensure_ascii=False),)
-    if response_format := messages_response_format(request_payload):
+    response_format = (
+        request_payload.get("response_format")
+        if chat
+        else messages_response_format(request_payload)
+    )
+    if response_format:
         tool_texts += (json.dumps(response_format, ensure_ascii=False),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
@@ -2381,6 +2423,7 @@ def _log_failure(
 def _finalize_cancelled_message(
     *,
     completed_usage: dict[str, Any] | None = None,
+    retry_prompt: dict[str, Any] | None = None,
     sent: bool,
     timed_out: bool,
     adapter,
@@ -2432,7 +2475,13 @@ def _finalize_cancelled_message(
         # cancelled before acquiring an upstream slot.
         estimated = None
         if sent:
-            input_tokens = _estimate_request_input_tokens(request_payload)
+            # The retry's chat messages already include the system turn and
+            # schema instruction. Keep the original request for the log only.
+            input_tokens = (
+                _estimate_request_input_tokens(retry_prompt, chat=True)
+                if retry_prompt is not None
+                else _estimate_request_input_tokens(request_payload)
+            )
             estimated = {
                 "prompt_tokens": input_tokens,
                 "completion_tokens": 0,
@@ -4718,7 +4767,33 @@ async def execute_messages(
             req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch,
             **admission_terms,
         }
-        if owns_endpoint_lifecycle and security_gate is not None and services.dispatch is None:
+        send_messages = dispatch_target.messages
+        if (
+            owns_endpoint_lifecycle
+            and adapter.native_format == "openai"
+            and messages_response_format(body)
+        ):
+            # The leaf runs the gate on each translated prompt, including
+            # right before the adapter sends it. Do not install a second
+            # validator bound to the size of the first prompt.
+            leaf = LeafBackend(
+                adapter,
+                endpoint_id=dispatch_endpoint_id,
+                model_id=gate_model_id,
+                dispatch_gate=security_gate if services.dispatch is None else None,
+                caller_role=caller_role_for_gate,
+                model_role_exempt=model_role_exempt,
+            )
+            send_messages = partial(
+                send_messages,
+                send_chat=_fixed_chat_sender(
+                    leaf,
+                    effective_router_exec if services.dispatch is None else None,
+                    canonical,
+                    batch=constraints.batch_routes_only,
+                ),
+            )
+        elif owns_endpoint_lifecycle and security_gate is not None and services.dispatch is None:
             security_gate.check_attempt(
                 model_id=gate_model_id,
                 endpoint_id=dispatch_endpoint_id,
@@ -4745,7 +4820,7 @@ async def execute_messages(
             )
         with req_ctx.push(**ns_ctx_entries):
             resp = await _unless_spilled(
-                dispatch_target.messages(
+                send_messages(
                     body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -4929,7 +5004,8 @@ async def execute_messages(
             )
             _finalize_cancelled_message(
                 sent=request_usage.get("retry_sent", dispatch.sent),
-                completed_usage=request_usage.get(OPENAI_USAGE_SINK_KEY),
+                completed_usage=request_usage.get("billing_usage"),
+                retry_prompt=request_usage.get("retry_prompt"),
                 timed_out=timed_out,
                 adapter=adapter,
                 canonical=canonical,
@@ -4979,8 +5055,12 @@ async def execute_messages(
         cache_count = optional_token_count(usage.get(key))
         if cache_count is not None:
             usage_for_log[key] = cache_count
-    if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
-        usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
+    # Only the returned attempt belongs to the final endpoint's learning
+    # sample. The log and quota include every completed generation.
+    returned_usage = request_usage.get(OPENAI_USAGE_SINK_KEY)
+    billing_usage = request_usage.get("billing_usage", returned_usage)
+    if isinstance(billing_usage, dict):
+        usage_for_log[OPENAI_USAGE_SINK_KEY] = billing_usage
     latency_ms = int((time.time() - start) * 1000)
     if "structured_output" in request_usage:
         metadata["structured_output"] = request_usage["structured_output"]
@@ -5020,12 +5100,12 @@ async def execute_messages(
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
         )
-    elif "structured_output" in request_usage and request_usage.get(OPENAI_USAGE_SINK_KEY):
+    elif "structured_output" in request_usage and billing_usage:
         # The log store is optional. A generation still consumes quota.
         spend_ledger.charge(
             op_store,
             user_ctx.get("user_id"),
-            request_usage[OPENAI_USAGE_SINK_KEY],
+            billing_usage,
             served_pricing,
             api_key_id=metadata.get("api_key_id"),
         )
@@ -5038,7 +5118,7 @@ async def execute_messages(
             request_id=request_id,
             ttft_ms=None,
             total_latency_ms=(time.time() - start) * 1000,
-            usage_source=usage_for_log,
+            usage_source=request_usage if returned_usage else usage,
             success=True,
         )
     return MessagesResponse(resp)

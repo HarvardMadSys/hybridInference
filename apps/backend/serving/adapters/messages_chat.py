@@ -6,7 +6,6 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from serving.adapters.anthropic_translator import (
-    OPENAI_USAGE_SINK_KEY,
     ROUTING_SINK_KEY,
     messages_from_chat,
     openai_usage_record,
@@ -51,14 +50,20 @@ async def complete_messages_from_chat(
 
     async def retry(prompt: list[dict[str, Any]]) -> Any:
         # A cancellation while queued must not charge the first call twice.
-        pending = DispatchRecord()
+        pending = DispatchRecord(capture_cancelled_prompt=True)
         try:
             with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: pending}):
                 candidate = await send(prompt, **params)
         except asyncio.CancelledError:
             if usage_sink is not None:
                 usage_sink["retry_sent"] = pending.sent
-                usage_sink[OPENAI_USAGE_SINK_KEY] = total_usage(usages)
+                if pending.sent:
+                    usage_sink["retry_prompt"] = pending.take_cancelled_prompt() or {
+                        "messages": prompt,
+                        "tools": params.get("tools"),
+                        "response_format": params.get("response_format"),
+                    }
+                usage_sink["billing_usage"] = total_usage(usages)
                 usage_sink[ROUTING_SINK_KEY] = last_routing
             raise
         record(candidate)
@@ -70,5 +75,5 @@ async def complete_messages_from_chat(
     if usage_sink is not None:
         usage_sink["structured_output"] = summary
         if summary["attempts"] > 1 and usages:
-            usage_sink[OPENAI_USAGE_SINK_KEY] = total_usage(usages)
+            usage_sink["billing_usage"] = total_usage(usages)
     return result
