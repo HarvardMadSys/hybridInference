@@ -193,8 +193,20 @@ def _collect_routewise_from_published(
     for bundle in published_bundles.values():
         aliases_by_model[bundle.model_id] = list(bundle.aliases)
 
-    # Drop any router belonging to a model retired during cold-start reconciliation.
-    managed_routers[:] = [r for r in managed_routers if not live_routing_table.is_router_retired(r)]
+    # Drop any router belonging to a model retired or left unpublished (staged)
+    # during cold-start reconciliation so uncalibrated staged routers are never started.
+    inactive_bundle_routers = {
+        id(bundle.router)
+        for bundle in published_bundles.values()
+        if bundle.model_type == "embedding"
+        or live_routing_table.is_model_retired(bundle.model_id)
+        or not getattr(bundle.route, "published", True)
+    }
+    managed_routers[:] = [
+        r
+        for r in managed_routers
+        if not live_routing_table.is_router_retired(r) and id(r) not in inactive_bundle_routers
+    ]
     managed_ids = {id(existing) for existing in managed_routers}
 
     for bundle in published_bundles.values():

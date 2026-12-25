@@ -1395,6 +1395,8 @@ async def execute_chat(
                         "request_payload": body,
                     },
                 )
+            if exc.reasoning is not None:
+                raise _reasoning_error(exc.reasoning) from exc
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 raise HTTPException(404, model_not_found_detail(model, user_ctx=user_ctx)) from None

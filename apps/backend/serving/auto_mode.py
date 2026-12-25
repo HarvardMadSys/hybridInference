@@ -36,7 +36,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.model_selection import (
     AUTO_MODEL_ID,
     AUTO_MODEL_PREFIX,
@@ -216,10 +216,17 @@ class AutoModelUnavailable(Exception):
             as its unknown-model answer is.
     """
 
-    def __init__(self, status_code: int, detail: str | None = None):
-        """Record the status and, for a 400 or a 503, the message."""
+    def __init__(
+        self,
+        status_code: int,
+        detail: str | None = None,
+        *,
+        reasoning: ReasoningRefusal | None = None,
+    ):
+        """Keep the protocol error when an Auto rejection also names a reasoning failure."""
         self.status_code = status_code
         self.detail = detail
+        self.reasoning = reasoning
         super().__init__(detail or f"auto model unavailable ({status_code})")
 
 
@@ -232,6 +239,34 @@ class _Reachable:
     #: Whether an endpoint is admitted now (``eligible_adapters``).
     up: bool
     dropped: tuple[tuple[Candidate, DropReason], ...] = ()
+    #: The model was up but reasoning controls ruled out every choice before selection.
+    early_refusal: bool = False
+
+
+def _offline_drop_reason(
+    route: Any, candidate: Candidate, features: RequestFeatures, intent: ReasoningIntent
+) -> DropReason:
+    """A known level is retryable only if one configured endpoint could serve it.
+
+    Use the same published level and hard limits as selection. These endpoints
+    are for refusal reporting only and must never enter the admitted catalog.
+    """
+    policy = policy_for(route)
+    assert policy is not None
+    resolved = policy.resolve(intent, candidate=candidate.reasoning_effort)
+    assert resolved is not None
+    endpoints = policy.endpoints[resolved.level]
+    levels = frozenset(policy.endpoints)
+    refusal = DropReason.EFFORT
+    for adapter, _ in route.adapters:
+        if endpoint_id_for_adapter(adapter) not in endpoints or is_lab_route(adapter):
+            continue
+        info = replace(candidate_info([adapter.config]), reasoning_efforts=levels)
+        reason = drop_reason(candidate, info, features)
+        if reason is None:
+            return DropReason.UNAVAILABLE
+        refusal = reason
+    return refusal
 
 
 def _candidate_entry(
@@ -257,9 +292,12 @@ def _candidate_entry(
                 route, entries, features=features, intent=intent, candidate=candidate
             )
         except ReasoningRefusal as exc:
-            dropped.append(
-                (candidate, DropReason.UNAVAILABLE if exc.status == 503 else DropReason.EFFORT)
+            reason = (
+                _offline_drop_reason(route, candidate, features, intent)
+                if exc.status == 503
+                else DropReason.EFFORT
             )
+            dropped.append((candidate, reason))
             continue
         fallback = info
         reason = drop_reason(candidate, info, features)
@@ -272,6 +310,7 @@ def _candidate_entry(
         accepted or fallback or _route_info(route, entries),
         bool(entries) and fallback is not None,
         dropped=tuple(dropped),
+        early_refusal=bool(entries) and fallback is None,
     )
 
 
@@ -539,7 +578,14 @@ class AutoMode:
                 )
             chosen = decision.chosen
             if chosen is None:
-                raise _unavailable(requested, profile.candidates, reachable, features)
+                failure = _unavailable(requested, profile.candidates, reachable, features)
+                # Preserve Auto's rejection row (including a wholly offline tier).
+                # Only an early reasoning refusal bypasses the surface's Auto logger.
+                if isinstance(failure, ReasoningRefusal) and (
+                    catalog or not any(entry.early_refusal for entry in reachable.values())
+                ):
+                    raise AutoModelUnavailable(failure.status, str(failure), reasoning=failure)
+                raise failure
 
             execution = checkout_model(
                 chosen.model_id,
@@ -693,7 +739,7 @@ def _unavailable(
                 503, f"No provider is currently available for model '{requested}'"
             )
         reasons.append(reason)
-    # A known effort may recover. A different level failing the tools or
+    # An offline effort that meets all limits may recover. Another level failing the tools or
     # context check does not make that refusal permanent.
     if DropReason.UNAVAILABLE in reasons:
         return unavailable()
