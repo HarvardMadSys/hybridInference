@@ -3324,6 +3324,8 @@ async def _execute_messages_entry(
                 model_id=model_id,
                 prompt=body.get("messages") or "",
             )
+            if exc.reasoning is not None:
+                return _messages_error(exc.status_code, f"{exc.reasoning.code}: {exc.reasoning}")
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
