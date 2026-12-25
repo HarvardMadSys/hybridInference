@@ -324,17 +324,23 @@ def _collect_routewise_runtime_routers(
     return routewise_routers, model_ids_by_router
 
 
-def _report_route_weight_divergence(router: Any | None) -> None:
+def _report_route_weight_divergence(
+    router: Any | None,
+    *,
+    live_routing_table: Any | None = None,
+) -> None:
     """Announce routes whose runtime weight no longer matches their config.
 
     Never lets a diagnostic abort the caller: this runs in bootstrap and inside
     the routing refresh, and losing route weights over a logging fault would be a
     strictly worse outcome than losing the log line.
     """
-    if router is None or not hasattr(router, "log_route_weight_divergence"):
+    from serving.routing_runtime.view import log_published_route_weight_divergence
+
+    if router is None and live_routing_table is None:
         return
     try:
-        router.log_route_weight_divergence()
+        log_published_route_weight_divergence(router, live_table=live_routing_table)
     except Exception:
         logger.warning("Route weight divergence report failed", exc_info=True)
 
@@ -2010,8 +2016,12 @@ async def initialize() -> AppServices:
     # even when the operational store is offline.
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 
-    pricing_lookup = PricingLookup(router=router)
+    pricing_lookup = PricingLookup(router=router, live_table=live_routing_table)
     cost_tracker = CostTracker(op_store=operational_store, pricing=pricing_lookup)
+    if routewise_settings_resolver is not None and hasattr(
+        routewise_settings_resolver, "attach_live_table"
+    ):
+        routewise_settings_resolver.attach_live_table(live_routing_table)
 
     services = AppServices(
         router=router,
@@ -2119,7 +2129,7 @@ async def initialize() -> AppServices:
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings application failed: {exc}")
 
-    _report_route_weight_divergence(router)
+    _report_route_weight_divergence(router, live_routing_table=live_routing_table)
     services.auto_mode = _load_auto_mode(
         router,
         live_routing_table=live_routing_table,
@@ -2203,7 +2213,10 @@ async def initialize() -> AppServices:
             pool,
             late_route_removals=late_route_removals,
             retire_catalog_models=retire_models_removed_from_catalog,
-            report_weight_divergence=_report_route_weight_divergence,
+            report_weight_divergence=functools.partial(
+                _report_route_weight_divergence,
+                live_routing_table=live_routing_table,
+            ),
         )
         await services.routing_sync.start()
     await _start_experiments(services)
@@ -2242,7 +2255,11 @@ async def _start_experiments(services: AppServices) -> None:
         live=LiveServices(
             router=services.router,
             visibility=services.model_visibility_resolver,
-            pricing_lookup=services.pricing_lookup or PricingLookup(router=services.router),
+            pricing_lookup=services.pricing_lookup
+            or PricingLookup(
+                router=services.router,
+                live_table=getattr(services, "live_routing_table", None),
+            ),
             runtime_settings=services.runtime_settings,
             response_store=services.responses_store,
             live_routing_table=services.live_routing_table,

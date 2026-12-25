@@ -286,6 +286,9 @@ async def test_reenabling_catalog_nimbus_routewise_from_fixed_enforces_canary_we
 
     # Equal cloud weights pass even if the local Nimbus route carries a different YAML weight.
     worker.router.register_route("chat", [(prod, 10.0), (staging, 10.0), (static_local, 1.0)])
+    worker.routing_reconciler._catalog_seeds.pop("chat", None)
+    worker.live_routing_table._bundles.pop("chat", None)
+    await worker.routing_reconciler.reconcile_model("chat", op_store=worker.operational_store)
     await routes.validate_nimbus_model(worker, worker.operational_store, "chat", reenable, "nimbus")
 
 

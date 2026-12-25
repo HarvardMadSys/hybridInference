@@ -31,14 +31,16 @@ the dispatch token, with the user named explicitly.
 
 from __future__ import annotations
 
-from typing import Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 
 from serving import organizations
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
 from serving.model_access import disabled_models_of
-from serving.model_catalog import AgentCatalog, agent_model_reasoning, agent_visible_models
+from serving.model_catalog import agent_model_reasoning, agent_visible_models
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
@@ -51,6 +53,9 @@ from serving.servers.routers.internal_auth import (
 )
 from serving.user_tags import TAG_ALLOWED_MODELS_KEY
 
+if TYPE_CHECKING:
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
+
 #: Guarded at the router, not route by route — see the note in
 #: :mod:`serving.servers.routers.agent_grants`. Every lookup needs the token;
 #: declaring it once means the next route added is
@@ -62,7 +67,12 @@ router = APIRouter(
 )
 
 
-def _aliases_for(router_exec: Any, visible: list[str]) -> dict[str, str]:
+def _aliases_for(
+    router_exec: Any,
+    visible: list[str],
+    *,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
+) -> dict[str, str]:
     """Return ``{alias: canonical}`` for the models this user can see.
 
     The route table keys canonical ids *and* their aliases at the same level,
@@ -85,6 +95,22 @@ def _aliases_for(router_exec: Any, visible: list[str]) -> dict[str, str]:
     """
     visible_set = set(visible)
     aliases: dict[str, str] = {}
+    if routing_snapshot is not None:
+        for name, canonical in routing_snapshot.alias_to_canonical.items():
+            if not canonical or canonical == name:
+                continue
+            if name in visible_set:
+                raise _error(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "ambiguous_model_catalog",
+                    f"Model name {name!r} is both a model and an alias for "
+                    f"{canonical!r}; this catalog cannot be resolved unambiguously.",
+                )
+            if canonical not in visible_set:
+                continue
+            aliases[name] = canonical
+        return aliases
+
     for name, route in router_exec.routes.items():
         canonical = getattr(route, "canonical_model_id", None)
         if not canonical or canonical == name:
@@ -116,6 +142,7 @@ def _aliases_for(router_exec: Any, visible: list[str]) -> dict[str, str]:
 
 @router.get("/model-catalog")
 async def model_catalog(
+    request: Request = None,  # type: ignore[assignment]
     user_id: str = Query(max_length=128),
     store=Depends(get_operational_store),
     router_exec=Depends(get_router),
@@ -128,6 +155,7 @@ async def model_catalog(
     every non-free user to the models a stranger sees.
 
     Args:
+        request: Incoming FastAPI request for accessing application services.
         user_id: Whose role to resolve the catalog for.
         store: Operational store, for the user's role.
         router_exec: Model registry.
@@ -150,9 +178,18 @@ async def model_catalog(
             "subject_unavailable",
             "That user cannot be resolved.",
         )
-    catalog = AgentCatalog(dict(router_exec.routes))
+    services = getattr(getattr(getattr(request, "app", None), "state", None), "services", None)
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    snapshot_kwargs = {"routing_snapshot": snapshot} if snapshot is not None else {}
+    # Capture one consistent routing view before the first async visibility
+    # check so model list, aliases, and reasoning metadata stay on one version.
+    catalog_router = (
+        router_exec
+        if snapshot is not None
+        else SimpleNamespace(routes=dict(getattr(router_exec, "routes", {})))
+    )
     models = await agent_visible_models(
-        catalog,
+        catalog_router,
         visibility_resolver=visibility_resolver,
         user_ctx={
             "role": user.get("role") or "free",
@@ -168,8 +205,9 @@ async def model_catalog(
                 else {}
             ),
         },
+        **snapshot_kwargs,
     )
-    efforts, defaults = agent_model_reasoning(catalog, models)
+    efforts, defaults = agent_model_reasoning(catalog_router, models, **snapshot_kwargs)
     return {
         "user_id": user["id"],
         "role": user.get("role") or "free",
@@ -178,7 +216,7 @@ async def model_catalog(
         # it used to when it could read this registry in-process. It resolves
         # once and works in canonical ids from there; nothing downstream — the
         # grant, the store, the scope check — ever sees an alias.
-        "aliases": _aliases_for(catalog, models),
+        "aliases": _aliases_for(catalog_router, models, **snapshot_kwargs),
         # Which models can be told how hard to think, and with which words.
         # Additive: a control plane that predates this key sees no efforts
         # anywhere and offers no such control, which is the behaviour it had.

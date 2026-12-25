@@ -37,6 +37,7 @@ from serving.exceptions import (
     user_safe_error_for_log,
 )
 from serving.model_access import route_canonical_model_id
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.schemas import ModelList
 from serving.schemas_auth import (
     ActiveHoursResponse,
@@ -85,6 +86,7 @@ from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
     get_router,
+    get_services,
     user_audit_actor,
 )
 from serving.servers.routers.models import _build_model_list_async
@@ -475,6 +477,7 @@ async def give_research_consent(
 @router.get("/models", response_model=ModelList)
 async def get_user_models(
     current_user=Depends(get_current_user),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -491,6 +494,7 @@ async def get_user_models(
         embedding_adapters=embedding_adapters,
         model_visibility_resolver=model_visibility_resolver,
         user_ctx={**current_user, "disabled_models": disabled_models},
+        app_services=services,
     )
 
 
@@ -834,6 +838,7 @@ async def _canonical_allowlist(
     embedding_adapters: dict[str, Any],
     model_visibility_resolver: Any,
     op_store: Any,
+    services: Any = None,
 ) -> list[str]:
     """The allowlist as stored: canonical ids the account may use, sorted and unique.
 
@@ -849,22 +854,32 @@ async def _canonical_allowlist(
     """
     available = await get_user_models(
         current_user=current_user,
+        services=services,
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         model_visibility_resolver=model_visibility_resolver,
         op_store=op_store,
     )
     usable = {model.id for model in available.data}
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
     tables = (
-        (router_exec.routes, getattr(router_exec, "embedding_routes", None) or {})
-        if router_exec is not None
-        else ()
+        ()
+        if snapshot is not None
+        else (
+            (router_exec.routes, getattr(router_exec, "embedding_routes", None) or {})
+            if router_exec is not None
+            else ()
+        )
     )
     canonical: set[str] = set()
     unknown: list[str] = []
     for model_id in requested:
-        route = next((t[model_id] for t in tables if model_id in t), None)
-        resolved = route_canonical_model_id(route, model_id) if route is not None else model_id
+        if snapshot is not None:
+            view = snapshot.resolve_model(model_id)
+            resolved = view.model_id if view is not None else model_id
+        else:
+            route = next((t[model_id] for t in tables if model_id in t), None)
+            resolved = route_canonical_model_id(route, model_id) if route is not None else model_id
         if resolved in usable:
             canonical.add(resolved)
         else:
@@ -930,6 +945,8 @@ async def update_api_key(
                 embedding_adapters=embedding_adapters,
                 model_visibility_resolver=model_visibility_resolver,
                 op_store=op_store,
+                services=getattr(getattr(request, "app", None), "state", None)
+                and getattr(request.app.state, "services", None),
             )
         )
 

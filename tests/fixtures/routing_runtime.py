@@ -741,7 +741,9 @@ def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnly
         bundle = live_table.resolve(view.model_id)
         assert bundle is not None
         assert view.model_id == route.canonical_model_id
+        assert view.published == bool(route.published)
         assert view.admin_only == bool(route.admin_only)
+        assert view.reasoning_policy is getattr(route, "reasoning_policy", None)
         expected_declared = route.required_role or ("admin" if route.admin_only else "free")
         assert view.declared_required_role == expected_declared
         assert view.effective_required_role == live_table.effective_required_role_for_bundle(bundle)
@@ -801,14 +803,142 @@ def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnly
     for key, view in emb_map.items():
         route = services.router.embedding_routes[key]
         assert view.model_id == route.canonical_model_id
+        assert view.published == bool(route.published)
         assert view.has_embedding_adapter is True
-        assert [(ep.endpoint_id, ep.configured_weight) for ep in view.active_endpoints] == [
-            (endpoint_id_for_adapter(a), float(w)) for a, w in route.adapters
-        ]
         if emb_adapters is not None and key in emb_adapters:
             expected_cfgs = _leaf_embedding_configs(emb_adapters[key])
             assert [
                 (c.id, c.base_url, c.pricing_source) for c in view.embedding_backend_configs
             ] == [(c.id, c.base_url, c.pricing_source) for c in expected_cfgs]
+            assert [ep.endpoint_id for ep in view.active_endpoints] == [
+                endpoint_id_for_adapter(SimpleNamespace(config=c)) for c in expected_cfgs
+            ]
+
+    return snapshot
+
+
+async def assert_models_catalog_admission_dual_read_parity(
+    services: AppServices,
+    *,
+    user_ctx: dict[str, Any] | None = None,
+    visibility_resolver: Any | None = None,
+    auto_mode: Any | None = None,
+    sample_models: tuple[str, ...] = (),
+    sample_body: bytes = b'{"model":"m","messages":[{"role":"user","content":"hello world"}]}',
+    sample_payload: dict[str, Any] | None = None,
+) -> ReadOnlyRoutingSnapshot:
+    """Test-only same-version parity check for PR 5a-2 readers (listings, catalog, admission)."""
+    from serving.model_catalog import agent_model_reasoning, agent_visible_models
+    from serving.servers import concurrency
+    from serving.servers.routers import internal_lookups, models as models_router
+
+    snapshot = assert_same_version_dual_read_consistency(services)
+    emb = services.embedding_adapters or {}
+
+    snap_openai = await models_router._build_model_list_async(
+        services.router,
+        emb,
+        visibility_resolver,
+        user_ctx=user_ctx,
+        auto_mode=auto_mode,
+        app_services=services,
+    )
+    legacy_openai = await models_router._build_model_list_async(
+        services.router,
+        emb,
+        visibility_resolver,
+        user_ctx=user_ctx,
+        auto_mode=auto_mode,
+        app_services=None,
+    )
+    assert snap_openai.model_dump() == legacy_openai.model_dump()
+
+    snap_anthropic = await models_router._format_anthropic_model_list(
+        services.router,
+        visibility_resolver,
+        user_ctx=user_ctx,
+        auto_mode=auto_mode,
+        app_services=services,
+    )
+    legacy_anthropic = await models_router._format_anthropic_model_list(
+        services.router,
+        visibility_resolver,
+        user_ctx=user_ctx,
+        auto_mode=auto_mode,
+        app_services=None,
+    )
+    assert snap_anthropic == legacy_anthropic
+
+    snap_visible = await agent_visible_models(
+        services.router,
+        visibility_resolver=visibility_resolver,
+        user_ctx=user_ctx,
+        app_services=services,
+    )
+    legacy_visible = await agent_visible_models(
+        services.router,
+        visibility_resolver=visibility_resolver,
+        user_ctx=user_ctx,
+    )
+    assert snap_visible == legacy_visible
+
+    snap_reasoning = agent_model_reasoning(
+        services.router,
+        snap_visible,
+        app_services=services,
+    )
+    legacy_reasoning = agent_model_reasoning(services.router, legacy_visible)
+    assert snap_reasoning == legacy_reasoning
+
+    snap_aliases = internal_lookups._aliases_for(
+        services.router,
+        snap_visible,
+        routing_snapshot=snapshot,
+    )
+    legacy_aliases = internal_lookups._aliases_for(services.router, legacy_visible)
+    assert snap_aliases == legacy_aliases
+
+    payload = (
+        sample_payload
+        if sample_payload is not None
+        else {"max_tokens": 512, "max_output_tokens": 256}
+    )
+    probe_names = sample_models or tuple(
+        dict.fromkeys(
+            (
+                *snapshot.models.keys(),
+                *snapshot.alias_to_canonical.keys(),
+                "nonexistent-model",
+            )
+        )
+    )
+    for name in probe_names:
+        assert concurrency.canonical_model_id(
+            name,
+            router=services.router,
+            embedding_adapters=emb,
+            routing_snapshot=snapshot,
+        ) == concurrency.canonical_model_id(
+            name,
+            router=services.router,
+            embedding_adapters=emb,
+        )
+        for surface in ("chat", "messages", "responses", "embeddings"):
+            assert concurrency.request_cost_estimate(
+                sample_body,
+                payload,
+                [name],
+                surface=surface,
+                router=services.router,
+                embedding_adapters=emb,
+                routing_snapshot=snapshot,
+            ) == concurrency.request_cost_estimate(
+                sample_body,
+                payload,
+                [name],
+                surface=surface,
+                router=services.router,
+                embedding_adapters=emb,
+            )
 
     return snapshot

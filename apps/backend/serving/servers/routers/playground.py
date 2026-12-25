@@ -15,10 +15,11 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving import organizations
 from serving.config.runtime_settings import get_runtime_settings
 from serving.config.settings import has_role
-from serving.model_access import model_access_denial
+from serving.model_access import model_access_denial, model_view_access_denial
 from serving.model_effort_capabilities import model_reasoning
 from serving.protocols.request_limits import MAX_MESSAGES, MAX_TOOLS
 from serving.protocols.text_completions import completion_model
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.auth import (
     _account_quotas,
     _gate,
@@ -26,6 +27,7 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import (
     _admit_spend,
+    _make_model_view_lookup,
     _request_model,
     _slot_for_canonical,
     _take_intake_slot,
@@ -45,6 +47,7 @@ from serving.servers.deps import (
     get_pricing_lookup,
     get_response_store,
     get_router,
+    get_services,
     get_user_concurrency_limiter,
     require_role,
 )
@@ -283,12 +286,22 @@ async def _playground_slot(
     intake_key: str | None = None
     model: str | None = None
     canonical: str | None = None
+    app_services = getattr(getattr(request, "app", None), "state", None)
+    app_services = getattr(app_services, "services", None) if app_services is not None else None
+    view_lookup = _make_model_view_lookup(app_services, router_exec)
     if parse_before_acquire:
-        if limiter is not None and router_exec is not None and request.method == "POST":
+        if (
+            limiter is not None
+            and (router_exec is not None or view_lookup is not None)
+            and request.method == "POST"
+        ):
             intake_key = await _take_intake_slot(request, user, limiter)
         try:
             model, canonical = await _request_model(
-                request, router=router_exec, embedding_adapters=embedding_adapters
+                request,
+                router=router_exec,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=view_lookup,
             )
         except BaseException:
             if limiter is not None and intake_key is not None:
@@ -320,7 +333,10 @@ async def _playground_slot(
     try:
         if not parse_before_acquire:
             model, canonical = await _request_model(
-                request, router=router_exec, embedding_adapters=embedding_adapters
+                request,
+                router=router_exec,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=view_lookup,
             )
         reservation = await _reserve_playground_spend(
             request,
@@ -368,6 +384,7 @@ async def _require_internal(
 @router.get("/models")
 async def list_models(
     _admin: dict[str, Any] = Depends(_require_internal),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
 ) -> dict[str, Any]:
@@ -381,50 +398,96 @@ async def list_models(
     canonical_models: dict[str, PlaygroundModelItem] = {}
     show_routes = _is_admin(_admin)
 
-    for model_id, route in tuple(router_exec.routes.items()):
-        if not getattr(route, "published", True) or not route.adapters or completion_model(route):
-            continue
-
-        primary_cfg = route.adapters[0][0].config
-        canonical_id = primary_cfg.id
-        if canonical_id in canonical_models:
-            continue
-        denial = await model_access_denial(
-            route,
-            model_id,
-            _admin,
-            visibility_resolver=model_visibility_resolver,
-            grant_scope=False,
-        )
-        if denial is not None:
-            continue
-
-        providers: list[PlaygroundProviderItem] = []
-        seen: set[str] = set()
-        for adapter, weight in route.adapters if show_routes else ():
-            if weight <= 0:
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    if snapshot is not None:
+        for _name, view in snapshot.chat_entries():
+            if not view.published or not view.active_endpoints or completion_model(view):
                 continue
-            eid = endpoint_id_for_adapter(adapter)
-            if eid in seen:
+            canonical_id = view.model_id
+            if canonical_id in canonical_models:
                 continue
-            seen.add(eid)
-            base_url = getattr(adapter.config, "base_url", "")
-            providers.append(
-                PlaygroundProviderItem(
-                    id=eid,
-                    name=_provider_display_name(eid, base_url),
-                )
+            denial = await model_view_access_denial(
+                view,
+                _admin,
+                visibility_resolver=model_visibility_resolver,
+                grant_scope=False,
             )
+            if denial is not None:
+                continue
+            primary_cfg = view.active_endpoints[0].config
+            providers: list[PlaygroundProviderItem] = []
+            seen: set[str] = set()
+            for ep in view.active_endpoints if show_routes else ():
+                if ep.configured_weight <= 0:
+                    continue
+                eid = ep.endpoint_id
+                if eid in seen:
+                    continue
+                seen.add(eid)
+                providers.append(
+                    PlaygroundProviderItem(
+                        id=eid,
+                        name=_provider_display_name(eid, ep.base_url),
+                    )
+                )
+            reasoning = model_reasoning(view)
+            canonical_models[canonical_id] = PlaygroundModelItem(
+                id=canonical_id,
+                name=primary_cfg.name,
+                provider=primary_cfg.provider,
+                providers=providers,
+                reasoning_efforts=reasoning.levels or [],
+                **reasoning.defaults,
+            )
+    else:
+        for model_id, route in tuple(router_exec.routes.items()):
+            if (
+                not getattr(route, "published", True)
+                or not route.adapters
+                or completion_model(route)
+            ):
+                continue
 
-        reasoning = model_reasoning(route)
-        canonical_models[canonical_id] = PlaygroundModelItem(
-            id=canonical_id,
-            name=primary_cfg.name,
-            provider=primary_cfg.provider,
-            providers=providers,
-            reasoning_efforts=reasoning.levels or [],
-            **reasoning.defaults,
-        )
+            primary_cfg = route.adapters[0][0].config
+            canonical_id = primary_cfg.id
+            if canonical_id in canonical_models:
+                continue
+            denial = await model_access_denial(
+                route,
+                model_id,
+                _admin,
+                visibility_resolver=model_visibility_resolver,
+                grant_scope=False,
+            )
+            if denial is not None:
+                continue
+
+            providers = []
+            seen = set()
+            for adapter, weight in route.adapters if show_routes else ():
+                if weight <= 0:
+                    continue
+                eid = endpoint_id_for_adapter(adapter)
+                if eid in seen:
+                    continue
+                seen.add(eid)
+                base_url = getattr(adapter.config, "base_url", "")
+                providers.append(
+                    PlaygroundProviderItem(
+                        id=eid,
+                        name=_provider_display_name(eid, base_url),
+                    )
+                )
+
+            reasoning = model_reasoning(route)
+            canonical_models[canonical_id] = PlaygroundModelItem(
+                id=canonical_id,
+                name=primary_cfg.name,
+                provider=primary_cfg.provider,
+                providers=providers,
+                reasoning_efforts=reasoning.levels or [],
+                **reasoning.defaults,
+            )
 
     models = sorted(
         canonical_models.values(),

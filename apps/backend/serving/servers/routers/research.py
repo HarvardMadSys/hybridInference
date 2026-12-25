@@ -299,7 +299,7 @@ async def research_models(
 ) -> ResearchModelsResponse:
     """The chat models users' requests reach, which a research experiment may copy."""
     store = _store(op_store)
-    inventory = await load_inventory(services.router, store)
+    inventory = await load_inventory(services.router, store, app_services=services)
     return ResearchModelsResponse(
         models=[
             ResearchModel(id=model_id)
@@ -323,7 +323,7 @@ async def research_targets(
     is not the platform's to know.
     """
     store = _store(op_store)
-    inventory = await load_inventory(services.router, store)
+    inventory = await load_inventory(services.router, store, app_services=services)
     targets: list[ResearchTargetCandidate] = []
     for model_id, routes in sorted(inventory.routes.items()):
         if _model_type(routes) != _CHAT:

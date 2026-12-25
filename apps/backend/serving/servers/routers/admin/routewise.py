@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -115,9 +116,16 @@ async def _routewise_settings_resolver(
 
     resolver = services.routewise_settings_resolver
     if resolver is None:
-        resolver = RouteWiseSettingsResolver(op_store, rt, registry)
+        resolver = RouteWiseSettingsResolver(
+            op_store,
+            rt,
+            registry,
+            live_table=getattr(services, "live_routing_table", None),
+        )
         await resolver.load_all()
         services.routewise_settings_resolver = resolver
+    elif getattr(resolver, "_live_table", None) is None and hasattr(resolver, "attach_live_table"):
+        resolver.attach_live_table(getattr(services, "live_routing_table", None))
     return resolver
 
 
@@ -151,6 +159,45 @@ def _routewise_routers(
     model_id: str | None,
 ) -> list[RouteWiseRouter]:
     """Return unique live RouteWise routers, optionally scoped to one model."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        seen: set[int] = set()
+        routers: list[RouteWiseRouter] = []
+        if model_id:
+            bundle = active_table.resolve(model_id)
+            bundles = (
+                [bundle]
+                if bundle is not None and not active_table.is_model_retired(bundle.model_id)
+                else []
+            )
+        else:
+            bundles = [
+                b
+                for b in active_table.all_bundles().values()
+                if not active_table.is_model_retired(b.model_id)
+            ]
+        for bundle in bundles:
+            if bundle.model_type == "embedding":
+                continue
+            strategy = bundle.strategy
+            owner = bundle.router
+            router_obj = routewise_router_for(owner)
+            if strategy not in ("routewise", "nimbus") and router_obj is None:
+                continue
+            if router_obj is None:
+                if strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False):
+                    raise TypeError(
+                        f"{strategy} strategy returned {type(owner).__name__} for model {bundle.model_id!r}"
+                    )
+                continue
+            if id(router_obj) in seen:
+                continue
+            routers.append(router_obj)
+            seen.add(id(router_obj))
+        return routers
+
     registry = services.model_router_registry
     if registry is None:
         return []
@@ -166,8 +213,8 @@ def _routewise_routers(
             )
         )
     )
-    seen: set[int] = set()
-    routers: list[RouteWiseRouter] = []
+    seen = set()
+    routers = []
     for active_model_id in model_ids:
         strategy = registry.get_router_name(active_model_id)
         if strategy not in ("routewise", "nimbus"):
@@ -187,12 +234,46 @@ def _routewise_routers(
     return routers
 
 
+def _model_uses_live_routewise(services: AppServices, canonical_model_id: str) -> bool:
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(canonical_model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return False
+        if routewise_router_for(bundle.router) is not None:
+            return True
+        if bundle.strategy == "routewise":
+            return True
+        if bundle.strategy == "nimbus":
+            if (
+                isinstance(bundle.nimbus_params, Mapping)
+                and bundle.nimbus_params.get("routewise") is not None
+            ):
+                return True
+            registry = services.model_router_registry
+            if registry is not None and registry.nimbus_uses_routewise(bundle.model_id):
+                return True
+        return False
+    registry = services.model_router_registry
+    if registry is None:
+        return False
+    return routewise_router_for(registry.get_cached_router(canonical_model_id)) is not None
+
+
 async def _refresh_live_routewise_routers(
     services: AppServices,
     rt: RuntimeSettings,
     op_store: Any,
 ) -> None:
     """Re-resolve every live model without overriding scoped or YAML values."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
     registry = services.model_router_registry
     if registry is None:
         return
@@ -200,16 +281,23 @@ async def _refresh_live_routewise_routers(
     await resolver.load_all()
     reconciler = services.routing_reconciler
 
-    model_ids = [*registry.configured_model_ids(), *registry.registered_models()]
-    seen: set[str] = set()
-    for model_id in model_ids:
-        canonical_model_id = registry.canonical_model_id(model_id)
-        if canonical_model_id in seen:
-            continue
-        seen.add(canonical_model_id)
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        canonical_ids = [
+            b.model_id
+            for b in active_table.all_bundles().values()
+            if b.model_type != "embedding" and not active_table.is_model_retired(b.model_id)
+        ]
+    else:
+        canonical_ids = list(
+            dict.fromkeys(
+                registry.canonical_model_id(mid)
+                for mid in [*registry.configured_model_ids(), *registry.registered_models()]
+            )
+        )
+    for canonical_model_id in canonical_ids:
         async with model_router_transition_lock(services, canonical_model_id):
-            router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-            if router_obj is None:
+            if not _model_uses_live_routewise(services, canonical_model_id):
                 continue
             await reconciler.reconcile_after_committed_write(
                 canonical_model_id,
@@ -366,8 +454,7 @@ async def update_model_routewise_setting_endpoint(
         )
         resolver.set_override(canonical_model_id, key, value)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-        if router_obj is not None:
+        if _model_uses_live_routewise(services, canonical_model_id):
             try:
                 await services.routing_reconciler.reconcile_after_committed_write(
                     canonical_model_id,
@@ -435,8 +522,7 @@ async def reset_model_routewise_setting_endpoint(
         await op_store.delete_setting(setting_key)
         resolver.clear_override(canonical_model_id, key)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-        if router_obj is not None:
+        if _model_uses_live_routewise(services, canonical_model_id):
             try:
                 await services.routing_reconciler.reconcile_after_committed_write(
                     canonical_model_id,

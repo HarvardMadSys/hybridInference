@@ -1749,17 +1749,25 @@ async def update_user(
         updated.extend(key_fields)
 
     if "disabled_models" in payload_dict:
-        # Embedding models are gated by the same denylist (the embeddings
-        # surface reads it through model_access_denial) and listed by the
-        # model visibility catalog the admin UI picks from, so their
-        # canonical ids are as known as the chat routes'.
-        known_model_ids = {
-            adapter.config.id
-            for routes in (router_exec.routes, getattr(router_exec, "embedding_routes", {}))
-            for route in routes.values()
-            for adapter, _weight in route.adapters
-            if getattr(adapter, "config", None) is not None
-        }
+        from serving.routing_runtime.view import resolve_readonly_routing_snapshot
+
+        app_services = getattr(getattr(request, "app", None), "state", None)
+        app_services = getattr(app_services, "services", None) if app_services is not None else None
+        snapshot = resolve_readonly_routing_snapshot(app_services, router_exec)
+        if snapshot is not None:
+            known_model_ids = set(snapshot.models)
+        else:
+            # Embedding models are gated by the same denylist (the embeddings
+            # surface reads it through model_access_denial) and listed by the
+            # model visibility catalog the admin UI picks from, so their
+            # canonical ids are as known as the chat routes'.
+            known_model_ids = {
+                adapter.config.id
+                for routes in (router_exec.routes, getattr(router_exec, "embedding_routes", {}))
+                for route in routes.values()
+                for adapter, _weight in route.adapters
+                if getattr(adapter, "config", None) is not None
+            }
         # The console sends the whole stored list back. A denied model missing
         # just now (a catalog entry not loaded) must still be denied when it
         # returns.

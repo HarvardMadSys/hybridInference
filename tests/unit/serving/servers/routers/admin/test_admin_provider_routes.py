@@ -10516,10 +10516,25 @@ async def test_an_enable_from_a_stale_snapshot_cannot_undo_another_process_delet
     other_states = RouteStateResolver(op_store)
     await other_states.load_all()
     other_router.route_state_resolver = other_states
+    from serving.routing_runtime.bundle import LiveRoutingTable
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    other_table = LiveRoutingTable()
+    other_reconciler = RoutingReconciler(
+        SimpleNamespace(
+            router=other_router,
+            route_state_resolver=other_states,
+            model_router_registry=client.app.state.services.model_router_registry,
+            operational_store=op_store,
+        ),
+        live_table=other_table,
+    )
     assert (await _remove(client, FEATHERLESS)).status_code == 200
     services = client.app.state.services
     services.router = other_router
     services.route_state_resolver = other_states
+    services.live_routing_table = other_table
+    services.routing_reconciler = other_reconciler
 
     response = await _set_state(client, FEATHERLESS, False)
 
@@ -11525,14 +11540,341 @@ async def test_admin_injected_route_uses_its_own_state(admin_client, monkeypatch
     model = "minimax-fast"
     _resync_catalog_seeds(services)
     published = services.live_routing_table.resolve(model)
+    assert published is not None
     # An explicitly supplied route can have the same model and endpoint IDs.
-    monkeypatch.setitem(router.routes, model, replace(published.route))
+    injected = replace(published.route)
     states = _RouteStateTable(client, store, router)
     states.resolver.set_state(model, FEATHERLESS, RouteState(disabled=True))
     services.weight_override_resolver = WeightOverrideResolver(store)
     services.weight_override_resolver.set_override(model, FEATHERLESS, 3.0)
-    response = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+
+    # Even while live_routing_table holds a published bundle for the same model,
+    # an explicitly supplied distinct route object must not borrow that bundle's state.
+    direct = await provider_routes._list_model_routes_response(services, store, model, injected)
+    direct_row = next(row for row in direct.routes if row.route_id == FEATHERLESS)
+    assert direct_row.disabled is True
+    assert direct_row.effective_weight == 3.0
+
+    # Standalone explicit router injection (without LiveRoutingTable) also reads its own state.
+    with monkeypatch.context() as mp:
+        mp.setitem(router.routes, model, injected)
+        mp.setattr(services, "live_routing_table", None)
+        mp.setattr(services, "routing_reconciler", None)
+        response = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
     assert response.status_code == 200, response.text
     row = next(row for row in response.json()["routes"] if row["route_id"] == FEATHERLESS)
     assert row["disabled"] is True
     assert row["effective_weight"] == 3.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "operation"),
+    [
+        ("fixed_to_routewise", "list"),
+        ("fixed_to_routewise", "list_all"),
+        ("fixed_to_routewise", "save"),
+        ("nimbus_fixed_to_routewise", "list"),
+        ("nimbus_fixed_to_routewise", "list_all"),
+        ("nimbus_fixed_to_routewise", "save"),
+    ],
+)
+async def test_admin_publication_holds_strategy_and_remote_strategy_across_awaits(
+    admin_client, monkeypatch, scenario, operation
+):
+    """Republishing strategy or Nimbus remote_strategy during async reads keeps V1 consistent."""
+    from dataclasses import replace
+
+    from serving.routing_runtime.bundle import PublishedModelBundle
+    from serving.routing_runtime.snapshot import SnapshotStamp
+
+    client, store, router, _, _ = admin_client
+    services = client.app.state.services
+    model = "minimax-fast"
+    _resync_catalog_seeds(services)
+    base_bundle = services.live_routing_table.resolve(model)
+    assert base_bundle is not None
+
+    def _publish_version(
+        *, strategy: str, nimbus_params: dict[str, Any] | None, revision: int
+    ) -> PublishedModelBundle:
+        bundle = PublishedModelBundle(
+            model_id=model,
+            model_type="chat",
+            origin="catalog",
+            aliases=base_bundle.aliases,
+            required_role=base_bundle.required_role,
+            strategy=strategy,
+            stamp=SnapshotStamp(
+                epoch="0123456789abcdef",
+                model_revision=revision,
+                provider_revision=1,
+                routewise_defaults_revision=0,
+            ),
+            endpoints=base_bundle.endpoints,
+            route=base_bundle.route,
+            route_table=base_bundle.route_table,
+            router=base_bundle.router,
+            nimbus_params=nimbus_params,
+            capability_overrides=base_bundle.capability_overrides,
+            removed_routes=base_bundle.removed_routes,
+        )
+        services.live_routing_table.publish(bundle, services=services)
+        return bundle
+
+    if scenario == "fixed_to_routewise":
+        v1_strategy, v1_remote = "fixed", None
+        v2_strategy, v2_remote = "routewise", None
+        _publish_version(strategy="fixed", nimbus_params=None, revision=10)
+    else:
+        v1_strategy, v1_remote = "nimbus", "fixed"
+        v2_strategy, v2_remote = "nimbus", "routewise"
+        _publish_version(
+            strategy="nimbus",
+            nimbus_params={"cloud_ttft": {"fixed_ms": 100}},
+            revision=10,
+        )
+
+    configured_before = provider_routes._configured_strategy_for_model(services, model)
+    assert configured_before == "routewise"
+
+    switched = False
+
+    def _switch_to_v2() -> None:
+        nonlocal switched
+        if not switched:
+            switched = True
+            if scenario == "fixed_to_routewise":
+                _publish_version(strategy="routewise", nimbus_params=None, revision=11)
+            else:
+                _publish_version(
+                    strategy="nimbus",
+                    nimbus_params={"cloud_ttft": {"fixed_ms": 100}, "routewise": {}},
+                    revision=11,
+                )
+
+    if operation == "list":
+        orig = store.list_provider_route_configs_for_model.side_effect
+
+        async def _switch_during_list(*args, **kwargs):
+            _switch_to_v2()
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(
+            store.list_provider_route_configs_for_model, "side_effect", _switch_during_list
+        )
+        resp = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert switched
+        assert body["strategy"] == v1_strategy
+        assert body["remote_strategy"] == v1_remote
+        assert body["configured_strategy"] == configured_before
+        for row in body["routes"]:
+            assert row["strategy"] == v1_strategy
+            assert row["remote_strategy"] == v1_remote
+            assert row["configured_strategy"] == configured_before
+    elif operation == "list_all":
+        orig_key_ref = provider_routes._api_key_ref
+
+        async def _switch_during_key_ref(*args, **kwargs):
+            _switch_to_v2()
+            return await orig_key_ref(*args, **kwargs)
+
+        monkeypatch.setattr(provider_routes, "_api_key_ref", _switch_during_key_ref)
+        resp = await client.get("/admin/routing/provider-routes", headers=AUTH)
+        assert resp.status_code == 200, resp.text
+        rows = [row for row in resp.json()["routes"] if row["model_id"] == model]
+        assert switched and rows
+        for row in rows:
+            assert row["strategy"] == v1_strategy
+            assert row["remote_strategy"] == v1_remote
+            assert row["configured_strategy"] == configured_before
+    else:
+        # Write return path: switch strategy during post-lock _api_key_ref read.
+        from serving.config.batch_routes import BatchRouteResolver
+
+        store.list_all_provider_route_batch_policies = AsyncMock(return_value=[])
+        store.set_provider_route_batch_policy = AsyncMock()
+        batch_resolver = BatchRouteResolver(store)
+        await batch_resolver.load_all()
+        router.batch_route_resolver = batch_resolver
+        services.batch_route_resolver = batch_resolver
+        orig_key_ref = provider_routes._api_key_ref
+
+        async def _switch_during_save_row(*args, **kwargs):
+            _switch_to_v2()
+            return await orig_key_ref(*args, **kwargs)
+
+        monkeypatch.setattr(provider_routes, "_api_key_ref", _switch_during_save_row)
+        resp = await client.patch(
+            f"/admin/routing/provider-route-batch/{model}/{FEATHERLESS}",
+            json={"batch_allowed": True},
+            headers=AUTH,
+        )
+        assert resp.status_code == 200, resp.text
+        row = resp.json()
+        assert switched
+        assert row["strategy"] == v1_strategy
+        assert row["remote_strategy"] == v1_remote
+        assert row["configured_strategy"] == configured_before
+
+    # Next read observes V2 consistently in header and all rows while configured_strategy stays unchanged.
+    next_resp = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    assert next_resp.status_code == 200, next_resp.text
+    next_body = next_resp.json()
+    assert next_body["strategy"] == v2_strategy
+    assert next_body["remote_strategy"] == v2_remote
+    assert next_body["configured_strategy"] == configured_before
+    for row in next_body["routes"]:
+        assert row["strategy"] == v2_strategy
+        assert row["remote_strategy"] == v2_remote
+        assert row["configured_strategy"] == configured_before
+
+    # Explicitly injected distinct route keeps its own registry strategy (does not borrow V2 bundle).
+    if scenario == "fixed_to_routewise" and operation == "list":
+        v2_bundle = services.live_routing_table.resolve(model)
+        assert v2_bundle is not None
+        injected_route = replace(v2_bundle.route)
+        monkeypatch.setattr(services.model_router_registry, "get_router_name", lambda _mid: "fixed")
+        direct = await provider_routes._list_model_routes_response(
+            services, store, model, injected_route
+        )
+        assert direct.strategy == "fixed"
+        assert direct.remote_strategy is None
+        for row in direct.routes:
+            assert row.strategy == "fixed"
+            assert row.remote_strategy is None
+
+
+@pytest.mark.asyncio
+async def test_admin_strategy_update_returns_404_when_runtime_model_deleted_concurrently(
+    admin_client,
+    monkeypatch,
+):
+    """Concurrent deletion of a runtime-only model's last candidate during strategy update
+    must return 404 Unknown model (not 500) and audit the committed write exactly once,
+    while a non-deleted update still returns the reconciled bundle publication without
+    re-reading live state.
+    """
+    client, op_store, _route_table, _, _ = admin_client
+    services = client.app.state.services
+    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
+    op_store.list_provider_keys.return_value = [
+        ProviderKeyRow(
+            id="db-openrouter",
+            provider="openrouter",
+            key_prefix="openrou...7890",
+            label="staging",
+            status="active",
+            created_at=NOW,
+        )
+    ]
+
+    # Create a runtime-only model (not in catalog).
+    create_resp = await client.post(
+        "/admin/routing/provider-route-models",
+        json={
+            "model_id": "rt-strategy-race",
+            "strategy": "fixed",
+            "route_type": "on_demand",
+            "upstream_provider": "openrouter",
+            "openrouter_provider": "parasail",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_id": "db-openrouter",
+            "provider_model_id": "deepseek/rt-strategy-race",
+            "weight": 1.0,
+            "pricing": RUNTIME_PRICING,
+            "capabilities": RUNTIME_CAPABILITIES,
+        },
+        headers=AUTH,
+    )
+    assert create_resp.status_code == 200, create_resp.text
+
+    audit_calls: list[dict[str, Any]] = []
+    orig_audit = provider_routes._audit_committed_action
+
+    async def _recording_audit(*args, **kwargs):
+        audit_calls.append(dict(kwargs))
+        return await orig_audit(*args, **kwargs)
+
+    monkeypatch.setattr(provider_routes, "_audit_committed_action", _recording_audit)
+
+    # First verify the normal (non-deleted) strategy update uses the returned bundle
+    # directly even if live state changes right before returning the response.
+    from dataclasses import replace
+
+    from serving.routing_runtime.bundle import PublishedModelBundle
+
+    orig_key_ref = provider_routes._api_key_ref
+    switched_live = False
+
+    async def _mutate_live_after_reconcile(*args, **kwargs):
+        nonlocal switched_live
+        if not switched_live:
+            switched_live = True
+            current = services.live_routing_table.resolve("rt-strategy-race")
+            if current is not None:
+                services.live_routing_table.publish(
+                    PublishedModelBundle(
+                        model_id=current.model_id,
+                        model_type=current.model_type,
+                        origin=current.origin,
+                        aliases=current.aliases,
+                        required_role=current.required_role,
+                        strategy="routewise",
+                        stamp=replace(
+                            current.stamp, model_revision=current.stamp.model_revision + 1
+                        ),
+                        endpoints=current.endpoints,
+                        route=current.route,
+                        route_table=current.route_table,
+                        router=current.router,
+                        capability_overrides=current.capability_overrides,
+                    ),
+                    services=services,
+                )
+        return await orig_key_ref(*args, **kwargs)
+
+    monkeypatch.setattr(provider_routes, "_api_key_ref", _mutate_live_after_reconcile)
+    ok_resp = await client.patch(
+        "/admin/routing/provider-route-strategies/rt-strategy-race",
+        json={"strategy": "fixed"},
+        headers=AUTH,
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert switched_live
+    assert ok_resp.json()["strategy"] == "fixed"
+    assert all(row["strategy"] == "fixed" for row in ok_resp.json()["routes"])
+    assert len(audit_calls) == 1
+    assert audit_calls[0]["action"] == "routing.provider_routes.strategy.update"
+    assert audit_calls[0].get("refresh_error") is None
+
+    # Restore key ref reader and simulate another process deleting the runtime model's
+    # last candidate while _reload_committed_exclusions yields.
+    monkeypatch.setattr(provider_routes, "_api_key_ref", orig_key_ref)
+    audit_calls.clear()
+    orig_reload = provider_routes._reload_committed_exclusions
+
+    async def _delete_last_candidate_during_reload(*args, **kwargs):
+        await orig_reload(*args, **kwargs)
+        # Clear runtime candidates for this model so strict reconcile returns None (retired).
+        op_store.list_provider_route_candidates_for_model.side_effect = AsyncMock(return_value=[])
+        op_store.list_provider_route_candidates_for_model.return_value = []
+
+    monkeypatch.setattr(
+        provider_routes,
+        "_reload_committed_exclusions",
+        _delete_last_candidate_during_reload,
+    )
+
+    gone_resp = await client.patch(
+        "/admin/routing/provider-route-strategies/rt-strategy-race",
+        json={"strategy": "fixed"},
+        headers=AUTH,
+    )
+    assert gone_resp.status_code == 404, gone_resp.text
+    assert "Unknown model" in gone_resp.json()["detail"]
+    assert len(audit_calls) == 1
+    assert audit_calls[0]["action"] == "routing.provider_routes.strategy.update"
+    assert audit_calls[0].get("refresh_error") is None

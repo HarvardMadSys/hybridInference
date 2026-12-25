@@ -16,25 +16,21 @@ run as (see ``model_auth``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from serving.model_access import model_access_denial
+from serving.model_access import model_access_denial, model_view_access_denial
 from serving.model_effort_capabilities import model_reasoning
+from serving.protocols.text_completions import is_completion_model
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
+
 # Agents drive chat surfaces; an embedding model would "resolve" and then be
 # useless, so it is excluded from both the picker and the validation.
 _AGENT_MODEL_TYPE = "chat"
-
-
-@dataclass(frozen=True, slots=True)
-class AgentCatalog:
-    """Route references captured before the first asynchronous access check."""
-
-    routes: dict[str, Any]
 
 
 async def _route_allows(
@@ -59,11 +55,29 @@ async def _route_allows(
     return denial is None
 
 
+async def _view_allows(
+    view: Any,
+    *,
+    visibility_resolver: Any | None,
+    user_ctx: dict[str, Any] | None,
+) -> bool:
+    """Evaluate the owner access predicate against an immutable ``PublishedModelView``."""
+    denial = await model_view_access_denial(
+        view,
+        user_ctx,
+        visibility_resolver=visibility_resolver,
+        grant_scope=False,
+    )
+    return denial is None
+
+
 async def agent_visible_models(
     router_exec: Any,
     *,
     visibility_resolver: Any | None = None,
     user_ctx: dict[str, Any] | None = None,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> list[str]:
     """Canonical chat-model ids this user's agent jobs can call, in registry order.
 
@@ -71,12 +85,36 @@ async def agent_visible_models(
     scope can never name an embedding model and a grant-authenticated caller
     is refused there as outside its scope.
     """
+    snapshot = (
+        routing_snapshot
+        if routing_snapshot is not None
+        else resolve_readonly_routing_snapshot(app_services, router_exec)
+    )
     visible: list[str] = []
     seen: set[str] = set()
-    routes = router_exec.routes
-    if not isinstance(router_exec, AgentCatalog):
-        routes = dict(routes)
-    for route in routes.values():
+    if snapshot is not None:
+        for _model_id, view in snapshot.chat_entries():
+            configs = [ep.config for ep in view.active_endpoints]
+            if not configs:
+                continue
+            canonical = configs[0].id
+            if canonical in seen:
+                continue
+            if (
+                view.model_type != _AGENT_MODEL_TYPE
+                or getattr(configs[0], "model_type", _AGENT_MODEL_TYPE) != _AGENT_MODEL_TYPE
+                or is_completion_model(configs)
+            ):
+                continue
+            if not await _view_allows(
+                view, visibility_resolver=visibility_resolver, user_ctx=user_ctx
+            ):
+                continue
+            seen.add(canonical)
+            visible.append(canonical)
+        return visible
+
+    for _model_id, route in tuple(router_exec.routes.items()):
         configs = [adapter.config for adapter, _ in route.adapters]
         if not configs:
             continue
@@ -94,7 +132,13 @@ async def agent_visible_models(
     return visible
 
 
-def agent_model_reasoning_efforts(router_exec: Any, models: Sequence[str]) -> dict[str, list[str]]:
+def agent_model_reasoning_efforts(
+    router_exec: Any,
+    models: Sequence[str],
+    *,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
+) -> dict[str, list[str]]:
     """The reasoning-effort values each of ``models`` accepts, for the ones that do.
 
     Models that cannot take a reasoning effort are absent from the mapping
@@ -110,19 +154,51 @@ def agent_model_reasoning_efforts(router_exec: Any, models: Sequence[str]) -> di
     Args:
         router_exec: Model registry.
         models: Canonical ids to describe, normally the caller's visible list.
+        app_services: Optional service container for resolving the read-only snapshot.
+        routing_snapshot: Optional pre-captured read-only routing snapshot.
 
     Returns:
         ``{model_id: [values]}`` for those models declaring a domain.
     """
-    return agent_model_reasoning(router_exec, models)[0]
+    return agent_model_reasoning(
+        router_exec,
+        models,
+        app_services=app_services,
+        routing_snapshot=routing_snapshot,
+    )[0]
 
 
 def agent_model_reasoning(
-    router_exec: Any, models: Sequence[str]
+    router_exec: Any,
+    models: Sequence[str],
+    *,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str | None]]:
     """Read levels and strict defaults together for the already authorized models."""
+    snapshot = (
+        routing_snapshot
+        if routing_snapshot is not None
+        else resolve_readonly_routing_snapshot(app_services, router_exec)
+    )
     efforts: dict[str, list[str]] = {}
     defaults: dict[str, str | None] = {}
+    if snapshot is not None:
+        for model_id in models:
+            view = snapshot.resolve_chat_or_completion(model_id)
+            if view is None:
+                direct = snapshot.models.get(model_id)
+                if direct is not None and direct.model_type != "embedding":
+                    view = direct
+            if view is None:
+                continue
+            reasoning = model_reasoning(view)
+            if reasoning.levels:
+                efforts[model_id] = reasoning.levels
+            if reasoning.policy is not None:
+                defaults[model_id] = reasoning.policy.default_effort
+        return efforts, defaults
+
     for model_id in models:
         route = getattr(router_exec, "routes", {}).get(model_id)
         if route is None:

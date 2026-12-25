@@ -20,6 +20,7 @@ from serving.reserved_models import (
     same_entries,
     with_reservation,
 )
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     ListModelVisibilityResponse,
     ModelVisibilityItem,
@@ -42,11 +43,23 @@ from serving.servers.routers.admin.reauthentication import confirm_administrator
 router = APIRouter(prefix="/admin")
 
 
-def _model_routes(router) -> dict[str, object]:
+def _model_routes(services_or_router: Any) -> dict[str, object]:
     """Return chat and embedding gates keyed by their registered names."""
+    router = getattr(services_or_router, "router", None)
+    if router is not None:
+        active_table = resolve_active_live_routing_table(services_or_router, router)
+        if active_table is not None:
+            return {
+                b.model_id: b.route
+                for b in active_table.all_bundles().values()
+                if not active_table.is_model_retired(b.model_id)
+            }
+        target_router = router
+    else:
+        target_router = services_or_router
     return {
-        **getattr(router, "routes", {}),
-        **getattr(router, "embedding_routes", {}),
+        **getattr(target_router, "routes", {}),
+        **getattr(target_router, "embedding_routes", {}),
     }
 
 
@@ -79,7 +92,7 @@ async def list_model_visibility(
     overrides = {row["model_id"]: row["required_role"] for row in override_rows}
     models: list[ModelVisibilityItem] = []
 
-    routes = _model_routes(services.router)
+    routes = _model_routes(services)
     for model_id in sorted(routes):
         route = routes[model_id]
         if not is_canonical_model(model_id, route):
@@ -137,7 +150,7 @@ async def update_model_visibility(
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
-    route = _model_routes(services.router).get(model_id)
+    route = _model_routes(services).get(model_id)
     if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
     await confirm_administrator(
@@ -145,7 +158,7 @@ async def update_model_visibility(
     )
 
     async with model_router_transition_lock(services, model_id):
-        route = _model_routes(services.router).get(model_id)
+        route = _model_routes(services).get(model_id)
         if route is None or not is_canonical_model(model_id, route):
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
@@ -265,7 +278,7 @@ async def update_model_reservation(
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
-    route = _model_routes(services.router).get(model_id)
+    route = _model_routes(services).get(model_id)
     if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 

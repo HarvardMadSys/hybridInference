@@ -90,10 +90,8 @@ from serving.experiments.variants import (
 from serving.experiments.writer import ResultWriter
 from serving.model_access import route_canonical_model_id
 from serving.protocols.structured_output import requested_format
-from serving.routing_runtime.checkout import (
-    acquire_shadow_target_lease,
-    resolve_live_routing_table,
-)
+from serving.routing_runtime.checkout import acquire_shadow_target_lease
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.servers.middleware.timeout import longest_request_seconds
 from serving.servers.routers.anthropic_messages import (
     may_reroute_small_call,
@@ -331,12 +329,26 @@ class ExperimentRunner:
             # As the Messages execution reads it: an Anthropic name, or one
             # marked for the long context, names the gateway's model.
             model = resolve_anthropic_alias(model)
-        routes = getattr(self._router, "routes", None)
-        route = routes.get(model) if isinstance(model, str) and isinstance(routes, dict) else None
-        if route is None:
-            # Not a routed model: an auto model, an embedding model, or none.
-            return None
-        source_model = route_canonical_model_id(route, model)
+        active_table = resolve_active_live_routing_table(self._live, self._router)
+        if active_table is not None:
+            bundle = active_table.resolve(model) if isinstance(model, str) else None
+            if (
+                bundle is None
+                or bundle.model_type == "embedding"
+                or active_table.is_model_retired(bundle.model_id)
+            ):
+                return None
+            route = bundle.route
+            source_model = bundle.model_id
+        else:
+            routes = getattr(self._router, "routes", None)
+            route = (
+                routes.get(model) if isinstance(model, str) and isinstance(routes, dict) else None
+            )
+            if route is None:
+                # Not a routed model: an auto model, an embedding model, or none.
+                return None
+            source_model = route_canonical_model_id(route, model)
         now = datetime.now(UTC)
         experiments = self._resolver.experiments_for_model(source_model, now=now)
         if not experiments:
@@ -442,8 +454,15 @@ class ExperimentRunner:
                     capture.origin.route_path,
                 )
                 return None
+        active_table = resolve_active_live_routing_table(self._live, self._router)
         plan = plan_engine(
-            experiment, check, unit, needs, router=self._router, registry=self._registry
+            experiment,
+            check,
+            unit,
+            needs,
+            router=self._router,
+            registry=self._registry,
+            live_table=active_table,
         )
         reason = prompt_decline or plan.decline
         if (
@@ -505,7 +524,7 @@ class ExperimentRunner:
         target_lease: Any | None = None
         if reason is None:
             target_ok, target_lease = acquire_shadow_target_lease(
-                resolve_live_routing_table(self._live, self._router),
+                active_table,
                 target_model=plan.target_model,
                 adapter=plan.route.adapter if plan.route is not None else None,
                 router=plan.router,
@@ -530,6 +549,7 @@ class ExperimentRunner:
                     experiment_id=experiment.experiment_id,
                     registry=self._registry,
                     bundle_lease=target_lease,
+                    live_table=active_table,
                 )
                 if capture.surface == SURFACE_MESSAGES
                 else EngineDispatch(
@@ -537,6 +557,7 @@ class ExperimentRunner:
                     experiment_id=experiment.experiment_id,
                     registry=self._registry,
                     bundle_lease=target_lease,
+                    live_table=active_table,
                 )
             )
             target_lease = None
@@ -998,7 +1019,11 @@ class ExperimentRunner:
 
     async def refresh_inventory(self) -> None:
         """Re-read the route table and who it serves."""
-        self._inventory = await load_inventory(self._router, self._op_store)
+        self._inventory = await load_inventory(
+            self._router,
+            self._op_store,
+            live_table=resolve_active_live_routing_table(self._live, self._router),
+        )
         self._inventory_at = time.monotonic()
         self._checks = {}
 
