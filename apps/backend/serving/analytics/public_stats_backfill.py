@@ -35,7 +35,7 @@ job checkpoints those weeks itself.
 Usage, in the backend container (it has the GeoIP database and the settings)::
 
     aws s3 cp s3://.../api_logs_before_X.csv.zst - | zstd -dc |
-      docker exec -i hybridinference-backend \
+      docker exec -i hybridinference-gateway \
         python -m serving.analytics.public_stats_backfill --format csv --dry-run
 
 ``--until`` defaults to just after the newest row read; ``--from previous``

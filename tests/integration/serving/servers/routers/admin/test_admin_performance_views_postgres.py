@@ -7,8 +7,8 @@ restarted gateway serves it at once. These run the real DDL and SQL: the build
 in each state the index can be in, the planner choosing the index for the
 statements' own filter, identical numbers with and without it, the stored
 results, the table's autovacuum parameter, and a hard delete dropping what was
-computed over the deleted rows. The same builder makes the request lists' source
-index, which keeps the Recent Requests and Batches → Request log totals index-only.
+computed over the deleted rows. The same builder indexes the request lists by
+source and Nimbus decisions by canonical model and time.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 
 from migrations.baseline.api_logs import ensure_api_logs_schema
-from serving.servers.routers.admin import metrics
+from serving.servers.routers.admin import metrics, nimbus
 from serving.storage import admin_view_results, perf_metrics_index, postgres_log
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import migrations as mig, postgres
@@ -335,6 +335,42 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
         )
     assert f"Index Only Scan using {perf_metrics_index.SOURCE_INDEX_NAME}" in plan, plan
     assert "Heap Fetches: 0" in plan, plan
+
+
+@pytest.mark.asyncio
+async def test_nimbus_decisions_probe_the_canonical_model_and_time_window(db):
+    """Most rows in the window aren't Nimbus decisions, even for the requested model."""
+    await db.execute(
+        """
+        INSERT INTO api_logs (request_id, model_id, provider, timestamp, status_code, metadata)
+        SELECT g::text, 'm', 'p', NOW() - g * interval '1 second', 200, '{}'::jsonb
+        FROM generate_series(1, 2000) AS g;
+        INSERT INTO api_logs (request_id, model_id, provider, timestamp, status_code, metadata)
+        VALUES
+            ('old', 'm', 'p', NOW() - interval '2 days', 200,
+             '{"nimbus":{"destination":"local"}}'),
+            ('legacy', 'm', 'p', NOW(), 200, '{"nimbus":{"destination":"local"}}'),
+            ('alias', 'alias', 'p', NOW(), 200,
+             '{"nimbus":{"model_id":"m","destination":"remote"}}'),
+            ('rebound', 'm', 'p', NOW(), 200,
+             '{"nimbus":{"model_id":"other","destination":"local"}}')
+        """
+    )
+    # Capture the actual endpoint SQL, including its bind parameters, for EXPLAIN.
+    pool = AsyncMock(wraps=db)
+    before = await nimbus.get_nimbus_decisions(model_id="m", pool=pool)
+    assert (before.local, before.remote) == (1, 1)
+
+    assert await perf_metrics_index.ensure_index(db)
+    await db.execute("ANALYZE api_logs")
+    assert await nimbus.get_nimbus_decisions(model_id="m", pool=db) == before
+    query, *params = pool.fetch.await_args.args
+    plan = "\n".join(row[0] for row in await db.fetch("EXPLAIN " + query, *params))
+    assert perf_metrics_index.NIMBUS_INDEX_NAME in plan, plan
+    assert any(
+        "Index Cond:" in line and "COALESCE" in line and "timestamp" in line
+        for line in plan.splitlines()
+    ), plan
 
 
 # ---------------------------------------------------------------------------
