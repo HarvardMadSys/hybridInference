@@ -11,6 +11,77 @@ const INTL_LOCALE: Readonly<Record<Locale, string>> = {
   'zh-CN': 'zh-CN',
 };
 
+/** Default date+time fields matching `Date.prototype.toLocaleString(locale)` when options omit them. */
+const DEFAULT_DATE_TIME_OPTIONS: Readonly<Intl.DateTimeFormatOptions> = {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: 'numeric',
+  second: 'numeric',
+};
+
+const DATE_TIME_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
+  'weekday',
+  'year',
+  'month',
+  'day',
+  'dayPeriod',
+  'hour',
+  'minute',
+  'second',
+  'fractionalSecondDigits',
+  'dateStyle',
+  'timeStyle',
+];
+
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const numberFormatters = new Map<string, Intl.NumberFormat>();
+
+function hasExplicitDateTimeFields(options?: Intl.DateTimeFormatOptions): boolean {
+  if (!options) return false;
+  return DATE_TIME_OPTION_KEYS.some((key) => options[key] !== undefined);
+}
+
+function getDateFormatter(
+  mode: 'dateTime' | 'date',
+  locale: string,
+  options?: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const effective =
+    mode === 'dateTime' && !hasExplicitDateTimeFields(options)
+      ? { ...DEFAULT_DATE_TIME_OPTIONS, ...options }
+      : options;
+  const key = `${mode} ${locale} ${effective ? JSON.stringify(effective) : ''}`;
+  let formatter = dateFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, effective);
+    dateFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function getNumberFormatter(locale: string, options?: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const key = `${locale} ${options ? JSON.stringify(options) : ''}`;
+  let formatter = numberFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, options);
+    numberFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+function formatDateValue(
+  mode: 'dateTime' | 'date',
+  locale: string,
+  value: string | number | Date,
+  options?: Intl.DateTimeFormatOptions,
+): string {
+  const parsed = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(parsed.getTime())) return 'Invalid Date';
+  return getDateFormatter(mode, locale, options).format(parsed);
+}
+
 export interface Formatter {
   /** Date and time, e.g. "10/17/2026, 8:00:00 AM" / "2026/10/17 08:00:00". */
   dateTime(value: string | number | Date, options?: Intl.DateTimeFormatOptions): string;
@@ -31,9 +102,9 @@ export function useFormatter(): Formatter {
   const intl = INTL_LOCALE[useLocale()];
   return useMemo(
     () => ({
-      dateTime: (value, options) => new Date(value).toLocaleString(intl, options),
-      date: (value, options) => new Date(value).toLocaleDateString(intl, options),
-      number: (value, options) => value.toLocaleString(intl, options),
+      dateTime: (value, options) => formatDateValue('dateTime', intl, value, options),
+      date: (value, options) => formatDateValue('date', intl, value, options),
+      number: (value, options) => getNumberFormatter(intl, options).format(value),
     }),
     [intl],
   );

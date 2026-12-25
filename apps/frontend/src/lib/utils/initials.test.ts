@@ -30,4 +30,21 @@ describe('initialsOf', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('reuses a single Intl.Segmenter instance across calls', () => {
+    const Segmenter = Intl.Segmenter;
+    function construct(locales?: Intl.LocalesArgument, options?: Intl.SegmenterOptions) {
+      return new Segmenter(locales, options);
+    }
+    const build = vi.spyOn(Intl, 'Segmenter').mockImplementation(construct);
+    try {
+      for (let i = 0; i < 25; i++) {
+        expect(initialsOf('Ada Lovelace')).toBe('AL');
+        expect(initialsOf('👩‍🔬 Ana')).toBe('👩‍🔬A');
+      }
+      expect(build).toHaveBeenCalledTimes(1);
+    } finally {
+      build.mockRestore();
+    }
+  });
 });

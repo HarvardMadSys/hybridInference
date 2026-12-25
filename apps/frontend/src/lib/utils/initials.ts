@@ -1,9 +1,21 @@
+let cachedSegmenterCtor: typeof Intl.Segmenter | undefined;
+let cachedSegmenter: Intl.Segmenter | undefined;
+
+function getSegmenter(): Intl.Segmenter | undefined {
+  if (typeof Intl.Segmenter !== 'function') return undefined;
+  if (cachedSegmenterCtor !== Intl.Segmenter || !cachedSegmenter) {
+    cachedSegmenterCtor = Intl.Segmenter;
+    cachedSegmenter = new Intl.Segmenter();
+  }
+  return cachedSegmenter;
+}
+
 /** The first `count` characters of `text` as a reader sees them: an emoji or a rare Han character is one. */
 function firstCharacters(text: string, count: number): string {
-  const characters =
-    typeof Intl.Segmenter === 'function'
-      ? Array.from(new Intl.Segmenter().segment(text), ({ segment }) => segment)
-      : Array.from(text);
+  const segmenter = getSegmenter();
+  const characters = segmenter
+    ? Array.from(segmenter.segment(text), ({ segment }) => segment)
+    : Array.from(text);
   return characters.slice(0, count).join('');
 }
 

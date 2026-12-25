@@ -1,7 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { LEVEL_STEPS, levelStep, type Appearance } from './format';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  LEVEL_STEPS,
+  countryName,
+  fmtCompact,
+  fmtDate,
+  fmtDay,
+  fmtWhole,
+  languageName,
+  levelStep,
+  type Appearance,
+} from './format';
 
 // The dark card is the console's surface; read it where the theme defines it.
 const css = readFileSync(resolve(__dirname, '../../styles/console-theme.css'), 'utf8');
@@ -52,5 +62,47 @@ describe('country levels', () => {
     expect(levelStep(0, 'light')).toBe(LEVEL_STEPS.light[0]);
     expect(levelStep(3, 'light')).toBe(LEVEL_STEPS.light[2]);
     expect(levelStep(9, 'dark')).toBe(LEVEL_STEPS.dark[4]);
+  });
+});
+
+describe('cached Intl formatters', () => {
+  it('reuses Intl.NumberFormat, Intl.DateTimeFormat, and Intl.DisplayNames per locale', () => {
+    const NumberFormat = Intl.NumberFormat;
+    const DateTimeFormat = Intl.DateTimeFormat;
+    const DisplayNames = Intl.DisplayNames;
+    function constructNumber(locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions) {
+      return new NumberFormat(locales, options);
+    }
+    function constructDate(locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+      return new DateTimeFormat(locales, options);
+    }
+    function constructDisplay(locales: Intl.LocalesArgument, options: Intl.DisplayNamesOptions) {
+      return new DisplayNames(locales, options);
+    }
+    const buildNumber = vi.spyOn(Intl, 'NumberFormat').mockImplementation(constructNumber);
+    const buildDate = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(constructDate);
+    const buildDisplay = vi.spyOn(Intl, 'DisplayNames').mockImplementation(constructDisplay);
+
+    try {
+      for (let i = 0; i < 30; i++) {
+        fmtCompact(25_000 + i, 'en-US');
+        fmtWhole(500 + i, 'en-US');
+        fmtDay('2026-10-17', 'en-US');
+        fmtDate('2026-10-17T08:00:00Z', 'en-US');
+        countryName('USA', 'US', 'en');
+        languageName('fr', 'en');
+      }
+      expect(fmtDay('not-a-date', 'en-US')).toBe('Invalid Date');
+      expect(fmtDate('not-a-date', 'en-US')).toBe('Invalid Date');
+      // 2 NumberFormats (compact + whole), 2 DateTimeFormats (day + date),
+      // and 3 DisplayNames (region/en, language/en, language/fr for native name).
+      expect(buildNumber).toHaveBeenCalledTimes(2);
+      expect(buildDate).toHaveBeenCalledTimes(2);
+      expect(buildDisplay).toHaveBeenCalledTimes(3);
+    } finally {
+      buildNumber.mockRestore();
+      buildDate.mockRestore();
+      buildDisplay.mockRestore();
+    }
   });
 });
