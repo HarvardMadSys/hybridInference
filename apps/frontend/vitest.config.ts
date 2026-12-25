@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { createRequire } from 'node:module';
+import { ciReporterOptions } from './src/test-utils/ciCaseReporter';
 
 // The generated stub is written by the same resolver the Next config calls, so
 // tests exercise the *resolved* module rather than a second, hand-maintained
@@ -151,6 +152,7 @@ export default defineConfig({
         },
       },
     ],
+    ...ciReporterOptions(process.env),
   },
   resolve: {
     alias: {

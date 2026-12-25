@@ -372,11 +372,11 @@ msgstr "单独设置 `provider_display_name` 可以给 provider 改名，而不�
 #: ../operator/add-local-model.md:234
 msgid ""
 "If a custom provider from Routing → Providers already uses the label, it "
-"keeps its keys and target and the backend logs an error at startup; "
+"keeps its keys and target and the gateway logs an error at startup; "
 "rename the label."
 msgstr ""
 "如果 Routing → Providers 中创建的某个自定义 provider 已经使用了这个标签，它会保留自己的 key "
-"和目标，后端会在启动时记录一条错误；请重命名标签。"
+"和目标，网关会在启动时记录一条错误；请重命名标签。"
 
 #: ../operator/add-local-model.md:237
 msgid ""

@@ -20,6 +20,7 @@
 #   TEST_DB_LOCAL_IMAGE      image            (postgres:15, as CI)
 #   TEST_DB_WORKERS          xdist workers    (min(nproc, 8))
 #   TEST_DB_LOCAL_NAME       database name    (derived from the checkout path)
+#   TEST_DB_LOCAL_PYTHON     interpreter path (default: UV_RUN followed by python)
 #
 # TEST_DB_NAME is deliberately not an input: after `eval "$(... env)"` in one
 # worktree it is still set in the shell that moves on to the next one.
@@ -30,7 +31,11 @@ CONTAINER="${TEST_DB_LOCAL_CONTAINER:-hybridinference-test-postgres}"
 PORT="${TEST_DB_LOCAL_PORT:-54329}"
 IMAGE="${TEST_DB_LOCAL_IMAGE:-postgres:15}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-UV_RUN="${UV_RUN:-uv run}"
+if [ -n "${TEST_DB_LOCAL_PYTHON:-}" ]; then
+  python_cmd=("${TEST_DB_LOCAL_PYTHON}")
+else
+  read -r -a python_cmd <<< "${UV_RUN:-uv run} python"
+fi
 
 die() {
   echo "test-db-local: $*" >&2
@@ -138,7 +143,7 @@ lock_database() {
 }
 
 prepare() {
-  ${UV_RUN} python -m tests.fixtures.postgres prepare --workers "$(workers)" --owner "${ROOT}"
+  "${python_cmd[@]}" -m tests.fixtures.postgres prepare --workers "$(workers)" --owner "${ROOT}"
 }
 
 cmd="${1:-run}"
@@ -157,7 +162,7 @@ case "${cmd}" in
     set -- -m "dbtest and not external" "$@"
     # Not exec: this shell keeps the lock's session open until pytest is done.
     status=0
-    ${UV_RUN} pytest -n "$(workers)" --dist loadfile -q -rs "$@" || status=$?
+    "${python_cmd[@]}" -m pytest -n "$(workers)" --dist loadfile -q -rs "$@" || status=$?
     exit "${status}"
     ;;
   env)
@@ -205,7 +210,7 @@ SQL
   clean)
     up
     export_env
-    ${UV_RUN} python -m tests.fixtures.postgres clean
+    "${python_cmd[@]}" -m tests.fixtures.postgres clean
     ;;
   *)
     die "unknown command '${cmd}' (run, env, reset, up, down, clean)"

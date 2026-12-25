@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { loadRuntimeSiteConfig } from '@/config/site-config.server';
 import { requestTranslator } from '@/lib/i18n/request.server';
 import { fill } from '@/lib/utils/interpolate';
-import { StatsContent } from './StatsContent';
+import { PublicStatsPage } from '@/report-ui/ReportPages';
 
 export async function generateMetadata(): Promise<Metadata> {
   // The site's name as the deployment configures it now, not the one the
@@ -22,5 +22,5 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 
 export default function StatsPage(): JSX.Element {
-  return <StatsContent />;
+  return <PublicStatsPage />;
 }

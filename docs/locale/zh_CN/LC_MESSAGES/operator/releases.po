@@ -64,17 +64,23 @@ msgstr ""
 
 #: ../operator/releases.md:19
 msgid ""
-"Only releases get images: when `main` moves and CI passes, the backend "
+"Only releases get images: when `main` moves and CI passes, the gateway "
 "and console images are published as `sha-<full-sha>` plus short-SHA "
 "aliases (older ones as `dev-<full-sha>`). Build an unreleased `dev` "
 "commit from source. The `0.1.0` in `pyproject.toml` and "
 "`apps/frontend/package.json` identifies no build."
 msgstr ""
-"只有发布版本才有镜像：`main` 前移且 CI 通过后，后端和控制台镜像以 `sha-<full-sha>` 标签加短 SHA "
+"只有发布版本才有镜像：`main` 前移且 CI 通过后，网关和控制台镜像以 `sha-<full-sha>` 标签加短 SHA "
 "别名发布（较早的镜像用 `dev-<full-sha>`）。未发布的 `dev` 提交请从源码构建。`pyproject.toml` 和 "
 "`apps/frontend/package.json` 里的 `0.1.0` 不标识任何构建。"
 
-#: ../operator/releases.md:25
+msgid "The release images are `hybridinference-gateway` and `hybridinference-console` under `ghcr.io/harvardmadsys/`. Existing updaters can still use `hybridinference-backend`, which receives the same signed image digest. Use that name for releases that predate the rename."
+msgstr "发布镜像为 `ghcr.io/harvardmadsys/` 下的 `hybridinference-gateway` 和 `hybridinference-console`。现有升级工具可以继续使用 `hybridinference-backend`，两个网关镜像名对应相同的已签名摘要。改名前发布的版本请使用旧名称。"
+
+msgid "The default Docker container is now `hybridinference-gateway`. Update scripts that address the container directly when you recreate it. The Compose service is still `backend`, so `make logs s=backend`, `http://backend:8080` and `BACKEND_IMAGE` keep working."
+msgstr "默认 Docker 容器名已改为 `hybridinference-gateway`。重新创建容器时，请同步更新直接引用容器名的脚本。Compose 服务名仍为 `backend`，`make logs s=backend`、`http://backend:8080` 和 `BACKEND_IMAGE` 均可继续使用。"
+
+#: ../operator/releases.md:35
 msgid "Checking where an image came from"
 msgstr "确认镜像的来源"
 
@@ -132,8 +138,8 @@ msgstr ""
 #: ../operator/releases.md:71
 msgid ""
 "The console footer shows its build SHA if one was supplied (`build dev` "
-"or `local build` means none); the backend revision is separate."
-msgstr "构建时提供了 SHA 的话，控制台页脚会显示它（`build dev` 或 `local build` 表示没有提供）；后端修订需要单独报告。"
+"or `local build` means none); the gateway revision is separate."
+msgstr "构建时提供了 SHA 的话，控制台页脚会显示它（`build dev` 或 `local build` 表示没有提供）；网关修订需要单独报告。"
 
 #: ../operator/releases.md:74
 msgid "Compatibility and breaking changes"
@@ -168,10 +174,10 @@ msgstr "升级与回滚"
 
 #: ../operator/releases.md:89
 msgid ""
-"Record the current and target revisions, the backend and console image "
+"Record the current and target revisions, the gateway and console image "
 "identities, and the active distribution. Keep the previous images so a "
 "rollback needs no rebuild."
-msgstr "记录当前和目标修订、后端和控制台镜像的标识以及当前发行版。保留旧镜像，回滚时就不必重新构建。"
+msgstr "记录当前和目标修订、网关和控制台镜像的标识以及当前发行版。保留旧镜像，回滚时就不必重新构建。"
 
 #: ../operator/releases.md:92
 msgid ""
@@ -180,7 +186,7 @@ msgid ""
 "with example files. An upgrade never rotates secrets. If you rotate one: "
 "changing `JWT_SECRET_KEY` signs everyone out, changing `API_KEY_SECRET` "
 "breaks every API key, and changing `ERASURE_FENCE_SECRET` (or "
-"`API_KEY_SECRET` while it stands in for it) stops the backend from "
+"`API_KEY_SECRET` while it stands in for it) stops the gateway from "
 "starting. Keep the `.env` you upgraded from until rollback is no longer "
 "an option ([Upgrading a deployment that kept its settings in "
 "`.env`](deployment.md#upgrading-a-deployment-that-kept-its-settings-in-"
@@ -189,7 +195,7 @@ msgstr ""
 "阅读目标版本的配置要求，并把它们合并进部署现有的 `.env`、overlay 和密钥，不要用示例文件替换。升级从不轮换密钥。如果你自己轮换：更改"
 " `JWT_SECRET_KEY` 会让所有人退出登录，更改 `API_KEY_SECRET` 会让所有 API key 失效，更改 "
 "`ERASURE_FENCE_SECRET`（或在它沿用 `API_KEY_SECRET` "
-"时更改后者）会让后端无法启动。在不再可能回滚之前，保留升级前的 `.env`（[保留在 `.env` "
+"时更改后者）会让网关无法启动。在不再可能回滚之前，保留升级前的 `.env`（[保留在 `.env` "
 "中设置的部署如何升级](deployment.md#upgrading-a-deployment-that-kept-its-settings-"
 "in-env)）。"
 

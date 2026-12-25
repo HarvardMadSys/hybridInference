@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.analytics.site_reports import site_reports
 from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
     MAX_IN_FLIGHT_KEY,
@@ -73,6 +74,7 @@ from serving.experiments.filters import (
 )
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_prompt
+from serving.experiments.research_policy import is_research_id
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -352,6 +354,13 @@ class ExperimentRunner:
         request_id = (req_ctx.get() or {}).get("request_id") or secrets.token_hex(12)
         features: RequestFeatures | None = None
         for experiment in experiments:
+            # An old row may still be running when a site removes the platform.
+            # Never replay it without both a mounted platform and a consent filter.
+            if is_research_id(experiment.experiment_id) and (
+                site_reports().research_platform is None
+                or not experiment.filters.research_consent_only
+            ):
+                continue
             unit = unit_key(
                 experiment.sample_by,
                 request_id=str(request_id),
@@ -523,6 +532,7 @@ class ExperimentRunner:
             return fork
 
         dispatch: EngineDispatch | MessagesTarget | None = None
+        pair_opened = False
         try:
             dispatch = (
                 MessagesTarget(
@@ -559,40 +569,49 @@ class ExperimentRunner:
             services = shadow_services(
                 self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
             )
+            if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
+                dispatch.release()
+                self._in_flight.release(experiment.experiment_id, plan.target_key)
+                self.counts["registry_full"] += 1
+                return None
+            pair_opened = True
+            self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
+            job = _Shadow(
+                experiment=experiment,
+                key=shadow_id,
+                sample=sample,
+                target_key=plan.target_key,
+                request=request,
+                services=services,
+                dispatch=dispatch,
+                captured_at=time.monotonic(),
+                keep_text=keep_text,
+            )
+            context = shadow_context(
+                experiment_id=experiment.experiment_id,
+                shadow_request_id=shadow_id,
+                role=features.role,
+                priority=priority,
+                primary_context=req_ctx.get() or {},
+            )
+            loop = asyncio.get_running_loop()
+            coro = self._run(job)
+            try:
+                task = loop.create_task(
+                    coro, name=f"experiment:{experiment.experiment_id}", context=context
+                )
+            except BaseException:
+                coro.close()
+                raise
         except BaseException:
+            if pair_opened:
+                self._pairs.discard(shadow_id)
             if dispatch is not None:
                 dispatch.release()
             elif target_lease is not None:
                 target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
-        if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
-            dispatch.release()
-            self._in_flight.release(experiment.experiment_id, plan.target_key)
-            self.counts["registry_full"] += 1
-            return None
-        self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
-        job = _Shadow(
-            experiment=experiment,
-            key=shadow_id,
-            sample=sample,
-            target_key=plan.target_key,
-            request=request,
-            services=services,
-            dispatch=dispatch,
-            captured_at=time.monotonic(),
-            keep_text=keep_text,
-        )
-        context = shadow_context(
-            experiment_id=experiment.experiment_id,
-            shadow_request_id=shadow_id,
-            role=features.role,
-            priority=priority,
-            primary_context=req_ctx.get() or {},
-        )
-        task = asyncio.get_running_loop().create_task(
-            self._run(job), name=f"experiment:{experiment.experiment_id}", context=context
-        )
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1

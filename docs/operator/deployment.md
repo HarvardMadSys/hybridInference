@@ -229,14 +229,14 @@ make migrate             # apply the schema migrations only
 ```
 
 `make up` and `make build` create the external volume
-`hybridinference_postgres_data` if needed and migrate with the backend image
+`hybridinference_postgres_data` if needed and migrate with the gateway image
 before starting; `make restart` migrates nothing. Pass profiles on the command
 line, which outranks every env file: `make up COMPOSE_PROFILES=admin`
 (comma-separated). For lasting host-local choices such as profiles and
 `PGADMIN_PUBLISH`, copy `.ops.env.example` to `.ops.env` and uncomment what you
 need.
 
-The backend image includes the tokenizer file (tiktoken's `cl100k_base`) that
+The gateway image includes the tokenizer file (tiktoken's `cl100k_base`) that
 token estimates use. A build that can't reach
 `openaipublic.blob.core.windows.net` only warns. The gateway then downloads the
 file in the background while it runs and, until it has it, estimates a token
@@ -256,7 +256,7 @@ make restore-check BACKUP=/private/path/gateway.dump
 - Set `GATEWAY_API_KEY` for authenticated inference checks. `make smoke` runs
   the distribution's own `smoke.py` if it has one.
 - `make deploy` records what's running, pulls the pinned images, migrates with
-  the new backend image, switches over and runs the acceptance smoke. Any
+  the new gateway image, switches over and runs the acceptance smoke. Any
   failure after the switch, interruption included, restores the previous
   images and re-runs acceptance on them.
 - `make rollback` starts the recorded previous images without running their
@@ -347,7 +347,7 @@ mode, switched on with every process stopped.
 
 | You changed | Do this |
 |---|---|
-| A setting in **Admin → Settings** | Nothing, unless marked **Restart required**: then **Restart backend**, or `make restart s=backend` |
+| A setting in **Admin → Settings** | Nothing, unless marked **Restart required**: then **Restart gateway**, or `make restart s=backend` |
 | A value in `.env` that stays in the environment: the database connection, ports, console values | `make up`. Containers read `env_file` only when created, so `docker compose restart` keeps the old values |
 | Any other value in `.env` | Nothing, once the database has the setting; change it in Admin (see [Upgrading a deployment that kept its settings in `.env`](#upgrading-a-deployment-that-kept-its-settings-in-env)) |
 | The model catalog, routing policy or alert rules | Follow the **Restart required** marker; no rebuild |
@@ -396,7 +396,7 @@ sender.
 
 ### Local inference servers
 
-The backend container reaches the host at `host.docker.internal` (mapped with
+The gateway container reaches the host at `host.docker.internal` (mapped with
 `extra_hosts: host.docker.internal:host-gateway`). The gateway never rewrites
 provider URLs, so put that address in the route; a backend running on the host
 itself uses `localhost`. See [Adding a New Local Model](add-local-model.md).
@@ -465,12 +465,12 @@ Alerts go to one Slack or WeCom (企业微信) group webhook, set in the
 
 | Setting | Value |
 |---|---|
-| `ALERTS_ENABLED` | Turns the in-process engine on; applies after a backend restart |
+| `ALERTS_ENABLED` | Turns the in-process engine on; applies after a gateway restart |
 | `SLACK_ALERTS_WEBHOOK_URL` | Dedicated Slack webhook; falls back to `SLACK_WEBHOOK_URL` when empty |
 | `SLACK_WEBHOOK_URL` | Slack fallback; also enables the failed-request detector |
 | `WECOM_ALERTS_WEBHOOK_URL` | WeCom group webhook; also enables the failed-request detector |
 
-Slack and WeCom are mutually exclusive. Webhook changes apply after a backend
+Slack and WeCom are mutually exclusive. Webhook changes apply after a gateway
 restart, or within about ten seconds once the `alerts.runtime` live group is
 active ([Settings that apply without a restart](configuration.md#settings-that-apply-without-a-restart)).
 **Send test notification** saves nothing, and a URL typed there must be the
@@ -505,7 +505,7 @@ to an account answers 503 when it can't be sent.
 `outbound_delivery:<channel>:<provider>`
 (`rules.outbound_delivery`, on by default) pages at once when the provider
 refuses the gateway's settings, such as a revoked API token, and after three
-failures in a row in one backend process otherwise. A bounce or a suppressed
+failures in a row in one gateway process otherwise. A bounce or a suppressed
 address never counts. The card gives the reason, the failure count and since
 when. While failures continue it repeats at most hourly; it closes once a
 message goes out and five minutes pass without another failure.
@@ -624,11 +624,11 @@ the held categories; an empty list pages everything and keeps the report.
 Until the first administrator exists, the backend refuses every sign-up, by
 email or phone.
 
-1. Read the setup code from the backend log. It survives restarts until setup
+1. Read the setup code from the gateway log. It survives restarts until setup
    completes and is logged at every start, whatever `LOG_LEVEL` is:
 
    ```bash
-   docker logs hybridinference-backend 2>&1 | grep 'setup code'
+   docker logs hybridinference-gateway 2>&1 | grep 'setup code'
    ```
 
 2. Open the console; every page redirects to `/setup` until you're done.
@@ -636,7 +636,7 @@ email or phone.
    no email and signs in by username; it can add one later in
    **Account Settings → Email Address** once mail works.
 
-Anyone who can read the backend log or the database can create this account,
+Anyone who can read the gateway log or the database can create this account,
 so keep both private. Wrong codes are limited to ten per client address per 15
 minutes, but the right code always works. Afterwards you can close signup with the `signup_enabled` runtime
 setting.
@@ -685,7 +685,7 @@ accounts (such as one awaiting approval) are refused; pass
 The setup administrator has no email, so reset it on the host:
 
 ```bash
-docker exec -it hybridinference-backend python -m serving.auth.reset_password <username>
+docker exec -it hybridinference-gateway python -m serving.auth.reset_password <username>
 ```
 
 It reads only the `DB_*` settings, asks for the password twice (`--generate`
@@ -700,7 +700,7 @@ Neither `.env` nor the console can fix a setting that stops sign-in. Reset it
 from the command line:
 
 ```bash
-docker exec -it hybridinference-backend python -m serving.config.manage reset JWT_ALGORITHM
+docker exec -it hybridinference-gateway python -m serving.config.manage reset JWT_ALGORITHM
 ```
 
 `list`, `get KEY`, `set KEY VALUE` and `reset KEY` validate like Admin and
@@ -865,7 +865,7 @@ In your own deploy script:
 - Migrate with the same image, by digest, that you start. Images with versioned
   migrations have the label `org.hybridinference.schema.migrations=alembic`.
 - Once the database has a compatibility floor (`python -m migrations status`),
-  never start an unlabelled backend image, even to roll back: it ignores the
+  never start an unlabelled gateway image, even to roll back: it ignores the
   floor and creates its own tables. `make rollback` and a failed
   `make deploy`'s restore refuse them.
 - Use a one-off container with `--no-deps`, after checking the database is
