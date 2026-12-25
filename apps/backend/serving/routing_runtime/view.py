@@ -73,7 +73,7 @@ def _redacted_model_config(cfg: Any) -> ModelConfig:
                 dict(cfg.pricing_source) if isinstance(cfg.pricing_source, Mapping) else None
             ),
             extra_headers={},
-            extra_query=dict(cfg.extra_query) if isinstance(cfg.extra_query, Mapping) else {},
+            extra_query={},
             extra_body=freeze_value(cfg.extra_body) if isinstance(cfg.extra_body, Mapping) else {},
             route_metadata=(
                 freeze_value(cfg.route_metadata) if isinstance(cfg.route_metadata, Mapping) else {}
@@ -582,8 +582,9 @@ def build_readonly_routing_snapshot(
         for alias, canonical in alias_map.items()
         if canonical in models_map and alias != canonical
     }
+    seed_items = list(catalog_seeds.items()) if catalog_seeds is not None else []
     baselines_map: dict[str, CatalogModelBaselineView] = {
-        mid: build_catalog_baseline_view(seed) for mid, seed in (catalog_seeds or {}).items()
+        mid: build_catalog_baseline_view(seed) for mid, seed in seed_items
     }
     return ReadOnlyRoutingSnapshot(
         models=MappingProxyType(models_map),

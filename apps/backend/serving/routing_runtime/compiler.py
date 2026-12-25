@@ -1275,7 +1275,13 @@ def _assemble_bundle_route(
     removed_routes: dict[str, RemovedRouteRecord] = {}
     if prior_bundle is not None:
         for rid, rec in prior_bundle.removed_routes.items():
-            if rid not in live_rids and (not catalog_seed_rids or rid in catalog_seed_rids):
+            st = ctx.snapshot.route_states.get((ctx.model_id, rid))
+            if (
+                rid not in live_rids
+                and st is not None
+                and st.removed
+                and (not catalog_seed_rids or rid in catalog_seed_rids)
+            ):
                 removed_routes[rid] = rec
         for prior_ep in prior_bundle.endpoints:
             rid = prior_ep.spec.route_id
@@ -1312,7 +1318,15 @@ def _assemble_bundle_route(
     if prior_bundle is not None:
         prior_removed = getattr(prior_bundle.route, REMOVED_ENTRIES_ATTR, None)
         if isinstance(prior_removed, dict) and prior_removed:
-            kept_removed = {rid: ent for rid, ent in prior_removed.items() if rid not in live_rids}
+            kept_removed = {
+                rid: ent
+                for rid, ent in prior_removed.items()
+                if rid not in live_rids
+                and (
+                    (st := ctx.snapshot.route_states.get((ctx.model_id, rid))) is not None
+                    and st.removed
+                )
+            }
             if kept_removed:
                 setattr(route_cfg, REMOVED_ENTRIES_ATTR, kept_removed)
                 for rid, ent in kept_removed.items():
