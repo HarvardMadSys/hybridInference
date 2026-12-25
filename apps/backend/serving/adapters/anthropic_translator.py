@@ -1750,9 +1750,10 @@ async def stream_messages_from_chat(
     # report prompt tokens only in the final chunk, but Anthropic clients
     # read input usage from message_start. The exact count replaces this in
     # the terminal message_delta once the upstream reports it. Counted as
-    # count_tokens counts the request: the messages plus the serialized tool
-    # definitions, which are input too, and often most of a coding agent's
-    # prompt. Bounded, because this runs on the event loop for every
+    # count_tokens counts the request, but without earlier turns' reasoning
+    # and tool calls: the messages plus the serialized tool definitions,
+    # which are input too, and often most of a coding agent's prompt.
+    # Bounded, because this runs on the event loop for every
     # streamed turn, and a full encode of a coding agent's context took tens
     # of milliseconds there: exact up to INLINE_ESTIMATE_MAX_CHARS of text,
     # sampled beyond.

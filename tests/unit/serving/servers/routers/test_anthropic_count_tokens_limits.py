@@ -13,10 +13,13 @@ from serving.servers.concurrency import (
     static_limits_provider,
 )
 from serving.servers.routers import anthropic_messages
+from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 MODEL = "glm-4.7"
 AUTH = {"Authorization": f"Bearer {ANTHROPIC_TEST_API_KEY}"}
+SENTENCES = "I should read the file before answering, then report what it says. " * 20
+CHINESE = "我应该先读这个文件再回答问题。" * 20
 
 
 def _body(text: str = "Count the tokens in this sentence please.") -> dict:
@@ -125,10 +128,21 @@ async def test_a_lower_per_user_override_caps_count_tokens_too():
     assert limiter._slots["u1:count_tokens"].in_use == 0
 
 
-def test_count_tokens_counts_the_thinking_sent_back():
-    """Earlier thinking reaches an OpenAI-backed upstream as reasoning (#2137), so it counts."""
-    thought = "I should read the file before answering, then report what it says. " * 20
+def _write(text: str) -> dict:
+    return {"type": "tool_use", "id": "t1", "name": "Write", "input": {"content": text}}
 
+
+@pytest.mark.parametrize(
+    ("block", "text"),
+    [
+        # Earlier thinking reaches an OpenAI-backed upstream as reasoning (#2137).
+        ({"type": "thinking", "thinking": SENTENCES, "signature": ""}, SENTENCES),
+        (_write(SENTENCES), SENTENCES),
+        (_write(CHINESE), CHINESE),
+    ],
+    ids=["thinking", "tool-call", "tool-call-in-chinese"],
+)
+def test_count_tokens_counts_what_an_earlier_turn_sent_back(block, text):
     def conversation(*assistant_blocks: dict) -> dict:
         body = _body()
         body["messages"] = [
@@ -142,11 +156,10 @@ def test_count_tokens_counts_the_thinking_sent_back():
         return body
 
     without = anthropic_messages._count_request_tokens(conversation())
-    with_thinking = anthropic_messages._count_request_tokens(
-        conversation({"type": "thinking", "thinking": thought, "signature": ""})
-    )
+    added = anthropic_messages._count_request_tokens(conversation(block)) - without
 
-    assert with_thinking - without >= 100
+    # Its text once, and a few tokens for the call around it.
+    assert 0 <= added - estimate_text_tokens(text) <= 10
 
 
 def test_count_tokens_counts_a_document_sent_as_text():
