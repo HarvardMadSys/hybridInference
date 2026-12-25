@@ -316,6 +316,15 @@ async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_
         assert profile.untimed_success_count(now) == 1
 
 
+def _structured_messages_body():
+    return {
+        "model": MODEL,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+    }
+
+
 @pytest.mark.asyncio
 async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_last(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -332,7 +341,9 @@ async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_l
 
     async def answer(*args, **kwargs):
         result = await post(*args, **kwargs)
-        if calls["count"] == 2:
+        if calls["count"] == 1:
+            result["usage"].update(prompt_tokens=80, completion_tokens=30, total_tokens=110)
+        else:
             result["choices"][0]["message"]["content"] = "{}"
         return result
 
@@ -349,17 +360,7 @@ async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_l
     monkeypatch.setattr(logger, "record_routing_observation", observation)
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            response = await client.post(
-                "/v1/messages",
-                json={
-                    "model": MODEL,
-                    "max_tokens": 64,
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "output_config": {
-                        "format": {"type": "json_schema", "schema": {"type": "object"}}
-                    },
-                },
-            )
+            response = await client.post("/v1/messages", json=_structured_messages_body())
             assert response.status_code == 200, response.text
             assert response.json()["content"][0]["text"] == "{}"
             await ledger_for(op_store).flush()
@@ -368,11 +369,100 @@ async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_l
 
     assert calls["count"] == 2
     op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+        "test-user", pytest.approx(0.00017), day=ANY, api_key_id=None, requests=1
     )
+    row = log_store.log_request.await_args.kwargs
+    assert row["usage"]["prompt_tokens"] == 180
+    assert row["usage"]["completion_tokens"] == 80
+    assert row["metadata"]["surface"] == "anthropic_messages"
+    assert row["metadata"]["structured_output"]["returned_usage"] == {
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+    }
     observation.assert_called_once()
     assert observation.call_args.kwargs["prompt_tokens"] == 100
     assert observation.call_args.kwargs["completion_tokens"] == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedded_price", [False, True])
+@pytest.mark.parametrize("sent", [False, True])
+async def test_messages_cancelled_retry_keeps_the_last_reply_price(
+    monkeypatch, embedded_price, sent
+):
+    """Match chat cancellation billing even when the retry names a different endpoint."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    table = FixedRouter()
+    adapters = []
+    for name, price in (("pending", "10"), ("completed", "1")):
+        adapter, _ = _make_or_adapter(
+            endpoint_id=f"{MODEL}:openrouter:{name}",
+            pin=name,
+            prompt_price=price,
+            completion_price=price,
+            served_subprovider=name,
+            upstream_cost=0.0,
+            reply_text="unused",
+        )
+        adapters.append(adapter)
+    pending, completed = adapters
+    table.register_route(MODEL, [(pending, 1.0), (completed, 1.0)])
+    registry = ModelRouterRegistry({MODEL: {"router": "routewise"}}, shared_fixed_router=table)
+    log_store, op_store = AsyncMock(), AsyncMock()
+    app, logger, _ = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+    first = {"provider": "openrouter", "endpoint_id": completed.config.endpoint_id}
+    if embedded_price:
+        first["pricing"] = {"prompt": "2", "completion": "2"}
+    cancel = asyncio.CancelledError()
+    cancel._routing = {  # type: ignore[attr-defined]
+        "provider": "openrouter",
+        "endpoint_id": pending.config.endpoint_id,
+        "pricing": pending.config.pricing,
+    }
+    reply = {
+        "choices": [
+            {"message": {"role": "assistant", "content": "wrong"}, "finish_reason": "stop"}
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        "_routing": first,
+    }
+
+    async def attempt(*args, **kwargs):
+        if send.await_count == 1:
+            return reply
+        if sent:
+            report_sent()
+        raise cancel
+
+    send = AsyncMock(side_effect=attempt)
+    monkeypatch.setattr(registry.get_router(MODEL), "chat_completion", send)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with pytest.raises(asyncio.CancelledError):
+                await client.post("/v1/messages", json=_structured_messages_body())
+            await ledger_for(op_store).flush()
+    finally:
+        await logger.stop()
+    assert send.await_count == 2
+    price = 2 if embedded_price else 1
+    row = log_store.log_request.await_args.kwargs
+    assert row["status_code"] == 499
+    assert row["metadata"]["endpoint_id"] == completed.config.endpoint_id
+    assert row["pricing"]["prompt"] == str(price)
+    assert row["metadata"]["structured_output"]["cancelled_retry"] is True
+    assert row["usage"]["completion_tokens"] == 10
+    if sent:
+        assert row["usage"]["prompt_tokens"] > 100
+        assert row["metadata"]["usage_estimated"] is True
+    else:
+        assert row["usage"]["prompt_tokens"] == 100
+        assert "usage_estimated" not in row["metadata"]
+    tokens = row["usage"]["prompt_tokens"] + 10
+    op_store.increment_user_cost.assert_awaited_once_with(
+        "test-user", pytest.approx(tokens * price / 1_000_000), day=ANY, api_key_id=None, requests=1
+    )
 
 
 @pytest.mark.asyncio

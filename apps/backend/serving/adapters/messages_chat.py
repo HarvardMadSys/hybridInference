@@ -6,7 +6,6 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from serving.adapters.anthropic_translator import (
-    ROUTING_SINK_KEY,
     messages_from_chat,
     openai_usage_record,
 )
@@ -64,7 +63,9 @@ async def complete_messages_from_chat(
                         "response_format": params.get("response_format"),
                     }
                 usage_sink["billing_usage"] = total_usage(usages)
-                usage_sink[ROUTING_SINK_KEY] = last_routing
+                # A cancellation may carry a different endpoint's failure
+                # routing, even before the retry has left its queue.
+                usage_sink["completed_routing"] = last_routing
             raise
         record(candidate)
         return candidate

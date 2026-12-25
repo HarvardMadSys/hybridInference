@@ -4987,6 +4987,14 @@ async def execute_messages(
             if ctx.timeout_probe is not None:
                 with contextlib.suppress(Exception):
                     timed_out = bool(ctx.timeout_probe())
+            # Match chat's _finalize_cancelled_reply: once a reply exists,
+            # its route prices the charge. A pending retry contributes only
+            # its estimated input after dispatch, never a new price.
+            cancel_routing = request_usage.get(
+                "completed_routing", request_usage.get(ROUTING_SINK_KEY)
+            )
+            if "retry_sent" in request_usage:
+                metadata["structured_output"] = {"cancelled_retry": True}
             (
                 cancel_provider,
                 cancel_pricing,
@@ -4995,7 +5003,7 @@ async def execute_messages(
                 _unused_routing,
             ) = _resolve_messages_log_routing(
                 base_metadata=metadata,
-                raw_routing=request_usage.get(ROUTING_SINK_KEY),
+                raw_routing=cancel_routing,
                 fallback_adapter=adapter,
                 router_exec=router_exec,
                 canonical=canonical,
@@ -5063,7 +5071,15 @@ async def execute_messages(
         usage_for_log[OPENAI_USAGE_SINK_KEY] = billing_usage
     latency_ms = int((time.time() - start) * 1000)
     if "structured_output" in request_usage:
-        metadata["structured_output"] = request_usage["structured_output"]
+        summary = request_usage["structured_output"]
+        # RouteWise replays the same sample it learned live. The token
+        # columns on this row instead cover all billed generations.
+        if summary["attempts"] > 1 and returned_usage:
+            summary["returned_usage"] = {
+                "prompt_tokens": returned_usage["prompt_tokens"],
+                "completion_tokens": returned_usage["completion_tokens"],
+            }
+        metadata["structured_output"] = summary
     raw_routing = request_usage.get(ROUTING_SINK_KEY)
     (
         provider,
