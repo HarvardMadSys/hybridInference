@@ -269,11 +269,10 @@ next refresh and isn't registered at the next start. Admin asks you to confirm
 with a code, your password or a fresh single sign-on; `ADMIN_TOKEN` can't.
 
 When other routes remain, deleting a catalog route stops traffic to it and
-hides it from the list. To bring it back, select the model, open **Add
-provider**, and choose the original **Route type**. In **Provider**, select
-the route under **Deleted routes** and confirm **Restore**. This uses the
-saved settings and weights, not the new provider form. A disabled route stays
-disabled. Runtime-added routes are deleted permanently; add them again instead.
+hides it from both the route list and **Add provider**. The gateway still
+reserves its IDs. The console cannot undo this deletion. For a temporary
+pause, use **Disable** and then **Enable**. Runtime-added routes are deleted
+permanently and can be added again.
 
 ## Verify it through the gateway
 

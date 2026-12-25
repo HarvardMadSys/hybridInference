@@ -112,7 +112,6 @@ vi.mock('@/lib/api/admin', () => ({
   ),
   listRouteWeights: vi.fn(),
   removeProviderRoute: vi.fn(),
-  restoreProviderRoute: vi.fn(),
   updateProviderRouteBatch: vi.fn(),
   updateProviderRouteState: vi.fn(),
   listRoutewiseProbeSamples: vi.fn(),
@@ -165,7 +164,6 @@ import {
   listRoutewiseProbeSamples,
   listRoutewiseSettings,
   removeProviderRoute,
-  restoreProviderRoute,
   updateProviderRouteBatch,
   updateProviderRouteState,
   runRoutewiseProbe,
@@ -1019,8 +1017,8 @@ describe('ProviderRoutesTab', () => {
       const row = within(screen.getByText(localRoute.endpoint_id).closest<HTMLElement>('.grid')!);
       fireEvent.click(row.getByRole('button', { name: 'Delete' }));
       const dialog = screen.getByRole('dialog');
-      expect(dialog).toHaveTextContent('Add provider');
-      expect(dialog).not.toHaveTextContent(/weight/i);
+      expect(dialog).toHaveTextContent('cannot undo this here');
+      expect(dialog).not.toHaveTextContent(/restore|weight|add provider/i);
     });
 
     it('shows an empty Remote card when all remote routes were deleted', async () => {
@@ -1032,7 +1030,7 @@ describe('ProviderRoutesTab', () => {
       expect(remote.queryByText(fixedRemote.endpoint_id)).not.toBeInTheDocument();
     });
 
-    it('restores the selected OpenRouter pin with its disabled state, retrying in the dialog', async () => {
+    it('offers OpenRouter without listing deleted routes or restore actions', async () => {
       const pin = {
         ...fixedRemote,
         route_id: 'saved-pin',
@@ -1040,38 +1038,17 @@ describe('ProviderRoutesTab', () => {
         openrouter_provider: 'deepinfra',
         source: 'override' as const,
         disabled: true,
+        removed: true,
       };
       const other = { ...fixedRemote, openrouter_provider: 'parasail', removed: true };
       vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-      vi.mocked(restoreProviderRoute)
-        .mockRejectedValueOnce(new Error('Endpoint is in use'))
-        .mockResolvedValueOnce({
-          model_id: pin.model_id,
-          strategy: 'nimbus',
-          provider_options: providerOptions,
-          routes: [fixedLocal, other, pin],
-        });
-      showRoutes([fixedLocal, other, { ...pin, removed: true }]);
+      showRoutes([fixedLocal, other, pin]);
 
       const remote = within(await screen.findByTestId('nimbus-remote-card'));
       fireEvent.click(remote.getByRole('button', { name: 'Add provider' }));
-      const options = within(openOptions(screen.getByLabelText('Provider')));
-      expect(options.getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
-      expect(options.getByRole('option', { name: /Restore OpenRouter · Parasail/ })).toBeVisible();
-      fireEvent.click(options.getByRole('option', { name: /Restore OpenRouter · DeepInfra/ }));
-      const dialog = screen.getByRole('dialog', { name: 'Restore saved-pin?' });
-      expect(dialog).toHaveTextContent('stay disabled');
-      expect(restoreProviderRoute).not.toHaveBeenCalled();
-      confirmAction('Restore');
-      expect(await within(dialog).findByRole('alert')).toHaveTextContent('Endpoint is in use');
-      expect(remote.queryByText(pin.endpoint_id)).not.toBeInTheDocument();
-      confirmAction('Restore');
-      expect(await remote.findByText(pin.endpoint_id)).toBeVisible();
-      expect(remote.getByRole('button', { name: 'Enable' })).toBeEnabled();
-      expect(remote.queryByText(other.endpoint_id)).not.toBeInTheDocument();
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-      expect(restoreProviderRoute).toHaveBeenCalledWith(pin.model_id, pin.route_id);
-      expect(createProviderRouteCandidate).not.toHaveBeenCalled();
+      const menu = openOptions(screen.getByLabelText('Provider'));
+      expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
+      expect(menu).not.toHaveTextContent(/deleted|restore|saved-pin|parasail|deepinfra/i);
     });
 
     it('describes weights only for the Fixed remote route when the single engine has no weight field', async () => {
@@ -1091,7 +1068,7 @@ describe('ProviderRoutesTab', () => {
         expect.stringContaining('weight is 0'),
       );
       fireEvent.click(remote.getByRole('button', { name: 'Delete' }));
-      expect(screen.getByRole('dialog')).toHaveTextContent('Add provider');
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(/restore|add provider/i);
     });
 
     it.each(['fixed', 'routewise'] as const)(
@@ -1716,7 +1693,7 @@ describe('ProviderRoutesTab', () => {
     expect(clearRouteWeight).not.toHaveBeenCalled();
   });
 
-  it('moves a deleted config route to Add provider for its own route type only', async () => {
+  it('keeps a deleted config route out of both the table and Add provider', async () => {
     const otherRoute = {
       ...route,
       route_id: 'minimax-fast:openrouter[deepinfra]-api',
@@ -1737,12 +1714,6 @@ describe('ProviderRoutesTab', () => {
       routes: [{ ...route, removed: true }, otherRoute],
     });
     vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-    vi.mocked(restoreProviderRoute).mockResolvedValueOnce({
-      model_id: route.model_id,
-      strategy: 'routewise',
-      provider_options: providerOptions,
-      routes: [route, otherRoute],
-    });
 
     render(<ProviderRoutesTab />);
 
@@ -1754,8 +1725,8 @@ describe('ProviderRoutesTab', () => {
     expect(message).toContain('Delete config route minimax-fast:featherless-api');
     expect(message).toContain('stays deleted after restarts');
     expect(message).not.toContain('models.yaml');
-    expect(message).toContain('Add provider');
-    expect(message).toContain('Concurrency');
+    expect(message).toContain('Disable');
+    expect(message).not.toMatch(/restore|add provider/i);
     // The model keeps another route, so nothing leaves the catalog: no password.
     expect(within(screen.getByRole('dialog')).queryByLabelText('Your password')).toBeNull();
     expect(removeProviderRoute).not.toHaveBeenCalled();
@@ -1777,41 +1748,19 @@ describe('ProviderRoutesTab', () => {
     expect(within(openOptions(provider)).queryByText('Deleted routes')).toBeNull();
     fireEvent.keyDown(provider, { key: 'Escape' });
     chooseValue(screen.getByLabelText('Route type'), 'concurrency');
-    const options = within(openOptions(provider));
-    expect(options.queryByRole('option', { name: 'Featherless' })).toBeNull();
-    fireEvent.click(options.getByRole('option', { name: /Restore Featherless/ }));
-    expect(restoreProviderRoute).not.toHaveBeenCalled();
-    confirmAction('Restore');
-    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-    expect(restoreProviderRoute).toHaveBeenCalledWith(route.model_id, route.route_id);
-    expect(screen.getByText(route.endpoint_id)).toBeVisible();
-    expect(createProviderRouteCandidate).not.toHaveBeenCalled();
+    const menu = openOptions(provider);
+    expect(menu).not.toHaveTextContent(/deleted|restore|featherless/i);
+    expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
   });
 
-  it('offers restore without new providers and keeps the form on cancellation', async () => {
-    const removed = { ...route, removed: true };
+  it('does not enable Add provider just because a deleted route exists', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
-      routes: [
-        quotaRoute,
-        removed,
-        { ...removed, model_id: 'other', route_id: 'other-model' },
-        { ...removed, source: 'runtime', route_id: 'runtime' },
-      ],
+      routes: [quotaRoute, { ...route, removed: true }],
     });
     render(<ProviderRoutesTab />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
-    chooseValue(screen.getByLabelText('Route type'), 'concurrency');
-    const provider = screen.getByLabelText('Provider');
-    expect(provider).toHaveTextContent('Choose a route to restore');
-    const options = within(openOptions(provider));
-    fireEvent.click(options.getByRole('option', { name: /Restore featherless/ }));
-    const confirm = screen.getByRole('dialog', { name: `Restore ${route.route_id}?` });
-    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
-    expect(screen.getByRole('dialog', { name: 'Add provider route' })).toBeVisible();
-    expect(screen.getByLabelText('Route type')).toHaveTextContent('Concurrency');
-    expect(restoreProviderRoute).not.toHaveBeenCalled();
-    expect(createProviderRouteCandidate).not.toHaveBeenCalled();
+    await screen.findByText(quotaRoute.endpoint_id);
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeDisabled();
   });
 
   it('removes a config model when its last route is deleted', async () => {

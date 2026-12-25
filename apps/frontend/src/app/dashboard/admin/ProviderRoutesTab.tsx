@@ -43,7 +43,6 @@ import {
   listProviderRoutes,
   previewRouteEffortPreset,
   removeProviderRoute,
-  restoreProviderRoute,
   setRouteWeight,
   updateProviderRoute,
   updateProviderRouteCandidate,
@@ -104,7 +103,7 @@ import {
   routePrimaryUpstreamProvider,
   routeTargetLabel,
 } from './routeTargetLabel';
-import { Select, type SelectItem } from '@/components/ui/Select';
+import { Select } from '@/components/ui/Select';
 import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
@@ -1541,36 +1540,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     [createForm.routeType, providerSelectBaseOptions, createTargetRoutes],
   );
 
-  // A deleted route is a restore choice, never a new provider or a form default.
-  // Use its stable ID: several OpenRouter pins can share one provider.
-  const restorableRoutes = modelRoutes.filter(
-    (route) =>
-      route.removed &&
-      route.source !== 'runtime' &&
-      createRouteTypeOptions.some((option) => option.value === route.route_type),
-  );
   const addProviderDisabled =
-    !selectedModel ||
-    loading ||
-    confirmation.busy ||
-    (providerOptions.length === 0 && restorableRoutes.length === 0);
-  const restoreChoices = addingRoute
-    ? restorableRoutes
-        .filter((route) => route.route_type === createForm.routeType)
-        .map((route) => ({
-          route,
-          value: `restore:${route.route_id}`,
-          label: `Restore ${routeTargetLabel(route, providerSelectBaseOptions, openRouterSelectOptions)}`,
-          description: usesNimbusAdmission(route) ? `Local · ${route.route_id}` : route.route_id,
-        }))
-    : [];
-  const providerChoices: SelectItem[] = createProviderOptions.map((option) => ({
-    value: option.provider,
-    label: option.label,
-  }));
-  if (restoreChoices.length) {
-    providerChoices.push({ label: 'Deleted routes', options: restoreChoices });
-  }
+    !selectedModel || loading || providerOptions.length === 0 || confirmation.busy;
 
   useEffect(() => {
     if (!createFormOpen || createRouteTypeValid) return;
@@ -1903,11 +1874,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   };
 
   const onCreateProviderChange = (upstreamProvider: string) => {
-    const restore = restoreChoices.find((option) => option.value === upstreamProvider);
-    if (restore) {
-      confirmRestoreRoute(restore.route);
-      return;
-    }
     const selected = optionFor(createProviderOptions, upstreamProvider);
     setCreateForm((current) => {
       const nextBaseUrl = selected?.default_base_url || current.baseUrl;
@@ -2395,34 +2361,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     void loadOffloadRoutes();
   };
 
-  const confirmRestoreRoute = (route: ProviderRoute) => {
-    confirmation.request({
-      title: `Restore ${route.route_id}?`,
-      body: (
-        <p>
-          This uses the route’s saved settings, not the values in the new provider form.{' '}
-          {route.disabled
-            ? 'The route will stay disabled.'
-            : 'The route may receive traffic immediately.'}
-        </p>
-      ),
-      confirmLabel: 'Restore',
-      busyLabel: 'Restoring…',
-      run: async () => {
-        try {
-          const updated = await restoreProviderRoute(route.model_id, route.route_id);
-          replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
-          setAddingRoute(false);
-          setVerifiedCreateSignature(null);
-          toast.success(`Restored ${route.route_id}.`);
-          refreshAfterRouteChange();
-        } catch (err) {
-          throw new Error(routeErrorMessage(err));
-        }
-      },
-    });
-  };
-
   const confirmDeleteRoute = (route: ProviderRoute) => {
     if (selectedOffload?.route_id === route.route_id) {
       toast.error(
@@ -2459,7 +2397,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 ? lastRoute
                   ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
                   : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-                : `It stops serving now and stays deleted after restarts. To restore it with its saved settings, open Add provider, choose ${routeTypeLabel(route.route_type)}, then select it under Deleted routes in the Provider menu.`}
+                : 'This route stops serving now and stays deleted after restarts. You cannot undo this here. To pause traffic temporarily, use Disable instead.'}
             {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
           </p>
           {removesModel ? <ReauthPassword valueRef={deletePassword} label="Your password" /> : null}
@@ -3775,21 +3713,22 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                     id="new-route-provider"
                     value={createForm.upstreamProvider}
                     onValueChange={onCreateProviderChange}
-                    options={providerChoices}
+                    options={createProviderOptions.map((option) => ({
+                      value: option.provider,
+                      label: option.label,
+                    }))}
                     placeholder={
-                      createProviderOptions.length > 0
-                        ? 'Choose a provider'
-                        : restoreChoices.length > 0
-                          ? 'Choose a route to restore'
-                          : noProviderOptionLabel(createForm.routeType)
+                      createProviderOptions.length === 0
+                        ? noProviderOptionLabel(createForm.routeType)
+                        : 'Choose a provider'
                     }
                     searchPlaceholder="Search providers…"
                     aria-required
                     size="lg"
                     className="mt-1 w-full"
-                    disabled={confirmation.busy || verifyingCreateRoute}
+                    disabled={confirmation.busy}
                   />
-                  {providerChoices.length === 0 && (
+                  {createProviderOptions.length === 0 && (
                     <p className="mt-1 text-[11px] leading-5 text-gray-500">
                       {noProviderHelpText(createForm.routeType)}
                     </p>
