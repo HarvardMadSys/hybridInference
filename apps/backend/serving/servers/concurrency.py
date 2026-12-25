@@ -371,18 +371,23 @@ def _current_model_token(
         model_view_lookup=model_view_lookup,
     )
     resolved = resolve_anthropic_alias(model)
+    names = (model,) if resolved == model else (model, resolved)
     stamp_fn = getattr(model_view_lookup, "current_stamp", None)
     if callable(stamp_fn):
-        return canonical, stamp_fn(resolved)
+        return canonical, tuple(stamp_fn(name) for name in names)
     routes = getattr(router, "routes", None)
-    route_obj = routes.get(resolved) if isinstance(routes, dict) else None
-    emb_obj = (embedding_adapters or {}).get(resolved)
+    embeddings = embedding_adapters or {}
     return (
         canonical,
-        (
-            canonical,
-            id(route_obj) if route_obj is not None else None,
-            id(emb_obj) if emb_obj is not None else None,
+        tuple(
+            (
+                canonical if name == resolved else None,
+                id(routes.get(name))
+                if isinstance(routes, dict) and routes.get(name) is not None
+                else None,
+                id(embeddings.get(name)) if embeddings.get(name) is not None else None,
+            )
+            for name in names
         ),
     )
 
@@ -563,25 +568,59 @@ async def _admit_spend(
     return reservation
 
 
+def _declared_candidates_token(
+    declared_models: tuple[str, ...],
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None,
+) -> tuple[Any, ...]:
+    """Return a version token tuple over declared auto-tier candidates."""
+    return tuple(
+        _current_model_token(
+            candidate_model,
+            router=router,
+            embedding_adapters=embedding_adapters,
+            model_view_lookup=model_view_lookup,
+        )
+        for candidate_model in declared_models
+    )
+
+
 async def _auto_candidates_with_scope(
     request: Request,
     user: dict[str, Any],
     model: str | None,
     router: Any,
     *,
+    embedding_adapters: dict[str, Any] | None = None,
     routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
-) -> tuple[list[str] | None, tuple[str, ...] | None]:
-    """Return ``(reachable_candidates, tracked_tier_models)`` for an auto model, else ``(None, None)``."""
+) -> tuple[
+    list[str] | None, tuple[str, ...] | None, tuple[str, ...] | None, tuple[Any, ...] | None
+]:
+    """Return ``(reachable_candidates, tracked_models, declared_models, pre_declared_token)``.
+
+    Capturing ``pre_declared_token`` before ``auto_mode.reachable()`` begins ensures any
+    candidate publication, retirement, or price update during an async visibility lookup
+    is detected before the spend reservation is finalized.
+    """
     try:
         services = getattr(request.app.state, "services", None)
         auto_mode = await auto_mode_for(model, services)
         if auto_mode is None or (
             router is None and routing_snapshot is None and model_view_lookup is None
         ):
-            return None, None
+            return None, None, None, None
         profile = auto_mode.config.resolve(model)
         declared = [candidate.model_id for candidate in profile.candidates] if profile else []
+        declared_tuple = tuple(dict.fromkeys(declared))
+        pre_declared_token = _declared_candidates_token(
+            declared_tuple,
+            router=router,
+            embedding_adapters=embedding_adapters,
+            model_view_lookup=model_view_lookup,
+        )
         try:
             reachable = await auto_mode.reachable(
                 model,
@@ -594,13 +633,13 @@ async def _auto_candidates_with_scope(
             )
         except Exception:
             logger.debug("user_concurrency: auto candidates unread", exc_info=True)
-            return declared, tuple(dict.fromkeys(declared))
+            return declared, declared_tuple, declared_tuple, pre_declared_token
         reachable_list = list(reachable)
-        tracked = tuple(dict.fromkeys((*declared, *reachable_list)))
-        return reachable_list, tracked
+        tracked = tuple(dict.fromkeys((*declared_tuple, *reachable_list)))
+        return reachable_list, tracked, declared_tuple, pre_declared_token
     except Exception:
         logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
-        return None, None
+        return None, None, None, None
 
 
 def _auto_scope_token(
@@ -646,7 +685,7 @@ async def _auto_candidates(
     tier lists when that cannot be read. None while auto mode is off, when
     the route answers the name as an unknown model. Never raises.
     """
-    candidates, _tracked = await _auto_candidates_with_scope(
+    candidates, _tracked, _declared, _pre_token = await _auto_candidates_with_scope(
         request,
         user,
         model,
@@ -1347,13 +1386,28 @@ async def enforce_user_concurrency(
             if check is not None:
                 if stored_bytes is None:
                     stored_bytes = await _stored_conversation_size(request, user)
-                auto_candidates, auto_tracked = await _auto_candidates_with_scope(
+                (
+                    auto_candidates,
+                    auto_tracked,
+                    auto_declared,
+                    pre_declared_token,
+                ) = await _auto_candidates_with_scope(
                     request,
                     user,
                     model,
                     router,
+                    embedding_adapters=embedding_adapters,
                     model_view_lookup=model_view_lookup,
                 )
+                if auto_declared is not None:
+                    mid_declared_token = _declared_candidates_token(
+                        auto_declared,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if mid_declared_token != pre_declared_token:
+                        continue
                 pre_auto_token = _auto_scope_token(
                     auto_candidates,
                     auto_tracked,

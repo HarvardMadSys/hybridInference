@@ -3104,3 +3104,324 @@ async def test_final_pass_rejected_try_acquire_after_ownership_shift_fails_503_n
     ) == 0
     assert limiter._slots[user_id].in_use == 1
     assert INTERACTIVE_LOAD.in_flight("model-b") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "auto"])
+async def test_anthropic_alias_raw_name_price_increase_revises_shared_reservation_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """When both a raw model id (claude-opus-4-6) and its Anthropic-mapped target
+    (claude-opus-4.6) are separately registered canonical models, raising only the raw
+    model's price during the shared reservation wait must trigger an in-place revision on
+    both fixed and Auto admission while preserving canonical_model_id and exemption rules
+    and avoiding extra projections when no Anthropic alias rewrite applies.
+    """
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    monkeypatch.setattr(auto_mode_mod, "auto_mode_enabled", AsyncMock(return_value=True))
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    low_price = {"prompt": "1.0", "completion": "2.0"}
+    high_price = {"prompt": "100.0", "completion": "200.0"}
+    raw_name = "claude-opus-4-6"
+    mapped_name = "claude-opus-4.6"
+
+    ep_raw_v1 = _make_adapter(raw_name, "ep-raw-1", 15021, pricing=low_price)
+    ep_raw_v2 = _make_adapter(raw_name, "ep-raw-2", 15022, pricing=high_price)
+    ep_mapped = _make_adapter(mapped_name, "ep-mapped-1", 15023, pricing=low_price)
+    services.live_routing_table.publish(
+        _build_bundle(services, raw_name, ep_raw_v1, revision=1),
+        services=services,
+    )
+    services.live_routing_table.publish(
+        _build_bundle(services, mapped_name, ep_mapped, revision=1),
+        services=services,
+    )
+    services.auto_mode = auto_mode_mod.AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balanced",
+                "profiles": {"balanced": {"candidates": [{"model": raw_name}]}},
+            }
+        )
+    )
+
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()
+    user_id = f"u-anth-raw-{mode}"
+    ledger = SharedSpendLedger(backend, instance_id=f"inst-anth-raw-{mode}")
+    shifted = False
+
+    async def _shift_raw_only(stage: str) -> None:
+        nonlocal shifted
+        if not shifted and stage == "committed":
+            shifted = True
+            # Update ONLY claude-opus-4-6; claude-opus-4.6 remains untouched.
+            services.live_routing_table.publish(
+                _build_bundle(services, raw_name, ep_raw_v2, revision=2),
+                services=services,
+            )
+
+    ledger.pause = _shift_raw_only
+    app = FastAPI()
+    app.state.services = services
+    requested_model = raw_name if mode == "fixed" else "auto-balanced"
+    payload = {
+        "model": requested_model,
+        "messages": [{"role": "user", "content": "hello " * 100}],
+        "max_tokens": 500,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=61,
+        read_at=0.0,
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+
+    exempt_checked: list[str] = []
+
+    class _MappedExemptResolver:
+        async def is_exempt(self, canonical_model: str) -> bool:
+            exempt_checked.append(canonical_model)
+            return canonical_model == mapped_name
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user={"user_id": user_id, "role": "pro", "is_admin": False, "spend_check": check},
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_MappedExemptResolver(),
+        embedding_adapters={},
+    )
+    try:
+        admission = await gen.__anext__()
+        assert admission is not None
+        assert len(backend.rows) == 1
+        snapshot_after = resolve_readonly_routing_snapshot(services, services.router)
+        expected_after = concurrency.request_cost_estimate(
+            request._body,
+            payload,
+            [raw_name],
+            surface="chat",
+            router=services.router,
+            embedding_adapters={},
+            routing_snapshot=snapshot_after,
+        )
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert float(active_res.amount) == pytest.approx(float(expected_after), abs=1e-6)
+        assert active_res.amount > Decimal("0.100000")
+        if mode == "fixed":
+            # canonical_model_id and exempt resolution preserve Anthropic alias mapping to 4.6.
+            assert mapped_name in exempt_checked
+            assert limiter._slots[f"{user_id}:exempt"].in_use == 1
+    finally:
+        await gen.aclose()
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+
+    # Non-rewritten model names still project only once on the steady-state hot path.
+    if mode == "fixed":
+        plain_ep = _make_adapter("plain-single-proj", "ep-p1", 15024, pricing=low_price)
+        services.live_routing_table.publish(
+            _build_bundle(services, "plain-single-proj", plain_ep, revision=1),
+            services=services,
+        )
+        proj_count = 0
+        orig_proj = view_mod._project_bundle
+
+        def _count_proj(*args: Any, **kwargs: Any) -> Any:
+            nonlocal proj_count
+            proj_count += 1
+            return orig_proj(*args, **kwargs)
+
+        monkeypatch.setattr(view_mod, "_project_bundle", _count_proj)
+        ledger.pause = None
+        plain_payload = {
+            "model": "plain-single-proj",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+        }
+        plain_gen = concurrency.enforce_user_concurrency(
+            request=_make_post_request(app, plain_payload, surface="chat"),
+            user={"user_id": user_id, "role": "pro", "is_admin": False, "spend_check": check},
+            limiter=limiter,
+            router=services.router,
+            concurrency_resolver=_MappedExemptResolver(),
+            embedding_adapters={},
+        )
+        try:
+            await plain_gen.__anext__()
+        finally:
+            await plain_gen.aclose()
+        assert proj_count == 1
+        assert await ledger.flush(5)
+
+
+@pytest.mark.asyncio
+async def test_auto_earlier_expensive_candidate_published_during_reachable_visibility_wait_rechecks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When Auto candidate A is initially missing and gets published while reachable() awaits
+    get_effective_required_role on boot-seeded candidate B, admission must detect that declared
+    candidates changed during reachable() and reserve at A's higher price.
+    """
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    monkeypatch.setattr(auto_mode_mod, "auto_mode_enabled", AsyncMock(return_value=True))
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    low_price = {"prompt": "1.0", "completion": "2.0"}
+    high_price = {"prompt": "100.0", "completion": "200.0"}
+    ep_boot_b = _make_adapter("cand-boot-b", "ep-b", 15031, pricing=low_price)
+    ep_high_a = _make_adapter("cand-high-a", "ep-a", 15032, pricing=high_price)
+
+    # Seed B as a boot-epoch bundle so AutoMode.reachable awaits model_visibility_resolver for B.
+    route_b = RouteConfig(
+        adapters=[(ep_boot_b, 1.0)],
+        canonical_model_id="cand-boot-b",
+        required_role="free",
+    )
+    table_b = FixedRouter(dispatch_gate=services.security_gate)
+    table_b.register_route("cand-boot-b", [(ep_boot_b, 1.0)], required_role="free")
+    boot_bundle_b = PublishedModelBundle(
+        model_id="cand-boot-b",
+        model_type="chat",
+        origin="catalog",
+        aliases=(),
+        required_role="free",
+        strategy="fixed",
+        stamp=SnapshotStamp(
+            epoch="boot",
+            model_revision=0,
+            provider_revision=0,
+            routewise_defaults_revision=0,
+        ),
+        endpoints=(),
+        route=route_b,
+        route_table=table_b,
+        router=table_b,
+    )
+    services.live_routing_table.publish(boot_bundle_b, services=services)
+    bundle_high_a = _build_bundle(services, "cand-high-a", ep_high_a, revision=1)
+
+    # Profile declares missing high-price A FIRST, then boot-seeded low-price B.
+    services.auto_mode = auto_mode_mod.AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balanced",
+                "profiles": {
+                    "balanced": {"candidates": [{"model": "cand-high-a"}, {"model": "cand-boot-b"}]}
+                },
+            }
+        )
+    )
+
+    published_during_visibility = False
+
+    class _PublishingVisibilityResolver:
+        async def get_effective_required_role(self, model_id: str, default_role: str) -> str:
+            nonlocal published_during_visibility
+            if model_id == "cand-boot-b" and not published_during_visibility:
+                published_during_visibility = True
+                # A was already skipped by reachable(); publish A now while awaiting B's role!
+                services.live_routing_table.publish(bundle_high_a, services=services)
+            return default_role
+
+    services.model_visibility_resolver = _PublishingVisibilityResolver()
+
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()
+    user_id = "u-auto-vis-race"
+    ledger = SharedSpendLedger(backend, instance_id="inst-auto-vis-race")
+
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "auto-balanced",
+        "messages": [{"role": "user", "content": "hello " * 100}],
+        "max_tokens": 500,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=62,
+        read_at=0.0,
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+
+    class _NoExemptResolver:
+        async def is_exempt(self, _canonical_model: str) -> bool:
+            return False
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user={"user_id": user_id, "role": "pro", "is_admin": False, "spend_check": check},
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_NoExemptResolver(),
+        embedding_adapters={},
+    )
+    try:
+        admission = await gen.__anext__()
+        assert admission is not None
+        assert published_during_visibility is True
+        assert len(backend.rows) == 1
+        assert ledger.holdings()["active"] == 1
+        assert ledger.holdings()["queued"] == 0
+        snapshot_after = resolve_readonly_routing_snapshot(services, services.router)
+        expected_after = concurrency.request_cost_estimate(
+            request._body,
+            payload,
+            ["cand-high-a", "cand-boot-b"],
+            surface="chat",
+            router=services.router,
+            embedding_adapters={},
+            routing_snapshot=snapshot_after,
+        )
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert float(active_res.amount) == pytest.approx(float(expected_after), abs=1e-6)
+        assert active_res.amount > Decimal("0.100000")
+    finally:
+        await gen.aclose()
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+    assert limiter._slots[user_id].in_use == 0
+    assert INTERACTIVE_LOAD.in_flight("cand-high-a") == 0
+    assert INTERACTIVE_LOAD.in_flight("cand-boot-b") == 0
