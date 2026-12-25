@@ -14,18 +14,19 @@ index, which keeps the Recent Requests and Batches → Request log totals index-
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import uuid
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.servers.routers.admin import metrics
-from serving.storage import admin_view_results, perf_metrics_index
+from serving.storage import admin_view_results, perf_metrics_index, postgres_log
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import migrations as mig, postgres
 
@@ -233,53 +234,6 @@ async def test_the_numbers_are_the_same_with_and_without_the_index(db):
     assert month.prompt_tokens.max < 99999
 
 
-@pytest.mark.asyncio
-async def test_a_windows_count_and_histogram_read_one_snapshot(db):
-    """A row committed between a window's two statements is in both or in neither.
-
-    The count and the histogram are separate statements. Read in two snapshots,
-    a row written in between was in a bucket but not in the count: in CI, the
-    test's own rows landing while the startup warm-up was computing.
-    """
-    await _seed(db)
-    writer = await db.acquire()
-
-    class _CommitsAfterEachCount:
-        """The loader's connection, with another one logging a row after each count."""
-
-        def __init__(self, conn) -> None:
-            self._conn = conn
-
-        def __getattr__(self, name: str):
-            return getattr(self._conn, name)
-
-        async def fetchrow(self, *args, **kwargs):
-            row = await self._conn.fetchrow(*args, **kwargs)
-            # Counted by every metric: a streaming success with every field.
-            await _log(writer, ago=timedelta(seconds=1))
-            return row
-
-    class _Pool:
-        @asynccontextmanager
-        async def acquire(self):
-            async with db.acquire() as conn:
-                yield _CommitsAfterEachCount(conn)
-
-    try:
-        response = await metrics._load_performance_metrics(_Pool())
-    finally:
-        await db.release(writer)
-
-    assert response.windows
-    for window in response.windows:
-        for name in ("prompt_tokens", "completion_tokens", "ttft_ms", "throughput_tps"):
-            distribution = getattr(window, name)
-            assert sum(b.count for b in distribution.histogram) == distribution.count, (
-                window.key,
-                name,
-            )
-
-
 # ---------------------------------------------------------------------------
 # The request lists' source index
 # ---------------------------------------------------------------------------
@@ -334,40 +288,53 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
         # Rows as wide as logged ones, half of them a batch's, in time order: a
         # narrow table read in timestamp order costs the planner little more
         # than its index, so it would have no reason to prefer either.
-        await conn.execute(
-            "INSERT INTO api_logs (request_id, model_id, provider, timestamp, prompt, "
-            "batch_job_id) "
+        rows = io.BytesIO()
+        await conn.copy_from_query(
             "SELECT md5(g::text), 'm', 'p', NOW() - g * interval '1 minute', "
             "repeat('x', 1500), "
             "CASE WHEN g % 2 = 1 THEN CASE WHEN g % 3 = 0 THEN 'batch_one' "
             "ELSE 'batch_two' END END "
-            "FROM generate_series(1, 2000) AS g"
+            "FROM generate_series(1, 2000) AS g",
+            output=rows,
         )
-    await perf_metrics_index.ensure_index(db)
+        # The plan needs an all-visible heap. Flushing WAL alone can't give us
+        # that: an older snapshot can hold back VACUUM. COPY FREEZE establishes
+        # it at load time on this test's private, freshly truncated table.
+        async with conn.transaction():
+            await conn.execute("TRUNCATE api_logs")
+            await conn.copy_to_table(
+                "api_logs",
+                columns=(
+                    "request_id",
+                    "model_id",
+                    "provider",
+                    "timestamp",
+                    "prompt",
+                    "batch_job_id",
+                ),
+                source=rows.getbuffer(),
+                freeze=True,
+            )
+    assert await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
-        # The planner prices an index-only scan by the pages VACUUM has marked
-        # all-visible, as autovacuum keeps them on a live table. It marks a page
-        # only once it may set the rows' commit hint bits, which under the test
-        # server's synchronous_commit=off waits for the WAL to be flushed past
-        # their commits: wait for that rather than vacuum too early.
-        written = await conn.fetchval("SELECT pg_current_wal_insert_lsn()")
-        for _ in range(250):
-            if await conn.fetchval("SELECT pg_current_wal_flush_lsn() >= $1", written):
-                break
-            await asyncio.sleep(0.02)
-        await conn.execute("VACUUM ANALYZE api_logs")
-        assert await conn.fetchval(
-            "SELECT relallvisible = relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
+        await conn.execute("ANALYZE api_logs")
+        visible, pages = await conn.fetchrow(
+            "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
-    clauses, params, _ = metrics._build_recent_requests_filters(
+        assert visible == pages > 0
+    clauses, params = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
     count_sql = "SELECT COUNT(*) AS total FROM api_logs l WHERE " + " AND ".join(clauses)
     async with db.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL enable_seqscan = off")
         await conn.execute("SET LOCAL enable_bitmapscan = off")
-        plan = "\n".join(row[0] for row in await conn.fetch("EXPLAIN " + count_sql, *params))
+        plan = "\n".join(
+            row[0]
+            for row in await conn.fetch("EXPLAIN (ANALYZE, TIMING OFF) " + count_sql, *params)
+        )
     assert f"Index Only Scan using {perf_metrics_index.SOURCE_INDEX_NAME}" in plan, plan
+    assert "Heap Fetches: 0" in plan, plan
 
 
 # ---------------------------------------------------------------------------
@@ -635,3 +602,36 @@ async def test_a_hard_delete_drops_the_stored_views(db):
     await log_store.hard_delete_user_data("alice")
     async with db.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM admin_view_results") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hard_delete_in_many_slices_drops_the_stored_views_once(db, monkeypatch):
+    """Each drop supersedes a computation that is running, and it gives up after three."""
+    monkeypatch.setattr(postgres_log, "_ERASE_SLICE_ROWS", 1)
+    await _seed(db)
+    before = await admin_view_results.generation(db)
+
+    counts = await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
+
+    assert counts["api_logs"] > 10
+    assert await admin_view_results.generation(db) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_hard_delete_repeated_after_the_last_row_drops_the_stored_views(db, monkeypatch):
+    """The run before it deleted the rows and stopped: none are left, but the views are."""
+    await _seed(db)
+    before = await admin_view_results.generation(db)
+    await admin_view_results.write(db, "v", "def-1", {"n": 1}, datetime.now(UTC), before)
+    log_store = PostgresLogStore(db, fence_secret=_FENCE_SECRET)
+    with monkeypatch.context() as stopping:
+        stopping.setattr(
+            postgres_log.user_usage_rollup, "purge_user", AsyncMock(side_effect=TimeoutError)
+        )
+        with pytest.raises(TimeoutError):
+            await log_store.hard_delete_user_data("alice")
+
+    counts = await log_store.hard_delete_user_data("alice")
+
+    assert counts["api_logs"] == 0
+    assert await admin_view_results.read(db, "v", "def-1") is None

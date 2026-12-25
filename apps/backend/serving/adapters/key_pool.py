@@ -39,6 +39,12 @@ free passes (``SOLE_KEY_BACKOFF_THRESHOLD``) before it starts muting, then
 backs off from ``SOLE_KEY_BACKOFF_BASE_SECONDS`` up to the ``MUTE_SECONDS``
 ceiling as a sustained failure streak continues.
 
+**A refusal may be about the request.** Providers answer 402 and 403 for a bad
+key or account, and also for a single request they will not serve, whichever key
+carries it. So while a single caller has met them since the key last served
+anyone, they count, and mute the key, for that caller alone. From the second
+caller on they count for everyone.
+
 **Tier reservation.** Each key carries a ``min_role`` (default ``"free"`` — no
 reservation). A caller whose role does not meet a key's ``min_role`` never sees
 that key: it is filtered out of ``acquire``, out ``size``, and out of the
@@ -54,7 +60,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, TypeVar
 
@@ -78,6 +84,12 @@ _MUTABLE_4XX = frozenset({401, 402, 403, 408, 425, 429})
 # transient / provider-side: muting the sole remaining key on a blip would take
 # the route offline for no reason, so the last usable key is kept for those.
 _KEY_SPECIFIC_STATUSES = frozenset({401, 402, 403, 429})
+
+# The key-specific statuses that a provider also gives a single request: 403 for
+# a prompt its moderation refuses, 402 for an output limit that the remaining
+# credit does not cover. From one caller they do not tell which of the two it is
+# (see ``_Refusals``).
+_MAYBE_REQUEST_STATUSES = frozenset({402, 403})
 
 
 def should_mute_status(status_code: int) -> bool:
@@ -219,6 +231,21 @@ class KeyPoolEmpty(KeyPoolExhausted):
 
 
 @dataclass
+class _Refusals:
+    """The 402 and 403 answers a key gave since it last served anyone.
+
+    While a single caller has met them they may be about its requests. They then
+    count here instead of in ``_KeyState``, by the same rules, and mute the key for
+    that caller alone.
+    """
+
+    caller: str | None = None
+    met_by_others: bool = False
+    consecutive_failures: int = 0
+    cooldown_until: float = 0.0
+
+
+@dataclass
 class _KeyState:
     key: str
     cooldown_until: float = 0.0  # monotonic timestamp
@@ -231,6 +258,12 @@ class _KeyState:
     # request-scoped 4xx (never mute-worthy either way) leaves it untouched
     # since it says nothing about this key's own health.
     consecutive_failures: int = 0
+    refusals: _Refusals = field(default_factory=_Refusals)
+
+    def muted_for(self, caller: str | None, now: float) -> bool:
+        """Whether the key sits out at *now*, for everyone or for *caller* alone."""
+        own = self.refusals
+        return self.cooldown_until > now or (own.caller == caller and own.cooldown_until > now)
 
 
 @dataclass(slots=True)
@@ -265,11 +298,16 @@ class Lease:
     internal caller). ``release`` replays it so the sole-remaining-key backoff is
     judged against the keys *this* caller could have rotated to — a key reserved
     for a higher tier is not a fallback for a free-tier request.
+
+    ``caller`` is who the request is for (``req_ctx.caller``), or None for a
+    request nobody is behind. ``release`` tells one caller's refusals from
+    everyone's by it, which the affinity key cannot do: an account may hold many.
     """
 
     key_index: int
     affinity_key: str | None
     role: str | None = None
+    caller: str | None = None
 
 
 class KeyPool:
@@ -330,8 +368,8 @@ class KeyPool:
         with self._lock:
             return sum(1 for s in self._keys if not s.removed and _role_may_use(role, s))
 
-    def can_serve_role(self, role: str | None = None) -> bool:
-        """Whether ``acquire`` could hand *role* a key at this moment.
+    def can_serve_role(self, role: str | None = None, *, caller: str | None = None) -> bool:
+        """Whether ``acquire`` could hand *caller*, holding *role*, a key at this moment.
 
         Same question ``acquire`` answers, so cooldown counts: a pool whose only
         key for this caller is muted cannot serve it now, even though ``size``
@@ -340,7 +378,8 @@ class KeyPool:
         hard failure instead of a fallback.
         """
         with self._lock:
-            return self._pick_first_available_locked(time.monotonic(), role) is not None
+            now = time.monotonic()
+            return self._pick_first_available_locked(now, role, caller=caller) is not None
 
     def snapshot_keys(self) -> list[str]:
         """Return a snapshot of every active key currently in the pool."""
@@ -482,6 +521,7 @@ class KeyPool:
         *,
         role: str | None = None,
         exclude: Collection[int] = (),
+        caller: str | None = None,
     ) -> tuple[str, Lease]:
         """Return (api_key, lease) for the caller, creating affinity as needed.
 
@@ -498,6 +538,9 @@ class KeyPool:
         rebinds the caller onto the key that ends up serving the request instead
         of sending its next request back to the one that just failed.
 
+        *caller* goes into the lease for ``release``. A key muted for that caller
+        alone is passed over like one muted for everyone.
+
         Raises:
             KeyPoolEmpty: if the pool holds no key at all, whatever the caller's
                 role or exclusions.
@@ -511,14 +554,14 @@ class KeyPool:
             now = time.monotonic()
             self._maybe_sweep_locked(now)
 
-            idx = self._bound_key_locked(affinity_key, now, role, exclude)
+            idx = self._bound_key_locked(affinity_key, now, role, exclude, caller)
             if idx is not None:
-                return self._keys[idx].key, Lease(idx, affinity_key, role)
+                return self._keys[idx].key, Lease(idx, affinity_key, role, caller)
             if affinity_key is not None:
                 # Drop stale or unusable affinity; we'll re-pick below.
                 self._affinity.pop(affinity_key, None)
 
-            idx = self._pick_first_available_locked(now, role, exclude)
+            idx = self._pick_first_available_locked(now, role, exclude, caller)
             if idx is None:
                 prefix = (
                     f"No usable API key for provider {self._provider_label!r} "
@@ -530,7 +573,7 @@ class KeyPool:
                 # real endpoint failure and must never be excused from endpoint
                 # health, however healthy the pool looks to some other tier whose
                 # reserved key this caller never touched.
-                if self._pick_first_available_locked(now, role) is not None:
+                if self._pick_first_available_locked(now, role, caller=caller) is not None:
                     raise KeyPoolExhausted(
                         prefix + "every key the caller may use was already tried by this request"
                     )
@@ -544,15 +587,15 @@ class KeyPool:
                 # question stands: "this endpoint is down" or "this endpoint has
                 # nothing for your tier"? If an unrestricted caller could still be
                 # served, the pool is healthy and only this caller is shut out.
-                serves_someone = self._pick_first_available_locked(now, None) is not None
-                error = KeyPoolRoleRestricted if serves_someone else KeyPoolExhausted
+                unrestricted = self._pick_first_available_locked(now, None, caller=caller)
+                error = KeyPoolExhausted if unrestricted is None else KeyPoolRoleRestricted
                 raise error(
                     prefix + "every key the caller may use is muted or reserved for a higher tier"
                 )
 
             if affinity_key is not None:
                 self._record_affinity_locked(affinity_key, idx, now, role)
-            return self._keys[idx].key, Lease(idx, affinity_key, role)
+            return self._keys[idx].key, Lease(idx, affinity_key, role, caller)
 
     def acquire_with(
         self,
@@ -561,6 +604,7 @@ class KeyPool:
         *,
         role: str | None = None,
         exclude: Collection[int] = (),
+        caller: str | None = None,
     ) -> tuple[str, Lease, T] | None:
         """Return ``(api_key, lease, admitted)`` for the first key *admit* takes, or None.
 
@@ -580,8 +624,8 @@ class KeyPool:
         with self._lock:
             now = time.monotonic()
             self._maybe_sweep_locked(now)
-            bound = self._bound_key_locked(affinity_key, now, role, exclude)
-            order = self._usable_in_order_locked(now, role, exclude)
+            bound = self._bound_key_locked(affinity_key, now, role, exclude, caller)
+            order = self._usable_in_order_locked(now, role, exclude, caller)
             if bound is not None:
                 order = [bound, *(i for i in order if i != bound)]
             for idx in order:
@@ -590,11 +634,16 @@ class KeyPool:
                     continue
                 if affinity_key is not None and bound is None:
                     self._record_affinity_locked(affinity_key, idx, now, role)
-                return self._keys[idx].key, Lease(idx, affinity_key, role), admitted
+                return self._keys[idx].key, Lease(idx, affinity_key, role, caller), admitted
             return None
 
     def _bound_key_locked(
-        self, affinity_key: str | None, now: float, role: str | None, exclude: Collection[int]
+        self,
+        affinity_key: str | None,
+        now: float,
+        role: str | None,
+        exclude: Collection[int],
+        caller: str | None,
     ) -> int | None:
         """Return the key *affinity_key* is bound to, if this call may still use it.
 
@@ -625,7 +674,7 @@ class KeyPool:
             now < existing.expires_at
             and existing.role == role
             and not bound.removed
-            and bound.cooldown_until <= now
+            and not bound.muted_for(caller, now)
             and existing.key_index not in exclude
             and _role_may_use(role, bound)
         ):
@@ -633,9 +682,13 @@ class KeyPool:
         return None
 
     def _usable_in_order_locked(
-        self, now: float, role: str | None = None, exclude: Collection[int] = ()
+        self,
+        now: float,
+        role: str | None = None,
+        exclude: Collection[int] = (),
+        caller: str | None = None,
     ) -> list[int]:
-        """Return every key *role* may use now, in the order selection prefers them.
+        """Return every key *caller*, holding *role*, may use now, in the order of preference.
 
         The order of :meth:`_pick_first_available_locked`, which takes the first.
         """
@@ -643,28 +696,38 @@ class KeyPool:
             (-ROLE_RANK.get(state.min_role, 0), i)
             for i, state in enumerate(self._keys)
             if not state.removed
-            and state.cooldown_until <= now
+            and not state.muted_for(caller, now)
             and i not in exclude
             and _role_may_use(role, state)
         )
         return [i for _, i in candidates]
 
-    def is_key_usable_now(self, raw_key: str, *, role: str | None = None) -> bool:
-        """Return whether *raw_key* remains unrevoked, unmuted, and permitted for *role*."""
+    def is_key_usable_now(
+        self, raw_key: str, *, role: str | None = None, caller: str | None = None
+    ) -> bool:
+        """Return whether *caller*, holding *role*, may still use *raw_key*.
+
+        That is, whether the key is not revoked, not muted and not reserved for a
+        higher tier.
+        """
         with self._lock:
             now = time.monotonic()
             return any(
                 not state.removed
-                and state.cooldown_until <= now
+                and not state.muted_for(caller, now)
                 and state.key == raw_key
                 and _role_may_use(role, state)
                 for state in self._keys
             )
 
     def _pick_first_available_locked(
-        self, now: float, role: str | None = None, exclude: Collection[int] = ()
+        self,
+        now: float,
+        role: str | None = None,
+        exclude: Collection[int] = (),
+        caller: str | None = None,
     ) -> int | None:
-        """Return the index of the best key *role* may use, or None.
+        """Return the index of the best key *caller*, holding *role*, may use, or None.
 
         Sequential selection: traffic concentrates on the earliest key that is
         neither removed nor muted, and only advances to a later key once the
@@ -676,7 +739,7 @@ class KeyPool:
         the capacity set aside for it before falling back to the shared keys the
         lower tiers depend on.
         """
-        return next(iter(self._usable_in_order_locked(now, role, exclude)), None)
+        return next(iter(self._usable_in_order_locked(now, role, exclude, caller)), None)
 
     def _record_affinity_locked(
         self,
@@ -745,6 +808,10 @@ class KeyPool:
           additional consecutive failure, capped at ``MUTE_SECONDS`` — tolerant
           of a momentary blip, still self-protecting against a sustained outage
           or genuinely exhausted key.
+        - A 402 or 403 that only the lease's caller has met since the key last
+          served anyone may be about the request, so it counts and mutes as above
+          for that caller alone. A second caller's counts for everyone at once, as
+          does one with no caller.
 
         A total outage still converges on a fully muted pool, one key per
         request: each request rotates through the keys that are up, and the last
@@ -773,12 +840,24 @@ class KeyPool:
         if not should_mute_status(status_code):
             if 200 <= status_code < 300:
                 with self._lock:
-                    self._keys[lease.key_index].consecutive_failures = 0
+                    state = self._keys[lease.key_index]
+                    state.consecutive_failures = 0
+                    state.refusals = _Refusals()
             return ReleaseOutcome.PROPAGATE
         with self._lock:
             now = time.monotonic()
             state = self._keys[lease.key_index]
-            state.consecutive_failures += 1
+            # Where this failure counts: for everyone, or for this caller alone.
+            streak: _KeyState | _Refusals = state
+            if status_code in _MAYBE_REQUEST_STATUSES and lease.caller is not None:
+                refusals = state.refusals
+                if refusals.caller is None:
+                    refusals.caller = lease.caller
+                elif refusals.caller != lease.caller:
+                    refusals.met_by_others = True
+                if not refusals.met_by_others:
+                    streak = refusals
+            streak.consecutive_failures += 1
 
             # Rotate before muting: somewhere untried to go means this failure
             # costs the request one retry, not the key its place in the pool.
@@ -790,45 +869,46 @@ class KeyPool:
             # to use before it can fail, so its ``tried`` always holds at least
             # this lease. Such a caller cannot rotate, and falls straight to the
             # mute path below.
-            if tried and self._has_other_usable_key_locked(lease.key_index, now, lease.role, tried):
+            if tried and self._has_other_usable_key_locked(lease, now, tried):
                 return ReleaseOutcome.ROTATED
 
-            is_sole_key = not self._has_other_usable_key_locked(lease.key_index, now, lease.role)
+            is_sole_key = not self._has_other_usable_key_locked(lease, now)
 
             if not is_key_specific_status(status_code):
                 if is_sole_key:
                     # Transient error on the only usable key — keep it in service.
                     return ReleaseOutcome.PROPAGATE
-                state.cooldown_until = now + self.MUTE_SECONDS
+                streak.cooldown_until = now + self.MUTE_SECONDS
                 return ReleaseOutcome.MUTED
 
             if is_sole_key:
-                if state.consecutive_failures <= self.SOLE_KEY_BACKOFF_THRESHOLD:
+                if streak.consecutive_failures <= self.SOLE_KEY_BACKOFF_THRESHOLD:
                     # A couple of free passes — there's no key to rotate to
                     # anyway, so a single blip shouldn't cost a blackout.
                     return ReleaseOutcome.PROPAGATE
                 backoff_step = min(
-                    state.consecutive_failures - self.SOLE_KEY_BACKOFF_THRESHOLD - 1,
+                    streak.consecutive_failures - self.SOLE_KEY_BACKOFF_THRESHOLD - 1,
                     8,  # 2**8 * BASE already exceeds MUTE_SECONDS; caps the exponent
                 )
                 duration = min(
                     self.SOLE_KEY_BACKOFF_BASE_SECONDS * (2**backoff_step),
                     self.MUTE_SECONDS,
                 )
-                state.cooldown_until = now + duration
+                streak.cooldown_until = now + duration
                 return ReleaseOutcome.MUTED
 
-            state.cooldown_until = now + self.MUTE_SECONDS
+            streak.cooldown_until = now + self.MUTE_SECONDS
             return ReleaseOutcome.MUTED
 
     def _has_other_usable_key_locked(
-        self, exclude_idx: int, now: float, role: str | None, tried: Collection[int] = ()
+        self, lease: Lease, now: float, tried: Collection[int] = ()
     ) -> bool:
-        """Whether another key *role* may use is active and not muted.
+        """Whether another key the leaseholder may use is active and not muted.
 
-        Judged from the leaseholder's perspective: a key reserved above *role*
+        Judged from the leaseholder's perspective: a key reserved above its role
         is not somewhere this caller can rotate to, so it must not cancel the
         sole-key protection that keeps the caller's last key in service. Keys in
         *tried* do not count either: this request just watched them fail.
         """
-        return bool(self._usable_in_order_locked(now, role, {exclude_idx, *tried}))
+        exclude = {lease.key_index, *tried}
+        return bool(self._usable_in_order_locked(now, lease.role, exclude, lease.caller))

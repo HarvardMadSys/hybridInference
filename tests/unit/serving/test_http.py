@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -141,7 +143,7 @@ def _fake_session_with_script(script: list):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["disconnect", "reset", "broken_pipe"])
-async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure):
+async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, caplog, failure):
     """A stale pooled socket fails in the connect phase, before any response
     byte: as a ServerDisconnectedError, or as a ClientOSError when the upstream
     reset it (ECONNRESET) or we wrote into it after a half-close (EPIPE). It
@@ -153,9 +155,11 @@ async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
 
     lines: list[str] = []
-    async for line in client.stream_post("http://example/sse", json={}, mode="sse"):
+    async for line in client.stream_post("http://u:made-up@example/sse", json={}, mode="sse"):
         lines.append(line)
 
+    assert "stream_post http://example/sse; retrying" in caplog.text
+    assert "made-up" not in caplog.text
     assert len(cms) == 2  # first attempt failed, retry succeeded
     assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
     assert cms[1].entered is True and cms[1].exited is True
@@ -456,6 +460,143 @@ def test_other_errors_are_not_upstream_timeouts(status, body):
     assert not isinstance(
         upstream_status_error(_ErrorResp(status, body), body), UpstreamRequestTimedOut
     )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "scheme"),
+    [("Authorization", "Bearer "), ("x-api-key", ""), ("x-goog-api-key", ""), ("api-key", "")],
+)
+async def test_an_upstream_error_does_not_repeat_the_key_it_was_sent(header, scheme):
+    """Each header an adapter sends its key in; this key has no prefix a scrubber knows."""
+    from aiohttp import web
+
+    carried = "0123456789abcdef.lab-server"
+
+    async def refuse(request: web.Request) -> web.Response:
+        seen = request.headers[header].removeprefix("Bearer ")
+        return web.json_response(
+            {"error": {"message": f"{seen} may not use this model"}},
+            status=403,
+            reason=f"{seen} refused",
+        )
+
+    app = web.Application()
+    app.router.add_post("/", refuse)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"
+    client = AsyncHTTPClient()
+    try:
+        with pytest.raises(aiohttp.ClientResponseError) as answered:
+            await client.json_post(url, json={}, headers={header: scheme + carried})
+        with pytest.raises(aiohttp.ClientResponseError) as streamed:
+            async for _ in client.stream_post(url, json={}, headers={header: scheme + carried}):
+                pass
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+    for error in (answered.value, streamed.value):
+        assert json.loads(error.error_body)["error"]["message"] == "*** may not use this model"
+        assert (error.status, error.message) == (403, "*** refused")
+
+
+@pytest.mark.unit
+def test_a_placeholder_sent_as_a_key_is_left_in_an_upstream_error():
+    """``EMPTY`` goes to servers that ask for no key; messages use the word."""
+    from serving.http import upstream_status_error
+
+    body = '{"error": {"message": "messages must not be EMPTY"}}'
+    resp = _ErrorResp(400, body)
+    resp.request_info = SimpleNamespace(headers={"Authorization": "Bearer EMPTY"})
+
+    assert upstream_status_error(resp, body).error_body == body
+
+
+async def _answered(answer):
+    """What ``json_post`` returns for a 200 with *answer*, in which KEY is the key it was sent."""
+    from aiohttp import web
+
+    async def reply(request: web.Request) -> web.Response:
+        text = json.dumps(answer).replace("KEY", request.headers["x-api-key"])
+        return web.Response(text=text, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_post("/", reply)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"
+    client = AsyncHTTPClient()
+    try:
+        return await client.json_post(url, json={}, headers={"x-api-key": "test-upstream-key"})
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"error": {"message": "KEY may not use this model", "code": 403}},
+        {"error": "KEY may not use this model", "choices": [], "usage": {"total_tokens": 0}},
+        {"choices": [{"finish_reason": "error", "error": {"message": "KEY was refused"}}]},
+        {"type": "error", "error": {"type": "permission_error", "message": "KEY was refused"}},
+        {"Code": 403, "Error": "KEY was refused"},
+        {"detail": [{"loc": ["header", "x-api-key"], "input": "KEY"}]},
+        ["KEY was refused"],
+    ],
+    ids=["error", "no-choices", "choice", "messages", "code", "detail", "list"],
+)
+async def test_an_error_in_a_200_does_not_repeat_the_key_it_was_sent(answer):
+    """Every adapter reads its answers here; what else the error says is kept."""
+    assert await _answered(answer) == json.loads(json.dumps(answer).replace("KEY", "***"))
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"choices": [{"message": {"content": "KEY"}, "error": None}], "error": None},
+        {"object": "list", "data": [{"index": 0, "embedding": "KEY"}]},
+        {"candidates": [{"content": {"parts": [{"text": "KEY"}]}}]},
+        {"type": "message", "content": [{"type": "text", "text": "KEY"}]},
+    ],
+    ids=["completion", "embedding", "gemini", "messages"],
+)
+async def test_a_result_is_returned_as_it_came(answer):
+    """Only an error is searched for the key."""
+    assert await _answered(answer) == json.loads(
+        json.dumps(answer).replace("KEY", "test-upstream-key")
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_the_debug_lines_of_a_stream_leave_out_the_key_it_was_sent(monkeypatch, caplog):
+    """An error in it may repeat the key, and a read may end in the middle of the key."""
+    event = 'data: {"error": "test-upstream-key was refused"}'
+    reads = [event[:25].encode(), f"{event[25:]}\n\n".encode()]
+    ensure, _cms = _fake_session_with_script([reads])
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
+    caplog.set_level(logging.DEBUG, logger="serving.http")
+
+    lines = AsyncHTTPClient.shared().stream_post(
+        "http://example/sse", json={}, headers={"x-api-key": "test-upstream-key"}
+    )
+
+    assert [line async for line in lines] == [event]  # what an adapter makes of it is its own
+    assert caplog.text.count("*** was refused") == 3
+    assert "test-up" not in caplog.text
+    assert "stream-key" not in caplog.text
 
 
 @pytest.mark.unit

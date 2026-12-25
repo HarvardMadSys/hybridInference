@@ -14,6 +14,7 @@ import re
 import time
 import uuid
 from collections import deque
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -26,10 +27,11 @@ from serving.utils.token_utils import (
     optional_token_count,
     usage_count,
 )
+from serving.utils.tokens import estimate_prompt_tokens_bounded
 from serving.utils.tool_json import loads_tool_json
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncGenerator, Iterator
 
     from serving.stream import StreamChunk
 
@@ -168,6 +170,9 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
     # sent but is no message: the translator skips it, so it neither ends the
     # leading run nor stands between a system message and its user turn.
     previous = -1
+    # Index in `kept` of the user message last replaced by a copy, which further
+    # reminders extend.
+    copied = -1
     for message in messages:
         if not isinstance(message, dict):
             kept.append(message)
@@ -187,8 +192,11 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
             hoisted.extend(blocks)
         elif blocks:
             reminders = [_as_system_reminder(b) for b in blocks]
-            if kept[previous].get("role") == "user":
+            if copied == previous:
+                kept[previous]["content"].extend(reminders)
+            elif kept[previous].get("role") == "user":
                 kept[previous] = _with_reminders(kept[previous], reminders, at_end=True)
+                copied = previous
             else:
                 pending.extend(reminders)
     if pending:
@@ -658,7 +666,9 @@ def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
         # the policy lives at the call site that knows which model was picked,
         # and the adapter still gates on `supported_params` on the way out.
         params["reasoning_effort"] = body["reasoning_effort"]
-    # thinking and other Anthropic-only top-level fields are silently dropped.
+    elif body.get("thinking") == {"type": "disabled"}:
+        # An explicit switch-off can be represented on compatible routes.
+        params["thinking"] = {"type": "disabled"}
     return params
 
 
@@ -1692,3 +1702,119 @@ def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int
         # Counts are cumulative, so a later 0 never replaces an earlier count.
         if count or (count == 0 and field not in usage):
             usage[field] = count
+
+
+# ---------------------------------------------------------------------------
+# One Messages call over a chat backend, whole or streamed
+# ---------------------------------------------------------------------------
+
+
+def messages_from_chat(
+    oai_resp: Any, body: dict[str, Any], usage_sink: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Return the Anthropic response to *body* for the chat response *oai_resp*.
+
+    ``usage_sink``, when given, receives what the Anthropic response has no
+    field for and the router logs and bills: the upstream's OpenAI-shaped counts
+    under ``OPENAI_USAGE_SINK_KEY`` and its ``_routing`` under ``ROUTING_SINK_KEY``.
+    """
+    resp = openai_response_to_anthropic(
+        oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
+    )
+    if usage_sink is not None and isinstance(oai_resp, dict):
+        upstream_usage = oai_resp.get("usage")
+        if isinstance(upstream_usage, dict) and upstream_usage:
+            usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
+        upstream_routing = oai_resp.get("_routing")
+        if isinstance(upstream_routing, dict) and upstream_routing:
+            usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
+    return resp
+
+
+async def stream_messages_from_chat(
+    upstream: AsyncGenerator[StreamChunk, None],
+    body: dict[str, Any],
+    oai_messages: list[dict[str, Any]],
+    oai_params: dict[str, Any],
+    usage_sink: dict[str, Any] | None,
+) -> AsyncGenerator[bytes, None]:
+    """Yield the Anthropic SSE frames answering *body* from the chat stream *upstream*.
+
+    ``usage_sink`` receives the Anthropic counts and, when the upstream reported
+    them, what :func:`messages_from_chat` hands over. Before the first event it
+    also receives, under ``INPUT_SEED_SINK_KEY``, the estimate message_start is
+    seeded with. *upstream* is owned here: it is closed on every exit.
+    """
+    sink = usage_sink if usage_sink is not None else {}
+    # Seed message_start.usage.input_tokens with an estimate: OpenAI streams
+    # report prompt tokens only in the final chunk, but Anthropic clients
+    # read input usage from message_start. The exact count replaces this in
+    # the terminal message_delta once the upstream reports it. Counted as
+    # count_tokens counts the request, but without earlier turns' reasoning
+    # and tool calls: the messages plus the serialized tool definitions,
+    # which are input too, and often most of a coding agent's prompt.
+    # Bounded, because this runs on the event loop for every
+    # streamed turn, and a full encode of a coding agent's context took tens
+    # of milliseconds there: exact up to INLINE_ESTIMATE_MAX_CHARS of text,
+    # sampled beyond.
+    tools = oai_params.get("tools")
+    try:
+        input_estimate = estimate_prompt_tokens_bounded(
+            oai_messages, extra_texts=(json.dumps(tools, ensure_ascii=False),) if tools else ()
+        )
+    except Exception:
+        input_estimate = 0
+    # A guess, not a count: declared so that a stream cut off after
+    # message_start is billed from the router's own estimate of the
+    # request rather than from this number.
+    sink[INPUT_SEED_SINK_KEY] = input_estimate
+    translator = OpenAIToAnthropicStreamTranslator(
+        model=body.get("model", ""),
+        input_tokens_estimate=input_estimate,
+        stop_sequences=body.get("stop_sequences"),
+    )
+    # ``async for`` alone does not close the owned upstream generator when
+    # this generator is closed early (client disconnect / consumer aclose).
+    # ``aclosing`` makes the inner ``finally`` run on every exit -- normal
+    # end, upstream error, cancellation and GeneratorExit -- instead of
+    # leaving the provider stream to the event loop's finalizer.
+    async with aclosing(upstream) as chunks:
+        try:
+            async for chunk in chunks:
+                frames = list(translator.feed(chunk))
+                if translator.routing is not None:
+                    sink[ROUTING_SINK_KEY] = translator.routing
+                if translator.attempt_started_at is not None:
+                    sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
+                for frame in frames:
+                    yield frame
+        except BaseException as exc:
+            # A router's error names the route it failed on.
+            routing = translator.routing
+            exc_routing = getattr(exc, "_routing", None)
+            if isinstance(exc_routing, dict) and exc_routing:
+                routing, _ = merge_stream_routing_chunk(routing, exc_routing)
+            if routing is not None:
+                sink[ROUTING_SINK_KEY] = routing
+            # The upstream failed mid-stream. Emit content the translator
+            # had already received (deferred behind a tool block) before
+            # unwinding, but never run finalize(): a failed stream must not
+            # end with a fabricated message_delta/message_stop. Not on a
+            # cancellation or a closed generator, which must not yield: the
+            # client is gone and the upstream did not fail.
+            if isinstance(exc, Exception):
+                for frame in translator.abort():
+                    yield frame
+            raise
+    # Hand the accumulated usage to the router's DB-logging step. The
+    # upstream has finished and finalize() changes no count, so this is
+    # done before the terminal events are yielded: a client that leaves
+    # while they are in flight still gets its exact usage logged. The cache
+    # counts are there only when reported: an absent one written as zero
+    # would turn an unknown into a measured miss in /v1/messages logging.
+    sink.update(translator.usage)
+    openai_usage = translator.openai_usage
+    if openai_usage is not None:
+        sink[OPENAI_USAGE_SINK_KEY] = openai_usage
+    for frame in translator.finalize():
+        yield frame

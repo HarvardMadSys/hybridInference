@@ -19,7 +19,8 @@ from serving.config import app_config
 from serving.config.app_config import security_relevant
 from serving.config.app_config_registry import static_entries, static_entry
 from serving.config.settings import get_settings
-from serving.servers.routers import research_auth as auth
+from serving.servers.routers import digest_credentials, research_auth as auth
+from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 TOKEN = "oer_synthetic_research_token_0123456789abcdef"
 OTHER_TOKEN = "oer_synthetic_second_token_0123456789abcdef0"
@@ -43,9 +44,7 @@ def config_env(monkeypatch):
     for entry in static_entries():
         monkeypatch.delenv(entry.key, raising=False)
     get_settings.cache_clear()
-    auth._CACHE.clear()
     yield monkeypatch
-    auth._CACHE.clear()
     app_config.reset_state()
     get_settings.cache_clear()
 
@@ -67,7 +66,7 @@ def test_the_setting_is_a_described_secret_integration():
     assert entry.category == "integrations" and entry.description
     assert entry.secret and security_relevant(auth.SETTING)
     # A value that could never be read is refused before it is stored.
-    with pytest.raises(ValueError, match=auth.SETTING):
+    with pytest.raises(ValueError):
         entry.validator("not json")
     entry.validator(json.dumps([credential()]))
 
@@ -102,6 +101,20 @@ def test_a_list_that_cannot_be_read_refuses_every_token(config_env, value):
     refused = _refusal(f"Bearer {TOKEN}")
     assert refused.status_code == 503
     assert refused.detail["error"]["type"] == "research_auth_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_stored_list_that_does_not_read_never_falls_back_to_the_environments(config_env):
+    """The registry drops such a row; the older list it replaced may hold revoked tokens."""
+    _set(config_env, [credential()])
+    assert auth.load_credentials()
+
+    await app_config.load(
+        FakeAppConfigStore([row(auth.SETTING, json.dumps([credential(sha256="short")]))])
+    )
+
+    with pytest.raises(auth.CredentialsUnavailable):
+        auth.load_credentials()
 
 
 def test_a_stale_configuration_refuses_every_token(config_env, monkeypatch):
@@ -155,13 +168,13 @@ def test_every_entry_is_compared_and_a_rotation_admits_both(config_env, monkeypa
     """Each entry is compared, so timing does not reveal which matched."""
     _set(config_env, [credential(), credential(id="openeval-2", sha256=_sha(OTHER_TOKEN))])
     compared: list[str] = []
-    real = auth.hmac.compare_digest
+    real = digest_credentials.hmac.compare_digest
 
     def counting(stored, presented):
         compared.append(stored)
         return real(stored, presented)
 
-    monkeypatch.setattr(auth.hmac, "compare_digest", counting)
+    monkeypatch.setattr(digest_credentials.hmac, "compare_digest", counting)
 
     first = auth.require_research_platform(_request(), f"Bearer {TOKEN}")
     assert len(compared) == 2

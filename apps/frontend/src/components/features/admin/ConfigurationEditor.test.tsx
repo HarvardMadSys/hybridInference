@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2041,7 +2040,7 @@ describe('backup and restore', () => {
     await renderTab(config);
     const alerts = section('Alerts');
     expect(
-      await within(alerts).findByText('1 of 1 registered process has applied revision 7', {
+      await within(alerts).findByText('Revision 7 applied on 1 of 1 reporting processes', {
         exact: false,
       }),
     ).toBeInTheDocument();

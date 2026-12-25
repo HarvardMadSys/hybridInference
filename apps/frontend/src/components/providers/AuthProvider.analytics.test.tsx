@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 //
 // A document running the analytics counter never becomes a signed-in one
 // (src/components/analytics/PublicAnalytics.tsx). Its own file: the document's

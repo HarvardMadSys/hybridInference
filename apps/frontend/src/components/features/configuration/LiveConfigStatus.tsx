@@ -69,6 +69,9 @@ export function describeInstance(
 function heartbeat(instance: LiveGroupInstance): string {
   const age = instance.heartbeat_age_seconds;
   if (age === null) return '—';
+  if (age >= 86400) return `${Math.floor(age / 86400)} d ago`;
+  if (age >= 3600) return `${Math.floor(age / 3600)} h ago`;
+  if (age >= 60) return `${Math.floor(age / 60)} min ago`;
   return age < 1 ? 'just now' : `${Math.round(age)} s ago`;
 }
 
@@ -112,7 +115,7 @@ function InstanceCard({
               <span className="ml-1 font-sans text-[11px] text-gray-500">(this one)</span>
             ) : null}
           </p>
-          <p className="text-[11px] text-gray-500">
+          <p className="break-all text-[11px] text-gray-500">
             {instance.host ?? '—'} · build {instance.build}
           </p>
         </div>
@@ -139,123 +142,165 @@ function InstanceCard({
   );
 }
 
-function GroupStatus({ group, status }: { group: LiveGroupStatus; status: LiveStatus }) {
+function ProcessDetails({
+  instances,
+  revision,
+  epoch,
+  stale = false,
+}: {
+  instances: LiveGroupInstance[];
+  revision: number | null;
+  epoch: string | null;
+  stale?: boolean;
+}) {
   const narrow = useNarrow();
-  const revision = (group.version ?? status.version)?.revision ?? null;
-  const epoch = (group.version ?? status.version)?.epoch ?? null;
-  const coverage = group.coverage;
-  const instances = group.instances.filter((instance) => instance.lifecycle !== 'stopped');
   const standings = instances.map((instance) => describeInstance(instance, revision, epoch));
-  const needsAttention =
-    coverage.failed > 0 ||
-    coverage.unsupported > 0 ||
-    coverage.unknown > 0 ||
-    standings.some((standing) => standing.tone === 'bad' || standing.tone === 'warn');
-  const [showDetails, setShowDetails] = useState(needsAttention);
+  const needsAttention = standings.some(({ tone }) => tone === 'bad' || tone === 'warn');
+  const [open, setOpen] = useState(!stale);
+  return (
+    <details
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="rounded border border-gray-100 bg-white"
+    >
+      <summary
+        className={`cursor-pointer select-none px-2.5 py-2 text-[12px] font-medium ${stale ? 'bg-amber-50 text-amber-800' : 'text-gray-700'}`}
+      >
+        {stale
+          ? `Missing heartbeats (${instances.length}) — status unknown`
+          : `Reporting processes (${instances.length})${needsAttention ? ' — needs attention' : ''}`}
+      </summary>
+      {open ? (
+        <div className="space-y-2 border-t border-gray-100 px-2.5 py-2.5">
+          {stale ? (
+            <p className="text-[12px] text-gray-700">
+              These processes may still be serving requests. Revisions below are from their last
+              reports.
+            </p>
+          ) : null}
+          {narrow ? (
+            <div className="space-y-2">
+              {instances.map((instance, index) => (
+                <InstanceCard
+                  key={instance.instance_id}
+                  instance={instance}
+                  standing={standings[index]}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded border border-gray-100">
+              <table className="min-w-full text-left">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th scope="col" className={TABLE_HEAD_CELL}>
+                      Process
+                    </th>
+                    <th scope="col" className={TABLE_HEAD_CELL}>
+                      State
+                    </th>
+                    <th scope="col" className={TABLE_HEAD_CELL}>
+                      Revision
+                    </th>
+                    <th scope="col" className={TABLE_HEAD_CELL}>
+                      Heartbeat
+                    </th>
+                    <th scope="col" className={TABLE_HEAD_CELL}>
+                      Notes
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {instances.map((instance, index) => {
+                    const report = instance.status ?? {};
+                    return (
+                      <tr key={instance.instance_id}>
+                        <td className={TABLE_CELL}>
+                          <span className="font-mono text-[12px]">{instance.instance_id}</span>
+                          {instance.this_process ? (
+                            <span className="ml-1 text-[11px] text-gray-500">(this one)</span>
+                          ) : null}
+                          <div className="text-[11px] text-gray-500">
+                            {instance.host ?? '—'} · build {instance.build}
+                          </div>
+                        </td>
+                        <td className={TABLE_CELL}>
+                          <span className={`${PILL} ${TONE_CLASS[standings[index].tone]}`}>
+                            {standings[index].label}
+                          </span>
+                        </td>
+                        <td className={`${TABLE_CELL} tabular-nums`}>
+                          {report.reconciled_revision ?? '—'}
+                          <span className="text-[11px] text-gray-500">
+                            {' '}
+                            (checked {report.checked_revision ?? '—'})
+                          </span>
+                        </td>
+                        <td className={TABLE_CELL}>{heartbeat(instance)}</td>
+                        <td className={`${TABLE_CELL} text-[12px]`}>
+                          {instanceNotes(instance).join('; ') || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : null}
+    </details>
+  );
+}
+
+function GroupStatus({ group, status }: { group: LiveGroupStatus; status: LiveStatus }) {
+  const version = group.version ?? status.version;
+  const revision = version?.revision ?? null;
+  const epoch = version?.epoch ?? null;
+  const { coverage } = group;
+  const registered = group.instances.filter((instance) => instance.lifecycle !== 'stopped');
+  const reporting = registered.filter((instance) => !instance.stale);
+  const stale = registered.filter((instance) => instance.stale);
+  // The server also counts missing heartbeats as unknown. Keep fresh reports
+  // with an unknown epoch or state visible in the reporting group.
+  const unknown = coverage.unknown - stale.length;
   return (
     <div className="space-y-2">
       <p className="text-[12px] text-gray-700">
         <span className="font-medium text-gray-900">{group.name}</span>{' '}
         <span className="text-gray-500">v{group.schema_version}</span> — {contractText(group)}
       </p>
-      {group.contract?.active ? (
-        <p className="text-[12px] text-gray-700" role="status">
-          {coverage.converged} of {coverage.registered} registered{' '}
-          {coverage.registered === 1 ? 'process has' : 'processes have'} applied revision{' '}
-          {revision ?? '—'}
-          {coverage.unknown > 0 ? `; ${coverage.unknown} unknown` : ''}
-          {coverage.failed > 0 ? `; ${coverage.failed} failed` : ''}
-          {coverage.unsupported > 0 ? `; ${coverage.unsupported} unsupported` : ''}.
-        </p>
-      ) : null}
-      <details
-        open={showDetails}
-        onToggle={(event) => setShowDetails(event.currentTarget.open)}
-        className="rounded border border-gray-100 bg-white"
-      >
-        <summary className="cursor-pointer select-none px-2.5 py-2 text-[11px] font-medium text-gray-700">
-          Process details ({instances.length}){needsAttention ? ' — needs attention' : ''}
-        </summary>
-        <div className="space-y-2 border-t border-gray-100 px-2.5 py-2.5">
-          <p className="text-[11px] text-gray-500">
-            Coverage is not verified: a process on an older build does not register here. Compare
-            with the deployment&apos;s own process list.
+      <div role="status" className="text-[12px] text-gray-700">
+        {registered.length === 0 ? (
+          <p>No processes are registered.</p>
+        ) : coverage.live === 0 ? (
+          <p className="font-medium text-amber-800">
+            No recent heartbeats. Configuration status is unknown.
           </p>
-          {instances.length > 0 ? (
-            narrow ? (
-              <div className="space-y-2">
-                {instances.map((instance, index) => (
-                  <InstanceCard
-                    key={instance.instance_id}
-                    instance={instance}
-                    standing={standings[index]}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="overflow-x-auto rounded border border-gray-100">
-                <table className="min-w-full text-left">
-                  <thead className="bg-gray-50">
-                    <tr>
-                      <th scope="col" className={TABLE_HEAD_CELL}>
-                        Process
-                      </th>
-                      <th scope="col" className={TABLE_HEAD_CELL}>
-                        State
-                      </th>
-                      <th scope="col" className={TABLE_HEAD_CELL}>
-                        Revision
-                      </th>
-                      <th scope="col" className={TABLE_HEAD_CELL}>
-                        Heartbeat
-                      </th>
-                      <th scope="col" className={TABLE_HEAD_CELL}>
-                        Notes
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {instances.map((instance, index) => {
-                      const report = instance.status ?? {};
-                      return (
-                        <tr key={instance.instance_id}>
-                          <td className={TABLE_CELL}>
-                            <span className="font-mono text-[12px]">{instance.instance_id}</span>
-                            {instance.this_process ? (
-                              <span className="ml-1 text-[11px] text-gray-500">(this one)</span>
-                            ) : null}
-                            <div className="text-[11px] text-gray-500">
-                              {instance.host ?? '—'} · build {instance.build}
-                            </div>
-                          </td>
-                          <td className={TABLE_CELL}>
-                            <span className={`${PILL} ${TONE_CLASS[standings[index].tone]}`}>
-                              {standings[index].label}
-                            </span>
-                          </td>
-                          <td className={`${TABLE_CELL} tabular-nums`}>
-                            {report.reconciled_revision ?? '—'}
-                            <span className="text-[11px] text-gray-500">
-                              {' '}
-                              (checked {report.checked_revision ?? '—'})
-                            </span>
-                          </td>
-                          <td className={TABLE_CELL}>{heartbeat(instance)}</td>
-                          <td className={`${TABLE_CELL} text-[12px]`}>
-                            {instanceNotes(instance).join('; ') || '—'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )
-          ) : (
-            <p className="text-[12px] text-gray-500">No process has registered yet.</p>
-          )}
-        </div>
-      </details>
+        ) : group.contract?.active ? (
+          <p>
+            Revision {revision ?? '—'} applied on {coverage.converged} of {coverage.live} reporting
+            processes.{unknown > 0 ? ` Unknown status on ${unknown}.` : ''}
+            {coverage.failed > 0 ? ` Failed on ${coverage.failed}.` : ''}
+            {coverage.unsupported > 0 ? ` Unsupported on ${coverage.unsupported}.` : ''}
+          </p>
+        ) : null}
+        {stale.length > 0 && reporting.length > 0 ? (
+          <p className="text-amber-800">
+            No recent heartbeat from {stale.length} of {coverage.registered} registered processes.
+          </p>
+        ) : null}
+      </div>
+      {reporting.length > 0 ? (
+        <ProcessDetails instances={reporting} revision={revision} epoch={epoch} />
+      ) : null}
+      {stale.length > 0 ? (
+        <ProcessDetails stale instances={stale} revision={revision} epoch={epoch} />
+      ) : null}
+      <p className="text-[11px] text-gray-500">
+        Coverage is not verified. Older builds may not register. Compare with your deployment&apos;s
+        process list.
+      </p>
     </div>
   );
 }

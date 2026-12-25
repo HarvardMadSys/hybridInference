@@ -252,6 +252,7 @@ export function useConfigurationEditor({
   excludeCategories,
   sections = NO_SPLITS,
   labelOf,
+  onRestored,
 }: {
   initialMissingOnly?: boolean;
   /**
@@ -271,6 +272,8 @@ export function useConfigurationEditor({
    * shown by its variable's name.
    */
   labelOf?: (entry: ConfigEntry) => string | undefined;
+  /** After a backup was restored: it also replaces what the page holds beside the configuration. */
+  onRestored?: () => void;
 } = {}) {
   const toast = useAccountToast();
   const router = useRouter();
@@ -1025,6 +1028,7 @@ export function useConfigurationEditor({
         setAlertTestResult(null);
         setEmailTestResult(null);
         router.refresh();
+        onRestored?.();
         if (res.immutable_keys_preserved.length > 0) {
           toast.success(
             `Restored configuration (preserved existing ${res.immutable_keys_preserved.join(', ')}).`,

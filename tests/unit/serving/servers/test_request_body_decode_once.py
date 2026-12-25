@@ -47,6 +47,20 @@ def _request(body: bytes | None) -> Request:
 
 
 @pytest.mark.asyncio
+async def test_a_valid_body_is_decoded_once_for_every_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decoded = record_decodes(monkeypatch)
+    request = _request(b'{"model": "m"}')
+
+    first = await decode_json_body(request)
+
+    assert first == {"model": "m"}
+    assert await decode_json_body(request) is first
+    assert decoded == ["from_json"]
+
+
+@pytest.mark.asyncio
 async def test_a_body_that_is_not_json_fails_every_reader_and_is_decoded_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -62,7 +76,7 @@ async def test_a_body_that_is_not_json_fails_every_reader_and_is_decoded_once(
             await decode_json_body(request)
         errors.append(caught.value)
 
-    assert decoded == [PATH]
+    assert decoded == ["from_json", "Request.json"]
     expected = direct.value
     for error in errors:
         assert (error.msg, error.pos, error.lineno, error.colno) == (
@@ -88,7 +102,7 @@ async def test_a_body_that_is_not_utf8_fails_every_reader_and_is_decoded_once(
         with pytest.raises(ValueError, match="not valid JSON: UnicodeDecodeError"):
             await decode_json_body(request)
 
-    assert decoded == [PATH]
+    assert decoded == ["from_json", "Request.json"]
 
 
 @pytest.mark.asyncio

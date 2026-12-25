@@ -1069,39 +1069,39 @@ class NimbusRouter:
             except EngineDeclined as declined:
                 raise self._declined_where_chosen(model_id, declined) from declined
         plan = self._plan(model_id, messages, routing_options, params)
-        ledger = AttemptLedger()
+        with AttemptLedger() as ledger:
 
-        async def run(
-            pool: Any, name: str, options: RoutingRequestOptions, *, may_decline: bool
-        ) -> dict[str, Any] | None:
-            return await chat_attempt(
-                PoolAttempt(
-                    backend=pool, backend_name=name, endpoint_id=None, routing_options=options
-                ),
-                model_id=model_id,
-                messages=messages,
-                params=params,
-                ledger=ledger,
-                left_unsent=_declined if may_decline else None,
-            )
+            async def run(
+                pool: Any, name: str, options: RoutingRequestOptions, *, may_decline: bool
+            ) -> dict[str, Any] | None:
+                return await chat_attempt(
+                    PoolAttempt(
+                        backend=pool, backend_name=name, endpoint_id=None, routing_options=options
+                    ),
+                    model_id=model_id,
+                    messages=messages,
+                    params=params,
+                    ledger=ledger,
+                    left_unsent=_declined if may_decline else None,
+                )
 
-        step = _Step(decision=self.decision_metadata(model_id, local=True))
-        if plan.local is not None:
-            with req_ctx.push(**admission_context(plan.terms)):
-                response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
-            if response is not None:
-                return step.served(response, _LOCAL)
-        ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
-        cloud = None if ended else self._cloud_options(model_id, plan)
-        if cloud is not None:
-            step = self._cloud_step(model_id, ledger, plan)
-            self._log_offload(model_id, plan, step, ledger)
-            response = await run(cloud_pool, _CLOUD, cloud, may_decline=False)
-            if response is not None:
-                return step.served(response, _CLOUD)
-        else:
-            step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
-        self._finish(ledger, model_id, routing_options, plan, step)
+            step = _Step(decision=self.decision_metadata(model_id, local=True))
+            if plan.local is not None:
+                with req_ctx.push(**admission_context(plan.terms)):
+                    response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
+                if response is not None:
+                    return step.served(response, _LOCAL)
+            ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
+            cloud = None if ended else self._cloud_options(model_id, plan)
+            if cloud is not None:
+                step = self._cloud_step(model_id, ledger, plan)
+                self._log_offload(model_id, plan, step, ledger)
+                response = await run(cloud_pool, _CLOUD, cloud, may_decline=False)
+                if response is not None:
+                    return step.served(response, _CLOUD)
+            else:
+                step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
+            self._finish(ledger, model_id, routing_options, plan, step)
 
     def stream_chat_completion(
         self,
@@ -1141,61 +1141,66 @@ class NimbusRouter:
                 raise self._declined_where_chosen(model_id, declined) from declined
             return
         plan = self._plan(model_id, messages, routing_options, params)
-        ledger = AttemptLedger()
+        with AttemptLedger() as ledger:
 
-        def run(
-            pool: Any,
-            name: str,
-            options: RoutingRequestOptions,
-            outcome: StreamOutcome,
-            step: _Step,
-            *,
-            may_decline: bool,
-        ) -> Any:
-            # Closing the pool stream also releases any unfinished lease.
-            return aclosing(
-                stream_attempt(
-                    PoolAttempt(
-                        backend=pool, backend_name=name, endpoint_id=None, routing_options=options
-                    ),
-                    model_id=model_id,
-                    messages=messages,
-                    params=params,
-                    ledger=ledger,
-                    outcome=outcome,
-                    lead_frame=step.lead_frame,
-                    stamp=step.stamp,
-                    left_unsent=_declined if may_decline else None,
+            def run(
+                pool: Any,
+                name: str,
+                options: RoutingRequestOptions,
+                outcome: StreamOutcome,
+                step: _Step,
+                *,
+                may_decline: bool,
+            ) -> Any:
+                # Closing the pool stream also releases any unfinished lease.
+                return aclosing(
+                    stream_attempt(
+                        PoolAttempt(
+                            backend=pool,
+                            backend_name=name,
+                            endpoint_id=None,
+                            routing_options=options,
+                        ),
+                        model_id=model_id,
+                        messages=messages,
+                        params=params,
+                        ledger=ledger,
+                        outcome=outcome,
+                        lead_frame=step.lead_frame,
+                        stamp=step.stamp,
+                        left_unsent=_declined if may_decline else None,
+                    )
                 )
-            )
 
-        step = _Step(decision=self.decision_metadata(model_id, local=True))
-        if plan.local is not None:
-            outcome = StreamOutcome()
-            # Pushed around the whole step, as the shared router pushes its own
-            # dispatch terms around a stream: the adapter reads them as it sends.
-            with req_ctx.push(**admission_context(plan.terms)):
+            step = _Step(decision=self.decision_metadata(model_id, local=True))
+            if plan.local is not None:
+                outcome = StreamOutcome()
+                # Pushed around the whole step, as the shared router pushes its own
+                # dispatch terms around a stream: the adapter reads them as it sends.
+                with req_ctx.push(**admission_context(plan.terms)):
+                    async with run(
+                        local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
+                    ) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                if outcome.served:
+                    return
+            ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
+            cloud = None if ended else self._cloud_options(model_id, plan)
+            if cloud is not None:
+                step = self._cloud_step(model_id, ledger, plan)
+                self._log_offload(model_id, plan, step, ledger)
+                outcome = StreamOutcome()
                 async with run(
-                    local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
+                    cloud_pool, _CLOUD, cloud, outcome, step, may_decline=False
                 ) as chunks:
                     async for chunk in chunks:
                         yield chunk
-            if outcome.served:
-                return
-        ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
-        cloud = None if ended else self._cloud_options(model_id, plan)
-        if cloud is not None:
-            step = self._cloud_step(model_id, ledger, plan)
-            self._log_offload(model_id, plan, step, ledger)
-            outcome = StreamOutcome()
-            async with run(cloud_pool, _CLOUD, cloud, outcome, step, may_decline=False) as chunks:
-                async for chunk in chunks:
-                    yield chunk
-            if outcome.served:
-                return
-        else:
-            step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
-        self._finish(ledger, model_id, routing_options, plan, step)
+                if outcome.served:
+                    return
+            else:
+                step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
+            self._finish(ledger, model_id, routing_options, plan, step)
 
     # ------------------------------------------------------------------
     # Feedback and status

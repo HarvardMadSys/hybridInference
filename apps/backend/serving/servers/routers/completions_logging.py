@@ -56,7 +56,7 @@ _LOG_QUEUE_MAXSIZE = 1024
 # unbounded task factory. Four workers remove the single-writer throughput
 # ceiling while leaving the bounded queue as the source of admission control.
 _LOG_WORKERS = 4
-# Batch bounds when the backing store supports atomic multi-row writes
+# Batch bounds when the backing store supports multi-row writes
 # (``PostgresLogStore.batch_log_requests``). One collector coalesces queued
 # rows for up to ``_LOG_BATCH_WINDOW_S`` (skipped immediately when a full
 # batch arrives or ``stop()`` starts) before handing the batch to PostgreSQL.
@@ -163,10 +163,10 @@ class CompletionsLogger:
     Accounting boundary (issue #133 discussion): ``api_logs`` rows written
     here feed reports and analytics (billing, usage, and task/grant cost),
     not the quota-authoritative ledger. Quota enforcement reads
-    ``user_daily_cost``. ``CostTracker.charge`` (chat), the
-    embeddings surface's ``_schedule_cost_increment``, and the Anthropic
-    messages path schedule those increments as separate background
-    ``tracked_task`` writes on the request path, never through this queue.
+    ``user_daily_cost``. ``CostTracker.charge`` (chat) and
+    ``spend_ledger.charge`` (embeddings and Anthropic messages) schedule
+    those increments as separate background ``tracked_task`` writes on the
+    request path, never through this queue.
     A payload dropped under saturation therefore loses an ``api_logs`` row
     while the separately scheduled quota increment is insulated from this
     queue's eviction; that increment is not guaranteed to commit, but it is

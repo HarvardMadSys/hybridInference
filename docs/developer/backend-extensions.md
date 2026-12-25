@@ -20,13 +20,25 @@ form, import all their code at startup, and restart after changing them.
 ### Adding an adapter kind
 
 From `register()`, call
-`serving.servers.registry.register_adapter_factory(kind, factory, *, override=False)`.
+`serving.servers.registry.register_adapter_factory(kind, factory, *, override=False, provider=None)`.
 The factory turns the route's configuration dictionary, before built-in
 provider defaults, into an adapter. A kind registers once and becomes a
 reserved provider label; `override=True` replaces a built-in one.
 `register()` may also add entries in place to the shared runtime-setting and
 provider metadata dictionaries. A minimal factory is in
 [Deployment-local adapters](provider-adapters.md#deployment-local-adapters).
+
+A kind is its own provider unless `provider=` names another: use that for a
+second way to call a provider you already have, such as a subscription endpoint
+with its own request shape. The kind's routes then carry that provider's label,
+use its keys and are switched off with it, and Admin shows one provider. Keep
+the kind in the catalog's routes: endpoint IDs contain it. Set the provider's
+entry in `serving.routing_runtime.provider_specs.PROVIDER_TARGETS` to a
+`ProviderTarget` of that kind, which Admin uses for new and edited routes.
+Routes saved, or a provider switched off, under the kind's name count as the
+provider's; usage already logged keeps the old label. Use this only where both
+take the same keys: the provider's keys go to all its routes, and keys stored
+under the kind's name are not moved to it.
 
 ## Consent policy
 

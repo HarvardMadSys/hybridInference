@@ -144,6 +144,46 @@ async def test_numbers_past_32_bits_do_not_lose_the_row(log_store: PostgresLogSt
     }
 
 
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.asyncio
+async def test_sampling_parameters_are_stored_as_served(log_store: PostgresLogStore, batch):
+    """A stream flag is stored as it was served, a number no FLOAT holds is left out."""
+    sent = {
+        "req-flag": {"stream": 1, "temperature": 0, "top_p": 1},
+        "req-numbers": {"stream": False, "temperature": 10**309, "top_p": -(10**309)},
+        "req-plain": {"stream": True, "temperature": 0.5, "top_p": 0.9},
+    }
+    rows = [
+        {
+            "request_id": request_id,
+            "model_id": "integration-model",
+            "provider": "openai",
+            "prompt": [{"role": "user", "content": "hi"}],
+            "response": {"message": "ok"},
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            "latency_ms": 1,
+            "status_code": 200,
+            "params": params,
+            "metadata": {"user_id": "integration-user"},
+        }
+        for request_id, params in sent.items()
+    ]
+    if batch:
+        await log_store.log_requests(rows)
+    else:
+        for row in rows:
+            await log_store.log_request(**row)
+
+    async with log_store.pool.acquire() as conn:
+        stored = await conn.fetch("SELECT request_id, stream, temperature, top_p FROM api_logs")
+
+    assert {row["request_id"]: tuple(row)[1:] for row in stored} == {
+        "req-flag": (True, 0.0, 1.0),
+        "req-numbers": (False, None, None),
+        "req-plain": (True, 0.5, 0.9),
+    }
+
+
 @pytest.mark.parametrize("as_text", [False, True], ids=["structured", "text"])
 @pytest.mark.asyncio
 async def test_an_unpaired_surrogate_does_not_lose_the_row(log_store: PostgresLogStore, as_text):

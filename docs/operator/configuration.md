@@ -154,8 +154,11 @@ and availability apply on top of it without editing it.
 
 - Provider, key and route changes reach every backend process within about ten
   seconds. **Applied in each backend process** (**Admin → Routing → Models**)
-  shows which have; compare it with your own list, since a stale process never
-  counts as updated. Changes marked **Restart required** need a restart.
+  shows how many reporting processes applied the current revision. Expand
+  **Missing heartbeats** to inspect the last reports from other processes.
+  They may still serve requests. Check your deployment's process list before
+  assuming the change reached every process.
+  Changes marked **Restart required** need a restart.
 - A process that can't apply a model's change keeps its old routes, shows the
   model as not applied and retries. A route whose host doesn't resolve holds
   back only itself, keeps its previous target, and is retried about once a
@@ -319,7 +322,9 @@ and override, without secrets; **Backup with secrets** includes them after
 another confirmation. Restore previews security-relevant changes and applies
 the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
-documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
+documents and `CATALOG_SECRET_*` credentials, which you reset yourself. The
+[ledger currency](accounting.md) belongs to the database: the bundle names it,
+and a restore never changes it.
 
 This isn't a database backup. It leaves out accounts, sessions, request history
 and [user tags](user-tags.md) with their limits; for those, run
@@ -446,6 +451,17 @@ so binding or removing one needs the password (or a fresh identity-provider
 sign-in) and notifies the verified email. Removing it signs out other sessions,
 and isn't allowed if it's the account's only way in. Administrators can remove
 numbers in **Admin → Users**.
+
+Before you turn it on:
+
+1. Set up the captcha, a Cloudflare Turnstile widget: first its site key, as
+   `signup.turnstile_site_key` in
+   [`SITE_BRANDING`](distribution-customization.md#runtime-branding), then its
+   secret key, as `TURNSTILE_SECRET_KEY`. Every request for a code then needs a
+   solved captcha, and so does sign-up by email. With the secret key alone, the
+   console shows no captcha and the gateway refuses those requests.
+2. Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from,
+   such as `+86`.
 
 ### SMTP
 

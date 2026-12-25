@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,13 +23,11 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: {},
-    recent_seconds: 3600,
     models: [],
     workers: [
       { worker_id: 'host:1:abc', running: 0, stalled: 0, lease_expires_at: null, seen_at: NOW },
     ],
     paused: [],
-    recent: [],
     this_worker: {
       worker_id: 'host:1:abc',
       running: true,

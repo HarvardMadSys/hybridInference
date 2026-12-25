@@ -39,6 +39,12 @@ Those counts are taken on the decoded body, and the JSON decoder builds every
 value a body holds first, so the body's values are bounded before it is
 decoded as well (:data:`MAX_BODY_VALUES`, :func:`body_values_problem`).
 
+That bound takes the arguments of a tool call as one string. They are JSON,
+which the conversion to a provider's format decodes, so the values in all of a
+request's calls are counted as well, by the same rule and against the same
+bound, once the body is decoded. A request over it is answered 413
+(:class:`TooManyValues`), as one whose body holds too many values is.
+
 The options of a Chat Completions request are bounded in size, where the
 request schema validates them (:class:`serving.schemas.ChatCompletionRequest`).
 They steer the request rather than carry its conversation. A request holds them
@@ -76,12 +82,15 @@ __all__ = [
     "MAX_TOOLS",
     "VALUES_ADVICE",
     "VALUES_RULE",
+    "TooManyValues",
     "body_values_problem",
     "chat_limit_problem",
     "counted_values",
     "json_chars_over",
     "messages_limit_problem",
+    "number_chars",
     "responses_limit_problem",
+    "text_values",
     "too_many_values",
 ]
 
@@ -147,6 +156,19 @@ _SPLIT_CHUNK = 1 << 20
 #: run of them takes the rest of the run and the byte after it.
 _BACKSLASHES = re.compile(rb"\\*")
 _BACKSLASH = ord("\\")
+
+#: How JSON text begins that holds more than one value.
+_CONTAINER_START = re.compile(r"[ \t\n\r]*[\[{]")
+
+
+class TooManyValues(str):
+    """The refusal of a request whose tool calls hold too many JSON values.
+
+    A route answers it 413, as it does a body of too many values. Every other
+    refusal of the functions below is a 400.
+    """
+
+    __slots__ = ()
 
 
 def too_many_values(subject: str, counted: int) -> str:
@@ -275,13 +297,47 @@ def _count_outside_strings(raw: bytes | bytearray) -> int:
     return count
 
 
+def text_values(text: str) -> int:
+    """How many JSON values decoding *text* builds, weighed as :func:`counted_values` weighs a body.
+
+    0 for text that begins neither a list nor an object: a decoder reads one
+    value of it at most. Counting stops once past :data:`MAX_BODY_VALUES`, and
+    the count is then a lower bound.
+    """
+    if not _CONTAINER_START.match(text):
+        return 0
+    return _count_outside_strings(text.encode("utf-8", "surrogatepass"))
+
+
+def _tool_calls_problem(texts: list[str]) -> TooManyValues | None:
+    """Describe tool calls whose JSON *texts* hold more than :data:`MAX_BODY_VALUES` values, or None.
+
+    Texts too short to reach the bound together are not counted.
+    """
+    if sum(map(len, texts)) * _CONTAINER_WEIGHT <= MAX_BODY_VALUES:
+        return None
+    count = 0
+    for text in texts:
+        count += text_values(text)
+        if count > MAX_BODY_VALUES:
+            subject = "The JSON text of the request's tool calls"
+            return TooManyValues(f"{too_many_values(subject, count)}. {VALUES_ADVICE}.")
+    return None
+
+
+def _objects(items: Any) -> list[dict[str, Any]]:
+    """The objects in *items*, if that is a list."""
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
 def json_chars_over(value: Any, limit: int) -> bool:
     """Whether the decoded JSON *value* takes more than *limit* characters as JSON.
 
     Counted as compact JSON is written, a string by its decoded characters: a
     string's characters and its quotes, a key's with its quotes and colon, two
     brackets for a list or an object, a separator after each value, and four
-    characters for a number, ``true``, ``false`` or ``null``. The walk keeps
+    characters for a number, ``true``, ``false`` or ``null``, or the digits of
+    an integer longer than 64 bits (:func:`number_chars`). The walk keeps
     its own stack, weighs a list by its length before it takes its items, and
     stops once the count passes *limit*: its cost is bounded by *limit*, never
     by the size or the depth of *value*.
@@ -307,6 +363,8 @@ def json_chars_over(value: Any, limit: int) -> bool:
             if 3 * len(node) > left:
                 return True
             stack.extend(node)
+        elif isinstance(node, int):
+            left -= number_chars(node.bit_length()) + 1
         else:
             left -= 5
         if left < 0:
@@ -314,12 +372,24 @@ def json_chars_over(value: Any, limit: int) -> bool:
     return False
 
 
+def number_chars(bits: int) -> int:
+    """The characters a number of *bits* bits is counted as.
+
+    Four up to 64 bits, which hold the ids, seeds and timestamps a request
+    carries. Above that its digits, or one more: worked out from the bits,
+    because writing out a long integer costs far more than counting it.
+    """
+    # log10(2) is just under 0.30103.
+    return 4 if bits <= 64 else bits * 30103 // 100_000 + 1
+
+
 def chat_limit_problem(body: Any) -> str | None:
     """Describe the first count in a Chat Completions body over its limit, or None.
 
     Counts ``messages``, each message's ``content`` parts and ``tool_calls``,
-    ``tools``, ``stop`` and ``logprob_token_ids``. A field of another type is
-    left to validation.
+    ``tools``, ``stop`` and ``logprob_token_ids``, and last the JSON values in
+    the arguments of the tool calls. A field of another type is left to
+    validation.
     """
     if not isinstance(body, dict):
         return None
@@ -336,6 +406,15 @@ def chat_limit_problem(body: Any) -> str | None:
         or _length_problem(
             body.get("logprob_token_ids"), MAX_LOGPROB_TOKEN_IDS, "logprob token ids"
         )
+        or _tool_calls_problem(
+            [
+                arguments
+                for message in _objects(body.get("messages"))
+                for call in _objects(message.get("tool_calls"))
+                if isinstance(function := call.get("function"), dict)
+                and isinstance(arguments := function.get("arguments"), str)
+            ]
+        )
     )
 
 
@@ -344,7 +423,8 @@ def messages_limit_problem(body: dict[str, Any]) -> str | None:
 
     Counts ``messages``, the content blocks of each (with the blocks nested in
     a ``tool_result``), the ``system`` blocks, ``tools`` and
-    ``stop_sequences``.
+    ``stop_sequences``, and last the JSON values in the input of the
+    ``tool_use`` blocks where a client sends it as text.
     """
     system = body.get("system")
     return (
@@ -360,6 +440,14 @@ def messages_limit_problem(body: dict[str, Any]) -> str | None:
         )
         or _length_problem(body.get("tools"), MAX_TOOLS, "tools")
         or _length_problem(body.get("stop_sequences"), MAX_STOP_SEQUENCES, "stop sequences")
+        or _tool_calls_problem(
+            [
+                text
+                for message in _objects(body.get("messages"))
+                for block in _objects(message.get("content"))
+                if block.get("type") == "tool_use" and isinstance(text := block.get("input"), str)
+            ]
+        )
     )
 
 
@@ -370,7 +458,7 @@ def responses_limit_problem(body: dict[str, Any]) -> str | None:
     of each item's ``content`` or ``output``, and ``tools``. Checked before
     the request is translated, which walks every item; the translated request
     is checked again as a chat request, with any stored conversation it
-    continues.
+    continues. The values in its tool calls are counted only then.
     """
     return (
         _length_problem(body.get("input"), MAX_MESSAGES, "input items")

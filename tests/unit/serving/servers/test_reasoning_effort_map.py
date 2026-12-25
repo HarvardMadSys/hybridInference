@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -24,6 +24,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 import serving.config.runtime_settings as runtime_settings_module
+from routing.model_selection import parse_auto_config
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
 from serving.adapters.reasoning_effort import (
@@ -32,13 +33,20 @@ from serving.adapters.reasoning_effort import (
     translate_effort,
     validate_effort_map,
 )
+from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
 from serving.config.runtime_settings import RuntimeSettings
-from serving.exceptions import scrub_error_for_user
+from serving.exceptions import (
+    scrub_error_for_user,
+    user_safe_error_for_log,
+    user_safe_upstream_error,
+)
 from serving.http import AsyncHTTPClient
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models, responses
+from serving.utils.errors import format_exception_for_db
+from tests.fixtures.anthropic_upstream import claude_code_requests_with_thinking_off
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import VisibilityResolver
 from tests.fixtures.model_catalog import register_models_text
@@ -167,11 +175,39 @@ models:
         base_url: {healthy}
         reasoning_effort_map:
 {route_map}
+  - id: overlap
+    name: overlap{common}
+    route:
+      - kind: vllm
+        base_url: {primary}
+        reasoning_effort_map: {{low: high, high: xhigh}}
+      - kind: sglang
+        base_url: {healthy}
+        reasoning_effort_map: {{low: low, high: high, max: max}}
+  - id: partial-fallback
+    name: partial-fallback{common}
+    route:
+      - kind: vllm
+        base_url: {down}
+        reasoning_effort_map:
+{route_map}
+      - kind: sglang
+        base_url: {healthy}
+        reasoning_effort_map: {{low: low, high: high}}
   - id: legacy-passthrough
     name: legacy-passthrough
     context_length: 32768
     max_output_length: 4096
-    supported_params: [temperature, max_tokens, reasoning_effort]
+    supported_params: [temperature, max_tokens, reasoning_effort, thinking]
+    route:
+      - kind: vllm
+        base_url: {legacy}
+  - id: auto-target
+    name: auto-target
+    context_length: 32768
+    max_output_length: 4096
+    supported_params: [temperature, max_tokens, reasoning_effort, thinking]
+    reasoning_efforts: [low, high]
     route:
       - kind: vllm
         base_url: {legacy}
@@ -227,6 +263,7 @@ class _Gateway:
 async def gateway(mock_db_pools, mock_log_store, monkeypatch):
     client = AsyncHTTPClient()  # one session per test, on this test's loop
     monkeypatch.setattr(AsyncHTTPClient, "_shared", client)
+    monkeypatch.setattr(runtime_settings_module, "_runtime_settings", None)
     gw = _Gateway(mock_db_pools, mock_log_store)
     yield gw
     gw.close()
@@ -309,11 +346,20 @@ def test_a_refusal_names_a_long_level_by_its_start():
 
     message = refused.value.message
     assert len(message) < 200
-    assert message.endswith("is not supported by this model; supported: low, high, max")
-    started = time.thread_time()
-    shown = scrub_error_for_user(refused.value, "req_1", 400)
-    assert time.thread_time() - started < 0.2
+    assert message.startswith("reasoning effort ' ")
+    assert message.endswith("… is not supported by this model; supported: low, high, max")
+    row = format_exception_for_db(refused.value)
+    assert len(row) < 200
+
+    # Bound the actual work: both paths scrub only the short text, once each.
+    with patch(
+        "serving.exceptions.user_safe_upstream_error", wraps=user_safe_upstream_error
+    ) as scrub:
+        shown = scrub_error_for_user(refused.value, "req_1", 400)
+        logged = user_safe_error_for_log(row, 400)
+    assert [call.args[0] for call in scrub.call_args_list] == [message, row]
     assert shown.endswith("supported: low, high, max (request_id: req_1)")
+    assert shown == f"{logged} (request_id: req_1)"
 
 
 # -- the registry -------------------------------------------------------------
@@ -558,3 +604,254 @@ models:
         assert result.status_code == 200, result.text
     assert gateway.primary.efforts() == ["xhigh"]
     assert gateway.healthy.efforts() == ["high"]
+
+
+def _controls(body):
+    return {
+        k: body[k]
+        for k in (
+            "thinking",
+            "reasoning_effort",
+            "reasoning",
+            "output_config",
+            "chat_template_kwargs",
+        )
+        if k in body
+    }
+
+
+def _enable_auto_high(gateway):
+    profile = {"candidates": [{"model": "auto-target", "reasoning_effort": "high"}]}
+    gateway.app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "intelligence",
+                "profiles": {"intelligence": profile, "balance": profile, "fast": profile},
+            }
+        )
+    )
+    runtime_settings_module._runtime_settings = RuntimeSettings(
+        _SettingsStore({AUTO_MODE_SETTING_KEY: True})
+    )
+
+
+def _intent_request(surface, model, choice, stream):
+    if choice != "off":
+        return _request(surface, model, choice, stream=stream)
+    if surface == "responses":
+        return _request(surface, model, "none", stream=stream)
+    path, body = _request(surface, model, None, stream=stream)
+    body["thinking"] = {"type": "disabled"}
+    return path, body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("choice", [None, "off", "low"])
+async def test_auto_default_only_applies_when_unspecified(gateway, surface, stream, choice):
+    _enable_auto_high(gateway)
+    response = await gateway.post(*_intent_request(surface, "auto-intelligence", choice, stream))
+    assert response.status_code == 200, response.text
+    [sent] = gateway.legacy.bodies
+    if choice == "off":
+        assert _controls(sent) == (
+            {"reasoning_effort": "none"}
+            if surface == "responses"
+            else {"thinking": {"type": "disabled"}}
+        )
+    else:
+        assert _controls(sent) == {"reasoning_effort": choice or "high"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["legacy-passthrough", "mapped"])
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+async def test_contradictory_controls_never_reach_a_provider(gateway, model, surface):
+    path, body = _request(surface, model, None, stream=False)
+    body |= {"thinking": {"type": "disabled"}, "reasoning_effort": "high"}
+    response = await gateway.post(path, body)
+    assert response.status_code == 400, response.text
+    assert "thinking.type" in response.text
+    assert "reasoning_effort" in response.text
+    assert not gateway.primary.bodies and not gateway.legacy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["mapped", "auto-target", "legacy-dropped"])
+@pytest.mark.parametrize(
+    "recorded",
+    [pytest.param(r, id=name) for name, r in claude_code_requests_with_thinking_off()],
+)
+async def test_an_output_effort_beside_disabled_thinking_is_left_out(gateway, model, recorded):
+    """The route gets what the same request sends it without the effort.
+
+    The turn asks for ``xhigh``, the title for ``high``. Of the routes one maps
+    ``high`` and refuses ``xhigh``, one forwards ``high``, and one takes no effort.
+    """
+    body = {**recorded["body"], "model": model}
+    rest = {key: value for key, value in body["output_config"].items() if key != "effort"}
+    for each in ({**body, "output_config": rest}, body):
+        response = await gateway.post(recorded["path"], each)
+        assert response.status_code == 200, response.text
+    alone, pair = (gateway.primary if model == "mapped" else gateway.legacy).bodies
+    assert pair == alone
+    assert "reasoning_effort" not in pair
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("model", ["mapped", "legacy-passthrough", "legacy-dropped"])
+@pytest.mark.parametrize("choice", [None, "off", "low"])
+async def test_legacy_control_matrix(gateway, surface, stream, model, choice):
+    """Keep legacy passthrough rules while honoring an advertised thinking switch."""
+    response = await gateway.post(*_intent_request(surface, model, choice, stream))
+    target = gateway.primary if model == "mapped" else gateway.legacy
+    if model == "mapped" and surface == "responses" and choice == "off":
+        assert response.status_code == 400
+        assert not target.bodies
+        return
+    assert response.status_code == 200, response.text
+    [sent] = target.bodies
+    expected = {}
+    if model == "legacy-passthrough":
+        if choice == "off":
+            expected = (
+                {"reasoning_effort": "none"}
+                if surface == "responses"
+                else {"thinking": {"type": "disabled"}}
+            )
+        elif choice == "low" and surface != "messages":
+            expected = {"reasoning_effort": "low"}
+    if model == "mapped" and choice == "low":
+        expected = {"reasoning_effort": "high"}
+    assert _controls(sent) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("level", ["high", "max"])
+async def test_legacy_fallback_translates_each_attempt_independently(
+    gateway, monkeypatch, surface, stream, level
+):
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
+    response = await gateway.post(*_request(surface, "partial-fallback", level, stream=stream))
+    if level == "high":
+        assert response.status_code == 200
+        assert gateway.down.efforts() == ["xhigh"]
+        assert gateway.healthy.efforts() == ["high"]
+    else:
+        assert gateway.down.efforts() == ["max"]
+        assert not gateway.healthy.bodies
+        # The unmigrated router can surface the second route's local refusal.
+        assert response.status_code in (400, 502, 503)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("draw", [0.0, 0.99])
+@pytest.mark.parametrize("level", ["high", "max"])
+async def test_legacy_mixed_routes_keep_their_intersection(
+    gateway, monkeypatch, surface, stream, draw, level
+):
+    listing = (await gateway.get("/v1/models")).json()["data"]
+    model = next(m for m in listing if m["id"] == "overlap")
+    assert model["reasoning"] == {"supported_efforts": ["low", "high"]}
+    monkeypatch.setattr("routing.routers.random.random", lambda: draw)
+    response = await gateway.post(*_request(surface, "overlap", level, stream=stream))
+    if level == "max" and surface == "messages":
+        # Messages directly dispatches its first route, which does not declare Max.
+        assert response.status_code == 400
+        assert not gateway.primary.bodies and not gateway.healthy.bodies
+        return
+    assert response.status_code == 200, response.text
+    if level == "max" or (draw and surface != "messages"):
+        assert gateway.healthy.efforts() == [level]
+        assert not gateway.primary.bodies
+    else:
+        assert gateway.primary.efforts() == ["xhigh"]
+        assert not gateway.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+async def test_off_can_use_an_existing_none_mapping(gateway, surface, stream):
+    cfg = gateway.router.routes["mapped"].adapters[0][0].config
+    cfg.reasoning_effort_map = {"none": "none", "high": "xhigh"}
+    response = await gateway.post(*_intent_request(surface, "mapped", "off", stream))
+    assert response.status_code == 200, response.text
+    [sent] = gateway.primary.bodies
+    assert _controls(sent) == {"reasoning_effort": "none"}
+
+
+@pytest.mark.asyncio
+async def test_chat_enable_thinking_false_blocks_auto_default(gateway):
+    _enable_auto_high(gateway)
+    path, body = _request("chat", "auto-intelligence", None, stream=False)
+    body["chat_template_kwargs"] = {"enable_thinking": False, "unrelated": "private"}
+    response = await gateway.post(path, body)
+    assert response.status_code == 200, response.text
+    assert [_controls(b) for b in gateway.legacy.bodies] == [{"thinking": {"type": "disabled"}}]
+    body["chat_template_kwargs"]["thinking"] = True
+    conflict = await gateway.post(path, body)
+    assert conflict.status_code == 400
+    assert "invalid_reasoning" in conflict.text
+    assert len(gateway.legacy.bodies) == 1
+
+
+@pytest.mark.asyncio
+async def test_off_aliases_send_one_control_without_forwarding_template_extensions(gateway):
+    path, body = _request("chat", "legacy-passthrough", None, stream=False)
+    body["chat_template_kwargs"] = {"thinking": False, "unrelated": "private"}
+    assert (await gateway.post(path, body)).status_code == 200
+    body["reasoning_effort"] = "none"
+    assert (await gateway.post(path, body)).status_code == 200
+    assert [_controls(b) for b in gateway.legacy.bodies] == [
+        {"thinking": {"type": "disabled"}},
+        {"reasoning_effort": "none"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_responses_delegates_original_intent_without_reparsing(gateway, monkeypatch):
+    def unexpected_chat_parse(*args):
+        pytest.fail("Responses already parsed the original request")
+
+    monkeypatch.setattr(completions, "parse_reasoning", unexpected_chat_parse)
+    response = await gateway.post(
+        *_request("responses", "legacy-passthrough", "none", stream=False)
+    )
+    assert response.status_code == 200, response.text
+    assert gateway.legacy.efforts() == ["none"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+async def test_none_on_a_thinking_only_route_uses_its_switch(gateway, surface):
+    cfg = gateway.router.routes["legacy-passthrough"].adapters[0][0].config
+    cfg.supported_params = ["thinking"]
+    response = await gateway.post(*_request(surface, "legacy-passthrough", "none", stream=False))
+    assert response.status_code == 200, response.text
+    [sent] = gateway.legacy.bodies
+    assert _controls(sent) == {"thinking": {"type": "disabled"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"thinking": {"type": "disabled", "budget_tokens": 32}},
+        {"output_config": {"effort": "low"}, "reasoning_effort": "high"},
+    ],
+)
+async def test_messages_rejects_conflicts_before_streaming(gateway, extra):
+    path, body = _request("messages", "mapped", None, stream=True)
+    response = await gateway.post(path, {**body, **extra})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert "invalid_reasoning" in response.json()["error"]["message"]
+    assert not gateway.primary.bodies

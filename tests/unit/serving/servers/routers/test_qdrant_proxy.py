@@ -595,6 +595,8 @@ class TestBodyCollectionScoping:
     @pytest.mark.parametrize(
         ("method", "url"),
         [
+            ("POST", "collections/mine/points"),
+            ("POST", "collections/mine/points/search"),
             ("POST", "collections/mine/points/recommend"),
             ("PUT", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
@@ -643,6 +645,8 @@ class TestBodyCollectionScoping:
     @pytest.mark.parametrize(
         ("method", "url"),
         [
+            ("POST", "collections/mine/points"),
+            ("POST", "collections/mine/points/search"),
             ("POST", "collections/mine/points/recommend"),
             ("PUT", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
@@ -674,15 +678,15 @@ class TestBodyCollectionScoping:
         assert mock_upstream.last_request is None
 
     @pytest.mark.asyncio
-    async def test_a_body_that_names_no_collection_is_forwarded_untouched(
+    async def test_a_body_the_proxy_need_not_read_is_forwarded_untouched(
         self, client: AsyncClient, mock_upstream
     ):
-        """Search takes no collection in its body: its bytes pass through unparsed."""
-        mock_upstream.set_response(200, b'{"result":[]}')
-        raw = b'{"vector": [0.1, 0.25], "limit": 5, "filter": {"must": []}}'
+        """A count names no collection and returns no points: its bytes pass through unparsed."""
+        mock_upstream.set_response(200, b'{"result":{"count":0}}')
+        raw = b'{"filter": {"must": []}, "exact": false}'
 
         await client.post(
-            "/v1/qdrant/collections/mine/points/search",
+            "/v1/qdrant/collections/mine/points/count",
             content=raw,
             headers={"content-type": "application/json"},
         )
@@ -2949,6 +2953,136 @@ class TestForwardedQuery:
         assert resp.status_code == status.HTTP_200_OK
         [sent] = mock_upstream.requests_to("PUT", f"/collections/{_scoped('new')}")
         assert urlsplit(sent["url"]).query == ""
+
+
+class TestReads:
+    """A read names a bounded number of points and examples, and each point and vector once."""
+
+    @pytest.fixture(autouse=True)
+    def _mine(self, mock_upstream):
+        """The caller's collection, bounded as the proxy creates one."""
+        mock_upstream.add_collection(_scoped("mine"), strict_mode=STRICT_MODE)
+
+    @staticmethod
+    async def _read(client: AsyncClient, upstream: FakeQdrant, path: str, body: dict):
+        """The answer to *body* sent to *path*, and every body Qdrant got there so far."""
+        resp = await client.post(f"/v1/qdrant/collections/mine/{path}", json=body)
+        sent = upstream.requests_to("POST", f"/collections/{_scoped('mine')}/{path}")
+        return resp, [json.loads(request["data"]) for request in sent]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            ("points", {"ids": [3, 1], "with_payload": True, "with_vector": False}),
+            ("points/scroll", {"limit": 5, "offset": 7, "with_vector": ["text", "title"]}),
+            (
+                "points/search",
+                {"vector": [0.1, -2.5e-07, 1], "limit": 5, "filter": {"must": []}, "x": "é"},
+            ),
+            ("points/recommend", {"positive": [1, [0.5, 1.0]], "negative": [], "limit": 5}),
+        ],
+    )
+    async def test_an_ordinary_read_reaches_qdrant_as_sent(
+        self, client: AsyncClient, mock_upstream, path: str, body: dict
+    ):
+        resp, sent = await self._read(client, mock_upstream, path, body)
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert sent == [body]
+
+    @pytest.mark.asyncio
+    async def test_a_point_named_again_is_forwarded_once(self, client: AsyncClient, mock_upstream):
+        point = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        # Qdrant reads each of these as the same id.
+        spellings = [
+            point.upper(),
+            point.replace("-", ""),
+            f"{{{point}}}",
+            f"urn:uuid:{point}",
+            f"URN:UUID:{point}",
+        ]
+
+        resp, sent = await self._read(
+            client, mock_upstream, "points", {"ids": [2, *spellings, 1, 2, point]}
+        )
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert sent == [{"ids": [2, point, 1]}]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["with_vector", "with_vectors"])
+    @pytest.mark.parametrize(
+        ("path", "body"),
+        [
+            ("points", {"ids": [1]}),
+            ("points/scroll", {"limit": 5}),
+            ("points/search", {"vector": {"name": "text", "vector": [1.0]}, "limit": 5}),
+            ("points/recommend", {"positive": [1], "using": "text", "limit": 5}),
+        ],
+    )
+    async def test_a_vector_named_again_is_forwarded_once(
+        self, client: AsyncClient, mock_upstream, path: str, body: dict, field: str
+    ):
+        resp, sent = await self._read(
+            client, mock_upstream, path, {**body, field: ["title", "text", "title", "title"]}
+        )
+
+        assert resp.status_code == status.HTTP_200_OK
+        assert sent == [{**body, field: ["title", "text"]}]
+
+    @pytest.mark.asyncio
+    async def test_a_retrieve_names_a_bounded_number_of_points(
+        self, client: AsyncClient, mock_upstream
+    ):
+        within = {"ids": list(range(1000))}
+
+        allowed, _ = await self._read(client, mock_upstream, "points", within)
+        refused, sent = await self._read(client, mock_upstream, "points", {"ids": [1] * 1001})
+
+        assert allowed.status_code == status.HTTP_200_OK
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        assert "at most 1000" in refused.json()["detail"]
+        assert sent == [within]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            {"ids": None},
+            {"ids": "1"},
+            {"ids": ["1"]},
+            {"ids": [1.0]},
+            {"ids": [True]},
+            {"ids": [None]},
+            {"ids": [[1]]},
+        ],
+    )
+    async def test_a_retrieve_without_readable_ids_is_refused(
+        self, client: AsyncClient, mock_upstream, body: dict
+    ):
+        """Qdrant takes none of them either: an id is a whole number or a UUID."""
+        resp, sent = await self._read(client, mock_upstream, "points", body)
+
+        assert resp.status_code == status.HTTP_403_FORBIDDEN
+        assert sent == []
+
+    @pytest.mark.asyncio
+    async def test_a_recommendation_takes_a_bounded_number_of_examples(
+        self, client: AsyncClient, mock_upstream
+    ):
+        path = "points/recommend"
+        within = {"positive": list(range(60)), "negative": list(range(60, 100)), "limit": 3}
+        past = {**within, "negative": list(range(60, 101))}
+
+        allowed, _ = await self._read(client, mock_upstream, path, within)
+        refused, sent = await self._read(client, mock_upstream, path, past)
+
+        assert allowed.status_code == status.HTTP_200_OK
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        assert "at most 100 examples" in refused.json()["detail"]
+        assert sent == [within]
 
 
 class TestPayloadUpdates:

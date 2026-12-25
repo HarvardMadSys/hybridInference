@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from serving.config import app_config
-from serving.config.app_config_registry import static_entries
+from serving.config.app_config_registry import static_entries, static_entry
 from serving.config.settings import get_settings
 from serving.observability.alert_history.wire import (
     EventIn,
@@ -60,9 +60,7 @@ def config_env(monkeypatch, tmp_path):
         monkeypatch.delenv(entry.key, raising=False)
     (tmp_path / "models.yaml").write_text("models: []\n")
     get_settings.cache_clear()
-    auth._CACHE.clear()
     yield monkeypatch
-    auth._CACHE.clear()
     app_config.reset_state()
     get_settings.cache_clear()
 
@@ -99,6 +97,97 @@ def test_bad_configuration_fails_closed(config_env, readers, writers):
     config_env.setenv(auth.WRITE_SETTING, json.dumps(writers))
     with pytest.raises(auth.CredentialsUnavailable):
         auth.load_credentials()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "unreadable"),
+    [(auth.READ_SETTING, reader(sha256="short")), (auth.WRITE_SETTING, writer(sha256="short"))],
+)
+async def test_a_stored_list_that_does_not_read_never_falls_back_to_the_environments(
+    config_env, setting, unreadable
+):
+    """The registry drops such a row; the older list it replaced may hold revoked tokens."""
+    _set(config_env, [reader()], [writer()])
+    assert auth.load_credentials().readers
+
+    await app_config.load(FakeAppConfigStore([row(setting, json.dumps([unreadable]))]))
+
+    with pytest.raises(auth.CredentialsUnavailable):
+        auth.load_credentials()
+
+
+@pytest.mark.parametrize("setting", [auth.READ_SETTING, auth.WRITE_SETTING])
+def test_admin_refuses_a_list_the_api_could_not_read(setting):
+    entry = static_entry(setting)
+
+    with pytest.raises(ValueError, match="sha256"):
+        entry.validator(json.dumps([reader(sha256="short")]))
+    entry.validator(json.dumps([reader()] if setting == auth.READ_SETTING else [writer()]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "entry"),
+    [
+        (auth.READ_SETTING, reader(id="writer-1")),
+        (auth.WRITE_SETTING, writer(sha256=_sha(READER_TOKEN))),
+    ],
+)
+async def test_admin_refuses_an_entry_the_other_list_already_has(config_env, setting, entry):
+    """Each list is valid by itself; together they would refuse every token."""
+    both = {auth.READ_SETTING: json.dumps([reader()]), auth.WRITE_SETTING: json.dumps([writer()])}
+    store = FakeAppConfigStore([row(key, value) for key, value in both.items()])
+    await app_config.load(store)
+    app_config.attach(store)
+
+    with pytest.raises(app_config.ConfigUpdateError, match=f"{setting}: an id or hash in it"):
+        await app_config.update({setting: json.dumps([entry])}, updated_by="admin")
+    assert auth.load_credentials().readers
+
+    # Moved from one list to the other in one save, it is in one list only.
+    moved = {
+        auth.READ_SETTING: json.dumps([reader(id="writer-1")]),
+        auth.WRITE_SETTING: json.dumps([writer(id="reader-1")]),
+    }
+    await app_config.update(moved, updated_by="admin")
+    assert [c.id for c in auth.load_credentials().readers] == ["writer-1"]
+
+
+@pytest.mark.asyncio
+async def test_admin_checks_a_list_against_the_other_one_in_the_environment(config_env):
+    clashing = json.dumps([writer(id="reader-1")])
+    config_env.setenv(auth.READ_SETTING, json.dumps([reader()]))
+    store = FakeAppConfigStore([])
+    await app_config.load(store)
+    app_config.attach(store)
+    refused = pytest.raises(app_config.ConfigUpdateError, match="an id or hash in it")
+
+    with refused:
+        await app_config.update({auth.WRITE_SETTING: clashing}, updated_by="admin")
+
+    # Beside a stored reader list it fits, until a reset puts the environment's back.
+    readers = json.dumps([reader(id="reader-2")])
+    await app_config.update(
+        {auth.READ_SETTING: readers, auth.WRITE_SETTING: clashing}, updated_by="admin"
+    )
+    with refused:
+        await app_config.delete(auth.READ_SETTING, updated_by="admin")
+    assert [c.id for c in auth.load_credentials().readers] == ["reader-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_request_does_not_parse_the_lists_again(config_env, monkeypatch):
+    rows = [
+        row(auth.READ_SETTING, json.dumps([reader()])),
+        row(auth.WRITE_SETTING, json.dumps([writer()])),
+    ]
+    await app_config.load(FakeAppConfigStore(rows))
+    credentials = auth.load_credentials()
+
+    monkeypatch.setattr(auth, "parse_list", lambda *args, **options: pytest.fail("parsed again"))
+
+    assert auth.load_credentials() is credentials
 
 
 def test_writer_dependency_scopes_and_separates_kinds(config_env, monkeypatch):

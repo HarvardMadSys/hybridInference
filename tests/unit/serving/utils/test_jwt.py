@@ -18,21 +18,9 @@ def set_jwt_secret():
 class TestJWTCreation:
     """Test access token creation."""
 
-    def test_create_access_token_structure(self):
-        """Test create_access_token returns (token, jti) tuple."""
-        # CRITICAL: Actual signature is positional args, returns tuple
-        token, jti = create_access_token(
-            user_id="user_123",
-            email="test@example.com",
-        )
-
-        assert isinstance(token, str)
-        assert isinstance(jti, str)
-        assert jti.startswith("jwt_")  # jti has jwt_ prefix
-
     def test_access_token_contains_claims(self):
         """Test access token contains expected claims."""
-        token, jti = create_access_token(
+        token = create_access_token(
             user_id="user_123",
             email="test@example.com",
         )
@@ -42,14 +30,14 @@ class TestJWTCreation:
 
         assert payload["sub"] == "user_123"
         assert payload["email"] == "test@example.com"
-        assert payload["jti"] == jti
+        assert payload["jti"].startswith("jwt_")
         assert "sid" in payload  # session id
         assert "exp" in payload
         assert "iat" in payload
 
     def test_create_access_token_custom_expiration(self):
         """Test custom expiration time."""
-        token, _ = create_access_token(
+        token = create_access_token(
             user_id="user_123",
             email="test@example.com",
             expires_delta=timedelta(minutes=1),
@@ -66,7 +54,7 @@ class TestJWTVerification:
 
     def test_verify_valid_token(self):
         """Test verification of valid token."""
-        token, jti = create_access_token(
+        token = create_access_token(
             user_id="user_123",
             email="test@example.com",
         )
@@ -75,13 +63,12 @@ class TestJWTVerification:
 
         assert payload["sub"] == "user_123"
         assert payload["email"] == "test@example.com"
-        assert payload["jti"] == jti
 
     def test_verify_expired_token(self):
         """Test verification of expired token raises jwt.ExpiredSignatureError."""
         import time
 
-        token, _ = create_access_token(
+        token = create_access_token(
             user_id="user_123",
             email="test@example.com",
             expires_delta=timedelta(seconds=1),

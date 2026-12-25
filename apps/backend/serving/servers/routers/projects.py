@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditTarget
-from serving.exceptions import AccountKeysSuspendedError
+from serving.exceptions import AccountKeysSuspendedError, ProjectLimitReachedError
 from serving.quota import native_limit
 from serving.schemas_auth import (
     ProjectCreateRequest,
@@ -32,14 +32,12 @@ from serving.servers.deps import (
     user_audit_actor,
 )
 from serving.servers.routers.user_routes import _canonical_allowlist
-from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
     from pydantic import BaseModel
 
-logger = get_logger(__name__)
 router = APIRouter(prefix="/user/projects", tags=["User Dashboard"])
 
 _MAX_PROJECTS = 100
@@ -60,7 +58,7 @@ def _is_duplicate_name(exc: Exception) -> bool:
 
 
 async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectResponse:
-    """A project row as the console API shows it, with its spend and live key count."""
+    """A project row as the console API shows it, with its spend."""
     today, month = await op_store.get_project_spend(row["id"])
     native: dict[str, Any] = {}
     if get_accounting_policy().native:
@@ -84,7 +82,6 @@ async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectRespons
         max_concurrent_requests=row.get("max_concurrent_requests"),
         spent_today_usd=today,
         spent_month_usd=month,
-        key_count=await op_store.count_project_keys(row["id"]),
         created_at=row["created_at"],
         **native,
     )
@@ -197,11 +194,6 @@ async def create_project(
     if not name:
         raise HTTPException(status_code=422, detail="Project name is required.")
     existing = await op_store.list_projects(current_user["user_id"])
-    if len(existing) >= _MAX_PROJECTS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"An account may hold at most {_MAX_PROJECTS} active projects.",
-        )
     if any(row["name"].casefold() == name.casefold() for row in existing):
         raise HTTPException(status_code=409, detail="A project with that name already exists.")
     native = _native_budgets(payload)
@@ -234,8 +226,14 @@ async def create_project(
             budget_monthly_usd=payload.budget_monthly_usd,
             allowed_models=allowed_models,
             max_concurrent_requests=payload.max_concurrent_requests,
+            max_active_projects=_MAX_PROJECTS,
             **native,
         )
+    except ProjectLimitReachedError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An account may hold at most {_MAX_PROJECTS} active projects.",
+        ) from exc
     except Exception as exc:
         if _is_duplicate_name(exc):
             raise HTTPException(

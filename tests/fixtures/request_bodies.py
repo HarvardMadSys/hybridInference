@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from starlette.requests import Request
 
 from serving.protocols import request_limits
+from serving.servers import request_body
 
 if TYPE_CHECKING:
     import pytest
@@ -28,19 +29,31 @@ def with_too_many_values(body: dict[str, Any]) -> bytes:
     return head + (b", " if body else b"") + b'"pad": [' + b"0," * count + b"0]}"
 
 
+def text_of_too_many_values() -> str:
+    """JSON text for one tool call: an object of more small values than a body may hold."""
+    count = request_limits.MAX_BODY_VALUES // 2 + 1
+    return '{"pad": [' + "0," * count + "0]}"
+
+
 def record_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The path of each request whose body is decoded (``Request.json``) from now on.
+    """The name of the decoder, for each decode of a request body from now on.
 
     Every reader of an inference request's body decodes it through
-    ``decode_json_body``, which calls ``Request.json`` at most once a request
-    and keeps the result, or the failure, for the next reader.
+    ``decode_json_body``, which calls ``from_json``, and ``Request.json`` for what
+    that refuses, at most once a request each. It keeps the result, or the
+    failure, for the next reader.
     """
     decoded: list[str] = []
-    original = Request.json
+    fast, original = request_body.from_json, Request.json
+
+    def recording_from_json(raw: bytes, **options: Any) -> Any:
+        decoded.append("from_json")
+        return fast(raw, **options)
 
     async def recording_json(self: Request) -> Any:
-        decoded.append(self.url.path)
+        decoded.append("Request.json")
         return await original(self)
 
+    monkeypatch.setattr(request_body, "from_json", recording_from_json)
     monkeypatch.setattr(Request, "json", recording_json)
     return decoded

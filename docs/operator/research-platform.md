@@ -72,6 +72,7 @@ hashes are unique, and there are at most 16 entries. Credentials fail closed:
 |---|---|
 | The list is empty | `404` (`research_api_not_configured`) |
 | The token isn't listed, or has expired | `401` (`unauthorized`) |
+| The stored list doesn't parse | `503` (`research_auth_unavailable`): it accepts no token, not even one from a list in the environment |
 | Settings were last read more than 30 seconds ago, so the process can't confirm its configuration is current | `503` (`research_auth_unavailable`): it accepts no token |
 
 A removed credential stops working everywhere within about 30 seconds. To

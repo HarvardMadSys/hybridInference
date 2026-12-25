@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
 from routing.routers import AllCircuitsOpenError, TargetUnavailableError
-from serving.accounting import Money, get_accounting_policy
+from serving.accounting import get_accounting_policy
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
@@ -42,8 +42,7 @@ from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.servers.usage_billing import spent_now, with_billing, without_billing
-from serving.spend_ledger import ledger_for, spend_check_of
-from serving.storage.utils import calculate_cost
+from serving.spend_ledger import charge, spend_check_of
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db
@@ -51,7 +50,6 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers
-from serving.utils.token_utils import normalize_usage
 from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_texts_tokens_bounded
 
 if TYPE_CHECKING:
@@ -59,51 +57,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-# Retains the cost-counter writes carrying this surface's increments, for
-# callers that wait on them (tests); the spend ledger owns the writes.
-_increment_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _schedule_cost_increment(
-    op_store: Any,
-    user_id: str | None,
-    usage: dict[str, Any] | None,
-    pricing: dict[str, str] | None,
-    *,
-    api_key_id: int | None = None,
-) -> Money | None:
-    """Record the daily quota cost of a billed embedding in the spend ledger.
-
-    Mirrors the chat path's ``CostTracker.charge`` effect: the
-    ``api_logs.cost_usd`` column alone is not read by ``verify_api_key`` for
-    quota enforcement, so paid embeddings must also bump the operational
-    counter. Uses the same ``calculate_cost`` helper as the log row, so the
-    increment and the logged cost stay in lockstep. No-ops for unauthenticated
-    callers, missing stores, or zero-cost (free) models.
-
-    Returns the charge in the configured accounting currency (the exact amount
-    this function bills, or would log when no counter is available), or ``None``
-    when pricing is unknown. The callers use it to report the USD-compatible
-    observer charge without recomputing a second, possibly divergent amount.
-    """
-    normalized_usage = normalize_usage(usage)
-    if not pricing:
-        # No resolvable price (missing or empty): the charge is unknown, never a
-        # fabricated zero.
-        return None
-    cost = calculate_cost(normalized_usage if normalized_usage is not None else usage, pricing)
-    if op_store is None or not user_id:
-        return cost
-    if not cost or cost <= 0:
-        return cost
-
-    # In the ledger currency, as priced (``effective_pricing``).
-    task = ledger_for(op_store).record(user_id, cost, api_key_id=api_key_id)
-    if task is not None:
-        _increment_tasks.add(task)
-        task.add_done_callback(_increment_tasks.discard)
-    return cost
 
 
 def _response_summary(response: Any, model: str) -> dict[str, Any]:
@@ -297,6 +250,9 @@ async def execute_embeddings(
         {
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": derive_affinity_key(auth_key_hash, ip_info),
+            # Whose request it is, as the chat surface publishes it: the key pool
+            # tells callers apart by account, not by key (``req_ctx.caller``).
+            "user_id": user_ctx.get("user_id") or "anonymous",
             # Trusted-probe verdict for downstream readers that never see
             # user_ctx: RequestLogMiddleware demotes probe request lines to
             # DEBUG from this, mirroring the chat-completions publish.
@@ -404,7 +360,7 @@ async def execute_embeddings(
                 tokens = estimate_texts_tokens_bounded(texts, max_chars=INLINE_ESTIMATE_MAX_CHARS)
                 usage = {"prompt_tokens": tokens, "total_tokens": tokens}
                 metadata["usage_estimated"] = True
-                _schedule_cost_increment(
+                charge(
                     op_store,
                     user_ctx.get("user_id"),
                     usage,
@@ -711,7 +667,7 @@ async def execute_embeddings(
         # client is told: taken first, since the charge goes into the spend
         # ledger this reads.
         billing_check = spent_now(spend_check_of(user_ctx))
-        charged = _schedule_cost_increment(
+        charged = charge(
             op_store, user_ctx.get("user_id"), usage, pricing, api_key_id=user_ctx.get("api_key_id")
         )
         # What this request is charged, for a batch attempt watching it. The

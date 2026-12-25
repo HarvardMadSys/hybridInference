@@ -145,6 +145,14 @@ class ProjectNotFoundError(UserFacingError):
     """The project is absent, archived, or owned by another account."""
 
 
+class ProjectLimitReachedError(UserFacingError):
+    """The account already holds as many active projects as it may."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__(f"An account may hold at most {limit} active projects")
+
+
 class APIKeyLimitReachedError(UserFacingError):
     """The account already holds as many active API keys as it may."""
 
@@ -218,14 +226,6 @@ class AmbiguousAPIKeyError(UserFacingError):
 
     def __init__(self) -> None:
         super().__init__("The account holds several active API keys; name one by its prefix")
-
-
-class PreferencesTooLargeError(UserFacingError):
-    """A preference write would leave the account's preferences over their size bound."""
-
-    def __init__(self, limit_bytes: int):
-        self.limit_bytes = limit_bytes
-        super().__init__(f"An account's saved preferences may take at most {limit_bytes} bytes")
 
 
 #: The error ``code`` an on-demand deployment answers 503 with while the model
@@ -370,6 +370,7 @@ _GENERIC_MESSAGES_BY_STATUS: dict[int, str] = {
     400: "Invalid request",
     401: "Authentication failed",
     403: "Authentication failed",
+    413: "Request too large",
     422: "Invalid request",
     429: "Rate limit exceeded",
 }
@@ -518,6 +519,36 @@ def _reveals_upstream_quota(text: str) -> bool:
     return bool(_UPSTREAM_QUOTA_RE.search(normalized))
 
 
+# What names the operator's own account in an upstream's message, or says how
+# much of the account's rate limit is used. Such a message is suppressed as one
+# about a quota is. An account counts only with its id or name, in the form a
+# provider writes it: a message that merely speaks of a project, an organization
+# or a limit, or that quotes the caller's own JSON, is still shown.
+_UPSTREAM_ACCOUNT_RE = re.compile(
+    r"\b(?:"
+    # OpenAI and those that follow it: "in organization org-AbCdEfGhIjKl on
+    # tokens per min (TPM): Limit 30000, Used 29480", "Project `proj_AbCdEfGh`".
+    # An id has a digit or a capital, unlike the end of "org-specific".
+    r"(?-i:(?:org[-_]|proj_)(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{8,})"
+    r"|limit \d[\d,]*, used \d"
+    # Anthropic: "your organization's rate limit of 30,000 input tokens per
+    # minute (org: 0a1b2c3d-1111-...)". Google: "project 123456789012",
+    # "project_number:123456789012".
+    r"|your organization['\u2019]s rate limit"
+    r"|(?:org(?:anization)?|team|account|projects?|project_number)(?:[ :/]|: | [(#])"
+    r"(?:\d{9,}|[0-9a-f]{8}-[0-9a-f]{4}-)"
+    # Google, by the project's name: "projects/my-project/locations/global",
+    # "Consumer 'project:my-project'", "enable billing on project #my-project".
+    r"|projects/[^/\s]+/locations/"
+    r"|consumer '?project:\S"
+    r"|(?:denied on resource|not been used in|permission to use|billing on) project \S"
+    # AWS: "arn:aws:sts::123456789012:assumed-role/gateway".
+    r"|arn:aws[a-z-]*:[^:\s]*:[^:\s]*:\d{12}"
+    r")",
+    re.IGNORECASE,
+)
+
+
 # Upstream error string shapes we know how to unwrap into a bare message.
 # Addresses on the gateway's own network, which a user is never shown
 # (``_strip_internal_addresses``): a socket address as Python prints one,
@@ -652,7 +683,8 @@ def _message_from_json(text: str) -> str | None:
     """Pull the human-readable message out of a JSON error body, if present.
 
     Handles the common OpenAI/Anthropic-style shapes:
-    ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``.
+    ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``,
+    or an array that starts with one of them, which Google's APIs can send.
     Text that is not JSON has none, and neither has text nested deeper than the
     parser goes, which raises ``RecursionError``. The parser stops at about a
     thousand levels on Python 3.11 and ten thousand on 3.12 and 3.13: an
@@ -663,6 +695,8 @@ def _message_from_json(text: str) -> str | None:
         data = json.loads(text)
     except (ValueError, TypeError, RecursionError):
         return None
+    if isinstance(data, list) and data:
+        data = data[0]
     if not isinstance(data, dict):
         return None
     err = data.get("error")
@@ -837,8 +871,8 @@ def user_safe_upstream_error(
     """Return the upstream provider's message, with provider identity removed.
 
     Returns ``None`` when there is no usable message after scrubbing, or when the
-    message would reveal that the operator's own upstream account has hit a
-    quota/balance/billing limit, so callers can fall back to a generic
+    message would name the operator's own upstream account or reveal that it has
+    hit a quota/balance/billing limit, so callers can fall back to a generic
     status-based message. A message longer than :data:`_USER_SCRUB_MAX_CHARS`
     is read from its start only: a quota is looked for there and in a marker the
     cut falls in, and the start is scrubbed without what the cut leaves in
@@ -853,10 +887,11 @@ def user_safe_upstream_error(
     if not raw:
         return None
     extracted = _extract_upstream_message(raw)
-    # Never reveal that the operator's upstream account has hit a quota/balance
-    # limit — fall back to the caller's generic status-based message instead.
-    # A marker the cut falls in is read whole.
-    if _reveals_upstream_quota(extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]):
+    # Never name the operator's upstream account, or reveal that it has hit a
+    # quota/balance limit — fall back to the caller's generic status-based
+    # message instead. A marker the cut falls in is read whole.
+    head = extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]
+    if _reveals_upstream_quota(head) or _UPSTREAM_ACCOUNT_RE.search(head):
         return None
     msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user, cut=cut)
     if not msg:

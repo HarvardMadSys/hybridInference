@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {
   act,
@@ -9,7 +8,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import { cloneElement } from 'react';
+import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
@@ -23,11 +22,15 @@ import {
 } from '@/lib/api/nimbus';
 import { ProviderRoutesTab } from './ProviderRoutesTab';
 
-// JSDOM has no layout. Give Recharts a fixed viewport in place of ResizeObserver.
-vi.mock('recharts', async (original) => ({
-  ...(await original<typeof import('recharts')>()),
-  ResponsiveContainer: ({ children }: { children: React.ReactElement }) =>
-    cloneElement(children, { width: 640, height: 210 }),
+vi.mock('recharts', () => ({
+  Bar: ({ name }: { name?: string }) => (name ? <span>{name}</span> : null),
+  BarChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CartesianGrid: () => null,
+  Legend: () => null,
+  ResponsiveContainer: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Tooltip: () => null,
+  XAxis: () => null,
+  YAxis: () => null,
 }));
 
 vi.mock('@/lib/api/nimbus', async (original) => ({
@@ -89,15 +92,12 @@ vi.mock('@/lib/api/admin', () => ({
       range: '24h',
       bucket_seconds: 3600,
       total_requests: 0,
-      unattributed_requests: 0,
-      lp_status_counts: {},
       selection_share: [],
       hedge_summary: {
         hedged: 0,
         hedge_rate: 0,
         backup_won: 0,
         backup_win_rate: 0,
-        median_hedge_delay_ms: null,
       },
       buckets: [],
     }),

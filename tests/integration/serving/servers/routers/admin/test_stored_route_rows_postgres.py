@@ -18,7 +18,8 @@ import pytest
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
-from serving.config import live
+from serving.config import app_config, live
+from serving.config.app_config_store import AppConfigStore
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.routing_runtime import provider_specs as runtime_provider_specs
 from serving.servers.deps import AppServices
@@ -80,6 +81,7 @@ def _resolver(*unresolved: str):
 async def gateway():
     """A catalog model whose route ids all start ``route-``, and a backend process to serve it."""
     pool = await postgres.create_pool(min_size=1, max_size=2)
+    app_config.attach(AppConfigStore(pool))
     store = PostgresOperationalStore(pool)
     model_id = f"route-itest-{uuid4().hex[:12]}"
     route_id = f"{model_id}:chutes-api"
@@ -194,7 +196,7 @@ async def test_start_keeps_an_edit_whose_host_does_not_resolve(gateway, monkeypa
     assert await gateway.stored_urls() == [lab_url]
     assert await gateway.revision() == saved_revision
     # The refresh meets the same fault and raises, so it tries again next time.
-    with pytest.raises(provider_routes._RoutesNotResolved):
+    with pytest.raises(provider_routes.RoutesNotResolvedError):
         await _refresh(services, gateway.model_id)
     assert _served_url(services, gateway.model_id) == CATALOG_URL
 

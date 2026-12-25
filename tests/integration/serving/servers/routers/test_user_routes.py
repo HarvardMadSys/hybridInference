@@ -1140,107 +1140,6 @@ class TestUserProfile:
             assert response.json()["user_name"] == name
 
 
-class TestLLMProberLayout:
-    """Test llm-prober layout preference endpoints."""
-
-    @pytest.mark.asyncio
-    async def test_update_and_reset_llm_prober_layout(
-        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend
-    ):
-        operational_store, _, _, _ = auth_backend
-        layout = {
-            "direct_models": ["glm-4.7", "glm-5", "qwen3-coder-30b"],
-            "direct_providers": {
-                "glm-4.7": ["glm-4.7::ollama::ollama-com", "glm-4.7::zai::api-z-ai"],
-                "minimax-m2.7": ["a", "b", "c"],
-            },
-            "e2e_models": ["glm-4.7-flash", "minimax-m2.7"],
-        }
-
-        update_response = await auth_app_client.put(
-            "/user/preferences/llm-prober-layout",
-            headers=auth_headers,
-            json=layout,
-        )
-
-        assert update_response.status_code == 200
-        assert update_response.json() == {"layout": layout}
-
-        fetch_response = await auth_app_client.get(
-            "/user/preferences/llm-prober-layout",
-            headers=auth_headers,
-        )
-        assert fetch_response.status_code == 200
-        assert fetch_response.json() == {"layout": layout}
-
-        # Verify preferences stored correctly via store
-        prefs = await operational_store.get_user_preferences(test_user["id"])
-        assert prefs.get("llm_prober_layout") == layout
-
-        reset_response = await auth_app_client.delete(
-            "/user/preferences/llm-prober-layout",
-            headers=auth_headers,
-        )
-        assert reset_response.status_code == 200
-        assert reset_response.json() == {
-            "layout": {"direct_models": [], "direct_providers": {}, "e2e_models": []}
-        }
-
-    @pytest.mark.asyncio
-    async def test_a_layout_too_large_to_store_is_refused(
-        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend
-    ):
-        operational_store, _, _, _ = auth_backend
-        saved = {"direct_models": ["glm-4.7"], "direct_providers": {}, "e2e_models": []}
-        assert (
-            await auth_app_client.put(
-                "/user/preferences/llm-prober-layout", headers=auth_headers, json=saved
-            )
-        ).status_code == 200
-        # Within every element bound, over the document's: 200 names of 100 bytes.
-        oversized = {
-            "direct_models": [f"{i:0100d}" for i in range(200)],
-            "direct_providers": {},
-            "e2e_models": [],
-        }
-
-        response = await auth_app_client.put(
-            "/user/preferences/llm-prober-layout", headers=auth_headers, json=oversized
-        )
-
-        assert response.status_code == 413
-        prefs = await operational_store.get_user_preferences(test_user["id"])
-        assert prefs["llm_prober_layout"] == saved
-
-    @pytest.mark.asyncio
-    async def test_a_layout_the_database_cannot_store_is_a_400(
-        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend
-    ):
-        """A NUL in a name is a 400 that says why, and the saved layout stays.
-
-        The layout is stored as jsonb, which refuses the escape a NUL becomes
-        there: the request used to fail with a 500.
-        """
-        operational_store, _, _, _ = auth_backend
-        saved = {"direct_models": ["glm-4.7"], "direct_providers": {}, "e2e_models": []}
-        assert (
-            await auth_app_client.put(
-                "/user/preferences/llm-prober-layout", headers=auth_headers, json=saved
-            )
-        ).status_code == 200
-
-        response = await auth_app_client.put(
-            "/user/preferences/llm-prober-layout",
-            headers=auth_headers,
-            json={"direct_models": ["glm\x00-4.7"], "direct_providers": {}, "e2e_models": []},
-        )
-
-        assert response.status_code == 400, response.text
-        assert "cannot be stored" in response.json()["detail"]
-        prefs = await operational_store.get_user_preferences(test_user["id"])
-        assert prefs["llm_prober_layout"] == saved
-
-
 class TestLocalePreference:
     """The account's interface language, through /user/me and its PUT."""
 
@@ -1326,7 +1225,7 @@ class TestAuthenticationEdgeCases:
         from serving.utils.jwt import create_access_token
 
         # Create an expired token
-        expired_token, _ = create_access_token(
+        expired_token = create_access_token(
             user_id=test_user["id"],
             email=test_user["email"],
             expires_delta=timedelta(seconds=-1),  # Already expired

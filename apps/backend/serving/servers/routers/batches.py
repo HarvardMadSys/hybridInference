@@ -56,7 +56,8 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import msgspec
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 
 from serving.batch import admission
@@ -79,13 +80,11 @@ from serving.batch.schemas import (
     BatchList,
     BatchObject,
     BatchRequestCounts,
-    BatchResult,
-    BatchResultResponse,
     BatchResultsPage,
     BatchRetryFailed,
     BatchUsage,
 )
-from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
+from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item, check_pacer
 from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     enforce_daily_quota,
@@ -118,7 +117,7 @@ from serving.storage.batch_store import (
     TARGET_MESSAGES,
     TERMINAL_BATCH_STATUSES,
     BatchDeleteInProgress,
-    load_response,
+    raw_response,
 )
 from serving.utils.logging import get_logger
 
@@ -135,15 +134,13 @@ _UNAVAILABLE = "Batch inference is not available on this gateway"
 # digits keep it inside the BIGINT it is compared with.
 _RESULT_ID = re.compile(rf"{RESULT_ID_PREFIX}(\d{{1,18}})")
 
-# Requests validated between two yields to the event loop.
-_YIELD_EVERY = 1000
-
 #: The most stored JSON one page of results holds; a page always holds one
 #: result at least. A result may be megabytes (an embeddings list), and a page
-#: is decoded and answered whole, so ``limit`` alone could make one answer
+#: is read and answered whole, so ``limit`` alone could make one answer
 #: gigabytes. A page cut short still says ``has_more``.
 RESULTS_PAGE_BYTES = 8 * 1024 * 1024
-#: Results decoded between two yields to the event loop, by stored size.
+#: Results prepared between two yields to the event loop, by stored size. Most
+#: responses are passed on as stored; one in the store's envelope is decoded.
 _RESULTS_YIELD_BYTES = 1024 * 1024
 
 
@@ -256,22 +253,27 @@ def batch_object(row: dict[str, Any]) -> BatchObject:
     )
 
 
-def _result(row: dict[str, Any]) -> BatchResult:
-    """Map a stored request to a result, shaped like an OpenAI batch output line."""
+def _result(row: dict[str, Any]) -> dict[str, Any]:
+    """Map a stored request to a result, shaped like an OpenAI batch output line.
+
+    The fields of a ``BatchResult``, for msgspec to encode: the model would need
+    the response decoded, only for it to be encoded again.
+    """
     response = None
-    if row.get("response") is not None:
-        response = BatchResultResponse(
-            status_code=row.get("status_code"),
-            request_id=row.get("request_id"),
-            body=row["response"],
-        )
-    return BatchResult(
-        id=f"{RESULT_ID_PREFIX}{row['id']}",
-        custom_id=row["custom_id"],
-        status=row["status"],
-        response=response,
-        error=row.get("error"),
-    )
+    body = raw_response(row)
+    if body is not None:
+        response = {
+            "status_code": row.get("status_code"),
+            "request_id": row.get("request_id"),
+            "body": body,
+        }
+    return {
+        "id": f"{RESULT_ID_PREFIX}{row['id']}",
+        "custom_id": row["custom_id"],
+        "status": row["status"],
+        "response": response,
+        "error": row.get("error"),
+    }
 
 
 def _results_cursor(after: str | None) -> int | None:
@@ -468,6 +470,7 @@ def _unsupported_version(version: str) -> HTTPException:
 async def _validate_inline(
     payload: BatchCreateRequest,
     *,
+    body_bytes: int,
     config: BatchConfig,
     ctx: AdmissionContext,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
@@ -495,11 +498,11 @@ async def _validate_inline(
     seen: set[str] = set()
     items: list[dict[str, Any]] = []
     models: set[str] = set()
+    pacer = check_pacer()
+    # The requests were decoded together, so each counts as the average.
+    size = body_bytes // len(requests)
     for index, entry in enumerate(requests):
-        if index and index % _YIELD_EVERY == 0:
-            # Tens of thousands of validations are a few hundred milliseconds of
-            # CPU; let the event loop serve other requests in between.
-            await asyncio.sleep(0)
+        await pacer.step(size)
         label = _item_label(index, entry.custom_id)
         if entry.custom_id in seen:
             raise HTTPException(
@@ -615,7 +618,10 @@ async def create_batch(
         # batch under the key there is nothing to replay: refused before it
         # uploads the body, as without a key.
         raise _role_refusal(config)
-    payload = await _decode_create_body(await admission.read_body(request, config.max_body_bytes))
+    raw = await admission.read_body(request, config.max_body_bytes)
+    body_bytes = len(raw)
+    payload = await _decode_create_body(raw)
+    del raw  # tens of megabytes, perhaps, and not needed again
     file_mode = payload.input_file_id is not None
     surface = SURFACE_OPENAI_FILE if file_mode else SURFACE_OPENAI_INLINE
     version = _anthropic_version(request, payload)
@@ -682,7 +688,9 @@ async def create_batch(
             visibility_resolver=visibility_resolver,
             anthropic_version=version,
         )
-        url, items, model_ids = await _validate_inline(payload, config=config, ctx=ctx)
+        url, items, model_ids = await _validate_inline(
+            payload, body_bytes=body_bytes, config=config, ctx=ctx
+        )
         row = await admission.create(
             store,
             **common,
@@ -885,9 +893,9 @@ async def _check_retried(
         visibility_resolver=visibility_resolver,
         anthropic_version=version,
     )
-    for index, item in enumerate(items):
-        if index and index % _YIELD_EVERY == 0:
-            await asyncio.sleep(0)
+    pacer = check_pacer()
+    for item in items:
+        await pacer.step(item["bytes"])
         canonical, problem = await check_item(source["target"], item["request"], ctx)
         if problem is not None or canonical is None:
             raise HTTPException(
@@ -938,7 +946,7 @@ async def list_batch_results(
     user_ctx: dict = Depends(verify_batch_management_identity),
     store=Depends(get_batch_store),
     op_store=Depends(get_operational_store),
-) -> BatchResultsPage:
+) -> Response:
     """Page through a batch's requests in submission order, with their outcomes.
 
     A page holds up to ``limit`` results and no more than
@@ -956,7 +964,7 @@ async def list_batch_results(
     page = []
     decoded = 0
     for row in rows:
-        page.append(_result(load_response(row)))
+        page.append(_result(row))
         decoded += int(row.get("bytes") or 0)
         if decoded >= _RESULTS_YIELD_BYTES:
             decoded = 0
@@ -973,17 +981,19 @@ async def list_batch_results(
             details={
                 "batch_id": batch_id,
                 "after": after,
-                "first_id": page[0].id,
-                "last_id": page[-1].id,
+                "first_id": page[0]["id"],
+                "last_id": page[-1]["id"],
                 "results": len(page),
             },
         )
-    return BatchResultsPage(
-        data=page,
-        has_more=more,
-        first_id=page[0].id if page else None,
-        last_id=page[-1].id if page else None,
-    )
+    answer = {
+        "object": "list",
+        "data": page,
+        "has_more": more,
+        "first_id": page[0]["id"] if page else None,
+        "last_id": page[-1]["id"] if page else None,
+    }
+    return Response(msgspec.json.encode(answer), media_type="application/json")
 
 
 def results_final(row: dict[str, Any]) -> bool:

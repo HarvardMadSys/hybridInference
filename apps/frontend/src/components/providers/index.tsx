@@ -10,29 +10,26 @@ import { SiteConfigProvider } from './SiteConfigProvider';
 import { TwoFactorProvider } from './TwoFactorProvider';
 import { SetupGate } from '@/components/features/setup/SetupGate';
 import type { RuntimeSiteConfig } from '@/config/site-config';
+import { readCatalog } from '@/lib/i18n/catalogs';
 import { SOURCE_LOCALE, type Locale } from '@/lib/i18n/locales';
-import type { Catalog } from '@/lib/i18n/translate';
 
 export function Providers({
   children,
   initialSiteConfig,
   locale = SOURCE_LOCALE,
-  catalog,
   moduleLocale = '',
 }: {
   children: React.ReactNode;
   initialSiteConfig: RuntimeSiteConfig;
   /** The console's language for this request, resolved by the root layout. */
   locale?: Locale;
-  /** That language's catalog; absent for English. */
-  catalog?: Catalog;
   /** The compiled-in module's server `locale`. */
   moduleLocale?: string;
 }) {
   return (
     <ThemeProvider>
       <SiteConfigProvider initialConfig={initialSiteConfig}>
-        <LocaleProvider locale={locale} catalog={catalog} moduleLocale={moduleLocale}>
+        <LocaleProvider locale={locale} catalog={readCatalog(locale)} moduleLocale={moduleLocale}>
           <QueryProvider>
             <AuthProvider>
               <LocaleAccountSync />

@@ -76,22 +76,37 @@ export function PhoneAuthForm(props: Props) {
   const countryButtonRef = useRef<HTMLButtonElement | null>(null);
   const countrySearchRef = useRef<HTMLInputElement | null>(null);
 
-  const internationalCountry = {
-    iso: 'international',
-    code: '+',
-    flag: '🌐',
-    name: t('auth.phone.international', 'International'),
-    placeholder: '',
-  };
+  const internationalName = t('auth.phone.international', 'International');
+  const internationalCountry = useMemo(
+    () => ({
+      iso: 'international',
+      code: '+',
+      flag: '🌐',
+      name: internationalName,
+      placeholder: '',
+    }),
+    [internationalName],
+  );
   const selectedCountry =
     PHONE_COUNTRY_CODES.find((country) => country.iso === countryIso) ?? internationalCountry;
   const countryCode = selectedCountry.code;
+  const sortedCountries = useMemo(() => {
+    if (!hasCountryPicker) return [];
+    return [...PHONE_COUNTRY_CODES, internationalCountry]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((country) => ({
+        country,
+        searchText: `${country.name} ${country.iso} ${country.code}`.toLowerCase(),
+      }));
+  }, [hasCountryPicker, internationalCountry]);
   const search = countrySearch.trim().toLowerCase();
-  const visibleCountries = [...PHONE_COUNTRY_CODES, internationalCountry]
-    .filter((country) =>
-      `${country.name} ${country.iso} ${country.code}`.toLowerCase().includes(search),
-    )
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const visibleCountries = useMemo(() => {
+    if (!dropdownOpen) return [];
+    if (!search) return sortedCountries.map((entry) => entry.country);
+    return sortedCountries
+      .filter((entry) => entry.searchText.includes(search))
+      .map((entry) => entry.country);
+  }, [dropdownOpen, sortedCountries, search]);
 
   const schemas = useMemo(() => createAuthSchemas(t), [t]);
   const schema = useMemo(

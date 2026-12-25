@@ -42,7 +42,7 @@ def _nimbus_doc(
 
 async def test_0046_triggers_scope_single_model_vs_shared_provider_changes():
     """Verify RouteWise, visibility, route key-pin, and nimbus_model_routes revision scopes."""
-    async with mig.scratch_database() as database:
+    async with mig.migrated_database("0045_drop_unused_indexes") as database:
         version = "0046_routewise_revisions"
         await mig.upgrade(database, version)
         await mig.downgrade(database, "0045_drop_unused_indexes")
@@ -330,8 +330,7 @@ async def test_0046_mixed_version_pre_0046_worker_runs_cleanly_against_new_schem
     if cat_proc.returncode != 0:
         pytest.skip(f"Pinned pre-0046 commit {pinned_pre_0046_sha} absent in shallow clone")
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database, "0046_routewise_revisions")
+    async with mig.migrated_database("0046_routewise_revisions") as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=3)
         try:
             op_store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)

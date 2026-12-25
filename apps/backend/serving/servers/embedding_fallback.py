@@ -33,7 +33,7 @@ from typing import Any
 
 import aiohttp
 
-from routing.routers import AllCircuitsOpenError
+from routing.routers import AllCircuitsOpenError, drop_tracebacks
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -146,7 +146,6 @@ class FallbackEmbeddingAdapter:
         and ``serving_config`` names the backend that raised. ``BaseException``
         (e.g. cancellation) is intentionally not caught.
         """
-        last_exc: Exception | None = None
         total = len(self._adapters)
         for index, adapter in enumerate(self._adapters):
             config = getattr(adapter, "config", self.config)
@@ -186,7 +185,6 @@ class FallbackEmbeddingAdapter:
                 raise
             except Exception as exc:
                 # BaseException such as cancellation is intentionally not caught.
-                last_exc = exc
                 # Until another backend answers, this one's error is the answer:
                 # recorded now, a walk that ends on it is attributed to this
                 # backend rather than to the primary.
@@ -197,19 +195,20 @@ class FallbackEmbeddingAdapter:
                         endpoint,
                         exc,
                     )
-                    break
-                if index + 1 < total:
-                    logger.warning(
-                        "Embedding backend %s failed (%s); falling back to next route",
-                        endpoint,
-                        exc,
-                    )
-                else:
+                    raise
+                if index + 1 == total:
                     logger.error(
                         "Embedding backend %s failed (%s); no fallback routes left",
                         endpoint,
                         exc,
                     )
+                    raise
+                logger.warning(
+                    "Embedding backend %s failed (%s); falling back to next route",
+                    endpoint,
+                    exc,
+                )
+                drop_tracebacks([exc])
                 continue
             # A non-raising response counts as served. Fallback is scoped to
             # transport-level failures (connection errors, timeouts, HTTP 5xx
@@ -223,7 +222,4 @@ class FallbackEmbeddingAdapter:
             # response schema; revisit if degraded-but-200 backends become a
             # real failure mode.
             return response
-        # The loop always runs at least once (non-empty adapters), so a failure
-        # path here guarantees last_exc is set.
-        assert last_exc is not None
-        raise last_exc
+        raise AssertionError("unreachable: the last backend answers or raises")

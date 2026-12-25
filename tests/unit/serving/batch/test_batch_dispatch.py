@@ -9,7 +9,9 @@ charged and the log row it leaves.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import weakref
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, MagicMock
 
@@ -209,6 +211,42 @@ async def test_upstream_failures_may_be_retried(error, status, code):
     # The handler logged the failed request; its id comes back with the error.
     row = await _logged_row(services)
     assert result.request_id == row["request_id"]
+
+
+class _Unreachable(_Upstream):
+    async def chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+        # As the HTTP library does, keep the error in the frame that raises it.
+        refused = OSError("connection refused")
+        raise refused
+
+
+async def test_a_failed_item_releases_its_prompt():
+    """Its error, kept, would hold the prompt until a full garbage collection."""
+
+    class _Prompt(str):
+        """A prompt a weak reference can follow."""
+
+    app, services = _setup(_Unreachable())
+    services.log_store = None  # It keeps the row it was given, with the prompt.
+
+    async def item() -> weakref.ref[_Prompt]:
+        prompt = _Prompt("hello")
+        result = await _dispatch(
+            app, services, body=_body(messages=[{"role": "user", "content": prompt}])
+        )
+        assert result.error["code"] == "upstream_error"
+        return weakref.ref(prompt)
+
+    gc.collect()
+    gc.disable()
+    # pytest keeps each log record, and with it the error the record names.
+    logging.disable(logging.CRITICAL)
+    try:
+        prompt = await item()
+        assert prompt() is None
+    finally:
+        logging.disable(logging.NOTSET)
+        gc.enable()
 
 
 async def test_an_unexpected_exception_is_reported_not_raised(monkeypatch):

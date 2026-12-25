@@ -6,7 +6,7 @@ Replaces two duplicated concerns from the prior monolithic completions.py:
   scattered across the streaming success / streaming error / non-streaming /
   non-streaming-cost paths. Now a single ``PricingLookup.for_routing`` call
   cached by ``endpoint_id`` (fallback ``(provider, base_url)``).
-- ``_schedule_cost_increment`` — moved into ``CostTracker.charge`` with a typed
+- The charge of a finished request. Now ``CostTracker.charge``, with a typed
   ``Pricing`` input. Its arithmetic is ``serving.storage.utils.price_tokens``,
   which ``calculate_cost`` prices the log row with too.
 
@@ -25,13 +25,10 @@ from serving.pricing import effective_pricing, has_scheduled_pricing
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.spend_ledger import ledger_for
 from serving.storage.utils import price_tokens
-from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Mapping
-
-logger = get_logger(__name__)
 
 
 class PricingLookup:
@@ -239,10 +236,10 @@ def _pricing_from_dict(raw: dict[str, Any]) -> Pricing | None:
 class CostTracker:
     """Compute upstream cost from token usage and record it in the spend ledger.
 
-    Replaces the module-level ``_schedule_cost_increment`` helper from
-    completions.py. ``_compute_cost`` and ``serving.storage.utils.calculate_cost``
-    price the same usage alike, given the typed :class:`Pricing` parsed from the
-    same adapter dict: both use ``price_tokens``.
+    What :func:`serving.spend_ledger.charge` is to the other surfaces.
+    ``_compute_cost`` and ``serving.storage.utils.calculate_cost`` price the same
+    usage alike, given the typed :class:`Pricing` parsed from the same adapter
+    dict: both use ``price_tokens``.
     """
 
     def __init__(self, *, op_store: Any, pricing: PricingLookup) -> None:
@@ -289,8 +286,7 @@ class CostTracker:
         response path is never blocked. If pricing is unavailable, returns
         ``routing`` unchanged.
 
-        The increment is skipped when the computed cost is non-positive
-        (matches the prior ``_schedule_cost_increment`` semantics — auth
+        The increment is skipped when the computed cost is non-positive (auth
         failures and 4xx error paths never reach this method, but freebie
         models with zero pricing legitimately produce zero cost).
 

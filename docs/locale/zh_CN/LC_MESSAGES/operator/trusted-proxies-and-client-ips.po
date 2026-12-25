@@ -666,6 +666,16 @@ msgstr "`POST /admin/recent-requests/clear-errors` 删除最近的错误行。"
 
 #: ../operator/trusted-proxies-and-client-ips.md:269
 msgid ""
+"No call deletes `api_logs` rows by age. If you do it with your own SQL, "
+"delete every row older than one point in time. Each account's usage "
+"totals, the growth chart and the request volume then keep what they "
+"counted before, also for the day that is deleted only in part."
+msgstr ""
+"没有任何调用会按时间删除 `api_logs` 行。如果你用自己的 SQL "
+"删除，请删除某一时间点之前的所有行。这样，各账号的用量总计、增长图表和请求量会保留之前统计的数字，只删除了一部分的那一天也一样。"
+
+#: ../operator/trusted-proxies-and-client-ips.md:269
+msgid ""
 "Prompts and responses are stored only with `DB_STORE_FULL_CONTENT` on; "
 "see [Request logging and privacy](database.md#request-logging-and-"
 "privacy)."

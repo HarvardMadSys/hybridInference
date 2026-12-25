@@ -169,7 +169,7 @@ async def test_dashboard_user_context_carries_override(override, monkeypatch):
         "email_verified": True,
         "max_concurrent_requests": override,
     }
-    token, _ = create_access_token(user_id="u1", email="u1@example.com")
+    token = create_access_token(user_id="u1", email="u1@example.com")
 
     user = await get_current_user("Bearer " + token, op_store)
     assert user["max_concurrent_requests"] == override

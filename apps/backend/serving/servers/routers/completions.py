@@ -45,6 +45,7 @@ from serving.config.batch_routes import (
     batch_route_refusal,
     batch_scope_paused,
 )
+from serving.config.provider_names import current_provider_name
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.experiments.edge import capture_for
@@ -52,7 +53,8 @@ from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import require_route_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
-from serving.protocols.request_limits import chat_limit_problem
+from serving.protocols.reasoning import InvalidReasoning, ReasoningIntent, parse_reasoning
+from serving.protocols.request_limits import TooManyValues, chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.protocols.text_completions import (
     SURFACE as TEXT_COMPLETION_SURFACE,
@@ -85,6 +87,7 @@ from serving.servers.deps import (
     get_pricing_lookup,
     get_router,
 )
+from serving.servers.middleware.body_limit import too_large_detail
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions_cost import charge_kwargs
@@ -96,7 +99,11 @@ from serving.servers.routers.routing_info import (
     build_initial_routing_info,
     merge_adapter_routing,
 )
-from serving.servers.routers.routing_refusal import no_route_refusal, unsupported_modality_refusal
+from serving.servers.routers.routing_refusal import (
+    RoutingRefusal,
+    no_route_refusal,
+    unsupported_modality_refusal,
+)
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
 from serving.servers.surface_http import (
@@ -129,7 +136,7 @@ from serving.utils.token_utils import (
     sanitize_usage,
     usage_count,
 )
-from serving.utils.tokens import estimate_prompt_tokens_bounded
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -590,9 +597,10 @@ def _finalize_cancelled_reply(
             tool_texts: tuple[str, ...] = ()
             if isinstance(tools, list) and tools:
                 with contextlib.suppress(TypeError, ValueError):
-                    tool_texts = (json.dumps(tools),)
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
             prompt_tokens = estimate_prompt_tokens_bounded(
-                calls.pending_messages, extra_texts=tool_texts
+                calls.pending_messages,
+                extra_texts=(*tool_texts, *tool_and_reasoning_texts(calls.pending_messages)),
             )
             usages.append(
                 {
@@ -676,7 +684,7 @@ class ChatOptions:
     settings neither applies. ``buffers_for_admission`` buffers a
     non-streaming request the same way, whatever the settings say, when an
     engine's admission process answers for its model (``_answered_by_admission``).
-    Nothing here touches access, billing or routing.
+    Responses also carries the original reasoning intent across translation.
     """
 
     runtime_settings: RuntimeSettings | None
@@ -689,6 +697,7 @@ class ChatOptions:
     #: The chat endpoint the request came in on, as OpenAI's refusal of a
     #: completion model names it (``chat_refusal``).
     chat_endpoint: str = "v1/chat/completions"
+    reasoning_intent: ReasoningIntent | None = None
 
     @classmethod
     def online(cls, runtime_settings: RuntimeSettings | None) -> ChatOptions:
@@ -701,9 +710,9 @@ class ChatOptions:
         return cls(runtime_settings=runtime_settings, text_completion=text)
 
     @classmethod
-    def delegated(cls) -> ChatOptions:
+    def delegated(cls, intent: ReasoningIntent) -> ChatOptions:
         """The Responses API: answered as requested, never force-streamed."""
-        return cls(runtime_settings=None, chat_endpoint="v1/responses")
+        return cls(runtime_settings=None, chat_endpoint="v1/responses", reasoning_intent=intent)
 
     @classmethod
     def batch(cls) -> ChatOptions:
@@ -1190,12 +1199,23 @@ async def execute_chat(
     # Element counts first: validation and every later step cost per element,
     # and the byte limit alone admits millions of them (serving/protocols/request_limits.py).
     limit_problem = chat_limit_problem(body)
+    if isinstance(limit_problem, TooManyValues):
+        raise HTTPException(413, too_large_detail(limit_problem))
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)
     try:
         payload = ChatCompletionRequest.model_validate(body)
     except Exception as e:
         raise HTTPException(400, invalid_body_detail(body, e)) from e
+
+    intent = options.reasoning_intent
+    if intent is None:
+        try:
+            intent = parse_reasoning(body, "chat")
+        except InvalidReasoning as exc:
+            raise RoutingRefusal(
+                400, str(exc), "invalid_request_error", "invalid_reasoning"
+            ).http_exception() from exc
 
     # The probe marker is honoured only from a caller who cannot abuse it: an
     # authenticated internal/admin key, never an agent-sandbox credential.
@@ -1354,7 +1374,7 @@ async def execute_chat(
                 req_ctx.mark_model_not_found()
                 raise HTTPException(404, model_not_found_detail(model, user_ctx=user_ctx)) from None
             raise HTTPException(exc.status_code, exc.detail) from None
-        apply_to_chat_request(auto_selection, payload)
+        apply_to_chat_request(auto_selection, payload, intent)
         hide_served_model(auto_selection)
         model = auto_selection.model_id
         metadata["auto"] = auto_selection.log_metadata()
@@ -1552,7 +1572,10 @@ async def execute_chat(
         params["logprob_token_ids"] = payload.logprob_token_ids
     if payload.reasoning_effort is not None:
         params["reasoning_effort"] = payload.reasoning_effort
-    if payload.thinking is not None:
+    if intent.mode == "off" and payload.reasoning_effort is None:
+        # Also covers the template switch. Never forward arbitrary template kwargs.
+        params["thinking"] = {"type": "disabled"}
+    elif payload.thinking is not None and intent.mode != "off":
         params["thinking"] = payload.thinking
     if payload.tools is not None:
         params["tools"] = payload.tools
@@ -1601,6 +1624,8 @@ async def execute_chat(
     pin_provider = ctx.origin.headers.get("X-Route-Pin")
     if pin_provider and not user_ctx.get("is_admin", False):
         pin_provider = None  # silently ignore for non-admin
+    if pin_provider:
+        pin_provider = current_provider_name(pin_provider.strip())
 
     # Typed routing context. Enriched once the adapter response surfaces its
     # ``_routing`` dict via ``merge_adapter_routing``. Frozen — every

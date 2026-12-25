@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -81,6 +82,13 @@ async def lifespan(app: FastAPI):
     # Before bootstrap starts the latency probes, whose first timings would
     # otherwise include this work.
     _compile_routes(app)
+    # The modules, schemas and routes loaded by now, about half a million objects, live
+    # as long as the process. Every full collection would walk all of them again on the
+    # event loop, and no request or stream moves meanwhile. The services come after
+    # this: a router that Admin replaces needs the collector, and its probe limit
+    # counts until it is freed.
+    gc.collect()
+    gc.freeze()
     # Before anything that estimates tokens on the event loop, RouteWise's
     # probes among them; nothing waits for it, readiness included.
     start_encoding_loader()
@@ -90,6 +98,7 @@ async def lifespan(app: FastAPI):
     try:
         services: AppServices = await bootstrap.initialize()
     except BaseException:
+        gc.unfreeze()
         stop_encoding_loader()
         # Alert history starts before the producers; a startup that fails
         # after that point must not leave its writer running.
@@ -114,6 +123,7 @@ async def lifespan(app: FastAPI):
             _compile_routes(app)
             yield
     finally:
+        gc.unfreeze()
         try:
             await bootstrap.shutdown(services)
         finally:

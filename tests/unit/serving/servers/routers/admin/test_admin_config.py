@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
+from serving.accounting import MIGRATION_KEY, POLICY_KEY
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
 from serving.config.experiments import (
@@ -887,6 +888,102 @@ async def test_restoring_a_provider_keyless_is_a_change_to_confirm(config_client
     assert await preview() == []
 
 
+def _one_removed_env_key(op_store) -> None:
+    """Give the store two disabled environment keys: ``hash-1`` was removed, ``hash-2`` was not."""
+    op_store.list_all_disabled_provider_env_keys = AsyncMock(
+        return_value=[("acme", "hash-1", "sk-acme"), ("acme", "hash-2", "sk-other")]
+    )
+    op_store.list_removed_provider_env_key_hashes = AsyncMock(return_value={"hash-1"})
+    op_store.disable_provider_env_key = AsyncMock()
+    op_store.enable_provider_env_key = AsyncMock()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "in_the_file", [{"removed": True}, {}], ids=["removed", "from-an-earlier-release"]
+)
+async def test_a_restore_does_not_bring_back_a_removed_environment_key(
+    config_client, in_the_file
+) -> None:
+    """Recorded as only disabled, it could be enabled again, for every tier."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _one_removed_env_key(op_store)
+
+    exported = await _exported(client)
+    keys = exported["disabled_provider_env_keys"]
+    assert [key.pop("removed") for key in keys] == [True, False]
+
+    response = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**exported, "disabled_provider_env_keys": [{**keys[0], **in_the_file}]},
+    )
+
+    assert response.status_code == 200, response.text
+    op_store.disable_provider_env_key.assert_awaited_once()
+    assert op_store.disable_provider_env_key.await_args.kwargs["removed"] is True
+    # The other key was only disabled: Admin enables it without a confirmation too.
+    op_store.enable_provider_env_key.assert_awaited_once_with("acme", "hash-2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_as", ["in-service", "only-disabled", "listed-twice"])
+async def test_a_restore_that_brings_back_a_removed_environment_key_is_confirmed(
+    console_admin, left_as
+) -> None:
+    """A backup from before the removal may undo it, but not unnoticed."""
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _one_removed_env_key(op_store)
+    bundle = await _exported(client)
+    [removed_key, _other] = bundle["disabled_provider_env_keys"]
+    only_disabled = {**removed_key, "removed": False}
+    bundle["disabled_provider_env_keys"] = {
+        "in-service": [],
+        "only-disabled": [only_disabled],
+        "listed-twice": [removed_key, only_disabled],  # the last entry counts
+    }[left_as]
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    changes = preview.json()["security_changes"]
+    assert changes == ["disabled_provider_env_keys:acme/sk-acme"]
+    refused = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+    assert changes[0] in refused_detail(refused)
+    op_store.enable_provider_env_key.assert_not_awaited()
+    op_store.disable_provider_env_key.assert_not_awaited()
+
+    response = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 200, response.text
+    assert audit.await_args.kwargs["details"]["security_changes"] == changes
+    if left_as == "in-service":
+        op_store.enable_provider_env_key.assert_any_await("acme", "hash-1")
+    else:
+        assert op_store.disable_provider_env_key.await_args.kwargs["removed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_removed_environment_key_that_is_set_again_returns_without_a_confirmation(
+    config_client, monkeypatch
+) -> None:
+    """Admin enables such a key as any other, so a restore may too."""
+    client, _store, _audit = config_client
+    _one_removed_env_key(client._transport.app.state.services.operational_store)
+    monkeypatch.setattr(
+        config_backup_routes.dynamic_keys, "configured_env_key_hashes", lambda _p: {"hash-1"}
+    )
+    bundle = {**await _exported(client), "disabled_provider_env_keys": []}
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.json()["security_changes"] == []
+
+
 @pytest.mark.asyncio
 async def test_a_withheld_value_is_accepted_only_for_a_secret(config_client) -> None:
     client, _store, _audit = config_client
@@ -927,6 +1024,36 @@ def test_a_restored_provider_name_is_held_to_what_the_registry_accepts(key, valu
     with pytest.raises(HTTPException) as exc_info:
         _validate_site_setting(ConfigBackupSiteSetting(key=key, value=value, value_type="str"))
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "detail"),
+    [
+        ("signup_enabled", "maybe", "Setting 'signup_enabled' expects a boolean value"),
+        ("user_concurrency_free", "", "Setting 'user_concurrency_free' expects an integer value"),
+        ("user_daily_quota_free", "abc", "Setting 'user_daily_quota_free' expects a numeric value"),
+    ],
+)
+def test_a_restored_setting_that_does_not_read_is_refused_by_name(key, value, detail) -> None:
+    from fastapi import HTTPException
+
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    with pytest.raises(HTTPException) as refused:
+        _validate_site_setting(ConfigBackupSiteSetting(key=key, value=value, value_type="str"))
+
+    assert (refused.value.status_code, refused.value.detail) == (400, detail)
+
+
+def test_a_restored_routewise_override_is_stored_as_the_admin_api_writes_it() -> None:
+    from serving.schemas_config import ConfigBackupSiteSetting
+    from serving.servers.routers.admin.config_backup import _validate_site_setting
+
+    key = "model_routewise_setting:routewise_probe_enabled:chat"
+    restored = ConfigBackupSiteSetting(key=key, value="on", value_type="str")
+
+    assert _validate_site_setting(restored) == (key, "True", "bool")
 
 
 @pytest.mark.asyncio
@@ -1291,6 +1418,46 @@ async def test_backup_leaves_out_the_retired_routewise_latency_threshold(config_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_the_file", [False, True], ids=["not-in-the-file", "in-the-file"])
+async def test_a_restore_keeps_this_deployments_ledger_currency(config_client, in_the_file) -> None:
+    # Only the offline currency migration writes these two rows. A backup names
+    # them, as an earlier release deletes them when its file does not.
+    client, _store, _audit = config_client
+    ledger = dict.fromkeys((POLICY_KEY, MIGRATION_KEY), '{"currency": "CNY"}')
+    stored = {**ledger, "analytics_growth_rate_enabled": "False"}
+
+    async def list_settings() -> list[dict[str, str]]:
+        return [{"key": k, "value": v, "value_type": "str"} for k, v in stored.items()]
+
+    async def set_setting(key: str, value: str, _value_type: str, _updated_by: str) -> None:
+        stored[key] = value
+
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = list_settings
+    op_store.set_setting = set_setting
+    op_store.delete_setting = AsyncMock(side_effect=stored.pop)
+
+    exported = await _exported(client)
+    assert {s["key"]: s["value"] for s in exported["site_settings"]} == stored
+
+    bundle = {
+        **exported,
+        "site_settings": [
+            {"key": "analytics_growth_rate_enabled", "value": "true", "value_type": "bool"},
+            *(
+                {"key": key, "value": '{"currency": "USD"}', "value_type": "json"}
+                for key in ledger
+                if in_the_file
+            ),
+        ],
+    }
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200
+    assert stored == {**ledger, "analytics_growth_rate_enabled": "True"}
+
+
+@pytest.mark.asyncio
 async def test_restore_overwrites_generated_api_key_secret_when_no_user_keys_exist(
     console_admin,
     monkeypatch,
@@ -1635,8 +1802,9 @@ async def test_with_private_networks_off_a_restore_cannot_add_or_move_a_route_on
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed_twice", [False, True], ids=["not-listed", "listed-twice"])
 async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_route_on_one(
-    console_admin, monkeypatch
+    console_admin, monkeypatch, listed_twice
 ) -> None:
     """A deleted route brought back on its saved edit is checked as Restore in Admin checks it.
 
@@ -1668,7 +1836,9 @@ async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_r
     assert kept.status_code == 200, kept.text
     assert kept.json()["security_changes"] == []
 
-    back = {**bundle, "provider_route_states": []}
+    # Of two entries for one route the last counts: here it is only disabled.
+    twice = [deleted, {**deleted, "disabled": True, "removed": False}]
+    back = {**bundle, "provider_route_states": twice if listed_twice else []}
     for path, body in (
         ("/admin/config/restore/preview", back),
         (

@@ -10,11 +10,13 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from routing.model_router_registry import ModelRouterRegistry
 from routing.offload import OffloadPolicy
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_upstream_limiter
 from serving.audit import AuditTarget
+from serving.config import app_config
 from serving.config.offload_routes import (
     AppliedOffloadPolicies,
     OffloadRouteResolver,
@@ -23,6 +25,7 @@ from serving.config.offload_routes import (
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import offload_routes
+from tests.fixtures.app_config_store import RoutingConfigStore, with_empty_routing_reads
 
 AUTH = {"Authorization": "Bearer test-admin"}
 MODEL = "glm-4.7"
@@ -66,19 +69,19 @@ class _StubAdapter(BaseAdapter):
         yield
 
 
-class _Registry:
-    """Just enough of ``ModelRouterRegistry`` for the offload endpoints."""
+class _Registry(ModelRouterRegistry):
+    """A registry whose strategy and router a test can set by model id."""
 
     def __init__(self, shared: FixedRouter) -> None:
-        self.shared = shared
+        super().__init__({}, shared_fixed_router=shared)
         self.strategies: dict[str, str] = {}
         self.routers: dict[str, Any] = {}
 
     def get_router_name(self, model_id: str) -> str:
-        return self.strategies.get(model_id, "fixed")
+        return self.strategies.get(model_id) or super().get_router_name(model_id)
 
     def get_router(self, model_id: str) -> Any:
-        return self.routers.get(model_id, self.shared)
+        return self.routers.get(model_id) or super().get_router(model_id)
 
 
 @pytest.fixture
@@ -110,13 +113,11 @@ async def offload_client(monkeypatch, limiter):
     async def _delete_setting(key: str) -> bool:
         return settings_rows.pop(key, None) is not None
 
-    op_store = MagicMock()
+    op_store = with_empty_routing_reads(MagicMock())
     op_store.list_settings = AsyncMock(side_effect=_list_settings)
     op_store.get_setting = AsyncMock(side_effect=_get_setting)
     op_store.set_setting = AsyncMock(side_effect=_set_setting)
     op_store.delete_setting = AsyncMock(side_effect=_delete_setting)
-    op_store.list_provider_route_configs_for_model = AsyncMock(return_value=[])
-    op_store.list_provider_route_candidates_for_model = AsyncMock(return_value=[])
     op_store.get_user_by_id = AsyncMock(return_value=None)
 
     router = FixedRouter()
@@ -132,10 +133,11 @@ async def offload_client(monkeypatch, limiter):
     resolver = OffloadRouteResolver(op_store)
     router.offload_policy_resolver = resolver
     registry = _Registry(router)
+    app_config.attach(RoutingConfigStore(op_store, catalog_models=router.routes))
 
     services = AppServices(
         router=router,
-        model_router_registry=registry,  # type: ignore[arg-type]
+        model_router_registry=registry,
         operational_store=op_store,
         offload_route_resolver=resolver,
     )

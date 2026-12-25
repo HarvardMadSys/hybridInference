@@ -12,7 +12,7 @@ from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig
 from serving.config.disabled_providers import DisabledProviderResolver
-from serving.servers import bootstrap
+from serving.routing_runtime.refresh import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
 
@@ -187,30 +187,14 @@ async def test_disable_unknown_provider_returns_404(admin_client):
 async def test_background_snapshot_refresh_rebuilds_routewise_candidates(admin_client):
     _, op_store, resolver, registry = admin_client
     routewise = registry.get_router("model-a")
-    refresh_state = bootstrap._EffectiveRouteRefreshState()
-
     op_store.list_disabled_providers.side_effect = lambda: [{"provider": "openrouter"}]
-    assert (
-        await bootstrap._reload_effective_route_state(
-            resolver,
-            registry,
-            refresh_state,
-        )
-        is True
-    )
+    assert await _reload_effective_route_state(resolver, registry) is True
     assert [
         candidate.adapter.config.provider for candidate in routewise.route_candidates["model-a"]
     ] == ["zai"]
 
     op_store.list_disabled_providers.side_effect = lambda: []
-    assert (
-        await bootstrap._reload_effective_route_state(
-            resolver,
-            registry,
-            refresh_state,
-        )
-        is True
-    )
+    assert await _reload_effective_route_state(resolver, registry) is True
     assert {
         candidate.adapter.config.provider for candidate in routewise.route_candidates["model-a"]
     } == {"openrouter", "zai"}

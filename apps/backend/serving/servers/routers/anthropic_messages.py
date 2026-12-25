@@ -47,9 +47,11 @@ from routing.routers import (
     TargetUnavailableError,
     UnsupportedInputModalityError,
     adapter_supports_modalities,
+    drop_tracebacks,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
-from serving.accounting import Money, get_accounting_policy
+from serving import spend_ledger
+from serving.accounting import get_accounting_policy
 from serving.adapters import dispatch_watch
 from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
@@ -58,13 +60,12 @@ from serving.adapters.anthropic_translator import (
     INPUT_SEED_SINK_KEY,
     OPENAI_USAGE_SINK_KEY,
     ROUTING_SINK_KEY,
-    OpenAIToAnthropicStreamTranslator,
     UntranslatableRequest,
     has_unreadable_document,
-    merge_stream_routing_chunk,
+    messages_from_chat,
     normalize_inline_system,
-    openai_response_to_anthropic,
     openai_usage_record,
+    stream_messages_from_chat,
 )
 from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
@@ -75,6 +76,7 @@ from serving.adapters.dispatch_watch import (
 )
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
+from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     effort_contract,
@@ -122,7 +124,12 @@ from serving.model_effort_capabilities import model_effort_domain
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
-from serving.protocols.request_limits import messages_limit_problem
+from serving.protocols.reasoning import (
+    InvalidReasoning,
+    ReasoningIntent,
+    parse_reasoning,
+)
+from serving.protocols.request_limits import TooManyValues, messages_limit_problem
 from serving.protocols.text_completions import (
     NOT_A_CHAT_MODEL,
     NotAChatModel,
@@ -158,10 +165,9 @@ from serving.servers.routers.routing_refusal import (
     unsupported_modality_refusal,
 )
 from serving.servers.routewise_compat import RouteWiseRouter
-from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
+from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser, WholeEvents
 from serving.servers.surface_http import client_origin, timeout_probe
-from serving.spend_ledger import ledger_for
-from serving.storage.utils import calculate_cost, json_safe
+from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
@@ -179,6 +185,7 @@ from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
     run_tokenization,
+    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -436,6 +443,7 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
     # every path, not only this router's. The detail is logged whatever the
     # response below carries.
     log_http_error(request, exc, err_type)
+    drop_tracebacks([exc])
 
     # ``safe_detail_text`` rather than ``str(exc.detail)`` on both arms below.
     # A string detail is developer-authored contract text and is kept verbatim
@@ -874,17 +882,7 @@ class _RoutedMessagesDispatcher:
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
                 usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
             raise
-        resp = openai_response_to_anthropic(
-            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
-        )
-        if usage_sink is not None and isinstance(oai_resp, dict):
-            upstream_usage = oai_resp.get("usage")
-            if isinstance(upstream_usage, dict) and upstream_usage:
-                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
-            upstream_routing = oai_resp.get("_routing")
-            if isinstance(upstream_routing, dict) and upstream_routing:
-                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
-        return resp
+        return messages_from_chat(oai_resp, body, usage_sink)
 
     async def stream_messages(
         self,
@@ -899,66 +897,15 @@ class _RoutedMessagesDispatcher:
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=True
         )
-        tools = oai_params.get("tools")
-        try:
-            input_estimate = estimate_prompt_tokens_bounded(
-                oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
-            )
-        except Exception:
-            input_estimate = 0
-        if usage_sink is not None:
-            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
-        translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""),
-            input_tokens_estimate=input_estimate,
-            stop_sequences=body.get("stop_sequences"),
-        )
         with self._bundle_lease_ctx():
             raw_upstream = self.router.stream_chat_completion(
                 self.canonical, oai_messages, **oai_params
             )
         upstream = wrap_stream_with_bundle_lease(raw_upstream, self.bundle_lease)
-        async with contextlib.aclosing(upstream) as upstream_iter:
-            try:
-                async for openai_chunk in upstream_iter:
-                    frames = list(translator.feed(openai_chunk))
-                    if usage_sink is not None:
-                        if translator.routing is not None:
-                            usage_sink[ROUTING_SINK_KEY] = translator.routing
-                        if translator.attempt_started_at is not None:
-                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
-                    for ant in frames:
-                        yield ant
-            except BaseException as exc:
-                if usage_sink is not None:
-                    merged_routing = translator.routing
-                    exc_routing = getattr(exc, "_routing", None)
-                    if isinstance(exc_routing, dict) and exc_routing:
-                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
-                    if merged_routing is not None:
-                        usage_sink[ROUTING_SINK_KEY] = merged_routing
-                # Not on a cancellation or a closed generator, which must not yield.
-                if isinstance(exc, Exception):
-                    for ant in translator.abort():
-                        yield ant
-                raise
-        translator_usage = translator.usage
-        final_usage: dict[str, Any] = {
-            "input_tokens": translator_usage.get("input_tokens", 0),
-            "output_tokens": translator_usage.get("output_tokens", 0),
-        }
-        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-            if key in translator_usage:
-                final_usage[key] = translator_usage[key]
-        openai_usage = translator.openai_usage
-        if openai_usage is not None:
-            final_usage[OPENAI_USAGE_SINK_KEY] = openai_usage
-        if usage_sink is not None:
-            if translator.routing is not None:
-                final_usage[ROUTING_SINK_KEY] = translator.routing
-            usage_sink.update(final_usage)
-        for ant in translator.finalize():
-            yield ant
+        relay = stream_messages_from_chat(upstream, body, oai_messages, oai_params, usage_sink)
+        async with contextlib.aclosing(relay) as frames:
+            async for frame in frames:
+                yield frame
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -1387,6 +1334,11 @@ async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, 
     adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
     if not _small_reasoning_call(canonical, adapters, body):
         return False
+    try:
+        if parse_reasoning(body, "messages").is_explicit:
+            return False
+    except InvalidReasoning:
+        return False
     return await _reroute_enabled()
 
 
@@ -1487,10 +1439,17 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
-    """The level a Messages body asks for: ``output_config.effort``, else ``reasoning_effort``."""
+    """The level a Messages body asks for: ``output_config.effort``, else ``reasoning_effort``.
+
+    None for an effort beside disabled thinking, which is off (``parse_reasoning``).
+    """
     requested = body.get("output_config")
     effort = requested.get("effort") if isinstance(requested, dict) else None
-    return body.get("reasoning_effort") if effort is None else effort
+    if effort is None:
+        return body.get("reasoning_effort")
+    thinking = body.get("thinking")
+    off = isinstance(thinking, dict) and thinking.get("type") == "disabled"
+    return None if off and effort != "none" else effort
 
 
 def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortRefused | None:
@@ -1622,54 +1581,6 @@ def _count_non_object_tool_inputs(body: dict[str, Any]) -> int:
 # --- DB logging (fire-and-forget) ------------------------------------------
 
 
-# Retains the cost-counter writes carrying this surface's increments, for
-# callers that wait on them (tests); the spend ledger owns the writes.
-_cost_increment_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _schedule_messages_cost_increment(
-    op_store: Any,
-    user_id: str | None,
-    usage: dict[str, Any],
-    pricing: dict[str, str] | None,
-    *,
-    api_key_id: int | None = None,
-) -> Money | None:
-    """Record the daily quota cost of a billed request in the spend ledger.
-
-    The ``/v1/messages`` surface logs ``api_logs.cost_usd`` but that column is
-    not what ``verify_api_key`` reads for quota enforcement -- the per-user
-    daily counter in ``user_daily_cost`` (written from the spend ledger via
-    ``increment_user_costs``) is. Without this, Anthropic-surface traffic
-    (e.g. Claude Code) bypasses the per-user daily cost cap entirely, the same
-    way the chat and embedding paths would if they omitted their own
-    increments (``CostTracker.charge`` /
-    ``embeddings._schedule_cost_increment``).
-
-    ``usage`` is the OpenAI-shaped dict already built for the log row, so the
-    increment reuses the exact same ``calculate_cost`` inputs and stays in
-    lockstep with the logged ``cost_usd``. No-ops for unauthenticated callers,
-    missing stores, or zero-cost (free) models.
-
-    Returns the native charge actually billed (or the computed charge when no
-    counter could be bumped), or ``None`` when pricing is unknown. The caller
-    reports the USD equivalent of exactly this value to the batch observer.
-    """
-    if not pricing:
-        return None
-    cost = calculate_cost(usage, pricing)
-    if op_store is None or not user_id:
-        return cost
-    if not cost or cost <= 0:
-        return cost
-    # In the ledger currency, as priced (``effective_pricing``).
-    task = ledger_for(op_store).record(user_id, cost, api_key_id=api_key_id)
-    if task is not None:
-        _cost_increment_tasks.add(task)
-        task.add_done_callback(_cost_increment_tasks.discard)
-    return cost
-
-
 def _schedule_log_store_task(
     *,
     request_id: str,
@@ -1707,7 +1618,7 @@ def _schedule_log_store_task(
 
     ``op_store`` / ``user_id``, when supplied, advance the per-user daily quota
     counter for successful (status 200) requests via
-    :func:`_schedule_messages_cost_increment`; error rows are logged only.
+    :func:`serving.spend_ledger.charge`; error rows are logged only.
     ``charge`` overrides that rule for a row whose status does not say whether
     it is billed: a stream the client cut short is billed for what the upstream
     did, whatever status its row is logged with.
@@ -1796,7 +1707,7 @@ def _schedule_log_store_task(
     # verify_api_key enforces; error rows (status != 200) are logged but never
     # billed, matching the chat/embedding paths.
     if charge if charge is not None else status_code == 200:
-        charged = _schedule_messages_cost_increment(
+        charged = spend_ledger.charge(
             op_store, user_id, usage_for_cost, pricing, api_key_id=metadata.get("api_key_id")
         )
         # What this request is charged, for a batch attempt watching it. The
@@ -1828,6 +1739,20 @@ def _is_content_delta(event_type: str, payload: Any) -> bool:
     if not isinstance(delta, dict):
         return False
     return any(delta.get(key) for key in ("text", "thinking", "partial_json"))
+
+
+def _is_message_end(event_type: str, payload: Any) -> bool:
+    """Return whether one Anthropic SSE event's parsed ``data`` says that the message is complete.
+
+    ``message_stop`` does, and so does a stop reason: a compatible server may
+    close the body after it.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if "message_stop" in (event_type, payload.get("type")):
+        return True
+    delta = payload.get("delta")
+    return isinstance(delta, dict) and bool(delta.get("stop_reason"))
 
 
 # --- Anthropic SSE accumulator ---------------------------------------------
@@ -2042,10 +1967,12 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     tools = request_payload.get("tools")
     if isinstance(tools, list) and tools:
         with contextlib.suppress(TypeError, ValueError):
-            tool_texts = (json.dumps(tools),)
+            tool_texts = (json.dumps(tools, ensure_ascii=False),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
-    return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
+    return estimate_prompt_tokens_bounded(
+        est_messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
+    )
 
 
 def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
@@ -2077,7 +2004,7 @@ def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True
                 parts.append(inp)
             elif inp:
                 with contextlib.suppress(TypeError, ValueError):
-                    parts.append(json.dumps(inp))
+                    parts.append(json.dumps(inp, ensure_ascii=False))
     return "".join(parts)
 
 
@@ -2095,6 +2022,24 @@ def _relayed_output(response_acc: dict | None) -> bool:
     ) or bool(_accumulated_output_text(response_acc))
 
 
+#: Anthropic's counts of a prompt. They are disjoint: what was read from or
+#: written to the cache is not in ``input_tokens``.
+_PROMPT_COUNTS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _anthropic_prompt_counts(usage: dict[str, Any]) -> dict[str, int]:
+    """The prompt's counts in an OpenAI-shaped *usage*, as :data:`_PROMPT_COUNTS`."""
+    record = openai_usage_record(usage)
+    cache_read = record.get("cache_read_tokens")
+    cache_write = record.get("cache_write_tokens")
+    counts = {
+        "input_tokens": max(0, record["prompt_tokens"] - (cache_read or 0) - (cache_write or 0)),
+        "cache_read_input_tokens": cache_read,
+        "cache_creation_input_tokens": cache_write,
+    }
+    return {key: count for key, count in counts.items() if count is not None}
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
@@ -2102,6 +2047,7 @@ def _resolve_stream_usage(
     *,
     output_floor: int = 0,
     withheld_text: str = "",
+    reported_prompt: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -2121,7 +2067,9 @@ def _resolve_stream_usage(
          (``response_acc``'s ``message_start`` -- the native passthrough
          captures these even mid-stream). Not the estimate a translated
          stream seeded message_start with, which the adapter declares under
-         ``INPUT_SEED_SINK_KEY``: that is a guess, not a count.
+         ``INPUT_SEED_SINK_KEY``: that is a guess, not a count. Its adapter
+         may have read the count, though: *reported_prompt*, OpenAI-shaped
+         (``dispatch_watch.report_usage``).
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
@@ -2160,12 +2108,10 @@ def _resolve_stream_usage(
     #    instead, unless the upstream reported usage before it: an estimate
     #    made before the upstream was asked. It goes to step 2, which bills the
     #    tool definitions too, as a stream cut before message_start is billed.
-    from serving.adapters.anthropic_translator import INPUT_SEED_SINK_KEY
-
     seed = request_usage.get(INPUT_SEED_SINK_KEY)
     acc_usage = response_acc.get("usage") if isinstance(response_acc, dict) else None
     if isinstance(acc_usage, dict):
-        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        for key in _PROMPT_COUNTS:
             value = acc_usage.get(key)
             if key == "input_tokens":
                 if (
@@ -2179,10 +2125,13 @@ def _resolve_stream_usage(
                 cache_count = optional_token_count(value)
                 if cache_count is not None:
                     base[key] = cache_count
+    if reported_prompt:
+        base.update(_anthropic_prompt_counts(reported_prompt))
 
     # 2. Estimate input from the request when still unknown (translator path, or
-    #    a disconnect before message_start was forwarded).
-    if base["input_tokens"] == 0:
+    #    a disconnect before message_start was forwarded). A prompt read whole
+    #    from the cache is known: it has 0 input tokens.
+    if not any(base.get(key) for key in _PROMPT_COUNTS):
         est_in = _estimate_request_input_tokens(request_payload)
         if est_in > 0:
             base["input_tokens"] = est_in
@@ -2473,7 +2422,7 @@ def _finalize_cancelled_message(
             input_tokens = _estimate_request_input_tokens(request_payload)
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
             log_metadata["usage_estimated"] = True
-            _schedule_messages_cost_increment(
+            spend_ledger.charge(
                 op_store,
                 user_id,
                 {
@@ -2594,7 +2543,14 @@ def _shape_error(body: dict[str, Any]) -> str | None:
     answers anything it cannot read as a 400 the breaker exempts
     (``UntranslatableRequest``), but a stream is committed by then and could
     only say so in-band, so the shape it was seen with is refused here.
+
+    ``model`` is looked up as a name before any of this, so another type raised
+    there. The token count reads the same fields and asks here too: what
+    ``/v1/messages`` refuses, it does not count.
     """
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        return "Invalid field: model must be a string"
     messages = body.get("messages")
     if not isinstance(messages, list):
         return "Invalid field: messages must be an array"
@@ -2733,6 +2689,8 @@ class MessagesConstraints:
     pin_model: bool
     anthropic_version: str | None
     batch_routes_only: bool = False
+    # A Nimbus spill continues the same request with the original caller intent.
+    reasoning_intent: ReasoningIntent | None = None
 
     @classmethod
     def online(cls) -> MessagesConstraints:
@@ -3088,10 +3046,21 @@ async def execute_messages(
     # Element counts before anything walks the messages (serving/protocols/request_limits.py).
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
-        return _messages_error(400, limit_problem)
+        return _messages_error(
+            413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
+        )
     shape_error = _shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
+
+    try:
+        intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
+    except InvalidReasoning as exc:
+        return _messages_error(400, f"invalid_reasoning: {exc}")
+
+    if intent.is_explicit:
+        # The fast model for tiny requests need not implement these controls.
+        constraints = replace(constraints, pin_model=True)
 
     # Before dispatch, so this covers the native passthrough as well as the
     # translated path. A native Anthropic upstream is forwarded this body
@@ -3155,7 +3124,7 @@ async def execute_messages(
         client_request = _copy_of(body)
         if client_request is None:
             return _messages_error(400, _NESTED_TOO_DEEPLY)
-        apply_to_anthropic_body(auto_selection, body)
+        apply_to_anthropic_body(auto_selection, body, intent)
         hide_served_model(auto_selection)
         model_id = auto_selection.model_id
 
@@ -3242,18 +3211,10 @@ async def execute_messages(
             ctx,
             services,
             status_code=exc.status_code,
-            # _resolve rejects for two different reasons now: the model is
-            # not visible to this caller (404), or none of its providers can
-            # currently serve (503). Logging both as model_not_found would
-            # hide a provider outage inside the not-found counters. A
-            # completion model, which takes no Messages request, has a code of
-            # its own, which the failed-request alert leaves out.
             error_code=(
-                "model_not_found"
-                if exc.status_code == 404
-                else NOT_A_CHAT_MODEL
+                NOT_A_CHAT_MODEL
                 if isinstance(exc.__cause__, NotAChatModel)
-                else "no_provider_available"
+                else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),
             # The full context, not a {user_id, role} projection: the
@@ -3658,7 +3619,7 @@ async def execute_messages(
             _copy_of(request_payload_for_log),
             ctx,
             services,
-            replace(constraints, pin_model=True),
+            replace(constraints, pin_model=True, reasoning_intent=intent),
             carry=handed,
         )
         if isinstance(outcome, MessagesError) and not handed.dispatched and log_store:
@@ -3709,6 +3670,7 @@ async def execute_messages(
     if adapter.native_format == "openai" and has_unreadable_document(body):
         # Before the claim, as the refusals below, so a streamed request gets a 400 too.
         unreadable = _unreadable_document_message(model_id)
+        _release_messages_bundle_lease()
         if carry is None:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3822,6 +3784,9 @@ async def execute_messages(
             ]
         lowered_effort = _apply_reasoning_effort(body, adapter, request_id, routes=serving_routes)
         dropped = _sanitize_for_openai_backend(body)
+        if intent.mode == "off" and "reasoning_effort" not in body:
+            # Keep only the normalized switch, never Anthropic budgets or display hints.
+            body["thinking"] = {"type": "disabled"}
         if dropped:
             # DEBUG: the expected translation to an OpenAI-backed model, so a
             # line for nearly every such request. It still names each field.
@@ -4002,6 +3967,8 @@ async def execute_messages(
             # Whether the upstream's own output count reached the stream: the
             # terminal message_delta's usage, which a cut-off stream lacks.
             usage_reported = False
+            # Whether the upstream has said that its message is complete.
+            message_ended = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -4009,6 +3976,10 @@ async def execute_messages(
             ttft_buffer = b""
             response_acc: dict | None = None
             sse_parser = _MessagesSSEParser()
+            # The client is sent whole events, so that a heartbeat, or the error
+            # that ends the stream, always stands between two of them.
+            whole_events = WholeEvents()
+            last_sent = time.monotonic()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
                 AnthropicStreamModelRenamer(auto_selection.requested)
@@ -4070,6 +4041,7 @@ async def execute_messages(
                     was delivered.
                     """
                     nonlocal response_acc, health_success_recorded, usage_reported
+                    nonlocal message_ended
                     nonlocal stream_failed, stream_exception, stream_status_code
                     nonlocal stream_error_message, stream_error_operator
                     well_formed = bool(events)
@@ -4082,7 +4054,10 @@ async def execute_messages(
                             payload = json.loads(data)
                         except (json.JSONDecodeError, ValueError, RecursionError):
                             well_formed = False
+                            # Not JSON, but an end: some compatible servers send it.
+                            message_ended = message_ended or "[DONE]" in data.split("\n")
                             continue
+                        message_ended = message_ended or _is_message_end(event_type, payload)
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
                         if (
                             event_type == "message_delta"
@@ -4149,11 +4124,9 @@ async def execute_messages(
                             model_id=gate_model_id,
                             endpoint_id=dispatch_endpoint_id,
                             adapter=a,
-                            messages=prefill_messages,
-                            params={
-                                "tools": prefill_tools,
-                                "_estimated_input_tokens": prefill_tokens,
-                            },
+                            # The size, not the prompt: a connection opened under
+                            # this context keeps it for life.
+                            params={"_estimated_input_tokens": prefill_tokens},
                             caller_role=caller_role_for_gate,
                             model_role_exempt=model_role_exempt,
                             selected_api_key=k,
@@ -4209,6 +4182,7 @@ async def execute_messages(
                                     break
                                 # Heartbeat so a slow stream isn't dropped by the client.
                                 yield b": keepalive\n\n"
+                                last_sent = time.monotonic()
                                 continue
                         idle_seconds = 0.0
                         # Anything off the queue -- a frame, the sentinel, an
@@ -4230,29 +4204,38 @@ async def execute_messages(
                             #
                             # Scoped to the sentinel on purpose. The idle-timeout
                             # break above and the ``raise item`` below leave a
-                            # genuinely partial event unparsed, which is right --
-                            # there the stream really did stop early.
+                            # genuinely partial event unparsed and unsent, which
+                            # is right -- there the stream really did stop early.
                             #
-                            # When the residue was a whole event, send the
-                            # delimiter on as well. Per the SSE spec a consumer
-                            # discards a pending event once it reaches end of
-                            # file, so these two bytes are the difference
+                            # When the residue was a whole event, send it with
+                            # the delimiter that it lacks. Per the SSE spec a
+                            # consumer discards a pending event once it reaches
+                            # end of file, so these two bytes are the difference
                             # between the client dispatching that event and
                             # dropping it -- and without them this surface would
                             # credit the endpoint and log response content that
                             # a compliant client never observed. The delimiter
                             # carries no content, so completing the frame cannot
-                            # alter what the upstream said; a client that had
-                            # already dispatched the event just sees a trailing
-                            # blank line, which SSE ignores. A truncated residue
+                            # alter what the upstream said. A truncated residue
                             # gets neither the credit nor the delimiter, so it
-                            # is never dressed up as a complete answer.
-                            if _account_events(sse_parser.flush()):
-                                tail = renamer.feed(b"\n\n") if renamer is not None else b"\n\n"
-                                if tail:
-                                    yield tail
-                            if renamer is not None and (held := renamer.flush()):
-                                yield held
+                            # is never dressed up as a complete answer: after
+                            # the message has ended it goes out as it came,
+                            # before that not at all.
+                            complete = _account_events(sse_parser.flush())
+                            ended = message_ended or stream_failed or reader_task.cancelled()
+                            if complete or ended:
+                                residue = whole_events.flush() + (b"\n\n" if complete else b"")
+                                if renamer is not None:
+                                    residue = renamer.feed(residue)
+                                if residue:
+                                    yield residue
+                            if not ended:
+                                # A clean close is no proof that the message is
+                                # complete: a failure, as in the adapters that
+                                # translate their upstream's stream. A
+                                # cancellation from inside the upstream ends
+                                # here too (``pump_stream``), and is none.
+                                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
                             break
                         if isinstance(item, Exception):
                             if (
@@ -4280,13 +4263,18 @@ async def execute_messages(
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
                         _account_events(sse_parser.feed(chunk))
+                        chunk = whole_events.feed(chunk)
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
-                            if stream_failed:
-                                chunk += renamer.flush()
                         if chunk:
                             sent_frames = True
                             yield chunk
+                            last_sent = time.monotonic()
+                        elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                            # A long event is still arriving, and each read of
+                            # it has started the heartbeat's timer again.
+                            yield b": keepalive\n\n"
+                            last_sent = time.monotonic()
                         if stream_failed:
                             # The error event ends the message. Reading on could
                             # only fail a second time, as a dropped connection
@@ -4410,7 +4398,9 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                yield _error_frame("api_error", stream_error_message)
+                # The line end is for a body that is no event stream: it was
+                # passed on as it came and may stop inside a line.
+                yield b"\n" + _error_frame("api_error", stream_error_message)
             except (asyncio.CancelledError, GeneratorExit):
                 if stream_failed:
                     # Failed before the client left: it keeps that status.
@@ -4459,9 +4449,12 @@ async def execute_messages(
                     # not show, at least what the upstream can have generated
                     # (_hidden_reasoning_floor).
                     output_floor = NO_FLOOR
-                    reported_usage = None
+                    reported_usage = reported_prompt = None
                     if stream_cancelled and not stream_failed and upstream_dispatch.sent:
                         reported_usage = upstream_dispatch.reported_usage
+                        if reported_usage and "completion_tokens" not in reported_usage:
+                            # A Claude stream that has counted only its prompt yet.
+                            reported_usage, reported_prompt = None, reported_usage
                     if (
                         stream_cancelled
                         and upstream_dispatch.sent
@@ -4476,7 +4469,12 @@ async def execute_messages(
                                 exc_info=True,
                             )
                     try:
-                        if stream_failed or not upstream_dispatch.sent:
+                        if stream_failed:
+                            # Not billed, so its row gets no usage, which its
+                            # cost is computed from: an adapter whose upstream
+                            # closed the body has reported what it read.
+                            resolved_usage, usage_estimated = {}, False
+                        elif not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False
                         else:
                             withheld_text = upstream_dispatch.withheld_output
@@ -4492,6 +4490,7 @@ async def execute_messages(
                                 request_payload_for_log,
                                 output_floor=output_floor.tokens,
                                 withheld_text=withheld_text,
+                                reported_prompt=reported_prompt,
                             )
                             usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:
@@ -4570,6 +4569,7 @@ async def execute_messages(
                             success=not stream_failed and not is_empty_completion,
                             exc=stream_exception if stream_failed else None,
                         )
+                drop_tracebacks([stream_exception])
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
@@ -4666,6 +4666,7 @@ async def execute_messages(
             pricing=err_pricing,
             served_model_id=served_model_id,
         )
+        drop_tracebacks([exc])
 
     spilled_to_cloud = False
     try:
@@ -4692,11 +4693,8 @@ async def execute_messages(
                     model_id=gate_model_id,
                     endpoint_id=dispatch_endpoint_id,
                     adapter=a,
-                    messages=prefill_messages,
-                    params={
-                        "tools": prefill_tools,
-                        "_estimated_input_tokens": prefill_tokens,
-                    },
+                    # The size alone, as for the stream above.
+                    params={"_estimated_input_tokens": prefill_tokens},
                     caller_role=caller_role_for_gate,
                     model_role_exempt=model_role_exempt,
                     selected_api_key=k,
@@ -5030,7 +5028,12 @@ async def anthropic_count_tokens(
         return _anthropic_error(400, "Missing required field: messages")
     limit_problem = messages_limit_problem(body)
     if limit_problem is not None:
-        return _anthropic_error(400, limit_problem)
+        return _anthropic_error(
+            413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
+        )
+    shape_error = _shape_error(body)
+    if shape_error is not None:
+        return _anthropic_error(400, shape_error)
 
     # Enforce the same model visibility as /v1/messages: an unknown, admin-only,
     # or per-user-disabled model must 404 here too, so token counting can't be
@@ -5082,25 +5085,27 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
     """The ``input_tokens`` count_tokens reports for an Anthropic request body.
 
     The messages as translated for an OpenAI-backed upstream, with the
-    reasoning that carries earlier turns' thinking (#2137), plus the tool
-    schemas, which are billed as input, approximated by their serialized size.
+    reasoning that carries earlier turns' thinking (#2137) and the tool calls
+    of earlier turns, plus the tool schemas, which are billed as input,
+    approximated by their serialized size.
     Runs in the tokenizer pool, on a body no other code is using.
     """
     from serving.adapters.anthropic_translator import anthropic_request_to_openai
 
     oai_messages, oai_params = anthropic_request_to_openai(body)
+    for message in oai_messages:
+        for call in message.get("tool_calls", ()):
+            # Decoded: the translation escapes a character outside ASCII, which
+            # would count a Chinese one as several tokens.
+            call["function"]["arguments"] = json.loads(call["function"]["arguments"])
     tools = oai_params.get("tools")
-    extra_texts = [
-        reasoning
-        for message in oai_messages
-        if isinstance(reasoning := message.get("reasoning_content"), str) and reasoning
-    ]
-    if tools:
-        extra_texts.append(json.dumps(tools))
     return estimate_prompt_tokens_bounded(
         oai_messages,
         max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=tuple(extra_texts),
+        extra_texts=(
+            *tool_and_reasoning_texts(oai_messages),
+            *([json.dumps(tools, ensure_ascii=False)] if tools else []),
+        ),
     )
 
 

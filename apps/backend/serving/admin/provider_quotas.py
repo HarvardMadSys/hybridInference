@@ -33,12 +33,10 @@ from serving.config.app_config import config_value
 from serving.schemas_admin import ProviderQuotaResult
 from serving.utils.upstream_errors import mask_provider_key
 
-# freeInference's vendor quota fetchers import ``_mask_key`` from this module,
-# together with the private helpers below. Its pinned gateway predates
-# ``mask_provider_key``, so keep the old name as an alias of the shared mask.
-_mask_key = mask_provider_key
-
 logger = logging.getLogger(__name__)
+
+# Backend extensions outside this repository import some of the private helpers
+# below, so one with no caller here can still be in use.
 
 _TIMEOUT_SECONDS = 8
 
@@ -317,11 +315,6 @@ def _extract_cookie_value(cookie: str, name: str) -> str:
         return ""
     morsel = parsed.get(name)
     return morsel.value if morsel is not None else ""
-
-
-def _entry_has_credit_field(entry: dict[str, Any]) -> bool:
-    """Detect MiniMax's newer credit-based quota fields."""
-    return any("credit" in key.lower() for key in entry)
 
 
 def _err(name: str, display_name: str, key: str, reason: str) -> ProviderQuotaResult:

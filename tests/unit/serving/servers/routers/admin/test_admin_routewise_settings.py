@@ -16,6 +16,7 @@ from routing.routers import FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseProbeResult, RouteWiseRouter
 from serving.audit import AuditTarget
+from serving.config import app_config
 from serving.config.routewise_model_settings import (
     ROUTEWISE_SETTING_KEYS,
     RouteWiseSettingsResolver,
@@ -26,6 +27,7 @@ from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import routewise as routewise_admin
 from tests.fixtures.admin_routes import _compat_adapter
+from tests.fixtures.app_config_store import RoutingConfigStore
 
 
 async def _install_model_settings_registry(
@@ -90,6 +92,7 @@ async def _install_model_settings_registry(
 @pytest.fixture
 def mock_stores():
     op_store = MagicMock()
+    op_store.on_connection = MagicMock(return_value=op_store)
     op_store.get_setting = AsyncMock(return_value=None)
     op_store.set_setting = AsyncMock()
     op_store.delete_setting = AsyncMock(return_value=False)
@@ -102,7 +105,7 @@ def mock_stores():
     op_store.list_all_provider_route_configs = AsyncMock(return_value=[])
     op_store.list_route_capability_overrides_for_model = AsyncMock(return_value=[])
     op_store.list_weight_overrides_for_model = AsyncMock(return_value=[])
-    op_store.list_all_provider_route_states = AsyncMock(return_value=[])
+    op_store.list_provider_route_states_for_model = AsyncMock(return_value=[])
     op_store.list_disabled_providers = AsyncMock(return_value=[])
     op_store.list_provider_definitions = AsyncMock(return_value=[])
     op_store.get_model_visibility_override = AsyncMock(return_value=None)
@@ -118,6 +121,7 @@ def mock_stores():
 @pytest.fixture
 async def admin_client(monkeypatch, mock_stores):
     op_store = mock_stores
+    app_config.attach(RoutingConfigStore(op_store))
     app = FastAPI(title="Admin Routewise Settings Test")
 
     fixed_router = FixedRouter()

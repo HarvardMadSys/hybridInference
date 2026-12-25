@@ -36,6 +36,7 @@ def _db_pools(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple
 
     conn = MagicMock()
     conn.fetch = AsyncMock(side_effect=_fetch)
+    conn.execute = AsyncMock()
     acquire = MagicMock()
     acquire.__aenter__ = AsyncMock(return_value=conn)
     acquire.__aexit__ = AsyncMock(return_value=None)
@@ -109,12 +110,13 @@ async def test_the_list_views_filters_apply(offloads_client):
     )
 
     assert resp.status_code == 200, resp.text
-    query, args = calls[0]
-    assert "LEFT JOIN users u ON u.id = l.user_id" in query
+    # The search's own lookup of the accounts it names comes first.
+    query, args = calls[1]
+    assert "l.user_id = ANY($2::text[])" in query
     assert "l.session_id = $" in query
     assert "l.model_id ILIKE" in query
     assert "(l.metadata->>'request_type') IS DISTINCT FROM 'embedding'" in query
-    assert args == (1, "ada", "sess-1", "glm")
+    assert args == (1, ("ada",), "sess-1", "glm")
 
 
 async def test_outcome_filters_are_not_accepted_as_narrowing(offloads_client):

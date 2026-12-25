@@ -1,9 +1,8 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { EMPTY_CONFIG, renderSettings } from './settingsTabHarness';
+import { EMPTY_CONFIG, openSettingsTab, renderSettings } from './settingsTabHarness';
 
 const refreshMock = vi.fn();
 
@@ -68,10 +67,18 @@ vi.mock('@/lib/api/config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/config')>()),
   // The page also holds the configuration; these tests need none of it.
   getConfig: vi.fn(async () => EMPTY_CONFIG),
+  previewConfigRestore: vi.fn(async () => ({ security_changes: [], secrets_not_restored: [] })),
+  restoreConfigBackup: vi.fn(async () => ({
+    config: EMPTY_CONFIG,
+    immutable_keys_preserved: [],
+    security_changes: [],
+    secrets_not_restored: [],
+  })),
 }));
 
 import {
   addSignupAllowedDomain,
+  listRuntimeSettings,
   listSignupAllowedDomains,
   removeSignupAllowedDomain,
   updateRuntimeSetting,
@@ -298,5 +305,32 @@ describe('SettingsTab signup allowlist', () => {
     expect(dialog).not.toHaveTextContent('will require admin approval');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(removeSignupAllowedDomain).not.toHaveBeenCalled();
+  });
+});
+
+describe('SettingsTab after a restored backup', () => {
+  it('shows the runtime settings and the allowlist that the backup brought', async () => {
+    await renderSettings(/^Sign-up/);
+    const verification = () =>
+      document.querySelector('#settings-signup [role="switch"]')?.getAttribute('aria-checked');
+    await waitFor(() => expect(verification()).toBe('true'));
+
+    // What the gateway answers once the backup is restored.
+    const { settings } = await listRuntimeSettings();
+    vi.mocked(listRuntimeSettings).mockResolvedValueOnce({
+      settings: [{ ...settings[0], value: false }],
+    });
+    vi.mocked(listSignupAllowedDomains).mockResolvedValueOnce({
+      domains: [{ domain: 'restored.example', is_wildcard: false, created_at: null }],
+    } as never);
+    await openSettingsTab('Backup & restore');
+    fireEvent.change(screen.getByLabelText('Select configuration backup file'), {
+      target: { files: [new File(['{"schema_version": 1, "app_config": []}'], 'backup.json')] },
+    });
+    await screen.findByRole('dialog', { name: 'Restore configuration from backup?' });
+    confirm('Restore configuration');
+
+    await waitFor(() => expect(verification()).toBe('false'));
+    expect(await screen.findByText('restored.example')).toBeInTheDocument();
   });
 });

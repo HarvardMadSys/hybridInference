@@ -9,6 +9,7 @@ from typing import Any
 
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config.app_config import config_value
+from serving.config.provider_names import current_provider_name
 from serving.servers.registry import (
     RESERVED_PROVIDER_LABELS,
     parse_openrouter_kind,
@@ -264,7 +265,7 @@ def credential_owner(value: str) -> str:
         base, pin = value, None
     if pin is not None:
         return "openrouter"
-    target = PROVIDER_TARGETS.get(base)
+    target = PROVIDER_TARGETS.get(current_provider_name(base))
     if target is not None:
         return dynamic_keys.normalize_key_provider(target.key_provider)
     return dynamic_keys.normalize_key_provider(base)
@@ -295,7 +296,7 @@ def route_provider_slug(
     """
     raw_kind = str(route.get("kind") or raw_model_provider or "").strip()
     provider, _adapter_kind = _provider_spec_from_route_kind(raw_kind, model_provider)
-    route_label = str(route.get("provider") or "").strip()
+    route_label = current_provider_name(str(route.get("provider") or "").strip())
     if route_label:
         return route_label
     try:
@@ -419,7 +420,7 @@ def configured_provider_specs() -> dict[str, ConfigProviderSpec]:
             # A route may relabel itself (`provider:`) so endpoints sharing a
             # kind stay separate providers in analytics. The label owns the
             # registry slug; the adapter kind still comes from `kind:`.
-            route_label = str(route.get("provider") or "").strip()
+            route_label = current_provider_name(str(route.get("provider") or "").strip())
             is_relabelled = bool(route_label) and route_label != provider
             if route_label:
                 provider = route_label
@@ -594,7 +595,7 @@ def _openrouter_provider_label(provider_slug: str, provider_name: str | None) ->
 
 def target_for_provider(provider: str) -> ProviderTarget:
     """Resolve an upstream provider slug into a concrete ``ProviderTarget``."""
-    cleaned = str(provider or "").strip().lower()
+    cleaned = current_provider_name(str(provider or "").strip().lower())
     if not cleaned:
         raise RoutingValidationError("provider must not be blank")
     base_kind, pinned = parse_openrouter_kind(cleaned)
@@ -663,7 +664,7 @@ def model_config_provider_for_target(target: ProviderTarget) -> str:
         return "openrouter"
     if base_kind == "openai_compat" and target.provider != base_kind:
         return target.provider
-    return base_kind
+    return current_provider_name(base_kind)
 
 
 def apply_target_adapter_defaults(cfg: dict[str, Any], target: ProviderTarget) -> None:

@@ -33,6 +33,7 @@ from serving.auto_mode import (
     strip_foreign_thinking,
 )
 from serving.exceptions import conceal_served_model
+from serving.protocols.reasoning import parse_reasoning
 from serving.utils import context as req_ctx
 
 
@@ -138,7 +139,9 @@ def test_with_neither_there_is_no_session():
 def test_an_anthropic_body_gets_the_effort_where_claude_code_puts_its_own():
     body = {"model": "auto-balance", "output_config": {"format": {"type": "json"}}}
 
-    apply_to_anthropic_body(_selection(Candidate("m", "high")), body)
+    apply_to_anthropic_body(
+        _selection(Candidate("m", "high")), body, parse_reasoning(body, "messages")
+    )
 
     assert body == {"model": "m", "output_config": {"format": {"type": "json"}, "effort": "high"}}
 
@@ -244,9 +247,9 @@ _START = _sse("message_start", {"type": "message_start", "message": {"id": "m1",
 _DELTA = _sse("content_block_delta", {"type": "content_block_delta", "delta": {"text": "mid-b"}})
 
 
-def _renamed(*chunks: bytes) -> bytes:
+def _renamed(*events: bytes) -> bytes:
     renamer = AnthropicStreamModelRenamer("auto-balance")
-    return b"".join(renamer.feed(chunk) for chunk in chunks) + renamer.flush()
+    return b"".join(renamer.feed(event) for event in events)
 
 
 def test_events_before_message_start_and_crlf_framing_pass_through():
@@ -260,12 +263,13 @@ def test_events_before_message_start_and_crlf_framing_pass_through():
     assert b'"model": "mid-b"' not in out
 
 
-def test_a_stream_without_message_start_is_not_held_forever():
-    renamer = AnthropicStreamModelRenamer("auto-balance")
-    partial = b"data: " + b"x" * 70_000
+def test_message_start_is_renamed_after_whatever_else_came_first():
+    other = b"data: " + b"x" * 70_000 + b"\n\n" + _DELTA
 
-    assert renamer.feed(partial) == partial
-    assert renamer.feed(_START) == _START, "past the limit everything passes as it came"
+    out = _renamed(other, _START)
+
+    assert out.startswith(other)
+    assert b'"model": "auto-balance"' in out
 
 
 def test_a_model_the_request_moves_on_to_is_hidden_too():

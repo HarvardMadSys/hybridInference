@@ -9,7 +9,8 @@ from typing import Any
 
 import aiohttp
 
-from serving.http import stream_post_validated
+from serving.http import mask_sent_keys, stream_post_validated
+from serving.protocols.request_limits import MAX_BODY_VALUES, text_values
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
@@ -57,23 +58,28 @@ class _SchemaRefs:
         keeps only its type and description, and an object becomes a string:
         Gemini refuses a nested object without properties.
         """
+        schema = dict(schema)
         while True:
             if isinstance(ref := schema.get("$ref"), str):
+                del schema["$ref"]
                 target = self._target(ref)
-                rest = {k: v for k, v in schema.items() if k != "$ref"}
                 if not self._affords(ref, target, open_refs):
                     target = {k: target[k] for k in ("type", "description") if k in target}
                     if target.get("type") == "object":
                         target["type"] = "string"
-                open_refs = (*open_refs, ref)
+                if len(open_refs) < _MAX_REF_DEPTH:  # at the limit no ref is followed any more
+                    open_refs = (*open_refs, ref)
             elif "type" not in schema and (union := schema.get("anyOf") or schema.get("oneOf")):
+                schema.pop("anyOf", None)
+                schema.pop("oneOf", None)
                 target = next(
                     (b for b in union if isinstance(b, dict) and b.get("type") != "null"), {}
                 )
-                rest = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}
             else:
                 return schema, open_refs
-            schema = {**target, **rest}
+            # In place: a new dict would copy every keyword again for each nested union.
+            for keyword, value in target.items():
+                schema.setdefault(keyword, value)
 
     def _target(self, ref: str) -> dict[str, Any]:
         """Return the schema a local ``$ref`` such as ``#/$defs/Filter`` names, or an empty one."""
@@ -211,6 +217,8 @@ class GeminiAdapter(BaseAdapter):
         # Map an assistant tool_call id -> function name so a later role:"tool"
         # message can name its functionResponse to match the prior functionCall.
         tool_call_names: dict[str, str] = {}
+        # What the tool results decoded so far hold (request_limits.text_values).
+        result_values = 0
 
         for msg in messages:
             role = msg.get("role")
@@ -279,8 +287,16 @@ class GeminiAdapter(BaseAdapter):
                         if isinstance(part, dict) and part.get("type") == "text"
                     )
                 else:
+                    result = raw_content or "{}"
                     try:
-                        response_payload = loads_tool_json(raw_content or "{}")
+                        # Together the decoded results hold no more values than a
+                        # request body may; one that would pass that stays text.
+                        values = result_values + text_values(result)
+                        if values <= MAX_BODY_VALUES:
+                            result_values = values
+                            response_payload = loads_tool_json(result)
+                        else:
+                            response_payload = result
                     except Exception:
                         response_payload = str(raw_content) if raw_content is not None else ""
                 # FunctionResponse.response is a Struct: Gemini refuses an array
@@ -292,14 +308,9 @@ class GeminiAdapter(BaseAdapter):
                 # Gemini refuses a function-response content with fewer parts
                 # than the turn had calls, so a result following another joins
                 # its content rather than starting one of its own.
-                previous = contents[-1] if contents else None
-                if (
-                    previous is not None
-                    and previous["role"] == "user"
-                    and previous["parts"]
-                    and all("functionResponse" in p for p in previous["parts"])
-                ):
-                    previous["parts"].append(part)
+                # Only this branch writes such parts, so the last one speaks for all.
+                if contents and "functionResponse" in contents[-1]["parts"][-1]:
+                    contents[-1]["parts"].append(part)
                 else:
                     contents.append({"role": "user", "parts": [part]})
                 continue
@@ -528,7 +539,8 @@ class GeminiAdapter(BaseAdapter):
         # MAX_TOKENS while thinking, or the answer was filtered. The answer is
         # empty then, and its usage is billed.
         if "content" not in candidate and not candidate.get("finishReason"):
-            raise ValueError(f"No content in candidate: {json.dumps(candidate)}")
+            shown = mask_sent_keys(json.dumps(candidate), self._auth_headers())
+            raise ValueError(f"No content in candidate: {shown}")
 
         content_parts = (candidate.get("content") or {}).get("parts", [])
 
@@ -700,7 +712,8 @@ class GeminiAdapter(BaseAdapter):
                     if isinstance(data, dict) and data.get("error"):
                         error = data["error"]
                         raise UpstreamStreamError(
-                            _stream_error_message(error), _stream_error_status(error)
+                            mask_sent_keys(_stream_error_message(error), headers),
+                            _stream_error_status(error),
                         )
                     if _prompt_blocked(data):
                         finish_reason_raw = "SAFETY"

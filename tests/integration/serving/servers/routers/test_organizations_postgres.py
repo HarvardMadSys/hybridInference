@@ -588,10 +588,12 @@ async def test_an_administrator_sees_the_usage_of_the_members_and_never_their_co
     state = await _organization_with_an_administrator(app, idp, store)
     alice, headers, alice_id = state["alice"]
     _bob, _bob_headers, bob_id = state["bob"]
-    await _seed_usage(clean_organizations, store, alice_id, requests=2, cost="0.50")
-    await _seed_usage(clean_organizations, store, bob_id, requests=4, cost="1.50")
+    # joined_at comes from PostgreSQL; the host's clock can still be before it.
+    at = await clean_organizations.fetchval("SELECT NOW()")
+    await _seed_usage(clean_organizations, store, alice_id, requests=2, cost="0.50", at=at)
+    await _seed_usage(clean_organizations, store, bob_id, requests=4, cost="1.50", at=at)
     outsider_id = await existing_user(store, "someone@elsewhere.org")
-    await _seed_usage(clean_organizations, store, outsider_id, requests=3, cost="9.00")
+    await _seed_usage(clean_organizations, store, outsider_id, requests=3, cost="9.00", at=at)
     try:
         overview = await alice.get("/user/organization/overview?period=7d", headers=headers)
         members = await alice.get(
@@ -718,7 +720,7 @@ async def test_what_an_account_did_before_it_became_a_member_is_not_shown(
     root, root_headers, _ = await _platform_admin(app, store)
     await _member(app, idp, store)
     _, _, bob_id = await _member(app, idp, store, email=BOB, sub="subject-2")
-    earlier = datetime.now(UTC) - timedelta(days=3)
+    earlier = await clean_organizations.fetchval("SELECT NOW() - INTERVAL '3 days'")
     # Bob used the gateway on its own before there was an organization.
     await _seed_usage(clean_organizations, store, bob_id, requests=3, cost="6.00", at=earlier)
     made = await _make_organization(root, root_headers)
@@ -726,7 +728,10 @@ async def test_what_an_account_did_before_it_became_a_member_is_not_shown(
     alice, headers, alice_id = await _member(app, idp, store)
     _bob, _bob_headers, _ = await _member(app, idp, store, email=BOB, sub="subject-2")
     await _set_role(root, root_headers, made["organization"]["id"], alice_id)
-    await _seed_usage(clean_organizations, store, bob_id, requests=2, cost="1.00")
+    # Requests count from the instant of joining, including that instant.
+    joined_at = (await store.get_organization_membership(bob_id))["joined_at"]
+    assert earlier.date() < joined_at.date()
+    await _seed_usage(clean_organizations, store, bob_id, requests=2, cost="1.00", at=joined_at)
     try:
         overview = await alice.get("/user/organization/overview?period=30d", headers=headers)
         members = await alice.get("/user/organization/members?period=30d", headers=headers)

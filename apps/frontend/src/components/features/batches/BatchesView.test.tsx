@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -127,7 +126,10 @@ beforeEach(() => {
   vi.mocked(getMyWebhook).mockResolvedValue({ configured: false });
   vi.mocked(listMyWebhookEvents).mockResolvedValue({ data: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 describe('BatchesView', () => {
   it('shows useful progress and unknown costs without routine technical metadata', async () => {
@@ -805,12 +807,14 @@ describe('WebhookSettings', () => {
       'href',
       '/dashboard/batches/new',
     );
+    vi.useFakeTimers();
     fireEvent.change(screen.getByLabelText('Search by name or batch ID'), {
       target: { value: 'eval' },
     });
-    await waitFor(() =>
-      expect(listMyBatches).toHaveBeenLastCalledWith(null, 20, { category: '', q: 'eval' }),
-    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(listMyBatches).toHaveBeenLastCalledWith(null, 20, { category: '', q: 'eval' });
   });
 
   it('filters by four categories plus All, asked of the server', async () => {

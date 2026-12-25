@@ -20,9 +20,8 @@ counts it, an ingest request is refused as a whole.
 digest in ``subject_digests``. Before writing it, the transaction takes the
 fence's shared advisory lock on each digest and checks ``erasure_fence``,
 exactly as an ``api_logs`` write does (``erasure_fence``): a record whose subject
-was erased is not written, however long it waited in a buffer, and a
-hard delete that is in progress makes the write wait for it. The hard delete
-removes the subject's rows in its own transaction (:func:`purge_subject`).
+was erased is not written, however long it waited in a buffer. The hard delete
+removes the subject's rows once its fence is committed (:func:`purge_subject`).
 
 Nothing here deletes history on a timer.
 """
@@ -395,7 +394,7 @@ class AlertHistoryStore:
 async def purge_subject(conn: Any, digest: str) -> int:
     """Delete every history row about the subject with fence digest ``digest``.
 
-    Runs inside the hard delete's transaction, after its fence is established.
+    Runs in a transaction of the hard delete, once its fence is committed.
     The ``<> '{}'`` term changes no result (a containing array is never empty)
     but repeats the partial GIN index's predicate, which the planner needs to
     see in the query before it will use that index.
@@ -499,6 +498,19 @@ class _Where:
         if scope.sources is not None:
             self.add(f"{alias}source = ANY(?::text[])", list(scope.sources))
 
+    def window(self, since: dt.datetime, until: dt.datetime) -> None:
+        """Rows that occurred in ``[since, until)``.
+
+        The first term leaves out no such row, as the ingest accepts a source's
+        clock at most five minutes ahead of the gateway's; a day leaves room for
+        the gateway's own. It lets the read start at the window in the index on
+        ``recorded_at``, not at the oldest row: history is never deleted on a
+        timer.
+        """
+        self.add("recorded_at >= ?::timestamptz - interval '1 day'", since)
+        self.add("occurred_at >= ?", since)
+        self.add("occurred_at < ?", until)
+
     def sql(self) -> str:
         return (" WHERE " + " AND ".join(self.clauses)) if self.clauses else ""
 
@@ -569,8 +581,7 @@ async def list_events(
     any later page. Only a fresh scan finds it.
     """
     where = _Where()
-    where.add("occurred_at >= ?", since)
-    where.add("occurred_at < ?", until)
+    where.window(since, until)
     where.scope(scope)
     for column, value in filters.items():
         if value is not None:
@@ -639,8 +650,7 @@ async def known_gaps(
     """``history_gap`` and ``history_conflict`` rows recorded in the window."""
     where = _Where()
     where.add("kind = ANY(?::text[])", ["history_gap", "history_conflict"])
-    where.add("occurred_at >= ?", since)
-    where.add("occurred_at < ?", until)
+    where.window(since, until)
     where.scope(scope)
     where.params.append(limit)
     sql = (
@@ -888,8 +898,8 @@ async def request_evidence(
     Returns ``(status, evidence)``: ``available``, ``erased`` (the owner's
     tombstone exists), ``ownership_mismatch`` or ``not_found`` (never logged,
     purged by retention, or deleted). Reads under the owner's shared fence
-    lock, so a hard delete in progress is waited for, and once it commits the
-    evidence is gone.
+    lock, so from the commit of a hard delete's fence on the answer is
+    ``erased``, whether or not the row is gone yet.
     """
     async with conn.transaction(readonly=True):
         await conn.execute(f"SET LOCAL statement_timeout = '{READ_STATEMENT_TIMEOUT}'")

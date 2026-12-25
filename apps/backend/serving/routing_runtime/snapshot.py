@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
 from collections.abc import Mapping
@@ -15,9 +14,7 @@ from serving.config import nimbus_instances, nimbus_routes, revisions
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.offload_routes import (
     OffloadPolicy,
-    OffloadRouteResolver,
     decode_offload_policy,
-    encode_offload_policy,
     offload_route_setting_key,
 )
 from serving.config.route_states import RouteState, RouteStateResolver
@@ -66,7 +63,6 @@ __all__ = [
     "candidate_restore_sort_key",
     "candidate_row_args",
     "freeze_value",
-    "has_async_store_method",
     "model_required_role_setting_key",
     "model_strategy_setting_key",
     "normalize_runtime_model_capabilities",
@@ -109,22 +105,6 @@ def thaw_value(value: Any) -> Any:
     if isinstance(value, frozenset):
         return {thaw_value(v) for v in value}
     return value
-
-
-def has_async_store_method(store: Any, name: str) -> bool:
-    """Return True when *store* provides a real callable async method *name*."""
-    if store is None:
-        return False
-    method = getattr(store, name, None)
-    if method is None or not callable(method):
-        return False
-    if inspect.iscoroutinefunction(method):
-        return True
-    # Detect AsyncMock / unittest.mock wraps without treating bare MagicMock attributes as real.
-    cls_name = type(method).__name__
-    if "AsyncMock" in cls_name:
-        return True
-    return type(store).__name__ != "MagicMock" and not cls_name.startswith("MagicMock")
 
 
 def model_strategy_setting_key(model_id: str) -> str:
@@ -471,11 +451,7 @@ class RoutingModelSnapshot:
                     raise RuntimeError("Missing routing revision")
                 bound = op_store.on_connection(conn)
                 raw_weights = await bound.list_weight_overrides_for_model(model_id)
-                raw_states = (
-                    await bound.list_provider_route_states_for_model(model_id)
-                    if has_async_store_method(bound, "list_provider_route_states_for_model")
-                    else await bound.list_all_provider_route_states()
-                )
+                raw_states = await bound.list_provider_route_states_for_model(model_id)
                 raw_disabled = await bound.list_disabled_providers()
                 settings_rows = await conn.fetch(
                     "SELECT key, value, updated_by, updated_at "
@@ -496,21 +472,10 @@ class RoutingModelSnapshot:
                     all_candidate_rows = None
                 else:
                     precomputed_bound_db_keys = None
-                    has_global = has_async_store_method(
-                        bound, "list_all_provider_route_configs"
-                    ) and has_async_store_method(bound, "list_all_provider_route_candidates")
-                    all_config_rows = (
-                        await bound.list_all_provider_route_configs() if has_global else None
-                    )
-                    all_candidate_rows = (
-                        await bound.list_all_provider_route_candidates() if has_global else None
-                    )
+                    all_config_rows = await bound.list_all_provider_route_configs()
+                    all_candidate_rows = await bound.list_all_provider_route_candidates()
                 capability_rows = await bound.list_route_capability_overrides_for_model(model_id)
-                vis_row = (
-                    await bound.get_model_visibility_override(model_id)
-                    if has_async_store_method(bound, "get_model_visibility_override")
-                    else None
-                )
+                vis_row = await bound.get_model_visibility_override(model_id)
             settings_map = {str(row["key"]): str(row["value"]) for row in settings_rows}
             settings_audit_map = {
                 str(row["key"]): (row.get("updated_by", None), row.get("updated_at", None))
@@ -535,167 +500,6 @@ class RoutingModelSnapshot:
             )
         except Exception as exc:
             logger.warning("Cannot read strategy snapshot for model=%s", model_id, exc_info=True)
-            raise RoutingUnavailableError("Could not read the current routes. Retry.") from exc
-
-    @classmethod
-    async def from_op_store(
-        cls,
-        op_store: Any,
-        model_id: str,
-        *,
-        version: revisions.SourceVersion | None = None,
-        scope: Mapping[str, int] | None = None,
-        fallback_weights: WeightOverrideResolver | None = None,
-        fallback_states: RouteStateResolver | None = None,
-        fallback_disabled: DisabledProviderResolver | None = None,
-        fallback_offload: OffloadRouteResolver | None = None,
-        precomputed_bound_db_keys: frozenset[str] | None = None,
-    ) -> Self:
-        """Build a detached snapshot from an ``OperationalStore`` without a config-store pool."""
-        effective_version = version or revisions.SourceVersion("local", 0)
-        scope_dict = {str(k): int(v) for k, v in (scope or {}).items()}
-        keys = {
-            nimbus_instances.SETTING_KEY,
-            nimbus_routes.SETTING_KEY,
-            model_strategy_setting_key(model_id),
-            model_required_role_setting_key(model_id),
-            offload_route_setting_key(model_id),
-            *ROUTEWISE_SETTING_KEYS,
-            *model_routewise_setting_keys(model_id),
-        }
-        try:
-            if has_async_store_method(op_store, "list_weight_overrides_for_model"):
-                raw_weights = await op_store.list_weight_overrides_for_model(model_id)
-            elif fallback_weights is not None:
-                raw_weights = [
-                    {"endpoint_id": ep_id, "weight": weight}
-                    for ep_id, weight in fallback_weights.get_snapshot_for_model(model_id).items()
-                ]
-            else:
-                raw_weights = []
-
-            if has_async_store_method(op_store, "list_provider_route_states_for_model"):
-                raw_states = await op_store.list_provider_route_states_for_model(model_id)
-            elif has_async_store_method(op_store, "list_all_provider_route_states"):
-                raw_states = await op_store.list_all_provider_route_states()
-            elif fallback_states is not None:
-                raw_states = [
-                    {
-                        "model_id": owner,
-                        "route_id": rid,
-                        "disabled": st.disabled,
-                        "removed": st.removed,
-                    }
-                    for (owner, rid), st in getattr(fallback_states, "_states", {}).items()
-                    if owner == model_id
-                ]
-            else:
-                raw_states = []
-
-            if has_async_store_method(op_store, "list_disabled_providers"):
-                raw_disabled = await op_store.list_disabled_providers()
-            elif fallback_disabled is not None:
-                raw_disabled = list(getattr(fallback_disabled, "_disabled", ()))
-            else:
-                raw_disabled = []
-
-            settings_map: dict[str, str] = {}
-            settings_audit_map: dict[str, tuple[str | None, Any]] = {}
-            if has_async_store_method(op_store, "list_settings"):
-                for row in await op_store.list_settings():
-                    key = str(row["key"])
-                    if key in keys and row.get("value") is not None:
-                        settings_map[key] = str(row["value"])
-                        settings_audit_map[key] = (
-                            row.get("updated_by", None),
-                            row.get("updated_at", None),
-                        )
-            if has_async_store_method(op_store, "get_setting"):
-                for key in keys:
-                    if key in settings_map:
-                        continue
-                    row = await op_store.get_setting(key)
-                    if row is not None:
-                        if isinstance(row, Mapping):
-                            if row.get("value") is not None:
-                                settings_map[key] = str(row["value"])
-                                settings_audit_map[key] = (
-                                    row.get("updated_by", None),
-                                    row.get("updated_at", None),
-                                )
-                        else:
-                            settings_map[key] = str(row)
-            offload_key = offload_route_setting_key(model_id)
-            if offload_key not in settings_map and fallback_offload is not None:
-                policy = fallback_offload.policy_for_model(model_id)
-                if policy is not None:
-                    settings_map[offload_key] = encode_offload_policy(policy)
-
-            has_model_configs = has_async_store_method(
-                op_store, "list_provider_route_configs_for_model"
-            )
-            has_model_candidates = has_async_store_method(
-                op_store, "list_provider_route_candidates_for_model"
-            )
-            config_rows = (
-                await op_store.list_provider_route_configs_for_model(model_id)
-                if has_model_configs
-                else []
-            )
-            candidate_rows = (
-                await op_store.list_provider_route_candidates_for_model(model_id)
-                if has_model_candidates
-                else []
-            )
-            need_all_configs = precomputed_bound_db_keys is None or not has_model_configs
-            need_all_candidates = precomputed_bound_db_keys is None or not has_model_candidates
-            all_config_rows = (
-                await op_store.list_all_provider_route_configs()
-                if need_all_configs
-                and has_async_store_method(op_store, "list_all_provider_route_configs")
-                else None
-            )
-            all_candidate_rows = (
-                await op_store.list_all_provider_route_candidates()
-                if need_all_candidates
-                and has_async_store_method(op_store, "list_all_provider_route_candidates")
-                else None
-            )
-            if not config_rows and all_config_rows:
-                config_rows = [r for r in all_config_rows if str(r.get("model_id")) == model_id]
-            if not candidate_rows and all_candidate_rows:
-                candidate_rows = [
-                    r for r in all_candidate_rows if str(r.get("model_id")) == model_id
-                ]
-            capability_rows = (
-                await op_store.list_route_capability_overrides_for_model(model_id)
-                if has_async_store_method(op_store, "list_route_capability_overrides_for_model")
-                else []
-            )
-            vis_row = (
-                await op_store.get_model_visibility_override(model_id)
-                if has_async_store_method(op_store, "get_model_visibility_override")
-                else None
-            )
-            return cls._assemble(
-                model_id=model_id,
-                version=effective_version,
-                scope_dict=scope_dict,
-                settings_map=settings_map,
-                settings_audit_map=settings_audit_map,
-                candidate_rows=candidate_rows,
-                config_rows=config_rows,
-                capability_rows=capability_rows,
-                raw_weights=raw_weights,
-                raw_states=raw_states,
-                raw_disabled=raw_disabled,
-                vis_row=vis_row,
-                all_config_rows=all_config_rows,
-                all_candidate_rows=all_candidate_rows,
-                precomputed_bound_db_keys=precomputed_bound_db_keys,
-            )
-        except Exception as exc:
-            logger.warning("Cannot build op-store snapshot for model=%s", model_id, exc_info=True)
             raise RoutingUnavailableError("Could not read the current routes. Retry.") from exc
 
     def build_weight_override_view(self) -> WeightOverrideResolver:

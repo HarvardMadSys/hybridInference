@@ -367,3 +367,33 @@ def test_a_null_text_block_is_no_safety_check(field):
 
     assert anthropic_messages._shape_error(body) is None
     assert anthropic_messages._is_tool_safety_check(body) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "control",
+    [
+        {"thinking": {"type": "disabled"}},
+        {"thinking": {"type": "enabled", "budget_tokens": 8}},
+        {"thinking": {"type": "adaptive"}},
+        {"reasoning_effort": "none"},
+        {"output_config": {"effort": "high"}},
+    ],
+)
+async def test_explicit_reasoning_pins_small_request_to_its_model(
+    reroute_client, monkeypatch, control
+):
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+        **control,
+    }
+    response = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert response.status_code == 200, response.text
+    assert captured["json"]["model"] == REASONING_MODEL
+    assert captured["json"]["max_tokens"] == 16
+    if control == {"thinking": {"type": "disabled"}}:
+        assert captured["json"]["thinking"] == {"type": "disabled"}

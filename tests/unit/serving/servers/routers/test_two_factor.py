@@ -78,9 +78,7 @@ class Gateway:
         sid = sid or f"sess_{user_id}"
         self.fake.open_session(user_id, sid)
         account = self.accounts[user_id]
-        token, _jti = create_access_token(
-            user_id, account["email"], session_id=sid, role=account["role"]
-        )
+        token = create_access_token(user_id, account["email"], session_id=sid, role=account["role"])
         return {"Authorization": f"Bearer {token}", "User-Agent": agent}
 
     def code(self, user_id: str) -> str:

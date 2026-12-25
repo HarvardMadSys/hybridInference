@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { consentTerms } from '@/test-utils/consent';
 import { afterEach, describe, expect, it, vi } from 'vitest';

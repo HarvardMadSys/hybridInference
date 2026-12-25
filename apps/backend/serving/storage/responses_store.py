@@ -55,6 +55,25 @@ RETENTION_DAYS = 30
 #: Responses deleted per statement by :func:`purge_expired`.
 PURGE_BATCH = 1000
 
+#: Responses one statement of an account's hard delete removes. Each row holds the
+#: whole conversation so far, megabytes of it for a long one.
+_ERASE_SLICE_ROWS = 200
+
+# One slice of an account's responses. In the order of ``idx_openai_responses_user``:
+# left to its estimates, the planner reads the table for a heavy account, and all of
+# it to find that no row is left. A row is locked as it is picked, so one that the
+# expiry purge takes meanwhile is passed over, and a short slice is the last.
+_ERASE_SLICE_SQL = """
+DELETE FROM openai_responses
+WHERE id = ANY(ARRAY(
+    SELECT id FROM openai_responses
+    WHERE user_id = $1
+    ORDER BY created_at DESC
+    LIMIT $2
+    FOR UPDATE
+))
+"""
+
 # Up to ``$2`` responses created more than ``$1`` days ago. The table has no
 # index on ``created_at`` alone, and ``idx_openai_responses_user`` is
 # ``(user_id, created_at DESC)``: the recursive part walks that index from one
@@ -237,6 +256,21 @@ class ResponseStore:
             return None
         return row["messages"], int(row["messages_bytes"])
 
+    async def conversation_size(self, response_id: str, *, user_id: str) -> int | None:
+        """The size :meth:`get_conversation` reports, without the conversation; ``None`` if none.
+
+        What admission counts of a ``previous_response_id`` follow-up before it
+        runs. The owner is matched in the statement.
+        """
+        async with self._connection() as conn:
+            size = await conn.fetchval(
+                "SELECT octet_length(messages::text) FROM openai_responses "
+                "WHERE id = $1 AND user_id = $2",
+                response_id,
+                user_id,
+            )
+        return None if size is None else int(size)
+
     async def delete(self, response_id: str, *, user_id: str) -> bool:
         """Delete *user_id*'s stored response; True when a row was removed."""
         async with self._connection() as conn:
@@ -253,10 +287,19 @@ class ResponseStore:
         Used by the admin hard-delete flow to purge a user's conversation data
         (full ``response`` + cumulative ``messages`` JSONB) from this table,
         which is owned neither by the ``OperationalStore`` nor the ``LogStore``.
+        A slice at a time, each committed: a statement that times out undoes
+        everything it did, so what a failed run deleted stays deleted, and the
+        next one goes on from there.
         """
+        deleted = 0
+        count = _ERASE_SLICE_ROWS
         async with self._pool.acquire() as conn:
-            result = await conn.execute("DELETE FROM openai_responses WHERE user_id = $1", user_id)
-        return command_tag_count(result)
+            while count == _ERASE_SLICE_ROWS:
+                count = command_tag_count(
+                    await conn.execute(_ERASE_SLICE_SQL, user_id, _ERASE_SLICE_ROWS)
+                )
+                deleted += count
+        return deleted
 
 
 async def purge_expired(

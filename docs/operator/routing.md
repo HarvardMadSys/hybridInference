@@ -110,7 +110,8 @@ and shared by all routers in it:
   closes or reopens it. Meanwhile a request with no other route gets **503**.
 
 One failing client can't open a circuit for everyone. Callers are told apart
-by affinity key (API key, inference grant or anonymous address):
+by account, whichever of its API keys or inference grants they use, and
+anonymous clients by address:
 
 - while the endpoint serves others, a caller's repeat failures after its first
   counted one are ignored (`caller_repeat_skip_breaker`);
@@ -678,20 +679,28 @@ key.
 Reservations apply immediately. New keys accept `min_role` on
 `POST /admin/provider-keys`. Environment reservations survive the key leaving
 rotation, and the most restrictive one wins for a credential configured twice.
-They work only through the key pool (`openai_compat`, `openrouter`, and
-single-key routes once reserved); the `anthropic`, `claude` and `gemini`
-adapters ignore them, so gate those models with `required_role`.
+When you disable or delete its database key, the environment key stays in use
+and takes over the reservation. Reservations work only through the key pool
+(`openai_compat`, `openrouter`, and single-key routes once reserved); the
+`anthropic`, `claude` and `gemini` adapters ignore them, so gate those models
+with `required_role`.
 
 `POST /admin/provider-keys/remove-env` (same body as disable) removes an
 environment key for good: it blanks the settings that contain it and blocks
 re-enabling until it's configured again.
 
+- Adding the same key in the Keys tab creates a database key with its own
+  `min_role`. The environment key stays removed, so no request uses the
+  credential once that database key is disabled or deleted.
 - Catalog routes that referenced it (`api_key: ${DEEPSEEK_API_KEY}` or an
   `api_keys` entry) keep serving after a restart on the provider's other key
   settings and Keys-tab keys. With neither, the route isn't registered and a
   model left without routes is skipped, as with a setting never set.
 - It returns 409 if a route would be left with no key; disable the key or add
   another first.
+- Restoring a [backup](configuration.md#backup-and-restore) from before the
+  removal brings the key back. The preview names the key, and an administrator
+  has to confirm the restore.
 
 ## Auto models
 
@@ -763,6 +772,16 @@ when:
   context window;
 - the model doesn't accept the candidate's `reasoning_effort` (applied only
   when the request sets none).
+
+**Reasoning defaults.** Auto applies a candidate's effort only when the
+caller leaves reasoning unspecified. For example, setting
+`chat_template_kwargs.enable_thinking` to `false` in Chat or
+`reasoning.effort` to `none` in Responses prevents Auto from adding an
+effort. Messages requests with explicit reasoning controls also skip the
+small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking
+alongside `output_config.effort`, which Claude Code sends, is no conflict in
+Messages: a native Anthropic endpoint gets both as sent, and for any other
+endpoint the request counts as thinking off and its effort is left out.
 
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations

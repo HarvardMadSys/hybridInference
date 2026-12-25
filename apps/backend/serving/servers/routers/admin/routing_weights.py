@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from serving.audit import AuditActor, AuditTarget
-from serving.config import app_config, nimbus_routes
+from serving.config import nimbus_routes
 from serving.schemas_admin import (
     ListAllRouteWeightsResponse,
     ListRouteWeightsResponse,
@@ -29,7 +29,9 @@ from serving.servers.routers.admin._common import (
     nimbus_engine,
     raw_route_entries,
 )
-from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
+from serving.servers.routers.admin.strategy_snapshot import (
+    require_config_store,
+)
 
 router = APIRouter(prefix="/admin")
 
@@ -276,28 +278,17 @@ async def _change_route_weight(
     """Validate either edit against one route snapshot and fence it through commit."""
     model_id, endpoint_id, _ = _split_model_endpoint_path(services, model_endpoint_path)
     async with model_router_transition_lock(services, model_id):
-        store = app_config.attached_store()
-        if store is None and services.routing_sync is not None:
-            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
-        snapshot = None
-        if store is None:
-            view = services
-            route = _validate_canonical_route(services, model_id)
-            strategy = _strategy_for_model(services, model_id)
-            overrides = await _overrides_for_model(op_store, model_id)
-        else:
-            snapshot = await StrategySnapshot.read(store, op_store, model_id)
-            view, _ = await provider_routes._strategy_view(
-                services, op_store, snapshot, strict=False
-            )
-            route = view.router.routes[model_id]
-            strategy = provider_routes.committed_model_strategy(
-                services,
-                model_id,
-                nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
-                snapshot.settings.get(provider_routes._model_strategy_setting_key(model_id)),
-            )
-            overrides = snapshot.weights.get_snapshot_for_model(model_id)
+        store = require_config_store()
+        snapshot = await provider_routes.read_strategy_snapshot(services, op_store, model_id)
+        view, _ = await provider_routes._strategy_view(services, op_store, snapshot, strict=False)
+        route = view.router.routes[model_id]
+        strategy = provider_routes.committed_model_strategy(
+            services,
+            model_id,
+            nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+            snapshot.settings.get(provider_routes._model_strategy_setting_key(model_id)),
+        )
+        overrides = snapshot.weights.get_snapshot_for_model(model_id)
         adapter, yaml_weight, endpoint_id = _entry_for_endpoint(route, endpoint_id)
         old_override = overrides.get(endpoint_id)
         effective_weight = weight if weight is not None else yaml_weight
@@ -306,20 +297,15 @@ async def _change_route_weight(
             if refusal:
                 raise HTTPException(status_code=400, detail=refusal)
 
-        async def write(bound):
-            if weight is None:
-                await bound.delete_weight_override(model_id, endpoint_id)
-            else:
-                await bound.upsert_weight_override(model_id, endpoint_id, weight, admin_id)
-
         reconciler = services.routing_reconciler
         try:
-            if snapshot is None:
-                await write(op_store)
-            else:
-                async with store.transaction() as tx, tx.connection() as conn:
-                    await snapshot.lock_for_write(conn)
-                    await write(op_store.on_connection(conn))
+            async with store.transaction() as tx, tx.connection() as conn:
+                await snapshot.lock_for_write(conn)
+                bound = op_store.on_connection(conn)
+                if weight is None:
+                    await bound.delete_weight_override(model_id, endpoint_id)
+                else:
+                    await bound.upsert_weight_override(model_id, endpoint_id, weight, admin_id)
         except HTTPException:
             # A revision conflict refused the edit before any write.
             raise

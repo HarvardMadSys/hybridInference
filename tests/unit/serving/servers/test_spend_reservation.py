@@ -25,12 +25,15 @@ from serving.adapters.base import ModelConfig
 from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
 from serving.config import runtime_settings as runtime_settings_module
 from serving.config.runtime_settings import RuntimeSettings
+from serving.servers import concurrency
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     enforce_user_concurrency,
+    estimated_as,
     static_limits_provider,
 )
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
+from serving.storage.pools import DatabaseBusyError
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import DummyAdapter, VisibilityResolver
 from tests.fixtures.spend_reservation import (
@@ -292,6 +295,144 @@ async def test_near_the_quota_a_request_holds_what_is_left_and_the_next_waits(bo
         app.state.gate.set()
         assert (await first).status_code == 200
     assert _in_flight(store) == 0
+
+
+# -- a Responses follow-up: the stored conversation it names is part of its prompt ----
+
+
+class _Conversations:
+    """A Responses store that knows how large each owner's stored conversations are."""
+
+    def __init__(self, sizes: dict[tuple[str, str], int]) -> None:
+        self.sizes = sizes
+        self.asked: list[tuple[str, str]] = []
+
+    async def conversation_size(self, response_id: str, *, user_id: str) -> int | None:
+        self.asked.append((response_id, user_id))
+        return self.sizes.get((response_id, user_id))
+
+
+class _BusyConversations:
+    async def conversation_size(self, response_id: str, *, user_id: str) -> int | None:
+        raise DatabaseBusyError("no connection came free")
+
+
+class _SlowConversations:
+    async def conversation_size(self, response_id: str, *, user_id: str) -> int | None:
+        await asyncio.Event().wait()
+
+
+def _responses_app(store: MagicMock, conversations: Any) -> Any:
+    """``_app`` serving ``pricey`` ($15/$75), with a Responses route and a store for it."""
+    app = _app(
+        store, UserConcurrencyLimiter(static_limits_provider(LIMITS)), _priced_router("15", "75")
+    )
+    app.state.services = types.SimpleNamespace(responses_store=conversations)
+
+    @app.post("/respond", dependencies=[Depends(enforce_user_concurrency)])
+    @estimated_as("responses")
+    async def respond() -> dict[str, bool]:
+        await app.state.gate.wait()
+        return {"ok": True}
+
+    return app
+
+
+async def _reserved_while_running(app: Any, store: MagicMock, path: str, body: Any) -> float:
+    """What a request holds of its account's quota while it runs."""
+    app.state.gate.clear()
+    async with _client(app) as client:
+        held = asyncio.create_task(client.post(path, json=body))
+        await _until(lambda: _in_flight(store) == 1)
+        reserved = _reserved(store)
+        app.state.gate.set()
+        assert (await held).status_code == 200
+    return reserved
+
+
+_FOLLOW_UP = {
+    "model": "pricey",
+    "input": "go on",
+    "max_output_tokens": 16,
+    "previous_response_id": "resp_1",
+}
+
+
+@pytest.mark.asyncio
+async def test_near_the_quota_a_follow_up_holds_what_is_left_and_the_next_waits():
+    """Its few words were reserved at the flat $0.01, and four were admitted with $0.04 left."""
+    store = _store(quota_usd=1.0, spent_usd=0.96)
+    app = _responses_app(store, _Conversations({("resp_1", USER): 400_000}))
+
+    async with _client(app) as client:
+        first = asyncio.create_task(client.post("/respond", json=_FOLLOW_UP))
+        await _until(lambda: _in_flight(store) == 1)
+        assert _reserved(store) == pytest.approx(0.04)
+
+        refused = await asyncio.wait_for(client.post("/respond", json=_FOLLOW_UP), 3)
+
+        assert refused.status_code == 429
+        assert refused.json()["detail"]["code"] == "budget_exceeded"
+        app.state.gate.set()
+        assert (await first).status_code == 200
+    assert _in_flight(store) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_reserves_what_the_same_conversation_sent_whole_does():
+    """About 100k prompt tokens at $15 per million, sent in the request or stored."""
+    store = _store(quota_usd=100.0)
+    conversations = _Conversations({("resp_1", USER): 400_000})
+    app = _responses_app(store, conversations)
+    whole = {"model": "pricey", "input": "x" * 400_000, "max_output_tokens": 16}
+
+    reserved = [
+        await _reserved_while_running(app, store, "/respond", body) for body in (whole, _FOLLOW_UP)
+    ]
+
+    assert reserved == pytest.approx([1.5, 1.5], rel=0.01)
+    assert conversations.asked == [("resp_1", USER)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conversations",
+    [
+        pytest.param(None, id="no-store"),
+        pytest.param(_Conversations({("resp_1", "someone-else"): 400_000}), id="not-the-callers"),
+        pytest.param(_BusyConversations(), id="a-store-that-fails"),
+        pytest.param(_SlowConversations(), id="a-store-that-is-slow"),
+    ],
+)
+async def test_a_conversation_that_is_not_measured_does_not_keep_a_follow_up_out(
+    monkeypatch, conversations
+):
+    monkeypatch.setattr(concurrency, "STORED_SIZE_TIMEOUT_SEC", 0.05)
+    store = _store(quota_usd=100.0)
+    app = _responses_app(store, conversations)
+
+    reserved = await _reserved_while_running(app, store, "/respond", _FOLLOW_UP)
+
+    assert reserved == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/hold", _FOLLOW_UP, id="chat-reads-no-such-field"),
+        pytest.param("/respond", {**_FOLLOW_UP, "previous_response_id": None}, id="first-turn"),
+        pytest.param("/respond", {**_FOLLOW_UP, "previous_response_id": 7}, id="not-an-id"),
+    ],
+)
+async def test_the_store_is_asked_only_for_a_responses_follow_up(path, body):
+    store = _store(quota_usd=100.0)
+    conversations = _Conversations({})
+    app = _responses_app(store, conversations)
+
+    await _reserved_while_running(app, store, path, body)
+
+    assert conversations.asked == []
 
 
 # -- an auto model: reserved before its tier chooses ----------------------------------

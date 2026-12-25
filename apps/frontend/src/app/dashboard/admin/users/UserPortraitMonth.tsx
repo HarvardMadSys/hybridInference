@@ -1,12 +1,11 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 
 import { AdminLoading } from '@/components/features/admin/AdminPrimitives';
 import { MARKDOWN_PROSE } from '@/components/features/admin/adminStyles';
 import { RiskPill } from '@/components/features/admin/UserPortraitCard';
+import { BoundedMarkdown } from '@/components/ui/BoundedMarkdown';
 import {
   getUserPortraitMonth,
   writeUserPortraitMonth,
@@ -14,7 +13,6 @@ import {
   type UserPortraitMonthStats,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
-import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
 
 const NUMBER = new Intl.NumberFormat('en-US');
 const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
@@ -162,9 +160,7 @@ export function UserPortraitMonth({ userId }: { userId: string }) {
             <div className={MARKDOWN_PROSE}>
               {/* Written from the daily portraits, which quote the account's
                   prompts: its images must not load in an administrator's browser. */}
-              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeImagesAsLinks]}>
-                {summary.summary}
-              </ReactMarkdown>
+              <BoundedMarkdown text={summary.summary} />
             </div>
           )}
           {summary.concerns && <p className="text-[12px] text-orange-700">{summary.concerns}</p>}

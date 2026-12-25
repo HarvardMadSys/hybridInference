@@ -494,7 +494,7 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 
 A batch keeps the window and retention it was created with.
 
-JSON values are counted on a body's bytes before it is decoded, as for any request: each string counts 2, whatever its text, and outside strings each comma counts 2 and each colon, `[` or `{` 4. A chat request with one message counts about 100, so a direct batch reaches the limit at about 15,000 such requests, and the `413` gives the body's count. Send a larger batch as a file, which is counted a line at a time.
+JSON values are counted on a body's bytes before it is decoded, as for any request: each string counts 2, whatever its text, and outside strings each comma counts 2 and each colon, `[` or `{` 4. A chat request with one message counts about 100, so a direct batch reaches the limit at about 15,000 such requests, and the `413` gives the body's count. Send a larger batch as a file, which is counted a line at a time. The JSON text in a request's tool calls, such as `function.arguments`, is counted apart, by the same rule: all the calls of one request may hold 1.5 million together.
 
 ## Errors from the create call
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import logging
 from typing import Any
 
 import httpx
@@ -120,6 +122,24 @@ async def test_request_ids_stay_unique_across_a_cached_session() -> None:
 
     ids = [request["id"] for request in server.requests if "id" in request]
     assert len(ids) == len(set(ids))
+
+
+@pytest.mark.asyncio
+async def test_the_log_names_only_the_host_of_a_server(caplog) -> None:
+    target = mcp_client._Target("https://mcp.example/rpc?key=made-up", "mcp.example", "mcp.example")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(202))
+    async with httpx.AsyncClient(transport=transport) as client:
+        session = mcp_client._Session(client, target, {}, session_id="s-1")
+        with caplog.at_level(logging.INFO, logger="httpx"):
+            await session.notify("notifications/initialized")
+            await session.close()
+
+    lines = [record.getMessage() for record in caplog.records if record.name == "httpx"]
+    assert [line.split("#")[0] for line in lines] == [
+        "HTTP Request: POST https://mcp.example/",
+        "HTTP Request: DELETE https://mcp.example/",
+    ]
+    assert "made-up" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -568,6 +588,46 @@ async def test_a_response_past_the_limit_is_stopped_while_streaming(
         await mcp_client._read_body(_Response())  # type: ignore[arg-type]
 
 
+@pytest.mark.asyncio
+async def test_a_compressed_answer_is_refused_before_it_is_read() -> None:
+    asked_for: list[str] = []
+    read: list[str] = []
+
+    async def _body():
+        read.append("body")
+        yield gzip.compress(b"{}")
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        asked_for.append(request.headers["accept-encoding"])
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, content=_body())
+
+    headers = mcp_client._clean_headers({"Accept-Encoding": "gzip"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_answer)) as client:
+        session = mcp_client._Session(client, TARGET, headers)
+        with pytest.raises(mcp_client.McpError, match="compressed its answer"):
+            await session.request("tools/list")
+
+    assert asked_for == ["identity"]
+    assert read == []
+
+
+@pytest.mark.asyncio
+async def test_the_pages_of_a_listing_share_one_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each page below is an answer of about 100 bytes.
+    monkeypatch.setattr(mcp_client, "_MAX_TOTAL_BYTES", 250)
+    first = {"tools": [{"name": "a"}], "nextCursor": "c1"}
+    second = {"tools": [{"name": "b"}], "nextCursor": "c2"}
+    last = {"tools": [{"name": "c"}]}
+
+    async def _list(*pages: dict[str, Any]) -> list[str]:
+        session = mcp_client._Session(_FakeClient(list(pages)), TARGET, {})  # type: ignore[arg-type]
+        return [tool["name"] for tool in await mcp_client._list_all_tools(session)]
+
+    assert await _list(first, last) == ["a", "c"]
+    with pytest.raises(mcp_client.McpError, match="too large in total"):
+        await _list(first, second, last)
+
+
 def test_structured_content_is_used_when_no_text_is_present() -> None:
     assert (
         mcp_client._flatten_result({"content": [], "structuredContent": {"temperature": 23}})
@@ -681,6 +741,39 @@ async def test_an_unreachable_server_is_a_bad_gateway() -> None:
 
     assert response.status_code == 502
     assert response.json()["detail"] == "The MCP server request failed."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"Authorization": "Bearer made-up\n"}, id="line-break-at-the-end"),
+        pytest.param({"Authorization": "Bearer\r\nmade-up"}, id="line-break-inside"),
+        pytest.param({"Authorization": "Bearer made-up "}, id="space-at-the-end"),
+        pytest.param({"X-Key": "made-up\0"}, id="null-character"),
+        pytest.param({"Authorization: Bearer made-up": "x"}, id="whole-line-as-the-name"),
+    ],
+)
+async def test_the_log_never_quotes_a_header_http_does_not_allow(
+    monkeypatch: pytest.MonkeyPatch, caplog, headers: dict[str, str]
+) -> None:
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"127.0.0.1"})
+    server = await asyncio.start_server(lambda _reader, writer: writer.close(), "127.0.0.1", 0)
+    async with server, _client(INTERNAL) as client:
+        port = server.sockets[0].getsockname()[1]
+        with caplog.at_level(logging.INFO):
+            response = await client.post(
+                "/internal/playground/mcp/tools",
+                json={
+                    "url": f"http://127.0.0.1:{port}/rpc",
+                    "connection_id": "conn-1",
+                    "headers": headers,
+                },
+            )
+
+    assert response.status_code == 502
+    assert "Playground MCP request failed" in caplog.text
+    assert "made-up" not in caplog.text + response.text
 
 
 @pytest.mark.asyncio

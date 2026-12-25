@@ -1,7 +1,20 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import type { ReactNode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('recharts', () => ({
+  Bar: () => null,
+  CartesianGrid: () => null,
+  ComposedChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Legend: () => null,
+  Line: () => null,
+  LineChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  ResponsiveContainer: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Tooltip: () => null,
+  XAxis: () => null,
+  YAxis: () => null,
+}));
 
 vi.mock('@/lib/api/admin', () => ({
   getExperimentSummary: vi.fn(),

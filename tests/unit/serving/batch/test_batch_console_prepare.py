@@ -10,6 +10,7 @@ import pytest
 
 from serving.batch import console_prepare as cp
 from serving.schemas import ChatCompletionRequest
+from tests.fixtures.event_loop import other_task
 
 
 def _problem(raw: bytes, line_no: int = 2) -> tuple[str, str]:
@@ -216,6 +217,15 @@ async def test_other_parameters_are_listed_up_to_a_cap_and_the_lines_past_it_cou
     # carry a name past the cap, each line counted once.
     full_at = (cp._MAX_OTHER_PARAMS - 1) // 3
     assert report["other_params_other_rows"] == 110 - full_at
+
+
+async def test_a_scan_of_long_conversations_lets_other_tasks_run(monkeypatch):
+    messages = [{"role": "user", "content": "hello there"}] * 60
+    lines = [_chat_line(n, {"messages": messages}) for n in range(400)]  # 1.1 MB
+    async with other_task() as other:
+        report = await _identify(monkeypatch, lines)
+    assert report["source"]["lines"] == 400
+    assert other.turns >= 8
 
 
 async def test_a_long_file_model_name_is_cut_in_the_report_and_marked(monkeypatch):

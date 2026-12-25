@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -448,7 +447,7 @@ describe('BroadcastsTab', () => {
       expect(toast.success).toHaveBeenCalledWith('Broadcast queued');
       // What was sent is no draft: the composer is empty and leaving asks nothing.
       expect(screen.getByLabelText('Subject')).toHaveValue('');
-      expect(guarded()).toBe(false);
+      await waitFor(() => expect(guarded()).toBe(false));
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
       expect(nativeConfirm).not.toHaveBeenCalled();
     });

@@ -31,7 +31,6 @@ def config_env(monkeypatch, tmp_path):
     (tmp_path / "models.yaml").write_text("models: []\n")
     app_config.reset_state()
     get_settings.cache_clear()
-    auth._CACHE.clear()
 
     # The writer would otherwise try to reach the database it was given.
     async def no_database(self):
@@ -41,7 +40,6 @@ def config_env(monkeypatch, tmp_path):
     yield monkeypatch
     hooks.install(None)
     runtime_mod.set_runtime(None)
-    auth._CACHE.clear()
     app_config.reset_state()
     get_settings.cache_clear()
 

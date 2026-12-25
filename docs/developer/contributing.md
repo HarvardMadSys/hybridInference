@@ -361,10 +361,14 @@ paths a pull request touches:
 | Site UI Containers | builds the frontend image with no module and with the example's Site UI module, requires a module build that lacks its context to fail, and checks how the running example serves its assets |
 | Docs Build | `make docs-verify` |
 | `test` | pytest in four shards for the default selection, plus a `db` shard that runs the `dbtest` tier against PostgreSQL |
-| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools included |
+| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools and the optional Nimbus manager included |
 | `docker-build` | builds the affected images, then starts the runnable example and smokes it |
 | Tutorial E2E | runs the Quickstart's `make up` → `make smoke` → `make demo` → `make demo-smoke` sequence |
 | CI Gate | aggregates the results of the jobs above into one check |
+
+CI installs the packages in `uv.lock`, as the backend image does, and fails if
+the file doesn't match `pyproject.toml`. After you change a dependency, run
+`uv lock` and commit both files.
 
 CI runs `dbtest`, which `make test` skips. If you touch storage (`apps/backend/serving/storage/`), SQL, the schema, auth or a
 database test, run `make test-db-local`, or `make test-db` against your own

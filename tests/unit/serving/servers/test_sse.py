@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import random
+import time
 
 import pytest
 
-from serving.servers.sse import SSEParser
+from serving.servers.sse import SSEParser, WholeEvents
 
 
 @pytest.mark.unit
@@ -100,3 +102,85 @@ def test_sse_parser_fast_paths_preserve_field_and_cr_semantics():
     assert parser.feed(b"event: e\r\ndata: d1\r\ndata: d2\r\n\r\n") == [
         SSEMessage(data="d1\nd2", event="e")
     ]
+
+
+_KEEPALIVE = b": keepalive\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_leave_room_for_a_keepalive_after_every_read():
+    """In every form of a blank line that the parser reads, wherever the reads are cut.
+
+    A client that gets a keepalive after each read still gets the upstream's
+    events, each one in the read that ends it.
+    """
+    line_ends = [b"\n", b"\r", b"\r\n"]
+    pieces = [b"data: 1", b"event: x", b": note", "data: 中".encode(), *line_ends * 3]
+    for seed in range(500):
+        rng = random.Random(seed)
+        body = b"".join(rng.choice(pieces) for _ in range(rng.randint(0, 40)))
+        cuts = sorted(rng.choices(range(len(body) + 1), k=rng.randint(0, 12)))
+        reads = [body[a:b] for a, b in zip([0, *cuts], [*cuts, len(body)], strict=True)]
+
+        relay, upstream, client, sent = WholeEvents(), SSEParser(), SSEParser(), b""
+        for read in reads:
+            whole = relay.feed(read)
+            sent += whole
+            events = [event for event in upstream.feed(read) if event.data]
+            received = [event for event in client.feed(whole + _KEEPALIVE) if event.data]
+            assert received == events, seed
+        assert sent + relay.flush() == body, seed
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("blank", [b"\n\n", b"\r\n\r\n", b"\r\n\n", b"\n\r\n"], ids=repr)
+def test_an_event_goes_out_in_the_read_that_ends_it_blank_line_and_all(blank):
+    event = b"event: x\ndata: 1" + blank
+
+    assert WholeEvents().feed(event + b"event: y") == event
+    relay = WholeEvents()
+    assert [relay.feed(bytes([byte])) for byte in event] == [b""] * (len(event) - 1) + [event]
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("untraced")
+def test_a_long_event_in_many_reads_is_held_in_linear_time():
+    """The bound is generous; copying what is held on every read would take many times as long."""
+    relay, read = WholeEvents(), b"x" * 1024
+    relay.feed(b"data: 1\n\ndata: ")
+    started = time.thread_time()
+    for _ in range(8 * 1024):
+        assert relay.feed(read) == b""
+    whole = relay.feed(b"\n\n")
+
+    assert len(whole) == len(b"data: ") + 8 * 1024 * 1024 + 2
+    assert time.thread_time() - started < 1.5
+
+
+@pytest.mark.unit
+def test_what_is_no_event_stream_is_not_held_to_its_end():
+    """One line end between the events, as in JSON lines: no blank line ever comes."""
+    relay, line = WholeEvents(), b'{"text": "' + b"x" * 1000 + b'"}\n'
+
+    sent = [relay.feed(line) for _ in range(100)]
+
+    assert sent[:10] == [b""] * 10
+    assert b"".join(sent) == line * 100
+    assert sent[-1] == line
+    # From the first blank line on, events are held as ever.
+    assert relay.feed(b"\n\ndata: 1") == b"\n\n"
+    assert relay.feed(b"\n\ndata: 2") == b"data: 1\n\n"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("blank", [b"\n\n", b"\r\r", b"\r\n\r\n", b"\r\n\n"], ids=repr)
+def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
+    for cut in range(len(blank) + 1):
+        relay, long = WholeEvents(), b"x" * (64 * 1024 + 1)
+        assert relay.feed(long) == long
+        first, second = blank[:cut], blank[cut:] + b"data: 1"
+
+        assert relay.feed(first) + relay.feed(second) == blank
+        assert relay.feed(b"\n") == b""
+        assert relay.feed(b"\ndata: 2") == b"data: 1\n\n"
+        assert relay.flush() == b"data: 2"

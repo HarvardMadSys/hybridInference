@@ -122,6 +122,76 @@ async def test_cleaning_up_never_fails_the_caller():
         assert pool.held == 0
 
 
+async def test_a_cancelled_or_cancelling_connection_is_terminated_before_release():
+    class _CancellingProto:
+        def __init__(self, cancelling: bool) -> None:
+            self._cancelling = cancelling
+
+        def _is_cancelling(self) -> bool:
+            return self._cancelling
+
+    class _ProtoConn(_Conn):
+        def __init__(self, *, closed: bool = False, cancelling: bool = False) -> None:
+            super().__init__(closed=closed)
+            self._protocol = _CancellingProto(cancelling)
+
+    # Task cancellation while holding a pooled connection terminates it before release.
+    pool = _Pool("request", size=1)
+    pool.conn = on_cancel = _ProtoConn(closed=False, cancelling=False)
+    with pytest.raises(asyncio.CancelledError):
+        async with request_connection(pool):
+            raise asyncio.CancelledError
+    assert on_cancel.terminated == 1 and pool.held == 0
+
+    # A non-CancelledError exit (e.g. inner TimeoutError or command_timeout) with an
+    # in-flight cancellation on the protocol also terminates before release.
+    pool.conn = cancelling_conn = _ProtoConn(closed=False, cancelling=True)
+    with pytest.raises(TimeoutError):
+        async with request_connection(pool):
+            raise TimeoutError("command timeout")
+    assert cancelling_conn.terminated == 1 and pool.held == 0
+
+    # Normal exit or non-cancel error with a healthy protocol reuses the connection.
+    pool.conn = healthy = _ProtoConn(closed=False, cancelling=False)
+    with pytest.raises(RuntimeError, match="boom"):
+        async with request_connection(pool):
+            raise RuntimeError("boom")
+    assert healthy.terminated == 0 and pool.held == 0
+
+    # history_read_connection applies the same closed/cancelled cleanup.
+    general = _Pool("general", size=1)
+    general.conn = hist_cancel = _ProtoConn(closed=False, cancelling=False)
+    with pytest.raises(asyncio.CancelledError):
+        async with history_read_connection(general):
+            raise asyncio.CancelledError
+    assert hist_cancel.terminated == 1 and general.held == 0
+
+    general.conn = hist_closed = _ProtoConn(closed=True, cancelling=False)
+    async with history_read_connection(general):
+        pass
+    assert hist_closed.terminated == 1 and general.held == 0
+
+    # SingleConnectionPool borrows an externally owned connection and must not terminate it
+    # on cancellation when still open.
+    borrowed = _ProtoConn(closed=False, cancelling=True)
+    single = pools.SingleConnectionPool(borrowed)
+    with pytest.raises(asyncio.CancelledError):
+        async with request_connection(single):
+            raise asyncio.CancelledError
+    assert borrowed.terminated == 0
+
+    # Cleanup failures never mask the original cancellation.
+    class BrokenOnTerminate(_ProtoConn):
+        def terminate(self) -> None:
+            raise OSError("already closed")
+
+    pool.conn = BrokenOnTerminate(closed=False, cancelling=True)
+    with pytest.raises(asyncio.CancelledError):
+        async with request_connection(pool):
+            raise asyncio.CancelledError
+    assert pool.held == 0
+
+
 async def test_a_slow_statement_is_not_reported_as_a_busy_pool():
     """Only the wait for a connection is bounded here; a statement timeout stays itself."""
     pool = _Pool("request", size=1)
@@ -192,6 +262,11 @@ def test_the_wait_is_seconds_not_minutes():
     assert pools.REQUEST_COMMAND_TIMEOUT_SEC < pools.COMMAND_TIMEOUT_SEC
     # History reads leave most of the general pool to the log writers.
     assert 1 <= pools.HISTORY_READS_MAX <= pools.GENERAL_POOL_MAX_SIZE // 2
+    # With the OpenInfra histories beside them, four connections are still left.
+    assert pools.OPENINFRA_HISTORIES_MAX >= 1
+    assert (
+        pools.GENERAL_POOL_MAX_SIZE - pools.HISTORY_READS_MAX - pools.OPENINFRA_HISTORIES_MAX >= 4
+    )
     assert 1 <= pools.HISTORY_READ_WAIT_SEC <= 10
     assert pools.REQUEST_POOL_MAX_SIZE < pools.GENERAL_POOL_MAX_SIZE
     # Both pools together stay far below PostgreSQL's default of 100.

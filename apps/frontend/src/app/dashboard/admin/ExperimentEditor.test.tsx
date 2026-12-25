@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -599,6 +598,10 @@ describe('ExperimentEditor', () => {
       name: 'Save and run experiment glm-candidate?',
     });
     expect(savedPayloads()[0].state).toBe('running');
+    // React shows the dialog before it runs its effects: it takes keys once Cancel has the focus.
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus(),
+    );
 
     fireEvent.keyDown(window, { key: 'Escape' });
 

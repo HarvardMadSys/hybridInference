@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -669,6 +668,7 @@ describe('OpenInfraPage', () => {
   it('leaves a plain wheel to the page, and zooms a chart with Ctrl or ⌘ held', async () => {
     render(<OpenInfraContent />);
     await loaded();
+    await act(async () => {});
     const canvas = screen.getByRole('img', { name: 'GPU SM (%)' });
     const wheel = (init: WheelEventInit) => {
       const event = new WheelEvent('wheel', { deltaY: -100, cancelable: true, ...init });

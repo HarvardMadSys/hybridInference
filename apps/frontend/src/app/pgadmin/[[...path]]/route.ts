@@ -22,6 +22,7 @@ import { constants, open, readFile, readlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { NextResponse, type NextRequest } from 'next/server';
 import { Agent, type Dispatcher } from 'undici';
+import { hopByHopHeaders } from '@/lib/server/hopByHop';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
 import {
   guardProxiedAppHeaders,
@@ -99,22 +100,13 @@ const PROJECTED_DATA_LINK = '..data';
 const VERIFY_TIMEOUT_MS = 5_000;
 
 /**
- * Hop-by-hop headers apply to a single connection and must not be relayed
- * (RFC 9110 §7.6.1). `host` and `content-length` are dropped alongside them
- * because fetch derives both from the outgoing request.
+ * The headers of a message that are not relayed: its connection's own, and
+ * `host` and `content-length`, because fetch derives both from the outgoing
+ * request.
  */
-const UNFORWARDABLE_HEADERS = new Set([
-  'connection',
-  'content-length',
-  'host',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
+function unforwardable(headers: Headers): Set<string> {
+  return hopByHopHeaders(headers.get('connection')).add('host').add('content-length');
+}
 
 type Verdict = 'admin' | 'unauthenticated' | 'forbidden';
 
@@ -153,8 +145,9 @@ async function verifyAdmin(cookie: string | null, userAgent: string | null): Pro
 
 function requestHeaders(request: NextRequest): Headers {
   const headers = new Headers();
+  const dropped = unforwardable(request.headers);
   request.headers.forEach((value, name) => {
-    if (!UNFORWARDABLE_HEADERS.has(name.toLowerCase())) headers.set(name, value);
+    if (!dropped.has(name.toLowerCase())) headers.set(name, value);
   });
 
   // pgAdmin keeps its own session cookie; only the console's is dropped.
@@ -222,9 +215,10 @@ function foldUpstreamRedirect(location: string): string | null {
 
 function responseHeaders(upstream: Response, pathname: string): Headers {
   const headers = new Headers();
+  const dropped = unforwardable(upstream.headers);
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (UNFORWARDABLE_HEADERS.has(lower)) return;
+    if (dropped.has(lower)) return;
     // fetch has already decompressed the body, so relaying the encoding it
     // arrived under would leave the browser trying to gunzip plain bytes.
     if (lower === 'content-encoding' || lower === 'set-cookie') return;

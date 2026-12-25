@@ -21,13 +21,13 @@ from serving.utils.logging import get_logger
 from .bundle import (
     LiveRoutingTable,
     PublishedModelBundle,
-    close_exclusive_adapter,
 )
 from .compiler import (
     compile_candidate_bundle_with_creds,
     compile_validation_table,
     discard_unused_adapters,
     preflight_proposed_snapshot,
+    without_unusable_strategy,
 )
 from .credentials import (
     ResolvedCredentials,
@@ -57,7 +57,6 @@ from .snapshot import (
     RoutingModelSnapshot,
     SnapshotStamp,
     _read_scope,
-    has_async_store_method,
     model_required_role_setting_key,
 )
 
@@ -119,8 +118,6 @@ class RoutingReconciler:
         bound_db_key_ids: frozenset[str],
     ) -> None:
         """Cache global DB key bindings for one ``(epoch, @providers revision)`` pair."""
-        if epoch in ("", "in-memory", "local"):
-            return
         with self._bound_db_keys_lock:
             self._bound_db_keys_cache = (epoch, int(provider_revision), frozenset(bound_db_key_ids))
 
@@ -162,6 +159,16 @@ class RoutingReconciler:
             return self._alias_to_catalog[model_id]
         return self.live_table.canonical_model_id(model_id)
 
+    @staticmethod
+    def _connected_store(config_store: Any | None) -> Any:
+        """Return the configuration store whose connections routing is read on."""
+        store = config_store if config_store is not None else app_config.attached_store()
+        if store is None:
+            raise RoutingUnavailableError(
+                "Configuration storage is unavailable: the database is not connected."
+            )
+        return store
+
     async def read_snapshot(
         self,
         model_id: str,
@@ -169,33 +176,26 @@ class RoutingReconciler:
         config_store: Any | None = None,
         op_store: Any | None = None,
     ) -> RoutingModelSnapshot:
-        """Read a detached ``RoutingModelSnapshot`` (using ``REPEATABLE READ`` when DB-backed)."""
+        """Read a detached ``RoutingModelSnapshot`` in one ``REPEATABLE READ`` transaction."""
         canonical_id = self.canonical_model_id(model_id)
-        store = config_store if config_store is not None else app_config.attached_store()
         operational = (
             op_store if op_store is not None else getattr(self.services, "operational_store", None)
         )
         if operational is None:
             raise RoutingUnavailableError("Operational store is not configured")
-        if store is not None and callable(getattr(store, "connection", None)):
-            snap = await RoutingModelSnapshot.read(
-                store,
-                operational,
-                canonical_id,
-                cached_bound_db_keys=self.get_cached_bound_db_keys(),
-            )
-            if snap.bound_db_key_ids is not None:
-                self.cache_bound_db_keys(
-                    snap.stamp.epoch,
-                    snap.stamp.provider_revision,
-                    snap.bound_db_key_ids,
-                )
-            return snap
-        return await RoutingModelSnapshot.from_op_store(
+        snap = await RoutingModelSnapshot.read(
+            self._connected_store(config_store),
             operational,
             canonical_id,
-            version=revisions.SourceVersion("in-memory", 0),
+            cached_bound_db_keys=self.get_cached_bound_db_keys(),
         )
+        if snap.bound_db_key_ids is not None:
+            self.cache_bound_db_keys(
+                snap.stamp.epoch,
+                snap.stamp.provider_revision,
+                snap.bound_db_key_ids,
+            )
+        return snap
 
     async def check_stamp_fresh(
         self,
@@ -207,25 +207,7 @@ class RoutingReconciler:
         expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
         """Return ``(is_fresh, epoch_changed)`` against PostgreSQL right before publishing."""
-        operational = (
-            op_store if op_store is not None else getattr(self.services, "operational_store", None)
-        )
-        if built_stamp.epoch == "in-memory":
-            if (
-                expected_bound_db_key_ids is not None
-                and operational is not None
-                and has_async_store_method(operational, "list_all_provider_route_configs")
-                and has_async_store_method(operational, "list_all_provider_route_candidates")
-            ):
-                current_bound = frozenset(
-                    await dynamic_keys._list_route_bound_db_key_ids(operational)
-                )
-                if current_bound != expected_bound_db_key_ids:
-                    return False, False
-            return True, False
-        store = config_store if config_store is not None else app_config.attached_store()
-        if store is None or not callable(getattr(store, "connection", None)):
-            return True, False
+        store = self._connected_store(config_store)
         async with (
             store.connection() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
@@ -298,31 +280,6 @@ class RoutingReconciler:
             compile_bundle_fn=self._compile_candidate_bundle_with_creds,
         )
 
-    async def compile_candidate_bundle(
-        self,
-        snapshot: RoutingModelSnapshot,
-        *,
-        op_store: Any,
-        strict: bool = False,
-        validate_calibration: bool = True,
-        openrouter_payload_fetcher: Any | None = None,
-    ) -> tuple[PublishedModelBundle | None, list[tuple[str, Any]], list[tuple[Any, str]]]:
-        """Compile a complete ``PublishedModelBundle`` offline without mutating live state."""
-        (
-            bundle,
-            unresolved,
-            created,
-            _staged_creds,
-            _empty_pool_on_commit,
-        ) = await self._compile_candidate_bundle_with_creds(
-            snapshot,
-            op_store=op_store,
-            strict=strict,
-            validate_calibration=validate_calibration,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
-        return bundle, unresolved, created
-
     async def preflight_proposed_snapshot(
         self,
         snapshot: RoutingModelSnapshot,
@@ -382,9 +339,8 @@ class RoutingReconciler:
             resolve_credentials_fn=self.resolve_route_credentials,
         )
 
-    @staticmethod
-    def _discard_unused_adapters(created: Sequence[tuple[Any, str]]) -> None:
-        discard_unused_adapters(created)
+    def _discard_unused_adapters(self, created: Sequence[tuple[Any, str]]) -> None:
+        discard_unused_adapters(created, live_table=self.live_table)
 
     def _sync_shared_resolvers_from_snapshot(self, snapshot: RoutingModelSnapshot) -> None:
         model_id = snapshot.model_id
@@ -484,40 +440,28 @@ class RoutingReconciler:
         if operational is None:
             raise RoutingUnavailableError("Operational store is not configured")
         prov_fence_mark = self.security_gate.provider_fence_mark()
-        store = config_store if config_store is not None else app_config.attached_store()
-        if store is not None and callable(getattr(store, "connection", None)):
-            async with (
-                store.connection() as conn,
-                conn.transaction(isolation="repeatable_read", readonly=True),
-            ):
-                version, _ = await revisions.read_version(conn, "routing")
-                if version is None:
-                    raise RoutingUnavailableError("Missing routing revision")
-                scope_dict = await _read_scope(conn, PROVIDERS_SCOPE)
-                bound_op = operational.on_connection(conn)
-                raw_disabled = await bound_op.list_disabled_providers()
-            disabled_set = frozenset(
-                str(item["provider"] if isinstance(item, Mapping) else item)
-                for item in raw_disabled
-                if str(item["provider"] if isinstance(item, Mapping) else item)
-            )
-            self.security_gate.commit_disabled_providers(
-                disabled_set,
-                epoch=version.epoch,
-                provider_revision=scope_dict.get(PROVIDERS_SCOPE, 0),
-                read_fence_mark=prov_fence_mark,
-            )
-        else:
-            raw_disabled = await operational.list_disabled_providers()
-            disabled_set = frozenset(
-                str(item["provider"] if isinstance(item, Mapping) else item)
-                for item in raw_disabled
-                if str(item["provider"] if isinstance(item, Mapping) else item)
-            )
-            self.security_gate.commit_disabled_providers(
-                disabled_set,
-                read_fence_mark=prov_fence_mark,
-            )
+        store = self._connected_store(config_store)
+        async with (
+            store.connection() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            version, _ = await revisions.read_version(conn, "routing")
+            if version is None:
+                raise RoutingUnavailableError("Missing routing revision")
+            scope_dict = await _read_scope(conn, PROVIDERS_SCOPE)
+            bound_op = operational.on_connection(conn)
+            raw_disabled = await bound_op.list_disabled_providers()
+        disabled_set = frozenset(
+            str(item["provider"] if isinstance(item, Mapping) else item)
+            for item in raw_disabled
+            if str(item["provider"] if isinstance(item, Mapping) else item)
+        )
+        self.security_gate.commit_disabled_providers(
+            disabled_set,
+            epoch=version.epoch,
+            provider_revision=scope_dict.get(PROVIDERS_SCOPE, 0),
+            read_fence_mark=prov_fence_mark,
+        )
         disabled_res = getattr(self.services, "disabled_provider_resolver", None)
         if disabled_res is not None and hasattr(disabled_res, "_disabled"):
             disabled_res._disabled = set(self.security_gate.disabled_providers)
@@ -558,9 +502,6 @@ class RoutingReconciler:
             registry = getattr(self.services, "model_router_registry", None)
             if registry is not None and hasattr(registry, "unregister_model"):
                 registry.unregister_model(canonical_id)
-                bump_fn = getattr(registry, "_bump_router_revision", None)
-                if callable(bump_fn):
-                    bump_fn(canonical_id)
         self.security_gate.mark_model_retired(canonical_id, aliases=aliases)
         retired = self.live_table.retire(canonical_id, services=self.services)
         if drop_catalog_seed and seed is not None:
@@ -653,7 +594,7 @@ class RoutingReconciler:
                     or base_meta.get("upstream_provider")
                     or r_seed.adapter.config.provider
                 )
-                close_exclusive_adapter(r_seed.adapter, key_prov)
+                self.live_table.close_adapter(r_seed.adapter, key_prov)
 
     async def retire_catalog_model_and_cleanup_visibility(
         self,
@@ -705,7 +646,6 @@ class RoutingReconciler:
         )
         if (
             operational is not None
-            and has_async_store_method(operational, "get_setting")
             and await operational.get_setting(model_required_role_setting_key(canonical_id))
             is not None
         ):
@@ -823,6 +763,7 @@ class RoutingReconciler:
             raise RoutingUnavailableError("Operational store is not configured")
 
         for attempt in range(max(1, max_retries)):
+            model_gen = self.live_table.model_generation(canonical_id)
             cred_mark = dynamic_keys.credential_mutation_mark()
             prov_fence_mark = self.security_gate.provider_fence_mark()
             role_fence_mark = self.security_gate.role_fence_mark()
@@ -833,6 +774,7 @@ class RoutingReconciler:
                 op_store=operational,
             )
             baseline_model = self._catalog_seeds.get(canonical_id)
+            snapshot = without_unusable_strategy(snapshot, baseline_model)
             target_policy = self.security_gate.observe_snapshot(snapshot, baseline_model)
 
             (
@@ -862,7 +804,11 @@ class RoutingReconciler:
                 )
                 if epoch_changed:
                     raise EpochChangedError(snapshot.stamp.epoch, "changed")
-                if not is_fresh or dynamic_keys.credential_mutation_mark() != cred_mark:
+                if (
+                    not is_fresh
+                    or dynamic_keys.credential_mutation_mark() != cred_mark
+                    or self.live_table.model_generation(canonical_id) != model_gen
+                ):
                     self._discard_unused_adapters(newly_created)
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
@@ -881,20 +827,17 @@ class RoutingReconciler:
                 if bundle is None:
                     self._discard_unused_adapters(newly_created)
                     newly_created = []
-                    retired_bundle = self.live_table.retire(canonical_id, services=self.services)
-                    if (
-                        retired_bundle is not None
-                        and retired_bundle.active_leases == 0
-                        and isinstance(retired_bundle.router, ManagedRouter)
-                    ):
-                        with contextlib.suppress(Exception):
-                            await retired_bundle.router.stop()
-                    if isinstance(pre_existing_managed, ManagedRouter):
-                        managed = getattr(self.services, "managed_routers", None)
-                        if isinstance(managed, list):
-                            managed[:] = [r for r in managed if r is not pre_existing_managed]
-                        with contextlib.suppress(Exception):
-                            await pre_existing_managed.stop()
+                    retired_bundle = self.live_table.retire(
+                        canonical_id,
+                        services=self.services,
+                        unbundled_prior_router=pre_existing_managed,
+                    )
+                    await self.live_table.await_registered_router_stops(
+                        (
+                            retired_bundle.router if retired_bundle is not None else None,
+                            pre_existing_managed,
+                        )
+                    )
                     self.security_gate.commit_published(
                         target_policy,
                         snapshot.stamp,
@@ -921,16 +864,42 @@ class RoutingReconciler:
                     and getattr(rw_candidate, "_staged_runtime_state", False)
                 )
                 if (
+                    self.live_table.model_generation(canonical_id) != model_gen
+                    or self.live_table.is_router_retired(bundle.router)
+                    or (
+                        rw_candidate is not None and self.live_table.is_router_retired(rw_candidate)
+                    )
+                    or self.live_table.bundle_has_closed_adapter(bundle)
+                ):
+                    self._discard_unused_adapters(newly_created)
+                    newly_created = []
+                    if attempt + 1 < max(1, max_retries):
+                        continue
+                    raise RoutingConflictError(
+                        f"Routing state for model {canonical_id!r} changed concurrently before start"
+                    )
+                if (
                     start_managed
                     and isinstance(bundle.router, ManagedRouter)
                     and (previous_bundle is None or bundle.router is not previous_bundle.router)
                 ):
-                    await bundle.router.start()
-                    router_started = True
+                    started_result = await bundle.router.start()
+                    router_started = started_result is not False
 
                 cred_contended = False
+                state_contended = False
                 with self.live_table._lock, dynamic_keys._lock:
-                    if not dynamic_keys.can_commit_staged_bundle_credentials(
+                    if (
+                        self.live_table.model_generation(canonical_id) != model_gen
+                        or self.live_table.is_router_retired(bundle.router)
+                        or (
+                            rw_candidate is not None
+                            and self.live_table.is_router_retired(rw_candidate)
+                        )
+                        or self.live_table.bundle_has_closed_adapter(bundle)
+                    ):
+                        state_contended = True
+                    elif not dynamic_keys.can_commit_staged_bundle_credentials(
                         expected_mutation_mark=cred_mark,
                         epoch=snapshot.stamp.epoch,
                         provider_revision=snapshot.stamp.provider_revision,
@@ -964,11 +933,17 @@ class RoutingReconciler:
                             bundle,
                             services=self.services,
                             before_visible_commit=_commit_creds_and_empty_pools,
+                            unbundled_prior_router=pre_existing_managed,
+                            expected_generation=model_gen,
                         )
                         published = True
 
-                if cred_contended:
-                    if router_started and isinstance(bundle.router, ManagedRouter):
+                if state_contended or cred_contended:
+                    if (
+                        router_started
+                        and isinstance(bundle.router, ManagedRouter)
+                        and not self.live_table.is_router_retired(bundle.router)
+                    ):
                         with contextlib.suppress(Exception):
                             await bundle.router.stop()
                         router_started = False
@@ -976,6 +951,10 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
+                    if state_contended:
+                        raise RoutingConflictError(
+                            f"Routing state for model {canonical_id!r} changed concurrently before commit"
+                        )
                     raise RoutingConflictError(
                         f"Provider credentials for model {canonical_id!r} changed concurrently before commit"
                     )
@@ -993,21 +972,12 @@ class RoutingReconciler:
             if start_managed and was_staged and rw_candidate is not None:
                 rw_candidate._ensure_quota_refresh_task()
                 await rw_candidate.refresh_probe_task()
-            if (
-                previous_bundle is not None
-                and previous_bundle.router is not bundle.router
-                and previous_bundle.active_leases == 0
-                and isinstance(previous_bundle.router, ManagedRouter)
-            ):
-                with contextlib.suppress(Exception):
-                    await previous_bundle.router.stop()
-            if (
-                previous_bundle is None
-                and isinstance(pre_existing_managed, ManagedRouter)
-                and pre_existing_managed is not bundle.router
-            ):
-                with contextlib.suppress(Exception):
-                    await pre_existing_managed.stop()
+            await self.live_table.await_registered_router_stops(
+                (
+                    previous_bundle.router if previous_bundle is not None else None,
+                    pre_existing_managed,
+                )
+            )
 
             self.security_gate.commit_published(
                 target_policy,
@@ -1160,10 +1130,12 @@ class RoutingReconciler:
             pending = getattr(self.services, "routing_retry_models", None)
             if isinstance(pending, set):
                 pending.update(failed)
+            # A model that published serves under its stored policy. What failed is a
+            # route whose host does not resolve, and the next pass tries it again.
             fenced_models = (
                 sorted(set(self._catalog_seeds) | set(self.live_table.all_bundles()))
                 if PROVIDERS_SCOPE in failed
-                else sorted(mid for mid in failed if mid != PROVIDERS_SCOPE)
+                else sorted(mid for mid in failed if not self.security_gate.has_stored_policy(mid))
             )
             if fenced_models:
                 self.security_gate.install_startup_fence(tuple(fenced_models))

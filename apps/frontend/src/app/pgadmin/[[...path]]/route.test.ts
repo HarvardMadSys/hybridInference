@@ -180,6 +180,32 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(upstream.mock.calls[0][1].method).toBe('POST');
   });
 
+  it('relays no header of the connection itself, nor one that fetch sets', async () => {
+    const dropped = {
+      connection: 'keep-alive, X-Hop',
+      'x-hop': 'named by Connection',
+      'proxy-connection': 'keep-alive',
+      host: 'freeinference.org',
+      'content-length': '99',
+    };
+    const { upstream } = stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response('ok', { headers: { ...dropped, etag: '"1"' } }),
+    });
+
+    const response = await GET(
+      request('/pgadmin/', { ...admin, headers: { ...dropped, 'x-pga-csrftoken': 'abc' } }),
+    );
+
+    const sent = new Headers(upstream.mock.calls[0][1].headers as HeadersInit);
+    for (const name of Object.keys(dropped)) {
+      expect(sent.has(name), `${name} to pgAdmin`).toBe(false);
+      expect(response.headers.has(name), `${name} to the browser`).toBe(false);
+    }
+    expect(sent.get('x-pga-csrftoken')).toBe('abc');
+    expect(response.headers.get('etag')).toBe('"1"');
+  });
+
   it('drops content-encoding, which fetch has already applied', async () => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
