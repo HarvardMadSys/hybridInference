@@ -275,8 +275,21 @@ class RoutingReconciler:
             retired_aliases=self._retired_catalog_aliases,
         )
 
+    def _resolve_alias_owner(self, model_id: str) -> str:
+        """Resolve a non-canonical alias using active live ownership before static boot seeds."""
+        with self.live_table._lock:
+            live_owner = self.live_table._alias_to_canonical.get(model_id)
+        if live_owner is not None:
+            return live_owner
+        gate_owner = self.security_gate.alias_owner(model_id)
+        if gate_owner is not None:
+            return gate_owner
+        if model_id in self._alias_to_catalog:
+            return self._alias_to_catalog[model_id]
+        return self.live_table.canonical_model_id(model_id)
+
     def canonical_model_id(self, model_id: str) -> str:
-        """Resolve *model_id* through canonical models first, then catalog and live aliases."""
+        """Resolve *model_id* through canonical models first, then active live and catalog aliases."""
         self._ensure_catalog_seed(model_id)
         with self.live_table._lock:
             if model_id in self.live_table._bundles or model_id in self.live_table._retired_models:
@@ -290,9 +303,7 @@ class RoutingReconciler:
             )
         ):
             return model_id
-        if model_id in self._alias_to_catalog:
-            return self._alias_to_catalog[model_id]
-        return self.live_table.canonical_model_id(model_id)
+        return self._resolve_alias_owner(model_id)
 
     @staticmethod
     def _connected_store(config_store: Any | None) -> Any:
@@ -622,9 +633,23 @@ class RoutingReconciler:
             or model_id in self._retired_catalog_aliases
             or self.live_table.is_model_retired(model_id)
         ):
-            canonical_id = self._alias_to_catalog.get(
-                model_id, self.live_table.canonical_model_id(model_id)
-            )
+            with self.live_table._lock:
+                is_canonical = (
+                    model_id in self.live_table._bundles
+                    or model_id in self.live_table._retired_models
+                )
+            if (
+                is_canonical
+                or model_id in self._catalog_seeds
+                or model_id in self._retired_catalog_models
+                or (
+                    self._explicit_catalog_inputs is not None
+                    and model_id in self._explicit_catalog_inputs
+                )
+            ):
+                canonical_id = model_id
+            else:
+                canonical_id = self._resolve_alias_owner(model_id)
         else:
             canonical_id = self.canonical_model_id(model_id)
         seed = (
@@ -672,8 +697,10 @@ class RoutingReconciler:
         if drop_catalog_seed:
             self._retired_catalog_models.add(canonical_id)
             for alias in owned_aliases:
-                self._alias_to_catalog.pop(alias, None)
-                self._explicit_alias_to_catalog.pop(alias, None)
+                if self._alias_to_catalog.get(alias) == canonical_id:
+                    self._alias_to_catalog.pop(alias, None)
+                if self._explicit_alias_to_catalog.get(alias) == canonical_id:
+                    self._explicit_alias_to_catalog.pop(alias, None)
                 self._retired_catalog_aliases.add(alias)
             if seed is not None:
                 self.live_table.unregister_baseline_adapters([s.adapter for s in seed.routes])
@@ -1135,6 +1162,13 @@ class RoutingReconciler:
                             unbundled_prior_router=pre_existing_managed,
                             expected_generation=model_gen,
                         )
+                        if bundle.model_id in self._catalog_seeds:
+                            for alias in bundle.aliases:
+                                if (
+                                    self.live_table._alias_to_canonical.get(alias)
+                                    == bundle.model_id
+                                ):
+                                    self._alias_to_catalog[alias] = bundle.model_id
                         published = True
 
                 if state_contended or cred_contended:

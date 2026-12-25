@@ -1917,7 +1917,15 @@ async def test_shared_spend_reserve_await_realigns_slot_load_and_reservation(
     release_first_reserve = asyncio.Event()
 
     class _SharedRecordingSpendCheck(SpendCheck):
-        async def reserve(self, amount: float, *, operation: str = "request") -> tuple[Any, Any]:
+        async def reserve(
+            self,
+            amount: float,
+            *,
+            operation: str = "request",
+            replacing: Any | None = None,
+        ) -> tuple[Any, Any]:
+            if replacing is not None:
+                replacing.release()
             res = _FakeSharedReservation(float(amount))
             reservations.append(res)
             if len(reservations) == 1:
@@ -2101,4 +2109,998 @@ async def test_alias_removed_then_restored_across_rounds_does_not_false_429(
     assert (
         limiter._slots[f"{user_id}:intake"].in_use if f"{user_id}:intake" in limiter._slots else 0
     ) == 0
+    assert INTERACTIVE_LOAD.in_flight("model-b") == 0
+
+
+@pytest.mark.asyncio
+async def test_final_pass_ownership_shift_to_full_normal_slot_rejects_429_without_borrowing_exempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ownership shift on the 4th limits read to a non-exempt canonical model must never
+    enter execution holding the old exempt slot when the normal user slot is full.
+    """
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    ep_b1 = _make_adapter("model-b", "ep-b1", 14931)
+    ep_b2 = _make_adapter("model-b", "ep-b2", 14932)
+    ep_b3 = _make_adapter("model-b", "ep-b3", 14933)
+    ep_x = _make_adapter("alias-x", "ep-x1", 14934)
+    bundle_b1 = _build_bundle(services, "model-b", ep_b1, aliases=("alias-x",), revision=1)
+    bundle_b2 = _build_bundle(services, "model-b", ep_b2, aliases=(), revision=2)
+    bundle_b3 = _build_bundle(services, "model-b", ep_b3, aliases=("alias-x",), revision=3)
+    bundle_x = _build_bundle(services, "alias-x", ep_x, aliases=(), revision=1)
+    services.live_routing_table.publish(bundle_b1, services=services)
+
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "alias-x",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    user_id = "u-final-slot-shift"
+
+    limits_calls = 0
+
+    async def _shifting_limits_provider() -> dict[str, int]:
+        nonlocal limits_calls
+        limits_calls += 1
+        # Call 1: intake. Call 2: round 1 exempt acquire -> remove alias-x.
+        # Call 3: round 2 normal acquire -> restore alias-x on exempt model-b.
+        # Call 4: round 3 exempt acquire -> publish non-exempt canonical alias-x!
+        if limits_calls == 2:
+            services.live_routing_table.publish(bundle_b2, services=services)
+        elif limits_calls == 3:
+            services.live_routing_table.publish(bundle_b3, services=services)
+        elif limits_calls == 4:
+            services.live_routing_table.publish(bundle_x, services=services)
+        return {"free": 1, "pro": 1, "internal": 4, "admin": 0}
+
+    limiter = concurrency.UserConcurrencyLimiter(_shifting_limits_provider)
+    # Pre-occupy the normal user slot so non-exempt alias-x MUST be rejected with 429.
+    granted, _, _ = await limiter.try_acquire(user_id, "free", False, None)
+    assert granted is True
+    limits_calls = 0  # Reset counter before the test request begins.
+
+    class _BExemptResolver:
+        async def is_exempt(self, canonical_model: str) -> bool:
+            return canonical_model == "model-b"
+
+    user = {"user_id": user_id, "role": "free", "is_admin": False}
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user=user,
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_BExemptResolver(),
+        embedding_adapters={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gen.__anext__()
+    assert exc_info.value.status_code == 429
+    # Exempt and intake slots are clean; the pre-occupied normal slot is untouched.
+    assert (
+        limiter._slots[f"{user_id}:exempt"].in_use if f"{user_id}:exempt" in limiter._slots else 0
+    ) == 0
+    assert (
+        limiter._slots[f"{user_id}:intake"].in_use if f"{user_id}:intake" in limiter._slots else 0
+    ) == 0
+    assert limiter._slots[user_id].in_use == 1
+    assert INTERACTIVE_LOAD.in_flight("alias-x") == 0
+    assert INTERACTIVE_LOAD.in_flight("model-b") == 0
+
+
+@pytest.mark.asyncio
+async def test_continuous_oscillation_through_final_await_fails_503_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When model ownership keeps shifting on every await including the final pass,
+    admission stops within its bounded passes, returns 503 with Retry-After, and cleans up.
+    """
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    rev = 1
+
+    def _publish_next(prompt_price: str) -> None:
+        nonlocal rev
+        rev += 1
+        ep = _make_adapter(
+            "osc-model",
+            f"ep-{rev}",
+            14940 + rev,
+            pricing={"prompt": prompt_price, "completion": prompt_price},
+        )
+        services.live_routing_table.publish(
+            _build_bundle(services, "osc-model", ep, revision=rev),
+            services=services,
+        )
+
+    _publish_next("1.0")
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()
+    ledger = SharedSpendLedger(backend, instance_id="inst-osc-503")
+
+    async def _mutate_during_admit(stage: str) -> None:
+        if stage == "committed":
+            _publish_next(f"{1000.0 * rev:.1f}")
+
+    ledger.pause = _mutate_during_admit
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "osc-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 100,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    user_id = "u-osc-503"
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=11,
+        read_at=0.0,
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    user = {"user_id": user_id, "role": "free", "is_admin": False, "spend_check": check}
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+
+    class _NoExemptResolver:
+        async def is_exempt(self, _canonical_model: str) -> bool:
+            return False
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user=user,
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_NoExemptResolver(),
+        embedding_adapters={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gen.__anext__()
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers is not None and exc_info.value.headers.get("Retry-After") == "1"
+    assert limiter._slots[user_id].in_use == 0
+    assert (
+        limiter._slots[f"{user_id}:intake"].in_use if f"{user_id}:intake" in limiter._slots else 0
+    ) == 0
+    assert req_ctx.get().get(req_ctx.SPEND_RESERVATION) is None
+    assert ledger.holdings()["active"] == 0
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_shared_spend_reservation_revises_in_place_under_paused_settlement_without_self_blocking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-evaluating a shared spend reservation after a mid-admission price increase must
+    revise the single active reservation in place without blocking itself on unsettled rows,
+    without relaxing other callers' quotas, without double-charging, and with cancellation cleanup.
+    """
+    from decimal import Decimal
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    ep_cheap = _make_adapter(
+        "price-shift-model",
+        "ep-cheap",
+        14961,
+        pricing={"prompt": "1.0", "completion": "2.0"},
+    )
+    ep_expensive = _make_adapter(
+        "price-shift-model",
+        "ep-exp",
+        14962,
+        pricing={"prompt": "5000.0", "completion": "10000.0"},
+    )
+    services.live_routing_table.publish(
+        _build_bundle(services, "price-shift-model", ep_cheap, revision=1),
+        services=services,
+    )
+
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()  # Pause background settlement completely!
+    user_id = "u-shared-revise"
+    backend.counters[user_id] = Decimal("0.035000")
+    ledger = SharedSpendLedger(backend, instance_id="inst-shared-revise")
+
+    # Mutate to expensive pricing during the first admission's commit pause.
+    shifted = False
+
+    async def _shift_once(stage: str) -> None:
+        nonlocal shifted
+        if not shifted and stage == "committed":
+            shifted = True
+            services.live_routing_table.publish(
+                _build_bundle(services, "price-shift-model", ep_expensive, revision=2),
+                services=services,
+            )
+
+    ledger.pause = _shift_once
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "price-shift-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=21,
+        read_at=0.0,
+        account_quota_usd=0.05,
+        account_spent_usd=0.035,
+    )
+    user = {"user_id": user_id, "role": "free", "is_admin": False, "spend_check": check}
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+
+    class _NoExemptResolver:
+        async def is_exempt(self, _canonical_model: str) -> bool:
+            return False
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user=user,
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_NoExemptResolver(),
+        embedding_adapters={},
+    )
+    try:
+        admission = await gen.__anext__()
+        assert admission is not None
+        # Exactly ONE active reservation row exists, revised to the clamped final headroom $0.015.
+        assert len(backend.rows) == 1
+        assert ledger.holdings()["active"] == 1
+        assert ledger.holdings()["queued"] == 0
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert active_res.amount == Decimal("0.015000")
+        assert backend.held(user_id) == Decimal("0.015000")
+
+        # Another concurrent request for the same user must still be refused (no quota relaxation).
+        other_res, other_refusal = await ledger.admit(check, 0.01)
+        assert other_res is None and other_refusal is not None
+
+        # Recording actual cost charges the single active reservation once.
+        ledger.record(user_id, 0.012, api_key_id=21)
+    finally:
+        await gen.aclose()
+
+    assert req_ctx.get().get(req_ctx.SPEND_RESERVATION) is None
+    assert ledger.holdings()["active"] == 0
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+    assert backend.counters[user_id] == Decimal("0.047000")
+
+    # Cancellation during readmit must still release the single active reservation and scrub ctx.
+    services.live_routing_table.publish(
+        _build_bundle(services, "price-shift-model", ep_cheap, revision=3),
+        services=services,
+    )
+    backend.counters[user_id] = Decimal("0.000000")
+    backend.settle_gate = asyncio.Event()
+    entered_readmit = asyncio.Event()
+    release_readmit = asyncio.Event()
+    admit_calls = 0
+
+    async def _pause_on_second_admit(stage: str) -> None:
+        nonlocal admit_calls
+        if stage == "committed":
+            admit_calls += 1
+            if admit_calls == 1:
+                services.live_routing_table.publish(
+                    _build_bundle(services, "price-shift-model", ep_expensive, revision=4),
+                    services=services,
+                )
+        elif stage == "locked" and admit_calls >= 1:
+            entered_readmit.set()
+            await release_readmit.wait()
+
+    ledger.pause = _pause_on_second_admit
+    cancel_req = _make_post_request(app, payload, surface="chat")
+    cancel_check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=21,
+        read_at=0.0,
+        account_quota_usd=0.05,
+        account_spent_usd=0.0,
+    )
+    cancel_user = {
+        "user_id": user_id,
+        "role": "free",
+        "is_admin": False,
+        "spend_check": cancel_check,
+    }
+    cancel_gen = concurrency.enforce_user_concurrency(
+        request=cancel_req,
+        user=cancel_user,
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_NoExemptResolver(),
+        embedding_adapters={},
+    )
+    task = asyncio.create_task(cancel_gen.__anext__())
+    await asyncio.wait_for(entered_readmit.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await cancel_gen.aclose()
+    assert req_ctx.get().get(req_ctx.SPEND_RESERVATION) is None
+    assert ledger.holdings()["active"] == 0
+    assert limiter._slots[user_id].in_use == 0
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_concurrency_without_exempt_resolver_keeps_normal_slot_first_and_rechecks_spend_on_price_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When concurrency_resolver is None and limiter is present, normal slot acquisition stays
+    before body parsing, and spend estimation still converges across mid-wait price updates.
+    """
+    from decimal import Decimal
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    ep_cheap = _make_adapter(
+        "no-resolver-model",
+        "ep-cheap",
+        14971,
+        pricing={"prompt": "1.0", "completion": "2.0"},
+    )
+    ep_expensive = _make_adapter(
+        "no-resolver-model",
+        "ep-exp",
+        14972,
+        pricing={"prompt": "5000.0", "completion": "10000.0"},
+    )
+    services.live_routing_table.publish(
+        _build_bundle(services, "no-resolver-model", ep_cheap, revision=1),
+        services=services,
+    )
+
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "no-resolver-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+    }
+    user_id = "u-no-resolver"
+
+    # Subcheck A: full normal slot rejects 429 BEFORE reading the request body.
+    limiter_full = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 1, "pro": 1, "internal": 4, "admin": 0})
+    )
+    ok, _, _ = await limiter_full.try_acquire(user_id, "free", False, None)
+    assert ok is True
+    body_read = False
+
+    async def _spy_receive() -> dict[str, Any]:
+        nonlocal body_read
+        body_read = True
+        return {"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "app": app,
+        "route": SimpleNamespace(endpoint=concurrency.estimated_as("chat")(lambda: None)),
+    }
+    unread_req = Request(scope, _spy_receive)
+    gen_full = concurrency.enforce_user_concurrency(
+        request=unread_req,
+        user={"user_id": user_id, "role": "free", "is_admin": False},
+        limiter=limiter_full,
+        router=services.router,
+        concurrency_resolver=None,
+        embedding_adapters={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gen_full.__anext__()
+    assert exc_info.value.status_code == 429
+    assert body_read is False
+
+    # Subcheck B: price change during wait updates the shared reservation without self-blocking.
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()
+    backend.counters[user_id] = Decimal("0.035000")
+    ledger = SharedSpendLedger(backend, instance_id="inst-no-resolver")
+    shifted = False
+
+    async def _shift_price(stage: str) -> None:
+        nonlocal shifted
+        if not shifted and stage == "committed":
+            shifted = True
+            services.live_routing_table.publish(
+                _build_bundle(services, "no-resolver-model", ep_expensive, revision=2),
+                services=services,
+            )
+
+    ledger.pause = _shift_price
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+    req = _make_post_request(app, payload, surface="chat")
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=31,
+        read_at=0.0,
+        account_quota_usd=0.05,
+        account_spent_usd=0.035,
+    )
+    gen = concurrency.enforce_user_concurrency(
+        request=req,
+        user={"user_id": user_id, "role": "free", "is_admin": False, "spend_check": check},
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=None,
+        embedding_adapters={},
+    )
+    try:
+        admission = await gen.__anext__()
+        assert admission is not None
+        assert len(backend.rows) == 1
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert active_res.amount == Decimal("0.015000")
+    finally:
+        await gen.aclose()
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_limiter_none_rechecks_spend_and_refuses_503_on_unbounded_price_oscillation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When limiter is None, a one-shot price change converges to the final shared reservation
+    and continuous price oscillation through the final pass fails 503 instead of using stale cost.
+    """
+    from decimal import Decimal
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    rev = 1
+
+    def _publish_price(price: str) -> None:
+        nonlocal rev
+        rev += 1
+        ep = _make_adapter(
+            "no-limiter-model",
+            f"ep-{rev}",
+            14980 + rev,
+            pricing={"prompt": price, "completion": price},
+        )
+        services.live_routing_table.publish(
+            _build_bundle(services, "no-limiter-model", ep, revision=rev),
+            services=services,
+        )
+
+    _publish_price("1.0")
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "no-limiter-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+    }
+    user_id = "u-no-limiter"
+
+    # Subcheck A: single price increase converges in place under paused settlement.
+    backend_ok = FakeSharedBackend()
+    backend_ok.settle_gate = asyncio.Event()
+    backend_ok.counters[user_id] = Decimal("0.035000")
+    ledger_ok = SharedSpendLedger(backend_ok, instance_id="inst-no-limiter-ok")
+    shifted = False
+
+    async def _shift_once(stage: str) -> None:
+        nonlocal shifted
+        if not shifted and stage == "committed":
+            shifted = True
+            _publish_price("8000.0")
+
+    ledger_ok.pause = _shift_once
+    check_ok = SpendCheck(
+        ledger=ledger_ok,
+        user_id=user_id,
+        key_id=41,
+        read_at=0.0,
+        account_quota_usd=0.05,
+        account_spent_usd=0.035,
+    )
+    gen_ok = concurrency.enforce_user_concurrency(
+        request=_make_post_request(app, payload, surface="chat"),
+        user={"user_id": user_id, "role": "free", "is_admin": False, "spend_check": check_ok},
+        limiter=None,
+        router=services.router,
+        concurrency_resolver=None,
+        embedding_adapters={},
+    )
+    try:
+        await gen_ok.__anext__()
+        assert len(backend_ok.rows) == 1
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert active_res.amount == Decimal("0.015000")
+    finally:
+        await gen_ok.aclose()
+    backend_ok.settle_gate.set()
+    assert await ledger_ok.flush(5)
+    assert backend_ok.rows == {}
+
+    # Subcheck B: continuous price oscillation across every pass fails 503 and cleans up.
+    _publish_price("1.0")
+    backend_osc = FakeSharedBackend()
+    backend_osc.settle_gate = asyncio.Event()
+    ledger_osc = SharedSpendLedger(backend_osc, instance_id="inst-no-limiter-osc")
+
+    async def _shift_every_time(stage: str) -> None:
+        if stage == "committed":
+            _publish_price(f"{1000.0 * rev:.1f}")
+
+    ledger_osc.pause = _shift_every_time
+    check_osc = SpendCheck(
+        ledger=ledger_osc,
+        user_id=user_id,
+        key_id=42,
+        read_at=0.0,
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    gen_osc = concurrency.enforce_user_concurrency(
+        request=_make_post_request(app, payload, surface="chat"),
+        user={"user_id": user_id, "role": "free", "is_admin": False, "spend_check": check_osc},
+        limiter=None,
+        router=services.router,
+        concurrency_resolver=None,
+        embedding_adapters={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gen_osc.__anext__()
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers is not None and exc_info.value.headers.get("Retry-After") == "1"
+    assert req_ctx.get().get(req_ctx.SPEND_RESERVATION) is None
+    assert ledger_osc.holdings()["active"] == 0
+    backend_osc.settle_gate.set()
+    assert await ledger_osc.flush(5)
+    assert backend_osc.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_shared_catalog_alias_follows_live_owner_for_reconcile_checkout_and_retire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When two catalog models legitimately declare the same alias X and a refresh of A
+    transfers live ownership of X from B to A, canonical_model_id, reconcile_model,
+    checkout_model, and tombstone_model_fail_closed must all agree on A without harming B,
+    while /internal/model-catalog still rejects canonical-vs-alias ambiguity.
+    """
+    from serving.servers.registry import ModelRegistrationInfo
+
+    services, db, op_store, _ = make_default_world()
+    ep_a = _make_adapter("cat-a", "ep-a", 14991)
+    ep_b = _make_adapter("cat-b", "ep-b", 14992)
+    # Register A then B with the same non-canonical alias "shared-x" (valid in MODEL_CATALOG);
+    # boot order leaves B owning "shared-x".
+    services.router.register_route(
+        "cat-a", [(ep_a, 1.0)], aliases=["shared-x"], required_role="free"
+    )
+    services.router.register_route(
+        "cat-b", [(ep_b, 1.0)], aliases=["shared-x"], required_role="free"
+    )
+    catalog_inputs = capture_catalog_inputs(
+        services.router,
+        model_router_registry=services.model_router_registry,
+        model_infos=[
+            ModelRegistrationInfo(model_id="cat-a", aliases=["shared-x"]),
+            ModelRegistrationInfo(model_id="cat-b", aliases=["shared-x"]),
+        ],
+    )
+    reconciler = bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+        catalog_inputs=catalog_inputs,
+        seed=True,
+    )
+
+    assert reconciler.canonical_model_id("shared-x") == "cat-b"
+    exec_b = checkout_model("shared-x", router_exec=services.router, app_services=services)
+    try:
+        assert exec_b.bundle is not None and exec_b.bundle.model_id == "cat-b"
+    finally:
+        exec_b.release()
+
+    # Reconcile A with a new cloud candidate so live table publishes A claiming "shared-x".
+    seed_cloud_candidate(db, model_id="cat-a", route_id="cand-a1", port=14993)
+    db.bump("cat-a")
+    bundle_a = await reconciler.reconcile_model("cat-a", op_store=op_store)
+    assert bundle_a is not None and bundle_a.model_id == "cat-a"
+    assert services.live_routing_table.canonical_model_id("shared-x") == "cat-a"
+
+    # All runtime entry points must now agree that "shared-x" belongs to "cat-a".
+    assert reconciler.canonical_model_id("shared-x") == "cat-a"
+    exec_a = checkout_model("shared-x", router_exec=services.router, app_services=services)
+    try:
+        assert exec_a.bundle is not None and exec_a.bundle.model_id == "cat-a"
+    finally:
+        exec_a.release()
+
+    # Reconciling via alias "shared-x" refreshes cat-a, not cat-b.
+    seed_cloud_candidate(db, model_id="cat-a", route_id="cand-a2", port=14994)
+    db.bump("cat-a")
+    refreshed = await reconciler.reconcile_model("shared-x", op_store=op_store)
+    assert refreshed is not None and refreshed.model_id == "cat-a"
+
+    # Tombstoning via alias "shared-x" (including an idempotent repeat) retires cat-a, not cat-b.
+    reconciler.tombstone_model_fail_closed("shared-x", drop_catalog_seed=False)
+    assert services.live_routing_table.is_model_retired("cat-a") is True
+    assert services.live_routing_table.is_model_retired("cat-b") is False
+    assert services.live_routing_table.resolve("cat-b") is not None
+
+    reconciler.tombstone_model_fail_closed("shared-x", drop_catalog_seed=False)
+    assert services.live_routing_table.is_model_retired("cat-b") is False
+    assert services.live_routing_table.resolve("cat-b") is not None
+    exec_b_after = checkout_model("cat-b", router_exec=services.router, app_services=services)
+    try:
+        assert exec_b_after.bundle is not None and exec_b_after.bundle.model_id == "cat-b"
+    finally:
+        exec_b_after.release()
+
+    # Verify /internal/model-catalog still explicitly refuses canonical-vs-alias ambiguity.
+    monkeypatch.setenv(ENV_DISPATCH_TOKEN, _DISPATCH_TOKEN)
+    amb_services, _amb_db, amb_op, _ = make_default_world()
+    amb_services.live_routing_table = None
+    amb_ep1 = _make_adapter("amb-a", "ep-1", 14995)
+    amb_ep2 = _make_adapter("amb-b", "ep-2", 14996)
+    amb_services.router.register_route(
+        "amb-a", [(amb_ep1, 1.0)], aliases=["amb-a-alias"], required_role="free"
+    )
+    amb_services.router.register_route(
+        "amb-b", [(amb_ep2, 1.0)], aliases=["amb-a"], required_role="free"
+    )
+    amb_app = FastAPI()
+    amb_app.state.services = amb_services
+    amb_app.include_router(internal_lookups.router)
+    amb_app.dependency_overrides[get_router] = lambda: amb_services.router
+    amb_app.dependency_overrides[get_operational_store] = lambda: amb_op
+    amb_app.dependency_overrides[get_model_visibility_resolver] = lambda: None
+    amb_op.get_user_by_id = lambda _uid: asyncio.sleep(
+        0, result={"id": "u-amb", "role": "free", "status": "active", "is_active": True}
+    )
+    amb_op.list_user_tags = lambda _uid: asyncio.sleep(0, result=[])
+    amb_op.list_model_visibility_overrides = lambda: asyncio.sleep(0, result=[])
+    async with AsyncClient(transport=ASGITransport(app=amb_app), base_url="http://test") as client:
+        resp = await client.get(
+            "/internal/model-catalog",
+            params={"user_id": "u-amb"},
+            headers=_INTERNAL_AUTH,
+        )
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["error"]["type"] == "ambiguous_model_catalog"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["sole_up", "sole_down", "new_second"])
+async def test_auto_candidate_changes_during_shared_reserve_revise_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """When an Auto tier's candidate rises/drops in price or a second pricier candidate comes
+    online during the initial shared reservation wait, admission detects the candidate stamp
+    change and revises the single active reservation in place under paused settlement without
+    scanning unrelated models on fixed-model requests.
+    """
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from serving.shared_spend.ledger import SharedSpendLedger
+    from tests.fixtures.shared_spend import FakeSharedBackend
+
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    monkeypatch.setattr(auto_mode_mod, "auto_mode_enabled", AsyncMock(return_value=True))
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    low_price = {"prompt": "1.0", "completion": "2.0"}
+    high_price = {"prompt": "100.0", "completion": "200.0"}
+    is_down = scenario == "sole_down"
+    is_new_second = scenario == "new_second"
+
+    ep_initial = _make_adapter(
+        "auto-cand-1",
+        "ep-1",
+        15001,
+        pricing=high_price if is_down else low_price,
+    )
+    target_model = "auto-cand-2" if is_new_second else "auto-cand-1"
+    ep_target = _make_adapter(
+        target_model,
+        "ep-2",
+        15002,
+        pricing=low_price if is_down else high_price,
+    )
+    services.live_routing_table.publish(
+        _build_bundle(services, "auto-cand-1", ep_initial, revision=1),
+        services=services,
+    )
+    # Publish an unrelated model so we can verify fixed requests never inspect it.
+    services.live_routing_table.publish(
+        _build_bundle(services, "unrelated-model", _make_adapter("unrelated-model", "ep-u", 15009)),
+        services=services,
+    )
+    candidates = [{"model": "auto-cand-1"}] + ([{"model": "auto-cand-2"}] if is_new_second else [])
+    services.auto_mode = auto_mode_mod.AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balanced",
+                "profiles": {"balanced": {"candidates": candidates}},
+            }
+        )
+    )
+
+    backend = FakeSharedBackend()
+    backend.settle_gate = asyncio.Event()
+    user_id = f"u-auto-{scenario}"
+    ledger = SharedSpendLedger(backend, instance_id=f"inst-auto-{scenario}")
+    shifted = False
+
+    async def _shift_candidate_once(stage: str) -> None:
+        nonlocal shifted
+        if not shifted and stage == "committed":
+            shifted = True
+            services.live_routing_table.publish(
+                _build_bundle(services, target_model, ep_target, revision=2),
+                services=services,
+            )
+
+    ledger.pause = _shift_candidate_once
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "auto-balanced",
+        "messages": [{"role": "user", "content": "hello " * 100}],
+        "max_tokens": 500,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user_id,
+        key_id=51,
+        read_at=0.0,
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    limiter = concurrency.UserConcurrencyLimiter(
+        concurrency.static_limits_provider({"free": 2, "pro": 2, "internal": 4, "admin": 0})
+    )
+
+    class _NoExemptResolver:
+        async def is_exempt(self, _canonical_model: str) -> bool:
+            return False
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user={"user_id": user_id, "role": "pro", "is_admin": False, "spend_check": check},
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_NoExemptResolver(),
+        embedding_adapters={},
+    )
+    try:
+        admission = await gen.__anext__()
+        assert admission is not None
+        assert len(backend.rows) == 1
+        assert ledger.holdings()["active"] == 1
+        assert ledger.holdings()["queued"] == 0
+        snapshot_after = resolve_readonly_routing_snapshot(services, services.router)
+        expected_after = concurrency.request_cost_estimate(
+            request._body,
+            payload,
+            [c["model"] for c in candidates],
+            surface="chat",
+            router=services.router,
+            embedding_adapters={},
+            routing_snapshot=snapshot_after,
+        )
+        active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
+        assert active_res is not None
+        assert float(active_res.amount) == pytest.approx(float(expected_after), abs=1e-6)
+        if is_down:
+            assert active_res.amount == Decimal("0.010000")
+        else:
+            assert active_res.amount > Decimal("0.100000")
+    finally:
+        await gen.aclose()
+    backend.settle_gate.set()
+    assert await ledger.flush(5)
+    assert backend.rows == {}
+
+    # Fixed-model admission must not scan unrelated or Auto candidate models.
+    if scenario == "sole_up":
+        projected_models: list[str] = []
+        orig_proj = view_mod._project_bundle
+
+        def _track_proj(bundle: Any, *args: Any, **kwargs: Any) -> Any:
+            projected_models.append(bundle.model_id)
+            return orig_proj(bundle, *args, **kwargs)
+
+        monkeypatch.setattr(view_mod, "_project_bundle", _track_proj)
+        ledger.pause = None
+        fixed_payload = {
+            "model": "auto-cand-1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+        }
+        fixed_gen = concurrency.enforce_user_concurrency(
+            request=_make_post_request(app, fixed_payload, surface="chat"),
+            user={"user_id": user_id, "role": "pro", "is_admin": False, "spend_check": check},
+            limiter=limiter,
+            router=services.router,
+            concurrency_resolver=_NoExemptResolver(),
+            embedding_adapters={},
+        )
+        try:
+            await fixed_gen.__anext__()
+        finally:
+            await fixed_gen.aclose()
+        assert projected_models == ["auto-cand-1"]
+        assert await ledger.flush(5)
+
+
+@pytest.mark.asyncio
+async def test_final_pass_rejected_try_acquire_after_ownership_shift_fails_503_not_stale_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ownership keeps shifting through the final pass's rejected try_acquire await
+    (restoring an exempt model while normal slots are full), admission must fail 503 for
+    instability and clean up instead of raising a stale 429 from the superseded non-exempt target.
+    """
+    monkeypatch.setattr(concurrency.detached_tasks, "rejection_log", lambda coro: coro.close())
+    services, db, _op_store, _ = make_default_world()
+    bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+    )
+
+    ep_b1 = _make_adapter("model-b", "ep-b1", 15011)
+    ep_b2 = _make_adapter("model-b", "ep-b2", 15012)
+    ep_b3 = _make_adapter("model-b", "ep-b3", 15013)
+    ep_b4 = _make_adapter("model-b", "ep-b4", 15014)
+    ep_b5 = _make_adapter("model-b", "ep-b5", 15015)
+    bundle_b1 = _build_bundle(services, "model-b", ep_b1, aliases=("alias-x",), revision=1)
+    bundle_b2 = _build_bundle(services, "model-b", ep_b2, aliases=(), revision=2)
+    bundle_b3 = _build_bundle(services, "model-b", ep_b3, aliases=("alias-x",), revision=3)
+    bundle_b4 = _build_bundle(services, "model-b", ep_b4, aliases=(), revision=4)
+    bundle_b5 = _build_bundle(services, "model-b", ep_b5, aliases=("alias-x",), revision=5)
+    services.live_routing_table.publish(bundle_b1, services=services)
+
+    app = FastAPI()
+    app.state.services = services
+    payload = {
+        "model": "alias-x",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16,
+    }
+    request = _make_post_request(app, payload, surface="chat")
+    user_id = "u-final-try-acquire-shift"
+
+    limits_calls = 0
+
+    async def _oscillating_limits_provider() -> dict[str, int]:
+        nonlocal limits_calls
+        limits_calls += 1
+        # Call 1: intake. Call 2 (pass 0 exempt): remove alias-x.
+        # Call 3 (pass 1 normal, full -> rejected): restore alias-x on exempt model-b.
+        # Call 4 (pass 2 exempt): remove alias-x again.
+        # Call 5 (pass 3 final normal, full -> rejected): restore alias-x on exempt model-b!
+        if limits_calls == 2:
+            services.live_routing_table.publish(bundle_b2, services=services)
+        elif limits_calls == 3:
+            services.live_routing_table.publish(bundle_b3, services=services)
+        elif limits_calls == 4:
+            services.live_routing_table.publish(bundle_b4, services=services)
+        elif limits_calls == 5:
+            services.live_routing_table.publish(bundle_b5, services=services)
+        return {"free": 1, "pro": 1, "internal": 4, "admin": 0}
+
+    limiter = concurrency.UserConcurrencyLimiter(_oscillating_limits_provider)
+    granted, _, _ = await limiter.try_acquire(user_id, "free", False, None)
+    assert granted is True
+    limits_calls = 0
+
+    class _BExemptResolver:
+        async def is_exempt(self, canonical_model: str) -> bool:
+            return canonical_model == "model-b"
+
+    gen = concurrency.enforce_user_concurrency(
+        request=request,
+        user={"user_id": user_id, "role": "free", "is_admin": False},
+        limiter=limiter,
+        router=services.router,
+        concurrency_resolver=_BExemptResolver(),
+        embedding_adapters={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await gen.__anext__()
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.headers is not None and exc_info.value.headers.get("Retry-After") == "1"
+    assert (
+        limiter._slots[f"{user_id}:exempt"].in_use if f"{user_id}:exempt" in limiter._slots else 0
+    ) == 0
+    assert (
+        limiter._slots[f"{user_id}:intake"].in_use if f"{user_id}:intake" in limiter._slots else 0
+    ) == 0
+    assert limiter._slots[user_id].in_use == 1
     assert INTERACTIVE_LOAD.in_flight("model-b") == 0

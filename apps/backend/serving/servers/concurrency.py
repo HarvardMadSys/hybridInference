@@ -351,7 +351,7 @@ def _make_model_view_lookup(
     return _lookup
 
 
-_MAX_ADMISSION_CONVERGENCE_PASSES = 3
+_MAX_ADMISSION_CONVERGENCE_PASSES = 4
 
 
 def _current_model_token(
@@ -471,6 +471,10 @@ async def _admit_spend(
     operation: str = "request",
     routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
+    existing_reservation: Any | None = None,
+    stored_bytes: int | None = None,
+    candidates: list[str] | None = None,
+    candidates_resolved: bool = False,
 ) -> Reservation | None:
     """Reserve the request's estimated cost against the check its gate made.
 
@@ -505,29 +509,43 @@ async def _admit_spend(
         if (routing_snapshot is not None or model_view_lookup is not None)
         else _make_model_view_lookup(getattr(request.app.state, "services", None), router)
     )
-    candidates = await _auto_candidates(
+    resolved_candidates = (
+        candidates
+        if candidates_resolved
+        else await _auto_candidates(
+            request,
+            user,
+            model,
+            router,
+            routing_snapshot=routing_snapshot,
+            model_view_lookup=view_lookup,
+        )
+    )
+    resolved_stored_bytes = (
+        stored_bytes if stored_bytes is not None else await _stored_conversation_size(request, user)
+    )
+    estimate = _reserved_cost(
         request,
-        user,
         model,
-        router,
+        router=router,
+        embedding_adapters=embedding_adapters,
+        candidates=resolved_candidates,
+        stored_bytes=resolved_stored_bytes,
         routing_snapshot=routing_snapshot,
         model_view_lookup=view_lookup,
     )
-    stored_bytes = await _stored_conversation_size(request, user)
     try:
-        reservation, refusal = await check.reserve(
-            _reserved_cost(
-                request,
-                model,
-                router=router,
-                embedding_adapters=embedding_adapters,
-                candidates=candidates,
-                stored_bytes=stored_bytes,
-                routing_snapshot=routing_snapshot,
-                model_view_lookup=view_lookup,
-            ),
-            operation=operation,
-        )
+        if existing_reservation is not None:
+            reservation, refusal = await check.reserve(
+                estimate,
+                operation=operation,
+                replacing=existing_reservation,
+            )
+        else:
+            reservation, refusal = await check.reserve(
+                estimate,
+                operation=operation,
+            )
     except AccountErased:
         raise HTTPException(
             status_code=401, detail="This account is no longer available."
@@ -543,6 +561,71 @@ async def _admit_spend(
             context=user,
         )
     return reservation
+
+
+async def _auto_candidates_with_scope(
+    request: Request,
+    user: dict[str, Any],
+    model: str | None,
+    router: Any,
+    *,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
+    model_view_lookup: _ModelViewLookup | None = None,
+) -> tuple[list[str] | None, tuple[str, ...] | None]:
+    """Return ``(reachable_candidates, tracked_tier_models)`` for an auto model, else ``(None, None)``."""
+    try:
+        services = getattr(request.app.state, "services", None)
+        auto_mode = await auto_mode_for(model, services)
+        if auto_mode is None or (
+            router is None and routing_snapshot is None and model_view_lookup is None
+        ):
+            return None, None
+        profile = auto_mode.config.resolve(model)
+        declared = [candidate.model_id for candidate in profile.candidates] if profile else []
+        try:
+            reachable = await auto_mode.reachable(
+                model,
+                router,
+                user,
+                getattr(services, "model_visibility_resolver", None),
+                app_services=services,
+                routing_snapshot=routing_snapshot,
+                model_view_lookup=model_view_lookup,
+            )
+        except Exception:
+            logger.debug("user_concurrency: auto candidates unread", exc_info=True)
+            return declared, tuple(dict.fromkeys(declared))
+        reachable_list = list(reachable)
+        tracked = tuple(dict.fromkeys((*declared, *reachable_list)))
+        return reachable_list, tracked
+    except Exception:
+        logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
+        return None, None
+
+
+def _auto_scope_token(
+    candidates: list[str] | None,
+    tracked_models: tuple[str, ...] | None,
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None,
+) -> Any:
+    """Return a version token over an auto tier's candidates; None for fixed models."""
+    if candidates is None or tracked_models is None:
+        return None
+    return (
+        tuple(candidates),
+        tuple(
+            _current_model_token(
+                candidate_model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+            for candidate_model in tracked_models
+        ),
+    )
 
 
 async def _auto_candidates(
@@ -563,31 +646,15 @@ async def _auto_candidates(
     tier lists when that cannot be read. None while auto mode is off, when
     the route answers the name as an unknown model. Never raises.
     """
-    try:
-        services = getattr(request.app.state, "services", None)
-        auto_mode = await auto_mode_for(model, services)
-        if auto_mode is None or (
-            router is None and routing_snapshot is None and model_view_lookup is None
-        ):
-            return None
-        try:
-            reachable = await auto_mode.reachable(
-                model,
-                router,
-                user,
-                getattr(services, "model_visibility_resolver", None),
-                app_services=services,
-                routing_snapshot=routing_snapshot,
-                model_view_lookup=model_view_lookup,
-            )
-        except Exception:
-            logger.debug("user_concurrency: auto candidates unread", exc_info=True)
-            profile = auto_mode.config.resolve(model)
-            return [candidate.model_id for candidate in profile.candidates] if profile else []
-        return list(reachable)
-    except Exception:
-        logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
-        return None
+    candidates, _tracked = await _auto_candidates_with_scope(
+        request,
+        user,
+        model,
+        router,
+        routing_snapshot=routing_snapshot,
+        model_view_lookup=model_view_lookup,
+    )
+    return candidates
 
 
 async def _stored_conversation_size(request: Request, user: dict[str, Any]) -> int:
@@ -1160,19 +1227,12 @@ async def enforce_user_concurrency(
             res.release()
 
     try:
-        if parse_before_acquire:
-            if (
-                limiter is not None
-                and (router is not None or model_view_lookup is not None)
-                and request.method == "POST"
-            ):
-                intake_key = await _take_intake_slot(request, user, limiter)
-            model, canonical = await _request_model(
-                request,
-                router=router,
-                embedding_adapters=embedding_adapters,
-                model_view_lookup=model_view_lookup,
-            )
+        role = user.get("role", "free") or "free"
+        is_admin = bool(user.get("is_admin", False))
+        tag_cap = tag_concurrency_cap(user)
+        scoped_acquired = False
+        stored_bytes: int | None = None
+        check = spend_check_of(user)
 
         if limiter is None:
             # If the limiter isn't configured (e.g., misconfigured deployment),
@@ -1180,119 +1240,136 @@ async def enforce_user_concurrency(
             # remains visible to the batch worker, including a later auto retarget;
             # so is the cost reservation.
             logger.warning("user_concurrency: limiter is None; passing request through unguarded")
-            for _pass in range(_MAX_ADMISSION_CONVERGENCE_PASSES):
-                canonical, snap_token = _current_model_token(
-                    model,
-                    router=router,
-                    embedding_adapters=embedding_adapters,
-                    model_view_lookup=model_view_lookup,
-                )
-                reservation = await _admit_spend(
-                    request,
-                    user,
-                    model=model,
-                    router=router,
-                    embedding_adapters=embedding_adapters,
-                    model_view_lookup=model_view_lookup,
-                )
-                post_canonical, post_token = _current_model_token(
-                    model,
-                    router=router,
-                    embedding_adapters=embedding_adapters,
-                    model_view_lookup=model_view_lookup,
-                )
-                if post_token == snap_token or _pass + 1 == _MAX_ADMISSION_CONVERGENCE_PASSES:
-                    canonical = post_canonical
-                    break
-                _release_reservation()
-            with _track_interactive_request(canonical) as tracker:
-                yield InteractiveAdmission(tracker)
-            return
-
-        role = user.get("role", "free") or "free"
-        is_admin = bool(user.get("is_admin", False))
-        tag_cap = tag_concurrency_cap(user)
-        scoped_acquired = False
-        body_parsed = parse_before_acquire
-
-        for _pass in range(_MAX_ADMISSION_CONVERGENCE_PASSES):
-            if parse_before_acquire and model is not None:
-                canonical, pre_token = _current_model_token(
-                    model,
-                    router=router,
-                    embedding_adapters=embedding_adapters,
-                    model_view_lookup=model_view_lookup,
-                )
-            else:
-                pre_token = None
-
-            target_slot_key, target_max = await _slot_for_canonical(
-                user, model, canonical, concurrency_resolver
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
             )
-            if held_user_slot != target_slot_key or held_user_max != target_max:
-                _release_user_slot()
-                granted, limit, role_label = await limiter.try_acquire(
-                    target_slot_key, role, is_admin, target_max, tag_cap=tag_cap
+        elif parse_before_acquire:
+            if (router is not None or model_view_lookup is not None) and request.method == "POST":
+                intake_key = await _take_intake_slot(request, user, limiter)
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+        else:
+            # Without an exempt resolver, acquire the normal user and project slots
+            # before reading the POST body so a slow body is still bounded by the cap.
+            normal_slot_key = user["user_id"]
+            normal_max = user.get("max_concurrent_requests")
+            granted, limit, role_label = await limiter.try_acquire(
+                normal_slot_key, role, is_admin, normal_max, tag_cap=tag_cap
+            )
+            if not granted:
+                _reject_concurrency_429(request, user, limit=limit, role_label=role_label)
+            held_user_slot = normal_slot_key
+            held_user_max = normal_max
+            for scope, scoped_key, capacity in scope_concurrency_limits(user):
+                s_granted, s_limit, _ = await limiter.try_acquire(
+                    scoped_key, role, is_admin, capacity
                 )
-                _release_intake()
-                if not granted:
-                    if (
-                        parse_before_acquire
-                        and model is not None
-                        and _pass + 1 < _MAX_ADMISSION_CONVERGENCE_PASSES
-                    ):
-                        _, now_token = _current_model_token(
-                            model,
-                            router=router,
-                            embedding_adapters=embedding_adapters,
-                            model_view_lookup=model_view_lookup,
-                        )
-                        if now_token != pre_token:
-                            _release_reservation()
-                            continue
-                    _reject_concurrency_429(request, user, limit=limit, role_label=role_label)
-                held_user_slot = target_slot_key
-                held_user_max = target_max
-            else:
-                _release_intake()
-
-            if not scoped_acquired:
-                for scope, scoped_key, capacity in scope_concurrency_limits(user):
-                    s_granted, s_limit, _ = await limiter.try_acquire(
-                        scoped_key, role, is_admin, capacity
+                if not s_granted:
+                    _reject_concurrency_429(
+                        request, user, limit=s_limit, role_label=role, scope=scope
                     )
-                    if not s_granted:
-                        _reject_concurrency_429(
-                            request, user, limit=s_limit, role_label=role, scope=scope
+                scoped_slots.append(scoped_key)
+            scoped_acquired = True
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+
+        converged = False
+        for _pass in range(_MAX_ADMISSION_CONVERGENCE_PASSES):
+            canonical, pass_token = _current_model_token(
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+
+            if limiter is not None and parse_before_acquire:
+                target_slot_key, target_max = await _slot_for_canonical(
+                    user, model, canonical, concurrency_resolver
+                )
+                if held_user_slot != target_slot_key or held_user_max != target_max:
+                    _release_user_slot()
+                    granted, limit, role_label = await limiter.try_acquire(
+                        target_slot_key, role, is_admin, target_max, tag_cap=tag_cap
+                    )
+                    _release_intake()
+                    if not granted:
+                        if model is not None:
+                            _, now_token = _current_model_token(
+                                model,
+                                router=router,
+                                embedding_adapters=embedding_adapters,
+                                model_view_lookup=model_view_lookup,
+                            )
+                            if now_token != pass_token:
+                                continue
+                        _reject_concurrency_429(request, user, limit=limit, role_label=role_label)
+                    held_user_slot = target_slot_key
+                    held_user_max = target_max
+                else:
+                    _release_intake()
+
+                if not scoped_acquired:
+                    for scope, scoped_key, capacity in scope_concurrency_limits(user):
+                        s_granted, s_limit, _ = await limiter.try_acquire(
+                            scoped_key, role, is_admin, capacity
                         )
-                    scoped_slots.append(scoped_key)
-                scoped_acquired = True
+                        if not s_granted:
+                            _reject_concurrency_429(
+                                request, user, limit=s_limit, role_label=role, scope=scope
+                            )
+                        scoped_slots.append(scoped_key)
+                    scoped_acquired = True
 
-            if not body_parsed:
-                model, canonical = await _request_model(
+                if model is not None:
+                    _, mid_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if mid_token != pass_token:
+                        continue
+
+            auto_candidates: list[str] | None = None
+            auto_tracked: tuple[str, ...] | None = None
+            pre_auto_token: Any = None
+            if check is not None:
+                if stored_bytes is None:
+                    stored_bytes = await _stored_conversation_size(request, user)
+                auto_candidates, auto_tracked = await _auto_candidates_with_scope(
                     request,
-                    router=router,
-                    embedding_adapters=embedding_adapters,
-                    model_view_lookup=model_view_lookup,
-                )
-                body_parsed = True
-
-            if parse_before_acquire and model is not None:
-                mid_canonical, mid_token = _current_model_token(
+                    user,
                     model,
+                    router,
+                    model_view_lookup=model_view_lookup,
+                )
+                pre_auto_token = _auto_scope_token(
+                    auto_candidates,
+                    auto_tracked,
                     router=router,
                     embedding_adapters=embedding_adapters,
                     model_view_lookup=model_view_lookup,
                 )
-                if mid_token != pre_token and _pass + 1 < _MAX_ADMISSION_CONVERGENCE_PASSES:
-                    _release_reservation()
-                    continue
-                canonical = mid_canonical
-                pre_spend_token = mid_token
-            else:
-                pre_spend_token = None
-
-            if reservation is None:
+                if model is not None:
+                    _, pre_reserve_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if pre_reserve_token != pass_token:
+                        continue
                 reservation = await _admit_spend(
                     request,
                     user,
@@ -1300,9 +1377,14 @@ async def enforce_user_concurrency(
                     router=router,
                     embedding_adapters=embedding_adapters,
                     model_view_lookup=model_view_lookup,
+                    existing_reservation=reservation,
+                    stored_bytes=stored_bytes,
+                    candidates=auto_candidates,
+                    candidates_resolved=True,
                 )
 
             if model is None:
+                converged = True
                 break
             post_canonical, post_token = _current_model_token(
                 model,
@@ -1310,38 +1392,26 @@ async def enforce_user_concurrency(
                 embedding_adapters=embedding_adapters,
                 model_view_lookup=model_view_lookup,
             )
-            if not parse_before_acquire:
-                canonical = post_canonical
-                break
-            if post_token == pre_spend_token and post_canonical == canonical:
-                break
-            if _pass + 1 < _MAX_ADMISSION_CONVERGENCE_PASSES:
-                _release_reservation()
-                continue
-
-            # Final bounded settle under continuous ownership oscillation: re-sync slot
-            # and spend reservation once to the latest observed model without looping.
-            canonical = post_canonical
-            final_slot_key, final_max = await _slot_for_canonical(
-                user, model, canonical, concurrency_resolver
-            )
-            if held_user_slot != final_slot_key or held_user_max != final_max:
-                _release_user_slot()
-                f_granted, f_limit, f_role_label = await limiter.try_acquire(
-                    final_slot_key, role, is_admin, final_max, tag_cap=tag_cap
-                )
-                if not f_granted:
-                    _reject_concurrency_429(request, user, limit=f_limit, role_label=f_role_label)
-                held_user_slot = final_slot_key
-                held_user_max = final_max
-            _release_reservation()
-            reservation = await _admit_spend(
-                request,
-                user,
-                model=model,
+            post_auto_token = _auto_scope_token(
+                auto_candidates,
+                auto_tracked,
                 router=router,
                 embedding_adapters=embedding_adapters,
                 model_view_lookup=model_view_lookup,
+            )
+            if (
+                post_token == pass_token
+                and post_canonical == canonical
+                and post_auto_token == pre_auto_token
+            ):
+                converged = True
+                break
+
+        if not converged:
+            raise HTTPException(
+                status_code=503,
+                detail="Service temporarily unavailable while model routing updates. Please try again.",
+                headers={"Retry-After": "1"},
             )
 
         with _track_interactive_request(canonical) as tracker:

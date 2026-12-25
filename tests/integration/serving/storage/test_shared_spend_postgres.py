@@ -919,3 +919,41 @@ async def test_the_production_store_wrapper_carries_admission_and_charge_to_one_
     assert await ledger.flush(5)
     assert await _account(db.pool, user) == Decimal("0.003")
     assert list((await _members(db.pool)).values()) == ["settled"]
+
+
+async def test_readmit_revises_active_reservation_in_place_under_paused_settlement(db):
+    user = PREFIX + "readmit-tight"
+    # Daily quota $0.05 with $0.035 already spent leaves $0.015: room for one reservation only.
+    first, refusal = await db.a.admit(check(db.a, user, daily=0.05), 0.01)
+    assert first is not None and refusal is None
+    assert first.amount == Decimal("0.010000")
+
+    # Simulate an existing $0.035 charge already held by another request on inst-b.
+    other, other_refusal = await db.b.admit(check(db.b, user, daily=0.05), 0.035)
+    assert other is not None and other_refusal is None
+    assert other.amount == Decimal("0.035000")
+
+    # Pause settlement on inst-a; revising first in place to $0.05 clamps to remaining $0.015
+    # without blocking itself on its own active row or relaxing inst-b's $0.035 reservation.
+    gate = Gate("before_commit")
+    db.a.settle_pause = gate
+    revised, rev_refusal = await db.a.readmit(check(db.a, user, daily=0.05), first, 0.05)
+    assert revised is first and rev_refusal is None
+    assert revised.amount == Decimal("0.015000")
+    rows = await _rows(db.pool, user)
+    assert len(rows) == 2
+    by_id = {row["reservation_id"]: row["amount"] for row in rows}
+    assert by_id[first.reservation_id] == Decimal("0.015000")
+    assert by_id[other.reservation_id] == Decimal("0.035000")
+
+    # A third admission still sees the full $0.05 reserved and is refused.
+    third, third_refusal = await db.b.admit(check(db.b, user, daily=0.05), 0.01)
+    assert third is None and third_refusal is not None
+
+    gate.go.set()
+    db.a.settle_pause = None
+    first.release()
+    other.release()
+    assert await db.a.flush(5)
+    assert await db.b.flush(5)
+    assert await _rows(db.pool, user) == []

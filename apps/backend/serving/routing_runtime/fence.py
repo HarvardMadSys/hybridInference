@@ -329,6 +329,11 @@ class RoutingSecurityGate:
                 return False
         return True
 
+    def alias_owner(self, alias: str) -> str | None:
+        """Return the canonical model currently owning *alias* in this gate, if any."""
+        with self._lock:
+            return self._alias_to_canonical.get(alias)
+
     def can_register_alias(self, canonical_model_id: str, alias: str) -> bool:
         """Return whether *alias* may be bound to *canonical_model_id* without clobbering."""
         with self._lock:
@@ -351,6 +356,11 @@ class RoutingSecurityGate:
         new_set: set[str] = set()
         for alias in aliases:
             if self._can_register_alias_locked(canonical_model_id, alias):
+                prev_owner = self._alias_to_canonical.get(alias)
+                if prev_owner is not None and prev_owner != canonical_model_id:
+                    prev_set = self._aliases_by_canonical.get(prev_owner)
+                    if prev_set is not None:
+                        prev_set.discard(alias)
                 self._alias_to_canonical[alias] = canonical_model_id
                 new_set.add(alias)
         if new_set:
@@ -389,6 +399,11 @@ class RoutingSecurityGate:
             owned = self._aliases_by_canonical.setdefault(canonical_model_id, set())
             for alias in aliases:
                 if self._can_register_alias_locked(canonical_model_id, alias):
+                    prev_owner = self._alias_to_canonical.get(alias)
+                    if prev_owner is not None and prev_owner != canonical_model_id:
+                        prev_set = self._aliases_by_canonical.get(prev_owner)
+                        if prev_set is not None:
+                            prev_set.discard(alias)
                     self._alias_to_canonical[alias] = canonical_model_id
                     owned.add(alias)
 

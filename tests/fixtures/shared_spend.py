@@ -70,8 +70,26 @@ class FakeSharedBackend:
             raise self.fail_admit
         self._xid += 1
         on_xid(self._xid)
+        if pause is not None:
+            await pause("locked")
         zero = Decimal(0)
-        held = self.held(request.user_id)
+        existing_entry = self.rows.get(request.reservation_id)
+        if getattr(request, "replacing_digest", None) is not None:
+            if existing_entry is None:
+                return AdmissionOutcome("conflict")
+            prior_req, prior_amount = existing_entry
+            if prior_req.digest() == request.digest():
+                return AdmissionOutcome("existing", reserved_amount=prior_amount)
+            if prior_req.digest() != request.replacing_digest:
+                return AdmissionOutcome("conflict")
+            held = max(zero, self.held(request.user_id) - prior_amount)
+        else:
+            if existing_entry is not None:
+                prior_req, prior_amount = existing_entry
+                if prior_req.digest() != request.digest():
+                    return AdmissionOutcome("conflict")
+                return AdmissionOutcome("existing", reserved_amount=prior_amount)
+            held = self.held(request.user_id)
         snapshot = SpendSnapshot(
             account_day=self.counters.get(request.user_id, zero),
             account_month=self.counters.get(request.user_id, zero),
@@ -86,11 +104,18 @@ class FakeSharedBackend:
             reserved_project_day=zero,
             reserved_project_month=zero,
         )
+        if pause is not None:
+            await pause("read")
         amount = decide(snapshot)
         if amount is None:
             return AdmissionOutcome("refused", snapshot=snapshot)
         self.rows[request.reservation_id] = (request, amount)
-        return AdmissionOutcome("admitted", reserved_amount=amount, snapshot=snapshot)
+        if pause is not None:
+            await pause("inserted")
+        outcome = AdmissionOutcome("admitted", reserved_amount=amount, snapshot=snapshot)
+        if pause is not None:
+            await pause("committed")
+        return outcome
 
     async def transaction_status(self, xids):
         return dict.fromkeys(xids, "aborted")
