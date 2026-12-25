@@ -27,7 +27,11 @@ from serving.accounting_api import (
     accounting_currency,
     native_amount,
 )
-from serving.adapters.reasoning_effort import stored_effort_map, validate_effort_map
+from serving.adapters.reasoning_effort import (
+    ReasoningOffMode,
+    stored_effort_map,
+    validate_effort_map,
+)
 from serving.config.lab_machines import (
     MAX_LABEL_LENGTH as MAX_LAB_MACHINE_LABEL_LENGTH,
     MAX_STATUS_URL_LENGTH as MAX_LAB_MACHINE_STATUS_URL_LENGTH,
@@ -2853,6 +2857,9 @@ class RouteCapabilitiesItem(BaseModel):
     supports_tools: bool
     # Public level -> the value the upstream receives as ``reasoning_effort``;
     # ``None`` when the route has no map (its legacy behavior applies).
+    reasoning_off_mode: ReasoningOffMode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     reasoning_effort_map: dict[str, str] | None = None
 
     @field_validator("reasoning_effort_map", mode="before")
@@ -3010,6 +3017,7 @@ class RuntimeModelCapabilities(BaseModel):
     # its creation; a map replaces it. Keys are the public levels clients send
     # and the listings publish, in this order; values are what the upstream
     # receives as ``reasoning_effort``. See ``serving.adapters.reasoning_effort``.
+    reasoning_off_mode: ReasoningOffMode | None = None
     reasoning_effort_map: dict[str, str] | None = None
 
     @field_validator("reasoning_effort_map", mode="before")

@@ -51,7 +51,7 @@ from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.experiments.edge import capture_for
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, route_canonical_model_id
-from serving.pricing import require_route_pricing
+from serving.pricing import require_route_pricing, require_source_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.protocols.reasoning import InvalidReasoning, ReasoningIntent, parse_reasoning
 from serving.protocols.request_limits import TooManyValues, chat_limit_problem
@@ -69,6 +69,7 @@ from serving.protocols.text_completions import (
 )
 from serving.reserved_models import is_model_reserved_for
 from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
+from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
 from serving.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -1182,6 +1183,16 @@ async def serve_chat_http(
     return await render_chat_http(outcome, request, http_response)
 
 
+def _reasoning_error(exc: ReasoningRefusal) -> HTTPException:
+    return RoutingRefusal(
+        exc.status,
+        str(exc),
+        "invalid_request_error" if exc.status == 400 else "server_error",
+        exc.code,
+        5 if exc.status == 503 else None,
+    ).http_exception()
+
+
 async def execute_chat(
     body: Any,
     ctx: ExecutionContext,
@@ -1353,6 +1364,7 @@ async def execute_chat(
             auto_selection, execution = await auto_mode.select_with_checkout(
                 model,
                 features,
+                intent=intent,
                 router_exec=router_exec,
                 user_ctx=user_ctx,
                 visibility_resolver=model_visibility_resolver,
@@ -1360,6 +1372,8 @@ async def execute_chat(
                 app_services=services.app_services,
             )
             del features
+        except ReasoningRefusal as exc:
+            raise _reasoning_error(exc) from exc
         except AutoModelUnavailable as exc:
             if log_store and not suppress_synthetic_logging:
                 completions_logger.schedule_log(
@@ -1569,7 +1583,9 @@ async def _execute_chat_bound(
             )
         raise HTTPException(status_code=400, detail=refusal)
 
-    require_route_pricing(route)
+    policy = policy_for(route) if text is None else None
+    if policy is None:
+        require_route_pricing(route)
 
     # Extract parameters
     params: dict[str, Any] = {"stream": effective_stream}
@@ -1835,6 +1851,40 @@ async def _execute_chat_bound(
             raise HTTPException(status_code=400, detail=text_refusal)
         endpoint_scope = frozenset(endpoint_id_for_adapter(adapter) for adapter in serving_routes)
 
+    resolved = None
+    try:
+        if policy is not None:
+            resolved = policy.resolve(intent, candidate=payload.reasoning_effort)
+            if resolved is None:
+                require_route_pricing(route)
+        if resolved is not None:
+            endpoint_scope = policy.scope(
+                resolved,
+                route,
+                modalities=required_modalities,
+                existing=endpoint_scope,
+                pin=pin_provider,
+                batch=ctx.batch is not None,
+            )
+            # Check every endpoint inside the enforced request scope, including
+            # backups. Health and capacity are transient and cannot waive pricing.
+            for adapter, _weight in route.adapters:
+                if endpoint_id_for_adapter(adapter) in endpoint_scope:
+                    require_source_pricing(adapter.config)
+            if not effective_router_exec.eligible_adapters(
+                model, endpoint_scope=endpoint_scope, batch=lab_routes
+            ):
+                raise unavailable()
+            serving_routes = [
+                adapter
+                for adapter in serving_routes
+                if adapter_in_endpoint_scope(adapter, endpoint_scope)
+            ]
+            params.pop("thinking", None)
+            params["reasoning_effort"] = resolved.level
+    except ReasoningRefusal as exc:
+        raise _reasoning_error(exc) from exc
+
     # Pre-flight: refuse ``logprob_token_ids`` a route could drop, before routing
     # and before a stream commits its 200. A route that does not take the field
     # drops it and answers with ordinary logprobs, which a client cannot tell
@@ -1895,6 +1945,7 @@ async def _execute_chat_bound(
         if (
             pin_provider
             or required_modalities
+            or endpoint_scope is not None
             or ctx.batch is not None
             or text is not None
             or model_role_exempt
@@ -1921,6 +1972,8 @@ async def _execute_chat_bound(
     # divergent internal id.
     params["request_id"] = request_id
     router_params = dict(params)
+    if resolved is not None:
+        router_params["_resolved_reasoning"] = resolved
     if routing_options is not None:
         # Keep router-owned controls out of provider adapter kwargs. Empty
         # options are still omitted for one-release custom-router compatibility.
@@ -1959,6 +2012,7 @@ async def _execute_chat_bound(
             pricing_lookup=pricing_lookup,
             get_adapter_config_for_provider=get_adapter_config_for_provider,
             request_payload=body,
+            strict_effort=resolved is not None,
             timeout_fired_probe=ctx.timeout_probe,
             response_model=response_model,
             spend_check=spend_check_of(user_ctx),
@@ -2234,7 +2288,9 @@ async def _execute_chat_bound(
         # "we're temporarily overloaded / all upstreams down" from a generic
         # 500 server error, with a message that says so and ``Retry-After``.
         _log_failure(exc, 503, "router")
-        raise no_route_refusal(response_model or model, request_id).http_exception() from exc
+        raise no_route_refusal(
+            response_model or model, request_id, reasoning=resolved is not None
+        ).http_exception() from exc
 
     except Exception as exc:
         # ``exc._routing`` is still a raw dict from the routing layer;

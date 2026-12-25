@@ -11179,3 +11179,120 @@ async def test_a_listing_reads_the_keys_many_routes_share_once(
         assert [key["source"] for key in shown] == [source] * len(pinned)
         # Once a listing, and again for the next one: nothing is kept between them.
         assert reads.await_count == listings
+
+
+async def test_off_mode_is_preserved_by_an_older_capability_editor(admin_client):
+    client, _, route_executor, _, _ = admin_client
+    path = f"/admin/routing/provider-route-capabilities/{YAML_ROUTE_PATH}"
+    capabilities = {
+        **RUNTIME_CAPABILITIES,
+        "reasoning_effort_map": {"none": "none", "high": "high"},
+        "reasoning_off_mode": "thinking_disabled",
+    }
+    for edit in (capabilities, RUNTIME_CAPABILITIES):
+        response = await client.put(path, json=edit, headers=AUTH)
+        assert response.status_code == 200, response.text
+        assert response.json()["capabilities"]["reasoning_off_mode"] == "thinking_disabled"
+        adapter = _route_adapter(route_executor, "minimax-fast:featherless-api")
+        assert adapter.config.reasoning_off_mode == "thinking_disabled"
+    response = await client.delete(path, headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert "reasoning_off_mode" not in response.json()["capabilities"]
+    assert (
+        _route_adapter(route_executor, "minimax-fast:featherless-api").config.reasoning_off_mode
+        == "effort_none"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["disable", "zero"])
+async def test_strict_default_can_go_offline_and_recover(admin_client, operation):
+    from serving.protocols.reasoning import ReasoningIntent
+    from serving.routing_runtime.reasoning import ReasoningRefusal
+
+    client, store, router, _, _ = admin_client
+    _RouteStateTable(client, store, router)
+    store.log_admin_action = AsyncMock()
+    services = client.app.state.services
+    model = "minimax-fast"
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+        level = "high" if cfg.endpoint_id == FEATHERLESS else "low"
+        cfg.reasoning_effort_map = {level: level}
+    _resync_catalog_seeds(services)
+
+    async def change(disabled):
+        if operation == "disable":
+            return await _set_state(client, FEATHERLESS, disabled)
+        return await client.put(
+            f"/admin/routing/weights/{model}/{FEATHERLESS}",
+            json={"weight": 0 if disabled else 1},
+            headers=AUTH,
+        )
+
+    table = services.live_routing_table
+    original = table.resolve(model)
+    response = await change(True)
+    assert response.status_code == 200, response.text
+    current = table.resolve(model)
+    assert current is not original
+    assert model not in services.routing_retry_models
+    assert current.reasoning_policy.supported_efforts == ("low",)
+    # Rebuilding from the persisted state must also publish the restricted set.
+    await services.routing_reconciler.reconcile_model(model, op_store=store)
+    current = table.resolve(model)
+    policy = current.reasoning_policy
+    assert policy.default_effort == "high"
+    assert policy.supported_efforts == ("low",)
+    for intent in (ReasoningIntent(), ReasoningIntent("effort", "high")):
+        with pytest.raises(ReasoningRefusal) as refused:
+            policy.scope(policy.resolve(intent), current.route)
+        assert refused.value.status == 503
+    low = policy.resolve(ReasoningIntent("effort", "low"))
+    assert policy.scope(low, current.route) == {CHUTES, DEEPINFRA}
+    response = await change(False)
+    assert response.status_code == 200, response.text
+    restored = table.resolve(model)
+    policy = restored.reasoning_policy
+    assert "high" in policy.supported_efforts
+    assert policy.scope(policy.resolve(ReasoningIntent()), restored.route) == {FEATHERLESS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["catalog", "override"])
+async def test_strict_off_switch_survives_removing_and_restoring_none(admin_client, source):
+    client, store, router, _, _ = admin_client
+    mode = "thinking_disabled"
+    for adapter, _ in router.routes["minimax-fast"].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        cfg.reasoning_effort_map = {"high": "high"}
+        if cfg.endpoint_id == FEATHERLESS and source == "catalog":
+            cfg.reasoning_effort_map["none"] = "none"
+            cfg.reasoning_off_mode = mode
+    services = client.app.state.services
+    _resync_catalog_seeds(services)
+
+    async def save(levels, **extra):
+        return await client.put(
+            EFFORT_CAPABILITIES_PATH,
+            json={**DEFAULT_CAPABILITIES, "reasoning_effort_map": levels, **extra},
+            headers=AUTH,
+        )
+
+    with_off = {"none": "none", "high": "high"}
+    without_off = {"high": "high", "max": "max"}
+    if source == "override":
+        assert (await save(with_off, reasoning_off_mode=mode)).status_code == 200
+    # A contradictory explicit edit is still a configuration error.
+    assert (await save(without_off, reasoning_off_mode=mode)).status_code == 422
+    for levels in (without_off, with_off):
+        response = await save(levels)
+        assert response.status_code == 200, response.text
+        assert response.json()["capabilities"]["reasoning_off_mode"] == mode
+        await services.routing_reconciler.reconcile_model("minimax-fast", op_store=store)
+        policy = services.live_routing_table.resolve("minimax-fast").reasoning_policy
+        assert ("none" in policy.endpoints) == ("none" in levels)
+        assert policy.bindings[FEATHERLESS].off_mode == mode

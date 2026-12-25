@@ -43,6 +43,7 @@ from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
     MAX_MAP_ENTRIES,
     validate_effort_map,
+    validate_off_mode,
 )
 from serving.adapters.upstream_limiter import infer_deployment_type
 from serving.config.app_config import cleared_by_admin, config_value
@@ -457,6 +458,7 @@ _ROUTE_ONLY_FIELDS = {
         ": whether an upstream reasons unasked and streams none of it is a fact about "
         "one endpoint, not about every route a model has"
     ),
+    "reasoning_off_mode": ": it specifies one server's switch",
     EFFORT_MAP_FIELD: ": it states which values one server accepts",
 }
 # Built-in kinds served by an adapter of their own rather than
@@ -619,6 +621,14 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
                 f"{name} must be declared on a route, not on the model (including shorthand "
                 f"models without a route list){reason} ({where})"
             )
+    strict = model.get("strict_reasoning", False)
+    default = model.get("default_reasoning_effort")
+    if not isinstance(strict, bool) or (strict and catalog_model_type(model) != "chat"):
+        raise RegistryConfigError(f"strict_reasoning must be a boolean for a chat model ({where})")
+    if default is not None and (not strict or not isinstance(default, str) or not default):
+        raise RegistryConfigError(
+            f"default_reasoning_effort requires strict_reasoning and a level ({where})"
+        )
     aliases = model.get("aliases")
     if aliases and (
         not isinstance(aliases, list)
@@ -656,6 +666,23 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
         raise RegistryConfigError(f"route must be a list of objects ({where})")
     for number, route in enumerate(routes, start=1):
         _check_route(model, route, f"{where}, route {number}")
+    if default is not None and routes:
+        # Without an explicit map the exact upstream may supply a preset.
+        # Resolve those after expansion, before registering this model.
+        for route in routes:
+            metadata = dict(model.get("route_metadata") or {})
+            if isinstance(route.get("route_metadata"), dict):
+                metadata.update(route["route_metadata"])
+            if metadata.get(LAB_MACHINE_METADATA_KEY):
+                continue
+            if EFFORT_MAP_FIELD not in route or default in validate_effort_map(
+                route[EFFORT_MAP_FIELD]
+            ):
+                break
+        else:
+            raise RegistryConfigError(
+                f"default_reasoning_effort requires a configured non-lab route ({where})"
+            )
     if model.get("router") == "nimbus":
         # Static Nimbus is built before runtime bindings are replayed. Check
         # both pools here and let attach_route_table recheck after expansion.
@@ -812,6 +839,14 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
         _check_embeddings_path(route["embeddings_path"], where)
     _check_bare_lab_machine(route, where)
     _check_lab_machine(model, route.get("route_metadata"), where)
+    if "strict_reasoning" in route or "default_reasoning_effort" in route:
+        raise RegistryConfigError(
+            f"strict_reasoning and default_reasoning_effort belong on the model ({where})"
+        )
+    try:
+        validate_off_mode(route.get("reasoning_off_mode", "effort_none"), route.get("admission"))
+    except ValueError as exc:
+        raise RegistryConfigError(f"{exc} ({where})") from exc
     if EFFORT_MAP_FIELD in route:
         _check_effort_map(route[EFFORT_MAP_FIELD], base_kind, where)
     _check_provider_label(model, route, kind, base_kind, where)
@@ -1393,6 +1428,8 @@ def register_from_models_document(
                     "on_demand",
                     "supported_params",
                     "reasoning_efforts",
+                    "strict_reasoning",
+                    "default_reasoning_effort",
                     "pricing",
                     "pricing_schedule",
                     "pricing_source",
@@ -1742,6 +1779,8 @@ def register_from_models_document(
                 # claim about which values one server accepts, and a model-level
                 # map would ride along to every fallback, translating levels for
                 # a server that never takes those names.
+                if "reasoning_off_mode" in r:
+                    adapter_cfg["reasoning_off_mode"] = r["reasoning_off_mode"]
                 if EFFORT_MAP_FIELD in r:
                     try:
                         adapter_cfg[EFFORT_MAP_FIELD] = validate_effort_map(r[EFFORT_MAP_FIELD])
@@ -1913,6 +1952,26 @@ def register_from_models_document(
 
             model_id = str(top_cfg["id"])  # type: ignore
             aliases = (top_cfg.get("aliases") or []) or []
+
+            if m.get("strict_reasoning") and adapters_with_weights:
+                # Resolve presets only after building the actual adapters. Fail
+                # inside this entry's error boundary, before seeding or claiming
+                # its aliases and keys, so an invalid stored model stays repairable.
+                from routing.routers import RouteConfig
+                from serving.routing_runtime.errors import RoutingValidationError
+                from serving.routing_runtime.reasoning import compile_policy
+
+                try:
+                    compile_policy(
+                        RouteConfig(adapters=adapters_with_weights),
+                        disabled=frozenset(
+                            endpoint_id_for_adapter(a)
+                            for a, weight in adapters_with_weights
+                            if weight <= 0 and not is_lab_route(a)
+                        ),
+                    )
+                except RoutingValidationError as exc:
+                    raise RegistryConfigError(f"{exc} (model {model_id!r})") from exc
 
             # A name two entries claim is a configuration error, and it is
             # reported rather than enforced. `register_route` writes ids and

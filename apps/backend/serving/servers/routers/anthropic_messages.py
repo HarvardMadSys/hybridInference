@@ -42,6 +42,7 @@ from routing.prefill_load import (
     prompt_anchor,
 )
 from routing.protocols import RoutingRequestOptions
+from routing.route_scope import CanonicalEndpointIds
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
@@ -79,6 +80,7 @@ from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
+    ResolvedReasoning,
     effort_contract,
     translate_effort,
 )
@@ -137,7 +139,8 @@ from serving.protocols.text_completions import (
     completion_model,
 )
 from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
-from serving.schemas import CONTENT_BLOCK_MODALITY
+from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
+from serving.schemas import message_modalities
 from serving.servers.auth import (
     _next_utc_midnight,
     verify_api_key,
@@ -166,7 +169,13 @@ from serving.servers.routers.routing_refusal import (
 )
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser, WholeEvents
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.streaming_response import close_body
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -748,34 +757,6 @@ class _SpillCarry:
     dispatched: bool = False
 
 
-def message_modalities(body: dict[str, Any]) -> frozenset[str]:
-    """Return the non-text media a Messages body carries, by the gateway's one vocabulary.
-
-    The block types ``CONTENT_BLOCK_MODALITY`` names (an ``image`` block), in a
-    message's content or in a tool result's. A route that declares none of them
-    is not sent the request.
-    """
-    found: set[str] = set()
-
-    def scan(blocks: Any) -> None:
-        if not isinstance(blocks, list):
-            return
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            kind = block.get("type")
-            modality = CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
-            if modality is not None:
-                found.add(modality)
-            if kind == "tool_result":
-                scan(block.get("content"))
-
-    for message in body.get("messages") or ():
-        if isinstance(message, dict):
-            scan(message.get("content"))
-    return frozenset(found)
-
-
 def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter | None:
     """Return the router of ``canonical`` when it is a nimbus one (``router: nimbus``)."""
     registry = getattr(services.app_services, "model_router_registry", None)
@@ -1004,6 +985,7 @@ def _pick_dispatch_adapter(
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
     lab_routes: bool = False,
+    endpoint_scope: frozenset[str] | None = None,
 ):
     """Return the route adapter this request may actually be dispatched to.
 
@@ -1053,9 +1035,13 @@ def _pick_dispatch_adapter(
                 model_id
             )
         raise HTTPException(400, batch_route_refusal(model_id))
+    if endpoint_scope is not None:
+        scope = endpoint_scope if scope is None else CanonicalEndpointIds(scope & endpoint_scope)
     eligible = router_exec.eligible_adapters(
         canonical, size_prompt=size_prompt, endpoint_scope=scope, batch=lab_routes
     )
+    if endpoint_scope is not None and not eligible:
+        raise unavailable()
     if requirement is not None and eligible:
         # A batch item may only go to an adapter that serves it as written
         # (serving/batch/targets.py): never one that would drop a parameter.
@@ -1097,6 +1083,7 @@ async def _resolve(
     dispatch: MessagesDispatch | None = None,
     effective_required_role: str | None = None,
     execution: BoundRequestExecution | None = None,
+    reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -1146,8 +1133,11 @@ async def _resolve(
     if not for_dispatch:
         adapter, _ = route.adapters[0]
         return canonical, route, adapter
+    endpoint_scope = reasoning_scope_for(route) if reasoning_scope_for else None
     if dispatch is not None:
         adapter = dispatch.adapter
+        if endpoint_scope is not None and endpoint_id_for_adapter(adapter) not in endpoint_scope:
+            raise unavailable()
     else:
         user_role = (user_ctx or {}).get("role", "free")
         adapter = _pick_dispatch_adapter(
@@ -1159,6 +1149,7 @@ async def _resolve(
             requirement=requirement,
             batch_routes_only=batch_routes_only,
             lab_routes=lab_routes,
+            endpoint_scope=endpoint_scope,
         )
     require_source_pricing(adapter.config)
     return (
@@ -1351,6 +1342,43 @@ async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, 
     return await _reroute_enabled()
 
 
+@dataclass
+class _MessageReasoning:
+    """A public choice and its endpoint scope for one candidate binding."""
+
+    resolved: ResolvedReasoning | None = None
+    scope: CanonicalEndpointIds | None = None
+
+    def select(
+        self,
+        route: Any,
+        body: dict[str, Any],
+        intent: ReasoningIntent,
+        *,
+        batch: bool = False,
+        existing: frozenset[str] | None = None,
+    ) -> CanonicalEndpointIds | None:
+        """Resolve only after the candidate's visibility has been checked."""
+        policy = policy_for(route)
+        if policy is None:
+            return None
+        self.resolved = policy.resolve(intent, candidate=_requested_effort(body))
+        if self.resolved is not None:
+            # Preserve a paused batch's empty range across any switch edits.
+            self.scope = (
+                CanonicalEndpointIds()
+                if existing is not None and not existing
+                else policy.scope(
+                    self.resolved,
+                    route,
+                    modalities=message_modalities(body),
+                    existing=existing,
+                    batch=batch,
+                )
+            )
+        return self.scope
+
+
 async def _maybe_reroute_small_reasoning_call(
     canonical: str,
     route,
@@ -1363,6 +1391,8 @@ async def _maybe_reroute_small_reasoning_call(
     *,
     pin_model: bool = False,
     execution: BoundRequestExecution | None = None,
+    reasoning: _MessageReasoning | None = None,
+    intent: ReasoningIntent = ReasoningIntent(),
 ):
     """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model.
 
@@ -1390,6 +1420,10 @@ async def _maybe_reroute_small_reasoning_call(
         if _SMALL_MAXTOK_REROUTE_TARGET is None:
             return canonical, route, adapter
 
+        # Resolve into a separate result. A refused or cancelled rebind
+        # must leave the original model's public level and scope intact.
+        target = _MessageReasoning()
+
         async def _validate_target(cand_exec: BoundRequestExecution) -> tuple[str, Any, Any]:
             assert _SMALL_MAXTOK_REROUTE_TARGET is not None
             return await _resolve(
@@ -1399,10 +1433,13 @@ async def _maybe_reroute_small_reasoning_call(
                 model_visibility_resolver,
                 size_prompt=lambda a: _prompt_tokens(body, a),
                 execution=cand_exec,
+                reasoning_scope_for=lambda route: target.select(route, body, intent),
             )
 
         def _commit_target(_rebound: BoundRequestExecution, resolved: tuple[str, Any, Any]) -> None:
             new_canon, _new_rt, _new_adp = resolved
+            if reasoning is not None:
+                reasoning.resolved, reasoning.scope = target.resolved, target.scope
             body["model"] = new_canon
             body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
 
@@ -1411,7 +1448,7 @@ async def _maybe_reroute_small_reasoning_call(
             validator=_validate_target,
             on_commit=_commit_target,
             alias_normalizer=resolve_anthropic_alias,
-            recoverable_exceptions=(HTTPException,),
+            recoverable_exceptions=(HTTPException, ReasoningRefusal),
         )
         if not rebound or resolved is None:
             return canonical, route, adapter
@@ -2782,6 +2819,12 @@ class MessagesDispatch(Protocol):
     #: ``PrefillLoadTracker``'s methods.
     prefill: Any
 
+    def bind_reasoning(
+        self, source: ResolvedReasoning, modalities: frozenset[str] | None
+    ) -> tuple[ResolvedReasoning, CanonicalEndpointIds]:
+        """Resolve the source's public choice against the leased shadow target."""
+        ...
+
     def admission_terms(
         self,
         prefill_tokens: int,
@@ -2857,7 +2900,15 @@ class MessagesStream:
     claim here instead, since an unstarted generator runs no ``finally``.
     """
 
-    __slots__ = ("_release_unstarted", "_started", "_stream_lease", "frames", "headers")
+    __slots__ = (
+        "_release_unstarted",
+        "_started",
+        "_stream_lease",
+        "admission_error",
+        "frames",
+        "headers",
+        "wait_for_admission",
+    )
 
     def __init__(
         self,
@@ -2868,6 +2919,8 @@ class MessagesStream:
         release_unstarted: Callable[[], None],
     ) -> None:
         """Hold *frames* and how to release what an unstarted stream holds."""
+        self.wait_for_admission = False
+        self.admission_error: MessagesError | None = None
         self.frames = frames
         self.headers = headers
         self._started = started
@@ -2917,14 +2970,26 @@ class MessagesStream:
 MessagesOutcome = MessagesResponse | MessagesError | MessagesStream
 
 
-def render_messages_http(outcome: MessagesOutcome) -> JSONResponse | StreamingResponse:
+def render_messages_http(
+    outcome: MessagesOutcome, *, first_frame: bytes | None = None
+) -> JSONResponse | StreamingResponse:
     """The HTTP response the Messages routes answer *outcome* with."""
     if isinstance(outcome, MessagesStream):
         # Looked up on use, as the handler always did, not bound at import.
         from serving.servers import streaming_response
 
+        async def with_first_frame():
+            try:
+                yield first_frame
+                async for frame in outcome.frames:
+                    yield frame
+            finally:
+                await close_body(outcome.frames)
+
         return streaming_response.ClosingStreamingResponse(
-            outcome.frames, media_type="text/event-stream", headers=outcome.headers
+            outcome.frames if first_frame is None else with_first_frame(),
+            media_type="text/event-stream",
+            headers=outcome.headers,
         )
     if isinstance(outcome, MessagesError):
         return JSONResponse(
@@ -2976,6 +3041,9 @@ async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
     finally:
         for stream in held:
             stream.release_if_unstarted()
+            if stream.wait_for_admission:
+                # A primed stream can lose its client before the first ASGI send.
+                await close_body(stream.frames, quiet=True)
 
 
 # --- Route handler ---------------------------------------------------------
@@ -3026,13 +3094,30 @@ async def anthropic_messages(
         ),
         MessagesConstraints.online(),
     )
+    return await serve_messages_http(request, outcome, _streams)
+
+
+async def serve_messages_http(
+    request: Request, outcome: MessagesOutcome, streams: list[MessagesStream]
+) -> JSONResponse | StreamingResponse:
+    """Commit public and Playground responses after the same admission check."""
     if isinstance(outcome, MessagesStream):
         try:
-            _streams.append(outcome)
+            streams.append(outcome)
         except BaseException:
             await outcome.aclose()
             raise
-    elif isinstance(outcome, MessagesError):
+        if outcome.wait_for_admission:
+            # A strict local request can be declined without a capable fallback.
+            # Delay the HTTP status only up to its first frame (including a heartbeat).
+            try:
+                first = await await_while_connected(request, anext(outcome.frames, None))
+            except ClientDisconnectedError:
+                return JSONResponse(status_code=499, content=None)
+            if outcome.admission_error is None:
+                return render_messages_http(outcome, first_frame=first)
+            outcome = outcome.admission_error
+    if isinstance(outcome, MessagesError):
         # Answered, not raised: an experiment's copy point reads it from here.
         note_error_answer(request, status=outcome.status, error=outcome.message)
     return render_messages_http(outcome)
@@ -3209,6 +3294,7 @@ async def _execute_messages_entry(
             auto_selection, execution = await auto_mode.select_with_checkout(
                 model_id,
                 features,
+                intent=intent,
                 router_exec=router_exec,
                 user_ctx=user_ctx,
                 visibility_resolver=model_visibility_resolver,
@@ -3220,6 +3306,8 @@ async def _execute_messages_entry(
                 app_services=services.app_services,
             )
             del prompt_messages, prompt_tools, features
+        except ReasoningRefusal as exc:
+            return _messages_error(exc.status, f"{exc.code}: {exc}")
         except AutoModelUnavailable as exc:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3304,6 +3392,36 @@ async def _execute_messages_bound(
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
 
+    reasoning = _MessageReasoning()
+    use_lab = constraints.batch_routes_only and (
+        bound_bundle.strategy == "fixed"
+        and type(bound_bundle.router) is type(effective_router_exec)
+        if bound_bundle is not None
+        else batch_lab_routes(
+            effective_router_exec,
+            getattr(services.app_services, "model_router_registry", None),
+            resolve_anthropic_alias(model_id),
+        )
+    )
+
+    def _reasoning_scope(route):
+        reasoning.select(
+            route,
+            body,
+            intent,
+            batch=constraints.batch_routes_only,
+            existing=batch_endpoint_scope(
+                effective_router_exec, resolve_anthropic_alias(model_id), lab_routes=use_lab
+            )
+            if constraints.batch_routes_only
+            else None,
+        )
+        if services.dispatch is not None and reasoning.resolved is not None:
+            reasoning.resolved, reasoning.scope = services.dispatch.bind_reasoning(
+                reasoning.resolved, message_modalities(body)
+            )
+        return reasoning.scope
+
     try:
         canonical, _route, adapter = await _resolve(
             model_id,
@@ -3318,22 +3436,15 @@ async def _execute_messages_bound(
             batch_routes_only=constraints.batch_routes_only,
             # A batch item's lab routes, for a model the shared FixedRouter
             # routes (serving.config.batch_routes).
-            lab_routes=constraints.batch_routes_only
-            and (
-                bound_bundle.strategy == "fixed"
-                and type(bound_bundle.router) is type(effective_router_exec)
-                if bound_bundle is not None
-                else batch_lab_routes(
-                    effective_router_exec,
-                    getattr(services.app_services, "model_router_registry", None),
-                    resolve_anthropic_alias(model_id),
-                )
-            ),
+            lab_routes=use_lab,
+            reasoning_scope_for=_reasoning_scope,
             dispatch=services.dispatch,
             effective_required_role=execution.effective_required_role,
             execution=execution,
         )
-    except HTTPException as exc:
+    except (HTTPException, ReasoningRefusal) as exc:
+        if isinstance(exc, ReasoningRefusal):
+            return _messages_error(exc.status, f"{exc.code}: {exc}")
         if isinstance(exc.__cause__, BatchRoutesPaused):
             # Not an answer for the caller: the batch worker gives the item
             # back to wait for a lab machine (serving.batch.dispatch).
@@ -3418,7 +3529,10 @@ async def _execute_messages_bound(
         # reroute would take is not sampled (``may_reroute_small_call``).
         pin_model=constraints.pin_model or services.dispatch is not None,
         execution=execution,
+        reasoning=reasoning,
+        intent=intent,
     )
+    resolved, reasoning_scope = reasoning.resolved, reasoning.scope
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
     reroute_info = (
@@ -3439,6 +3553,8 @@ async def _execute_messages_bound(
     # Auto selection (and the small-budget reroute above) happen after the
     # concurrency dependency admitted the virtual model. Count the request on
     # the final concrete canonical model for the remainder of its lifetime.
+    if resolved is not None:
+        body["reasoning_effort"] = resolved.level
     route_model = route_canonical_model_id(_route, canonical)
     ctx.admission.retarget(route_model)
     # ``api_logs.served_model_id``. A shadow goes where its experiment sends it,
@@ -3521,6 +3637,7 @@ async def _execute_messages_bound(
         asked = nimbus.surface_plan(
             canonical,
             openai_plan_tokens,
+            imposed=reasoning_scope,
             asks=_admission_asks(body),
             required_modalities=modalities,
             session_id=declared_session.session_id if declared_session is not None else None,
@@ -3538,6 +3655,7 @@ async def _execute_messages_bound(
                 asked_native = nimbus.surface_plan(
                     canonical,
                     native_plan_tokens,
+                    imposed=reasoning_scope,
                     asks=_admission_asks(body),
                     required_modalities=modalities,
                     session_id=(
@@ -3573,6 +3691,9 @@ async def _execute_messages_bound(
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
+            if reasoning_scope is not None:
+                failure = unavailable()
+                return _unroutable(503, f"{failure.code}: {failure}", failure.code)
             if not effective_router_exec.accepts_input_modalities(canonical, modalities):
                 # No enabled route takes the media, as the nimbus router itself
                 # answers it: the request's to change, not a 503 to retry.
@@ -3644,7 +3765,11 @@ async def _execute_messages_bound(
             else _routewise_router(services, canonical)
         )
         if top_rw is not None:
-            route_candidates = [entry[0] for entry in _route.adapters]
+            route_candidates = [
+                entry[0]
+                for entry in _route.adapters
+                if reasoning_scope is None or endpoint_id_for_adapter(entry[0]) in reasoning_scope
+            ]
             if route_candidates and all(
                 cand.native_format == "openai" for cand in route_candidates
             ):
@@ -3672,7 +3797,9 @@ async def _execute_messages_bound(
                         )
                 eligible_for_rw = [
                     entry[0]
-                    for entry in effective_router_exec.eligible_adapters(canonical)
+                    for entry in effective_router_exec.eligible_adapters(
+                        canonical, endpoint_scope=reasoning_scope
+                    )
                     if adapter_supports_modalities(entry[0], modalities)
                 ]
                 if modalities and not eligible_for_rw:
@@ -3694,7 +3821,7 @@ async def _execute_messages_bound(
                     canonical=canonical,
                     representative_adapter=adapter,
                     modalities=modalities,
-                    endpoint_scope=None,
+                    endpoint_scope=reasoning_scope,
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
                     ),
@@ -3806,8 +3933,10 @@ async def _execute_messages_bound(
         # Register before dispatch so the endpoint appears in the health snapshot
         # even while its first request is still in flight (mirrors FixedRouter).
         health_registry.ensure(dispatch_endpoint_id)
-        if adapter.native_format == "openai" and (
-            refused := _undeclared_mapped_effort(body, adapter)
+        if (
+            resolved is None
+            and adapter.native_format == "openai"
+            and (refused := _undeclared_mapped_effort(body, adapter))
         ):
             return _messages_error(400, refused.message)
         # The native passthrough forwards this body and the beta header as sent,
@@ -3843,7 +3972,7 @@ async def _execute_messages_bound(
             )
             if adapter_supports_modalities(entry[0], dispatcher.modalities)
         ]
-        if scoped_eligible:
+        if resolved is None and scoped_eligible:
             refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
             if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
                 return _messages_error(400, refusals[0].message)
@@ -3893,7 +4022,12 @@ async def _execute_messages_bound(
                 )
                 and adapter_supports_modalities(entry[0], dispatcher.modalities)
             ]
-        lowered_effort = _apply_reasoning_effort(body, adapter, request_id, routes=serving_routes)
+        if resolved is None:
+            lowered_effort = _apply_reasoning_effort(
+                body, adapter, request_id, routes=serving_routes
+            )
+        else:
+            body["_resolved_reasoning"] = resolved
         dropped = _sanitize_for_openai_backend(body)
         if intent.mode == "off" and "reasoning_effort" not in body:
             # Keep only the normalized switch, never Anthropic budgets or display hints.
@@ -4705,6 +4839,8 @@ async def _execute_messages_bound(
                     finally:
                         await outcome.aclose()
                 elif isinstance(outcome, MessagesError):
+                    if resolved is not None:
+                        messages_stream.admission_error = outcome
                     yield _error_frame(outcome.error_type, outcome.message)
 
         def _release_unstarted_stream() -> None:
@@ -4717,6 +4853,7 @@ async def _execute_messages_bound(
             started=lambda: gen_started,
             release_unstarted=_release_unstarted_stream,
         )
+        messages_stream.wait_for_admission = resolved is not None and admission_spill is not None
         return execution.handoff(messages_stream)
 
     prefill_lease = _begin_prefill()

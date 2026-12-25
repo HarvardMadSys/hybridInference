@@ -52,6 +52,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.exceptions import UpstreamModelQueued, UpstreamRequestTimedOut, UpstreamStreamIdleError
 from serving.experiments.prompts import PromptNotEditable
+from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.storage.experiment_store import ERROR_MAX_CHARS, ArmOutcome, ShadowOutcome
 from serving.storage.utils import calculate_cost
 from serving.utils.errors import format_exception_for_db
@@ -362,6 +363,8 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure(STATUS_TIMEOUT, "upstream_timeout", code)
     if isinstance(exc, TimeoutError):
         return Failure(STATUS_TIMEOUT, "timeout")
+    if isinstance(exc, ReasoningRefusal):
+        return Failure(STATUS_NOT_SENT, exc.code, exc.status)
     if isinstance(exc, RemoteMediaRefused):
         return Failure(STATUS_NOT_SENT, "remote_media_refused", code)
     if isinstance(exc, UnsupportedInputModalityError):

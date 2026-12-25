@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.routers import FixedRouter, ManagedRouter, RouteConfig
 from serving.adapters import dynamic_keys
 from serving.utils import context as req_ctx
@@ -18,6 +19,7 @@ from serving.utils.logging import get_logger
 
 from .errors import RoutingConflictError
 from .fence import RoutingSecurityGate, stricter_role
+from .reasoning import compile_policy
 from .snapshot import freeze_value, thaw_value
 from .view import ReadOnlyRoutingSnapshot, RemovedRouteRecord, build_readonly_routing_snapshot
 
@@ -156,6 +158,7 @@ class PublishedModelBundle:
         capability_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         removed_routes: Mapping[str, RemovedRouteRecord] | None = None,
         nimbus_local_pending: bool = False,
+        reasoning_config: Any | None = None,
     ) -> None:
         """Initialize a published bundle with ref-counted draining state."""
         self.model_id = model_id
@@ -176,6 +179,24 @@ class PublishedModelBundle:
             dict(removed_routes or {})
         )
         self.nimbus_local_pending = bool(nimbus_local_pending)
+
+        self.reasoning_policy = None
+        if model_type == "chat":
+            disabled = {ep.spec.endpoint_id for ep in endpoints if ep.spec.disabled}
+            if getattr(reasoning_config, "strict_reasoning", False) is True or any(
+                getattr(a.config, "strict_reasoning", False) is True for a, _ in route.adapters
+            ):
+                effective = route_table.effective_route_for_model(model_id)
+                if effective is not None:
+                    disabled.update(
+                        endpoint_id_for_adapter(a)
+                        for a, w in effective.adapters
+                        if w <= 0 and not is_lab_route(a)
+                    )
+                self.reasoning_policy = compile_policy(
+                    route, model_config=reasoning_config, disabled=frozenset(disabled)
+                )
+                route.reasoning_policy = self.reasoning_policy
 
         self._lock = threading.Lock()
         self._active_leases = 0

@@ -2077,3 +2077,71 @@ async def test_shadow_route_mode_leased_fixed_without_planner_ignores_v2_nimbus_
     assert len(captured_contexts) == 2
     assert captured_contexts[1].get(req_ctx.UPSTREAM_ADMISSION) is v2_terms
     await table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+async def test_strict_fallback_disconnect_closes_upstream_before_returning_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disconnect while the reader is blocked putting fallback chunks into a full queue."""
+    services, table = _make_light_services()
+    first = _make_adapter("m", location="first")
+    second = _make_adapter("m", location="second")
+    calls = []
+    closed = []
+
+    class Refused(Exception):
+        status = 400
+
+    async def upstream(adapter, messages, **params):
+        calls.append((adapter.config.endpoint_id, params.get("reasoning_effort")))
+        if adapter is first:
+            raise Refused("refused")
+        try:
+            while True:
+                yield {"choices": [{"index": 0, "delta": {"content": "ok"}}]}
+        finally:
+            closed.append(bundle.active_leases)
+
+    for adapter in (first, second):
+        adapter.config.strict_reasoning = True
+        adapter.config.reasoning_effort_map = {"max": "high"}
+    monkeypatch.setattr(ControlledAdapter, "stream_chat_completion", upstream)
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
+    bundle = _publish_bundle(
+        table, services, model_id="m", adapters=[(first, 0.5), (second, 0.5)], aliases=("alias",)
+    )
+    ctx = ExecutionContext(
+        user_ctx={"user_id": "u1", "role": "pro", "authenticated": True},
+        origin=_origin(),
+        admission=UNTRACKED,
+        batch=None,
+        timeout_probe=None,
+    )
+    chat = ChatServices(
+        router=services.router,
+        model_router_registry=None,
+        visibility=None,
+        log_store=None,
+        completions_logger=services.completions_logger,
+        pricing_lookup=services.pricing_lookup,
+        cost_tracker=services.cost_tracker,
+        app_services=services,
+    )
+    body = {**chat_request("alias", stream=True), "reasoning_effort": "max"}
+    stream = await execute_chat(body, ctx, chat, ChatOptions.online(None))
+    assert isinstance(stream, ChatStream)
+    try:
+        await stream.prime()
+        frames = stream.frames()
+        try:
+            await anext(frames)
+            assert bundle.active_leases == 1
+            assert not closed
+        finally:
+            await frames.aclose()
+    finally:
+        await stream.aclose()
+    assert calls == [("m:first", "max"), ("m:second", "max")]
+    assert closed == [1]
+    assert bundle.active_leases == 0

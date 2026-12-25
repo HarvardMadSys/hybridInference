@@ -311,6 +311,7 @@ class StreamSession:
         response_model: str | None = None,
         spend_check: SpendCheck | None = None,
         served_model_id: str | None = None,
+        strict_effort: bool = False,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -364,10 +365,13 @@ class StreamSession:
                 (:func:`serving.spend_ledger.spend_check_of`), for the quota a
                 usage chunk reports (:mod:`serving.servers.usage_billing`).
                 ``None`` when the request passed no quota gate.
+            strict_effort: Whether a routing outage is specific to a resolved
+                reasoning level and should carry the corresponding error code.
             served_model_id: The model behind ``model`` when that is an alias,
                 for ``api_logs.served_model_id``. ``None`` logs ``model``.
         """
         self._routing: RoutingInfo = routing
+        self._strict_effort = strict_effort
         self._model = model
         self._response_model = response_model
         self._messages = messages
@@ -800,7 +804,10 @@ class StreamSession:
             await self._finalize_success()
         except Exception as exc:
             self._refusal = routing_refusal(
-                exc, model=self._response_model or self._model, request_id=self._request_id
+                exc,
+                model=self._response_model or self._model,
+                request_id=self._request_id,
+                reasoning=self._strict_effort,
             )
             exc_status_code = (
                 self._refusal.status

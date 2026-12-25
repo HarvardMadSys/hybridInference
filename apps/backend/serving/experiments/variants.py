@@ -67,6 +67,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
 from serving.adapters.engine_admission import admission_context
+from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
 from serving.config.experiments import EngineVariant, PromptVariant
 from serving.config.settings import VALID_ROLES
@@ -75,6 +76,7 @@ from serving.experiments.context import namespaced
 from serving.experiments.sampler import weighted_pick
 from serving.model_access import baseline_required_role
 from serving.pricing import PricingUnavailableError, effective_pricing
+from serving.protocols.reasoning import ReasoningIntent
 from serving.protocols.responses_translator import (
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -83,12 +85,14 @@ from serving.protocols.structured_output import requested_format
 from serving.protocols.text_completions import is_completion_model
 from serving.reserved_models import reserved_models
 from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
+from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping
 
+    from routing.route_scope import CanonicalEndpointIds
     from serving.config.experiments import EngineTarget, Experiment
 
 #: The request parameters an admission process is told the request asks for.
@@ -693,6 +697,27 @@ def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
             exc._routing = dict(routing)  # type: ignore[attr-defined]
 
 
+def _target_reasoning(
+    bundle: Any,
+    plan: ServingPlan,
+    source: ResolvedReasoning,
+    modalities: frozenset[str] | None,
+) -> tuple[ResolvedReasoning, CanonicalEndpointIds]:
+    """Replay the public level against the target version held by this shadow."""
+    policy = getattr(bundle, "reasoning_policy", None)
+    if policy is None:
+        raise ReasoningRefusal("The shadow target cannot guarantee this reasoning effort")
+    resolved = policy.resolve(ReasoningIntent("effort", source.level))
+    assert resolved is not None
+    scope = policy.scope(
+        resolved,
+        bundle.route,
+        modalities=modalities,
+        existing=frozenset({plan.route.endpoint_id}) if plan.route is not None else None,
+    )
+    return resolved, scope
+
+
 class EngineDispatch:
     """The router a shadow of an engine variant calls in place of the model's own.
 
@@ -871,8 +896,27 @@ class EngineDispatch:
     def _leaf_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """*params* as the route's adapter takes them: no router controls, a namespaced session."""
         out = {name: value for name, value in params.items() if name != "routing_options"}
+        self._bind_reasoning(out, params.get("routing_options"))
         self._namespace_session(out)
         return out
+
+    def _bind_reasoning(
+        self, out: dict[str, Any], options: RoutingRequestOptions | None
+    ) -> CanonicalEndpointIds | None:
+        source = out.get("_resolved_reasoning")
+        if not isinstance(source, ResolvedReasoning):
+            return None
+        try:
+            out["_resolved_reasoning"], scope = _target_reasoning(
+                self._leased_bundle,
+                self._plan,
+                source,
+                options.required_modalities if options else None,
+            )
+        except ReasoningRefusal as exc:
+            self.target_error = exc
+            raise
+        return scope
 
     def _dispatch_context(
         self,
@@ -939,7 +983,10 @@ class EngineDispatch:
         out = dict(params)
         options = out.get("routing_options") or RoutingRequestOptions()
         out["routing_options"] = dataclasses.replace(
-            options, endpoint_scope=None, batch=False, model_role_exempt=True
+            options,
+            endpoint_scope=self._bind_reasoning(out, options),
+            batch=False,
+            model_role_exempt=True,
         )
         self._namespace_session(out)
         return out
@@ -1094,6 +1141,16 @@ class MessagesTarget:
         route = self._plan.route
         assert route is not None
         return route.adapter
+
+    def bind_reasoning(
+        self, source: ResolvedReasoning, modalities: frozenset[str] | None
+    ) -> tuple[ResolvedReasoning, CanonicalEndpointIds]:
+        """Bind Messages to the planned target, even when endpoint IDs coincide."""
+        try:
+            return _target_reasoning(self._leased_bundle, self._plan, source, modalities)
+        except ReasoningRefusal as exc:
+            self.health.target_error = exc
+            raise
 
     @property
     def target_error(self) -> BaseException | None:

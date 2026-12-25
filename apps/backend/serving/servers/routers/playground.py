@@ -61,7 +61,7 @@ from serving.servers.routers.anthropic_messages import (
     MessagesStream,
     _unstarted_stream_release,
     execute_messages,
-    render_messages_http,
+    serve_messages_http,
 )
 from serving.servers.routers.completions import (
     ChatOptions,
@@ -787,10 +787,4 @@ async def playground_messages(
         ),
         MessagesConstraints.online(),
     )
-    if isinstance(outcome, MessagesStream):
-        try:
-            _streams.append(outcome)
-        except BaseException:
-            await outcome.aclose()
-            raise
-    return render_messages_http(outcome)
+    return await serve_messages_http(request, outcome, _streams)

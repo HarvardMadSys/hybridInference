@@ -137,18 +137,21 @@ def unsupported_modality_refusal(
     )
 
 
-def no_route_refusal(model: str, request_id: str | None) -> RoutingRefusal:
+def no_route_refusal(
+    model: str, request_id: str | None, *, reasoning: bool = False
+) -> RoutingRefusal:
     """Return the 503 for a request no route of ``model`` can take right now."""
     return RoutingRefusal(
         status=503,
         message=_with_request_id(no_route_message(model), request_id),
         error_type="server_error",
         retry_after=NO_ROUTE_RETRY_AFTER_SECONDS,
+        code="reasoning_unavailable" if reasoning else None,
     )
 
 
 def routing_refusal(
-    exc: BaseException, *, model: str, request_id: str | None
+    exc: BaseException, *, model: str, request_id: str | None, reasoning: bool = False
 ) -> RoutingRefusal | None:
     """Return how a request for ``model`` that routing refused with ``exc`` is answered.
 
@@ -158,5 +161,5 @@ def routing_refusal(
     if isinstance(exc, UnsupportedInputModalityError):
         return unsupported_modality_refusal(model, exc.modalities, request_id)
     if isinstance(exc, NO_ROUTE_NOW):
-        return no_route_refusal(model, request_id)
+        return no_route_refusal(model, request_id, reasoning=reasoning)
     return None

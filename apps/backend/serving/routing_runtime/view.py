@@ -24,6 +24,7 @@ from .snapshot import SnapshotStamp, freeze_value
 
 if TYPE_CHECKING:
     from .bundle import LiveRoutingTable, PublishedModelBundle
+    from .reasoning import CompiledReasoningPolicy
     from .seeding import CatalogModelSeed
 
 __all__ = [
@@ -223,7 +224,7 @@ class PublishedModelView:
     transition_blocked: bool
     published: bool = True
     nimbus_policy_blocked: bool = False
-    reasoning_policy: Any | None = None
+    reasoning_policy: CompiledReasoningPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
