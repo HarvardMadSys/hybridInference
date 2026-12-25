@@ -44,6 +44,7 @@ from benchmark.common.config import (
 from benchmark.common.database import DatabaseHandle, managed_database
 from benchmark.common.reconcile import (
     UsageContract,
+    build_drain_state,
     reconcile_trial,
     snapshot_counters,
 )
@@ -315,6 +316,8 @@ def reconcile(
         upstream=upstream,
         drain_state=drain_state,
         require_drain_evidence=require_drain_evidence,
+        require_upstream_evidence=require_drain_evidence,
+        require_probe_evidence=require_drain_evidence,
     )
     res["issues"] = Counter(res["issues"])
     return res
@@ -432,18 +435,36 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 window_gateway = await get(probe + "telemetry")
                 rss_win_end = t_load_done - start
             until = time.monotonic() + 45
+            backend_drain_timed_out = False
+            post_drain_gateway = None
             while True:
                 progress = await get(probe + "progress")
-                if (
-                    progress["logs"]["finished"]
-                    and not progress["reserved"]
-                    and all(ledger["finished"] for ledger in progress["ledgers"])
-                ):
-                    break
+                logs_obj = progress.get("logs")
+                logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
+                ledgers = progress.get("ledgers")
+                ledgers_done = isinstance(ledgers, list) and all(
+                    isinstance(ledger, dict) and ledger.get("finished") is True
+                    for ledger in ledgers
+                )
+                if logs_done and progress.get("reserved") == 0 and ledgers_done:
+                    post_drain_gateway = await get(probe + "telemetry")
+                    upstream_acq = (post_drain_gateway.get("upstream_http") or {}).get("acquired")
+                    req_pool_in_use = (
+                        (post_drain_gateway.get("db_pools") or {}).get("request_pool") or {}
+                    ).get("in_use")
+                    log_qsize = (post_drain_gateway.get("log_queue") or {}).get("qsize")
+                    if (
+                        upstream_acq in (0, None)
+                        and req_pool_in_use in (0, None)
+                        and log_qsize in (0, None)
+                    ):
+                        break
                 if time.monotonic() > until:
-                    raise TimeoutError("writes did not drain")
+                    backend_drain_timed_out = True
+                    if post_drain_gateway is None:
+                        post_drain_gateway = await get(probe + "telemetry")
+                    break
                 await asyncio.sleep(0.05)
-            post_drain_gateway = await get(probe + "telemetry")
             disk_end, stop = _disk_sample(getattr(args, "block", None))
             elapsed = stop - start
             network_drain_s = round(max(0.0, t_load_done - (start + seconds)), 4)
@@ -491,21 +512,17 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             last_id,
         )
         reservations_after = await db.fetchval("SELECT count(*) FROM spend_reservations")
-        post_log_q = (report.get("post_drain_gateway") or report["gateway"])["log_queue"]
-        merged_log_q = {
-            **report["gateway"]["log_queue"],
-            "qsize": post_log_q.get("qsize", 0),
-            "post_drain_dropped_window": post_log_q.get("dropped_window", 0),
-            "post_drain_failed_window": post_log_q.get("failed_window", 0),
-        }
-        drain_state = {
-            "reservations_after": reservations_after,
-            "ledgers": progress["ledgers"],
-            "log_queue": merged_log_q,
-            "mock_active_streams": drained.get("active_streams", 0),
-            "logs_finished": bool(progress["logs"]["finished"]),
-            "backend_drain_timed_out": False,
-        }
+        drain_state = build_drain_state(
+            window_telemetry=report.get("gateway"),
+            post_drain_telemetry=report.get("post_drain_gateway"),
+            progress=progress,
+            mock_stats=drained,
+            reservations_after=reservations_after,
+            backend_drain_timed_out=backend_drain_timed_out,
+            mock_dropped_timings=drained.get("dropped_timings"),
+            mock_dropped_events=drained.get("dropped_events"),
+        )
+        upstream_evidence = drained["events"] if "events" in drained else drained.get("timings_us")
         report["audit"] = reconcile(
             rows,
             logs,
@@ -514,7 +531,7 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             prior,
             await snapshot_counters(db, bucketed=True),
             args,
-            upstream=drained.get("events") or drained.get("timings_us"),
+            upstream=upstream_evidence,
             drain_state=drain_state,
             require_drain_evidence=True,
         )
@@ -545,9 +562,9 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )
-        report["accounted"] = bool(report["audit"]["accounted"] is True)
+        report["accounted"] = report["audit"]["accounted"]
         report["complete"] = (
-            report["accounted"]
+            report["accounted"] is True
             and args.request_probe != "no-log"
             and report["load"]["ok"] == report["load"]["scheduled"]
             and report["load"]["ok"] == report["audit"]["rows"]

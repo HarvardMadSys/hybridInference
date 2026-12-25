@@ -547,6 +547,8 @@ def build_streaming_trial_record(
             "scope_monthly_delta_micro_usd": audit.get("scope_monthly_delta_micro_usd"),
             "reservations_after": audit.get("reservations_after"),
             "mock_active_after": audit.get("mock_active_after"),
+            "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
+            "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
             "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
         }
     else:
@@ -797,6 +799,8 @@ def build_throughput_trial_record(
             "scope_monthly_delta_micro_usd": audit.get("scope_monthly_delta_micro_usd"),
             "reservations_after": reservations_after,
             "mock_active_after": audit.get("mock_active_after"),
+            "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
+            "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
             "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
         },
         "verdict": {

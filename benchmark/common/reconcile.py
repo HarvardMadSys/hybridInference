@@ -1,7 +1,8 @@
-"""Shared per-request billing, log, counter, and resource reconciliation for benchmarks.
+"""Shared per-request billing, log, counter, upstream, and resource reconciliation for benchmarks.
 
 Covers single-worker long streaming, short JSON, and short streaming workloads without
-assuming ``frames == completion_tokens`` globally or treating client timeouts as free.
+assuming ``frames == completion_tokens`` globally, without treating client timeouts as free,
+and without returning ``accounted=True`` when required per-request or drain evidence is missing.
 """
 
 from __future__ import annotations
@@ -17,6 +18,13 @@ from typing import Any, Literal
 _CLIENT_REQUEST_ID_RE = re.compile(r"[\x21-\x7e]{1,128}")
 _INTERRUPTED_RESULTS = frozenset(
     {"timeout", "read", "transport", "truncated", "corrupt", "drain_timeout", "stream_err"}
+)
+_REQUIRED_LOG_QUEUE_FIELDS = (
+    "qsize",
+    "dropped_window",
+    "failed_window",
+    "post_drain_dropped_window",
+    "post_drain_failed_window",
 )
 
 
@@ -80,6 +88,110 @@ def distribution_ms(values_us: Iterable[int | float]) -> dict[str, float | int |
             k: round(ordered[math.ceil(q * len(ordered)) - 1] / 1000, 4) if ordered else None
             for k, q in [("p50", 0.5), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999), ("max", 1)]
         },
+    }
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _bool_or_none(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def build_drain_state(
+    *,
+    window_telemetry: Mapping[str, Any] | None,
+    post_drain_telemetry: Mapping[str, Any] | None,
+    progress: Mapping[str, Any] | None,
+    mock_stats: Mapping[str, Any] | None,
+    reservations_after: int | None,
+    backend_drain_timed_out: bool = False,
+    mock_dropped_timings: int | None = None,
+    mock_dropped_events: int | None = None,
+) -> dict[str, Any]:
+    """Assemble a uniform post-drain state dict without silently filling missing fields with 0."""
+    win_lq = (
+        window_telemetry.get("log_queue")
+        if isinstance(window_telemetry, Mapping)
+        and isinstance(window_telemetry.get("log_queue"), Mapping)
+        else None
+    )
+    post_lq = (
+        post_drain_telemetry.get("log_queue")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("log_queue"), Mapping)
+        else None
+    )
+    if win_lq is None and post_lq is None:
+        log_queue: dict[str, Any] | None = None
+    else:
+        log_queue = {
+            "qsize": _int_or_none(post_lq.get("qsize")) if post_lq is not None else None,
+            "dropped_window": (
+                _int_or_none(win_lq.get("dropped_window")) if win_lq is not None else None
+            ),
+            "failed_window": (
+                _int_or_none(win_lq.get("failed_window")) if win_lq is not None else None
+            ),
+            "post_drain_dropped_window": (
+                _int_or_none(post_lq.get("dropped_window")) if post_lq is not None else None
+            ),
+            "post_drain_failed_window": (
+                _int_or_none(post_lq.get("failed_window")) if post_lq is not None else None
+            ),
+        }
+
+    upstream_http = (
+        post_drain_telemetry.get("upstream_http")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("upstream_http"), Mapping)
+        else None
+    )
+    db_pools = (
+        post_drain_telemetry.get("db_pools")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("db_pools"), Mapping)
+        else None
+    )
+    req_pool = (
+        db_pools.get("request_pool")
+        if db_pools is not None and isinstance(db_pools.get("request_pool"), Mapping)
+        else None
+    )
+    prog_logs = (
+        progress.get("logs")
+        if isinstance(progress, Mapping) and isinstance(progress.get("logs"), Mapping)
+        else None
+    )
+    ledgers_raw = progress.get("ledgers") if isinstance(progress, Mapping) else None
+
+    return {
+        "reservations_after": _int_or_none(reservations_after),
+        "progress_reserved": (
+            _int_or_none(progress.get("reserved")) if isinstance(progress, Mapping) else None
+        ),
+        "ledgers": list(ledgers_raw) if isinstance(ledgers_raw, list) else None,
+        "log_queue": log_queue,
+        "logs_finished": (
+            _bool_or_none(prog_logs.get("finished")) if prog_logs is not None else None
+        ),
+        "upstream_http_acquired": (
+            _int_or_none(upstream_http.get("acquired")) if upstream_http is not None else None
+        ),
+        "request_pool_in_use": (
+            _int_or_none(req_pool.get("in_use")) if req_pool is not None else None
+        ),
+        "mock_active_streams": (
+            _int_or_none(mock_stats.get("active_streams"))
+            if isinstance(mock_stats, Mapping)
+            else None
+        ),
+        "mock_dropped_timings": _int_or_none(mock_dropped_timings),
+        "mock_dropped_events": _int_or_none(mock_dropped_events),
+        "backend_drain_timed_out": bool(backend_drain_timed_out),
     }
 
 
@@ -174,38 +286,69 @@ async def snapshot_counters(
 
 def _normalize_upstream(
     upstream: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
-) -> tuple[dict[str, list[dict[str, Any]]], int, int]:
-    """Normalize mock upstream records (either per-attempt event list or legacy timings dict)."""
+) -> tuple[dict[str, list[dict[str, Any]]], int, int, int, bool]:
+    """Normalize mock upstream records (per-attempt event list or legacy timings dict)."""
     by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    invalid_events = 0
     if upstream is None:
-        return by_id, 0, 0
+        return by_id, 0, 0, 0, False
     if isinstance(upstream, Mapping):
         for bench_id, timing_us in upstream.items():
             if not bench_id:
+                invalid_events += 1
                 continue
             by_id[str(bench_id)].append(
                 {
                     "bench_id": str(bench_id),
                     "endpoint_alias": "primary",
                     "attempt_seq": 1,
-                    "first_content_us": int(timing_us)
-                    if isinstance(timing_us, (int, float))
-                    else -1,
+                    "first_content_us": (
+                        int(timing_us) if isinstance(timing_us, (int, float)) else -1
+                    ),
                     "status": 200,
                     "outcome": "ok",
                 }
             )
-    else:
-        for ev in upstream:
-            if not isinstance(ev, Mapping):
-                continue
-            bench_id = str(ev.get("bench_id") or "")
-            if not bench_id:
-                continue
-            by_id[bench_id].append(dict(ev))
+        total_attempts = sum(len(evs) for evs in by_id.values())
+        return by_id, total_attempts, 0, invalid_events, False
+
+    for ev in upstream:
+        if not isinstance(ev, Mapping):
+            invalid_events += 1
+            continue
+        bench_id = str(ev.get("bench_id") or "")
+        alias = str(ev.get("endpoint_alias") or "")
+        attempt_seq = _int_or_none(ev.get("attempt_seq"))
+        status_val = _int_or_none(ev.get("status"))
+        outcome = str(ev.get("outcome") or "")
+        if (
+            not bench_id
+            or not alias
+            or attempt_seq is None
+            or attempt_seq < 1
+            or status_val is None
+            or not outcome
+        ):
+            invalid_events += 1
+            continue
+        by_id[bench_id].append(dict(ev))
     total_attempts = sum(len(evs) for evs in by_id.values())
     multi_attempt = sum(1 for evs in by_id.values() if len(evs) > 1)
-    return by_id, total_attempts, multi_attempt
+    return by_id, total_attempts, multi_attempt, invalid_events, True
+
+
+def _validate_attempt_sequence(
+    attempts: list[dict[str, Any]], issues: Counter[str]
+) -> list[dict[str, Any]]:
+    """Validate attempt_seq uniqueness and contiguity (1..N) for one logical request."""
+    seqs = [int(ev["attempt_seq"]) for ev in attempts]
+    if len(set(seqs)) != len(seqs):
+        issues["duplicate_upstream_attempt"] += len(seqs) - len(set(seqs))
+    ordered = sorted(attempts, key=lambda ev: int(ev["attempt_seq"]))
+    expected_seqs = list(range(1, len(ordered) + 1))
+    if [int(ev["attempt_seq"]) for ev in ordered] != expected_seqs and len(set(seqs)) == len(seqs):
+        issues["upstream_attempt_sequence"] += 1
+    return ordered
 
 
 def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -285,18 +428,32 @@ def reconcile_trial(
     upstream: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     drain_state: Mapping[str, Any] | None = None,
     require_drain_evidence: bool = True,
+    require_upstream_evidence: bool = True,
+    require_probe_evidence: bool = True,
 ) -> dict[str, Any]:
     """Audit per-request delivery, upstream attempts, logs, charges, counters, and resource release.
 
-    Returns a structured reconciliation report where ``accounted`` is ``True`` only when
-    all required evidence is present and zero discrepancies exist. Missing evidence yields
-    ``accounted=None`` (never ``True``); concrete discrepancies yield ``accounted=False``.
+    ``accounted`` is ``True`` only when all required evidence is present and zero
+    discrepancies exist. Missing or degraded evidence (e.g. ``light`` or ``no-log`` probe,
+    deleted ``writes``/``request_id_map``, missing upstream events, or missing drain fields)
+    yields ``accounted=None`` (never ``True``); concrete discrepancies yield ``accounted=False``.
     """
     issues: Counter[str] = Counter()
     missing_evidence: list[str] = []
 
-    if request_probe == "no-log":
+    if request_probe is None:
+        missing_evidence.append("missing_request_probe")
+    elif request_probe == "no-log":
         missing_evidence.append("no_log_mode_unaccounted")
+    elif request_probe == "light" and require_probe_evidence:
+        missing_evidence.extend(
+            [
+                "light_probe_missing_per_request_charges",
+                "light_probe_missing_request_id_map",
+                "light_probe_missing_write_acks",
+            ]
+        )
+
     if requests is None:
         missing_evidence.append("missing_client_requests")
     if logs is None:
@@ -308,37 +465,94 @@ def reconcile_trial(
     if samples is None:
         missing_evidence.append("missing_probe_samples")
 
+    if require_upstream_evidence and upstream is None:
+        missing_evidence.append("missing_upstream_events")
+
+    sample_map = dict(samples or {})
+    has_charges_map = isinstance(sample_map.get("charges"), Mapping)
+    has_writes_map = isinstance(sample_map.get("writes"), Mapping)
+    has_req_id_map = isinstance(sample_map.get("request_id_map"), Mapping)
+
+    if require_probe_evidence and samples is not None:
+        if sample_map.get("detail_enabled") is False and request_probe == "detail":
+            missing_evidence.append("probe_detail_disabled")
+        if request_probe == "detail":
+            if not has_charges_map:
+                missing_evidence.append("missing_probe_charges")
+            if not has_writes_map:
+                missing_evidence.append("missing_probe_writes")
+            if not has_req_id_map:
+                missing_evidence.append("missing_probe_request_id_map")
+
     if require_drain_evidence:
         if drain_state is None:
             missing_evidence.append("missing_drain_state")
         else:
-            if drain_state.get("reservations_after") is None:
+            if _int_or_none(drain_state.get("reservations_after")) is None:
                 missing_evidence.append("missing_reservations_count")
-            if drain_state.get("ledgers") is None:
+            if _int_or_none(drain_state.get("progress_reserved")) is None:
+                missing_evidence.append("missing_progress_reserved")
+            if not isinstance(drain_state.get("ledgers"), list):
                 missing_evidence.append("missing_ledger_handoff_state")
-            if drain_state.get("log_queue") is None and request_probe != "no-log":
-                missing_evidence.append("missing_log_queue_state")
+            if _int_or_none(drain_state.get("mock_active_streams")) is None:
+                missing_evidence.append("missing_mock_active_streams")
+            if _int_or_none(drain_state.get("upstream_http_acquired")) is None:
+                missing_evidence.append("missing_upstream_http_acquired")
+            if _int_or_none(drain_state.get("request_pool_in_use")) is None:
+                missing_evidence.append("missing_request_pool_in_use")
+            if request_probe != "no-log":
+                if _bool_or_none(drain_state.get("logs_finished")) is None:
+                    missing_evidence.append("missing_logs_finished_state")
+                lq = drain_state.get("log_queue")
+                if not isinstance(lq, Mapping):
+                    missing_evidence.append("missing_log_queue_state")
+                else:
+                    for field_name in _REQUIRED_LOG_QUEUE_FIELDS:
+                        if _int_or_none(lq.get(field_name)) is None:
+                            missing_evidence.append(f"missing_log_queue_{field_name}")
 
     norm_requests = [_normalize_request_row(r) for r in (requests or ())]
     raw_logs = list(logs or ())
-    sample_map = dict(samples or {})
     owner_list = list(owners or ())
     before_map = dict(before_counters or {})
     after_map = dict(after_counters or {})
 
-    upstream_by_id, upstream_attempts, multi_attempt = _normalize_upstream(upstream)
+    (
+        upstream_by_id,
+        upstream_attempts,
+        multi_attempt,
+        invalid_upstream,
+        is_full_upstream_events,
+    ) = _normalize_upstream(upstream)
+    if require_upstream_evidence and upstream is not None and not is_full_upstream_events:
+        missing_evidence.append("missing_full_upstream_attempt_events")
+    if invalid_upstream > 0:
+        issues["invalid_upstream_attempt"] += invalid_upstream
+
     busy_ids = set(sample_map.get("busy") or ())
     cancelled_map = sample_map.get("cancelled") or {}
-    charges_map = sample_map.get("charges") or {}
-    writes_map = sample_map.get("writes") or {}
-    req_id_map = sample_map.get("request_id_map") or {}
+    charges_map = sample_map.get("charges") if has_charges_map else {}
+    writes_map = sample_map.get("writes") if has_writes_map else {}
+    req_id_map = sample_map.get("request_id_map") if has_req_id_map else {}
+    unattr_charges = _int_or_none(sample_map.get("unattributed_charges")) or 0
+    if unattr_charges > 0:
+        issues["unattributed_charge"] += unattr_charges
 
     persisted: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    seen_server_req_ids: set[str] = set()
     for log in raw_logs:
         uid = str(log.get("client") or "")
         if uid in persisted:
             issues["duplicate"] += 1
         persisted[uid].append(log)
+        srv_id = str(log.get("request_id") or "")
+        if require_probe_evidence:
+            if not srv_id:
+                issues["missing_server_request_id"] += 1
+            elif srv_id in seen_server_req_ids:
+                issues["duplicate_server_request_id"] += 1
+            else:
+                seen_server_req_ids.add(srv_id)
 
     seen_bench_ids: set[str] = set()
     expected_counts: Counter[tuple[str, str]] = Counter()
@@ -366,12 +580,18 @@ def reconcile_trial(
             seen_bench_ids.add(uid)
 
         matches = persisted.pop(uid, [])
+        raw_attempts = upstream_by_id.pop(uid, [])
+        attempts = (
+            _validate_attempt_sequence(raw_attempts, issues)
+            if is_full_upstream_events and raw_attempts
+            else raw_attempts
+        )
+        has_upstream = bool(attempts)
+
         if not owner_list or req["account"] < 0 or req["account"] >= len(owner_list):
             issues["invalid_account_index"] += 1
             continue
         owner, key, project = owner_list[req["account"]]
-        attempts = upstream_by_id.get(uid, [])
-        has_upstream = bool(attempts)
         cancellation = cancelled_map.get(uid)
         observed_charges = charges_map.get(uid, [])
         mapped_server_ids = req_id_map.get(uid)
@@ -401,6 +621,31 @@ def reconcile_trial(
                 if req["saw_done"] is False:
                     issues["missing_stream_done"] += 1
             usage = (contract.prompt_tokens, contract.completion_tokens)
+            if require_upstream_evidence and upstream is not None:
+                if not has_upstream:
+                    issues["missing_upstream"] += 1
+                elif is_full_upstream_events:
+                    final_ev = attempts[-1]
+                    if (
+                        _int_or_none(final_ev.get("status")) != 200
+                        or final_ev.get("outcome") != "ok"
+                    ):
+                        issues["upstream_attempt_status"] += 1
+                    if (
+                        final_ev.get("usage_reported") is not True
+                        or (
+                            _int_or_none(final_ev.get("prompt_tokens")),
+                            _int_or_none(final_ev.get("completion_tokens")),
+                        )
+                        != usage
+                    ):
+                        issues["upstream_attempt_usage"] += 1
+                    if (
+                        contract.frames > 0
+                        and "frames_sent" in final_ev
+                        and _int_or_none(final_ev.get("frames_sent")) != contract.frames
+                    ):
+                        issues["upstream_attempt_frames"] += 1
         elif cancellation and (interrupted or status in (499, 504)):
             if not interrupted and status != cancellation["status"]:
                 issues["status"] += 1
@@ -430,6 +675,12 @@ def reconcile_trial(
 
         amount = contract.expected_micro_usd(*usage) if usage else 0
 
+        if success and require_probe_evidence and request_probe == "detail" and has_req_id_map:
+            if not mapped_server_ids:
+                issues["missing_request_id_map"] += 1
+            elif len(mapped_server_ids) != 1:
+                issues["duplicate_request_id_map"] += 1
+
         for log in matches:
             if log.get("user_id") != owner or str(log.get("kid")) != str(key):
                 issues["identity"] += 1
@@ -454,12 +705,21 @@ def reconcile_trial(
                 if bool(log.get("has_content")) != contract.store_full_content:
                     issues["content_mode"] += 1
                 req_id = log.get("request_id")
-                if req_id in writes_map and req["finish_unix_us"] > 0:
-                    commit_lags_us.append(int(writes_map[req_id]) - req["finish_unix_us"])
+                if has_writes_map:
+                    if req_id in writes_map:
+                        if req["finish_unix_us"] > 0:
+                            commit_lags_us.append(int(writes_map[req_id]) - req["finish_unix_us"])
+                    elif require_probe_evidence and request_probe == "detail":
+                        issues["missing_write_ack"] += 1
 
-        is_pre_upstream_refusal = (status == 503 and uid in busy_ids and not has_upstream) or (
-            status in (401, 429) and not has_upstream
+        is_pre_upstream_refusal = (
+            upstream is not None
+            and not has_upstream
+            and ((status == 503 and uid in busy_ids) or status in (401, 429))
         )
+        if status in (401, 429) and has_upstream:
+            issues["unexpected_upstream_attempt"] += len(attempts)
+
         should_be_logged = request_probe != "no-log" and (
             bool(usage)
             or bool(cancellation)
@@ -498,13 +758,17 @@ def reconcile_trial(
                     expected_bucket_counts[bkey] += 1
                     expected_bucket_amounts[bkey] += amount
 
-        if request_probe not in ("light", None) and observed_charges != (
-            [[key, amount]] if usage else []
+        if (
+            request_probe not in ("light", None)
+            and has_charges_map
+            and observed_charges != ([[key, amount]] if usage else [])
         ):
             issues["charge"] += 1
 
     if persisted:
         issues["unexpected"] += sum(len(v) for v in persisted.values())
+    if upstream_by_id:
+        issues["unexpected_upstream_attempt"] += sum(len(v) for v in upstream_by_id.values())
 
     # Compare account / key / project counter deltas.
     collapsed_deltas, neg_buckets = _counter_summary_by_kind(
@@ -528,20 +792,39 @@ def reconcile_trial(
             if (dn, dc) != (expected_counts[key], expected_amounts[key]):
                 issues[key[0] + "_counter"] += 1
 
-    # Check post-drain resource release and queue/ledger health.
+    # Check post-drain resource release and queue/ledger health (never default missing fields to 0).
     reservations_after: int | None = None
     mock_active_after: int | None = None
+    upstream_http_acquired: int | None = None
+    request_pool_in_use: int | None = None
     if drain_state is not None:
-        res_val = drain_state.get("reservations_after")
-        if res_val is not None:
-            reservations_after = int(res_val)
-            if reservations_after != 0:
-                issues["unsettled_reservations"] += reservations_after
-        mock_act = drain_state.get("mock_active_streams")
-        if mock_act is not None:
-            mock_active_after = int(mock_act)
-            if mock_active_after != 0:
-                issues["leaked_upstream_streams"] += mock_active_after
+        reservations_after = _int_or_none(drain_state.get("reservations_after"))
+        if reservations_after is not None and reservations_after != 0:
+            issues["unsettled_reservations"] += reservations_after
+
+        progress_reserved = _int_or_none(drain_state.get("progress_reserved"))
+        if progress_reserved is not None and progress_reserved != 0:
+            issues["unsettled_in_memory_reservations"] += progress_reserved
+
+        mock_active_after = _int_or_none(drain_state.get("mock_active_streams"))
+        if mock_active_after is not None and mock_active_after != 0:
+            issues["leaked_upstream_streams"] += mock_active_after
+
+        upstream_http_acquired = _int_or_none(drain_state.get("upstream_http_acquired"))
+        if upstream_http_acquired is not None and upstream_http_acquired != 0:
+            issues["leaked_upstream_http_connections"] += upstream_http_acquired
+
+        request_pool_in_use = _int_or_none(drain_state.get("request_pool_in_use"))
+        if request_pool_in_use is not None and request_pool_in_use != 0:
+            issues["leaked_db_pool_connections"] += request_pool_in_use
+
+        dropped_t = _int_or_none(drain_state.get("mock_dropped_timings"))
+        if dropped_t is not None and dropped_t > 0:
+            issues["mock_dropped_events"] += dropped_t
+        dropped_e = _int_or_none(drain_state.get("mock_dropped_events"))
+        if dropped_e is not None and dropped_e > 0:
+            issues["mock_dropped_events"] += dropped_e
+
         if drain_state.get("backend_drain_timed_out"):
             issues["drain_timeout"] += 1
         if drain_state.get("logs_finished") is False and request_probe != "no-log":
@@ -549,24 +832,25 @@ def reconcile_trial(
         ledgers = drain_state.get("ledgers")
         if isinstance(ledgers, list):
             for ledger in ledgers:
-                if not (ledger.get("confirmed") and ledger.get("finished")):
+                if not (
+                    isinstance(ledger, Mapping)
+                    and ledger.get("confirmed") is True
+                    and ledger.get("finished") is True
+                ):
                     issues["unconfirmed_ledger"] += 1
         log_q = drain_state.get("log_queue")
         if isinstance(log_q, Mapping) and request_probe != "no-log":
-            dropped_n = max(
-                int(log_q.get("dropped_window", 0)),
-                int(log_q.get("post_drain_dropped_window", 0)),
-            )
-            failed_n = max(
-                int(log_q.get("failed_window", 0)),
-                int(log_q.get("post_drain_failed_window", 0)),
-            )
-            if dropped_n > 0:
-                issues["log_queue_dropped"] += dropped_n
-            if failed_n > 0:
-                issues["log_queue_failed"] += failed_n
-            if int(log_q.get("qsize", 0)) > 0:
-                issues["unflushed_logs"] += int(log_q.get("qsize", 0))
+            win_drop = _int_or_none(log_q.get("dropped_window"))
+            post_drop = _int_or_none(log_q.get("post_drain_dropped_window"))
+            if (win_drop is not None and win_drop > 0) or (post_drop is not None and post_drop > 0):
+                issues["log_queue_dropped"] += max(win_drop or 0, post_drop or 0)
+            win_fail = _int_or_none(log_q.get("failed_window"))
+            post_fail = _int_or_none(log_q.get("post_drain_failed_window"))
+            if (win_fail is not None and win_fail > 0) or (post_fail is not None and post_fail > 0):
+                issues["log_queue_failed"] += max(win_fail or 0, post_fail or 0)
+            qsize = _int_or_none(log_q.get("qsize"))
+            if qsize is not None and qsize > 0:
+                issues["unflushed_logs"] += qsize
 
     def _delta_sum(kind: str, suffix: str | None = None) -> int:
         return sum(
@@ -587,7 +871,7 @@ def reconcile_trial(
 
     return {
         "accounted": accounted,
-        "missing_evidence": missing_evidence,
+        "missing_evidence": list(dict.fromkeys(missing_evidence)),
         "issues": dict(issues),
         "rows": len(raw_logs),
         "expected_logs": expected_logs,
@@ -595,7 +879,12 @@ def reconcile_trial(
         "client_ok": client_ok,
         "phase_counts": dict(phase_counts),
         "upstream_attempts": upstream_attempts,
-        "upstream_unique_requests": len(upstream_by_id),
+        "upstream_unique_requests": len(
+            {r["bench_id"] for r in norm_requests if r["result"] != "dropped"}
+            & set(_normalize_upstream(upstream)[0].keys())
+        )
+        if upstream is not None
+        else 0,
         "multi_attempt_requests": multi_attempt,
         "upstream_amplification": (
             round(upstream_attempts / routed_requests, 4) if routed_requests > 0 else None
@@ -608,5 +897,7 @@ def reconcile_trial(
         "scope_monthly_delta_micro_usd": _delta_sum("scope", "m:"),
         "reservations_after": reservations_after,
         "mock_active_after": mock_active_after,
+        "upstream_http_acquired_after": upstream_http_acquired,
+        "request_pool_in_use_after": request_pool_in_use,
         "client_end_to_commit_ack_ms": distribution_ms(commit_lags_us),
     }

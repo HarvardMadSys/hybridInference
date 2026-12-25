@@ -31,6 +31,7 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
     samples: dict[str, list[int]] = defaultdict(list)
     writes: dict[str, int] = {}
     charges: dict[str, list[list[Any]]] = defaultdict(list)
+    unattributed_charges = 0
     request_id_map: dict[str, list[str]] = defaultdict(list)
     enqueued: dict[str, int] = {}
     timeline: list[dict[str, Any]] = []
@@ -71,11 +72,17 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
 
         @wraps(original_charge)
         def charge(self: Any, **kwargs: Any) -> Any:
+            nonlocal unattributed_charges
             start = perf_counter_ns()
             result = original_charge(self, **kwargs)
             samples["charge"].append((perf_counter_ns() - start) // 1000)
             cid = context.get().get("client_request_id")
-            charges[cid].append([kwargs.get("api_key_id"), round(float(result.charged or 0) * 1e6)])
+            if cid:
+                charges[cid].append(
+                    [kwargs.get("api_key_id"), round(float(result.charged or 0) * 1e6)]
+                )
+            else:
+                unattributed_charges += 1
             return result
 
         CostTracker.charge = charge  # type: ignore[method-assign]
@@ -135,8 +142,9 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
 
     @app.post("/__bench__/begin")
     async def begin() -> dict[str, Any]:
-        nonlocal origin
+        nonlocal origin, unattributed_charges
         origin = perf_counter_ns()
+        unattributed_charges = 0
         for collection in (
             samples,
             writes,
@@ -175,9 +183,12 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
     async def snapshot() -> JSONResponse:
         return JSONResponse(
             {
+                "detail_enabled": detail,
+                "skip_log": skip_log,
                 "us": samples,
                 "writes": writes,
                 "charges": charges,
+                "unattributed_charges": unattributed_charges,
                 "request_id_map": request_id_map,
                 "timeline": timeline,
                 "busy": [b for b in busy if b],

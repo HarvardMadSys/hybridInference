@@ -51,6 +51,7 @@ from benchmark.common.config import (
 from benchmark.common.database import DatabaseHandle, managed_database
 from benchmark.common.reconcile import (
     UsageContract,
+    build_drain_state,
     reconcile_trial,
     snapshot_counters,
 )
@@ -506,24 +507,41 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
 def _wait_backend_drain(
     gw_url: str, mock_url: str, *, timeout_sec: float = 45.0
-) -> tuple[dict[str, Any], dict[str, Any], float, bool]:
-    """Wait until gateway logs, ledgers, reservations, and mock streams converge."""
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float, bool]:
+    """Wait until gateway logs, ledgers, reservations, HTTP/DB pools, and mock streams converge."""
     t0 = time.monotonic()
     deadline = t0 + timeout_sec
     last_progress: dict[str, Any] = {}
     last_mock: dict[str, Any] = {}
+    last_tel: dict[str, Any] = {}
     while True:
         last_progress = harness._http_json(f"{gw_url}/__bench__/progress", timeout=10.0)
         last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=5.0)
-        logs_done = bool((last_progress.get("logs") or {}).get("finished"))
-        reserved = int(last_progress.get("reserved", 0))
-        ledgers = last_progress.get("ledgers") or []
-        ledgers_done = all(bool(x.get("finished")) for x in ledgers)
-        mock_active = int(last_mock.get("active_streams", 0))
+        logs_obj = last_progress.get("logs")
+        logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
+        reserved = last_progress.get("reserved")
+        ledgers = last_progress.get("ledgers")
+        ledgers_done = isinstance(ledgers, list) and all(
+            isinstance(x, dict) and x.get("finished") is True for x in ledgers
+        )
+        mock_active = last_mock.get("active_streams")
         if logs_done and reserved == 0 and ledgers_done and mock_active == 0:
-            return last_progress, last_mock, round(time.monotonic() - t0, 4), False
+            last_tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=10.0)
+            upstream_acq = (last_tel.get("upstream_http") or {}).get("acquired")
+            req_pool_in_use = ((last_tel.get("db_pools") or {}).get("request_pool") or {}).get(
+                "in_use"
+            )
+            log_qsize = (last_tel.get("log_queue") or {}).get("qsize")
+            if (
+                upstream_acq in (0, None)
+                and req_pool_in_use in (0, None)
+                and log_qsize in (0, None)
+            ):
+                return last_progress, last_mock, last_tel, round(time.monotonic() - t0, 4), False
         if time.monotonic() >= deadline:
-            return last_progress, last_mock, round(time.monotonic() - t0, 4), True
+            if not last_tel:
+                last_tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=10.0)
+            return last_progress, last_mock, last_tel, round(time.monotonic() - t0, 4), True
         time.sleep(0.05)
 
 
@@ -630,10 +648,13 @@ def _finish_streaming_trial_audit(
     contract: UsageContract,
     request_probe: str | None,
     window_tel: dict[str, Any],
+    mock_dropped_timings: int | None = None,
+    mock_dropped_events: int | None = None,
 ) -> tuple[dict[str, Any], float, dict[str, Any]]:
     """Drain backend writers, read DB/probe/mock evidence, and reconcile every request."""
-    progress, mock_stats, backend_drain_s, timed_out = _wait_backend_drain(gw_url, mock_url)
-    post_tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=10.0)
+    progress, mock_stats, post_tel, backend_drain_s, timed_out = _wait_backend_drain(
+        gw_url, mock_url
+    )
     samples = harness._http_json(f"{gw_url}/__bench__/samples", timeout=15.0)
     after_counters, logs, reservations_after = asyncio.run(
         _snapshot_streaming_post_trial_async(db_handle, last_log_id)
@@ -646,22 +667,16 @@ def _finish_streaming_trial_audit(
         if mock_events_path.is_file()
         else None
     )
-    win_log_q = window_tel.get("log_queue") or {}
-    post_log_q = post_tel.get("log_queue") or {}
-    merged_log_q = {
-        **win_log_q,
-        "qsize": post_log_q.get("qsize", 0),
-        "post_drain_dropped_window": post_log_q.get("dropped_window", 0),
-        "post_drain_failed_window": post_log_q.get("failed_window", 0),
-    }
-    drain_state = {
-        "reservations_after": reservations_after,
-        "ledgers": progress.get("ledgers"),
-        "log_queue": merged_log_q,
-        "mock_active_streams": mock_stats.get("active_streams"),
-        "logs_finished": bool((progress.get("logs") or {}).get("finished")),
-        "backend_drain_timed_out": timed_out,
-    }
+    drain_state = build_drain_state(
+        window_telemetry=window_tel,
+        post_drain_telemetry=post_tel,
+        progress=progress,
+        mock_stats=mock_stats,
+        reservations_after=reservations_after,
+        backend_drain_timed_out=timed_out,
+        mock_dropped_timings=mock_dropped_timings,
+        mock_dropped_events=mock_dropped_events,
+    )
     audit = reconcile_trial(
         requests=req_rows,
         logs=logs,
@@ -674,6 +689,8 @@ def _finish_streaming_trial_audit(
         upstream=mock_events,
         drain_state=drain_state,
         require_drain_evidence=True,
+        require_upstream_evidence=True,
+        require_probe_evidence=True,
     )
     return audit, backend_drain_s, post_tel
 
@@ -887,6 +904,8 @@ def run_from_spec(
                         contract=contract,
                         request_probe=effective_probe,
                         window_tel=tel,
+                        mock_dropped_timings=ld.get("mock_dropped_timings"),
+                        mock_dropped_events=ld.get("mock_dropped_events"),
                     )
                     trials.append(
                         {

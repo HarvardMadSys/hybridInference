@@ -78,6 +78,7 @@ def _running_mock(
 def _clean_drain_state(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "reservations_after": 0,
+        "progress_reserved": 0,
         "ledgers": [{"confirmed": True, "finished": True}],
         "log_queue": {
             "qsize": 0,
@@ -87,11 +88,40 @@ def _clean_drain_state(**overrides: Any) -> dict[str, Any]:
             "post_drain_failed_window": 0,
         },
         "mock_active_streams": 0,
+        "upstream_http_acquired": 0,
+        "request_pool_in_use": 0,
         "logs_finished": True,
         "backend_drain_timed_out": False,
+        "mock_dropped_timings": 0,
+        "mock_dropped_events": 0,
     }
     base.update(overrides)
     return base
+
+
+def _ok_attempt(
+    bench_id: str,
+    *,
+    prompt_tokens: int = 16,
+    completion_tokens: int = 4,
+    frames_sent: int = 4,
+    attempt_seq: int = 1,
+    endpoint_alias: str = "primary",
+    status: int = 200,
+    outcome: str = "ok",
+    usage_reported: bool = True,
+) -> dict[str, Any]:
+    return {
+        "bench_id": bench_id,
+        "endpoint_alias": endpoint_alias,
+        "attempt_seq": attempt_seq,
+        "status": status,
+        "outcome": outcome,
+        "frames_sent": frames_sent,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "usage_reported": usage_reported,
+    }
 
 
 def _stream_telemetry(*, wall_sec: float = 60.0) -> dict[str, Any]:
@@ -514,7 +544,8 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         "request_id_map": {"r-1": ["srv-1"]},
     }
 
-    # Baseline clean pass.
+    # Baseline clean pass with complete per-attempt upstream events and probe maps.
+    upstream_ok = [_ok_attempt("r-1", prompt_tokens=16, completion_tokens=4, frames_sent=4)]
     clean = reconcile_trial(
         requests=[req_ok],
         logs=[log_ok],
@@ -523,7 +554,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         before_counters={},
         after_counters=after_ok,
         contract=contract,
-        upstream={"r-1": 50},
+        upstream=upstream_ok,
         drain_state=_clean_drain_state(),
     )
     assert clean["accounted"] is True and not clean["issues"]
@@ -537,7 +568,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         before_counters={},
         after_counters=after_ok,
         contract=contract,
-        upstream={"r-1": 50},
+        upstream=upstream_ok,
         drain_state=_clean_drain_state(),
     )
     assert dropped_tail["accounted"] is False
@@ -551,7 +582,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         before_counters={},
         after_counters=after_ok,
         contract=contract,
-        upstream={"r-1": 50},
+        upstream=upstream_ok,
         drain_state=_clean_drain_state(),
     )
     assert no_done["accounted"] is False and no_done["issues"]["missing_stream_done"] == 1
@@ -565,7 +596,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         before_counters={},
         after_counters=after_ok,
         contract=contract,
-        upstream={"r-1": 50},
+        upstream=upstream_ok,
         drain_state=_clean_drain_state(),
     )
     assert dup["accounted"] is False
@@ -575,9 +606,23 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
     # 3. Unsettled reservations, leaked mock streams, unconfirmed ledger, log queue drops, drain timeout.
     for override, expected_key in [
         ({"reservations_after": 2}, "unsettled_reservations"),
+        ({"progress_reserved": 1}, "unsettled_in_memory_reservations"),
         ({"mock_active_streams": 1}, "leaked_upstream_streams"),
+        ({"upstream_http_acquired": 2}, "leaked_upstream_http_connections"),
+        ({"request_pool_in_use": 1}, "leaked_db_pool_connections"),
         ({"ledgers": [{"confirmed": False, "finished": True}]}, "unconfirmed_ledger"),
-        ({"log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0}}, "log_queue_dropped"),
+        (
+            {
+                "log_queue": {
+                    "qsize": 0,
+                    "dropped_window": 1,
+                    "failed_window": 0,
+                    "post_drain_dropped_window": 0,
+                    "post_drain_failed_window": 0,
+                }
+            },
+            "log_queue_dropped",
+        ),
         ({"backend_drain_timed_out": True}, "drain_timeout"),
     ]:
         bad_drain = reconcile_trial(
@@ -588,7 +633,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
             before_counters={},
             after_counters=after_ok,
             contract=contract,
-            upstream={"r-1": 50},
+            upstream=upstream_ok,
             drain_state=_clean_drain_state(**override),
         )
         assert bad_drain["accounted"] is False
@@ -631,7 +676,13 @@ def test_reconcile_client_exception_pre_upstream_refusal_and_missing_evidence() 
     pre_refusal_ok = reconcile_trial(
         requests=[busy_row],
         logs=[],
-        samples={"charges": {}, "writes": {}, "busy": ["b-1"], "cancelled": {}},
+        samples={
+            "charges": {},
+            "writes": {},
+            "request_id_map": {},
+            "busy": ["b-1"],
+            "cancelled": {},
+        },
         owners=owners,
         before_counters={},
         after_counters={},
@@ -731,7 +782,15 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
             "billing_day": "2026-12-25",
         },
     ]
-    samples = {"charges": {"day1-0": [[8, 450]], "day2-0": [[8, 450]]}, "writes": {}}
+    samples = {
+        "charges": {"day1-0": [[8, 450]], "day2-0": [[8, 450]]},
+        "writes": {"s1": 100, "s2": 200},
+        "request_id_map": {"day1-0": ["s1"], "day2-0": ["s2"]},
+    }
+    upstream = [
+        _ok_attempt("day1-0", prompt_tokens=100, completion_tokens=50, frames_sent=0),
+        _ok_attempt("day2-0", prompt_tokens=100, completion_tokens=50, frames_sent=0),
+    ]
     good_after = {
         ("user", "alice", "2026-12-24"): (1, 450),
         ("user", "alice", "2026-12-25"): (1, 450),
@@ -749,7 +808,7 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
         before_counters={},
         after_counters=good_after,
         contract=contract,
-        upstream={"day1-0": 10, "day2-0": 10},
+        upstream=upstream,
         drain_state=_clean_drain_state(),
     )
     assert ok["accounted"] is True and ok["expected_micro_usd"] == 900
@@ -769,7 +828,7 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
         before_counters={},
         after_counters=wrong_day_after,
         contract=contract,
-        upstream={"day1-0": 10, "day2-0": 10},
+        upstream=upstream,
         drain_state=_clean_drain_state(),
     )
     assert bad_day["accounted"] is False
@@ -1017,3 +1076,589 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
     assert "## Reconciliation Audit" in summary
     assert "leg=True" in summary and "tgt=False" in summary
     assert "logs=5000/5000" in summary
+
+
+@pytest.mark.unit
+def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Findings 1-3: upstream attempt checks, probe degradation, and drain leaks via unit & real entrypoints."""
+    import asyncio
+    from argparse import Namespace
+    from unittest.mock import MagicMock
+
+    from benchmark.streaming import run as streaming_run
+    from benchmark.throughput import run as throughput_run
+
+    contract = UsageContract.standard_synthetic(frames=4, price_per_million="1")
+    owners = [("alice", 8, "p")]
+    req_ok = {
+        "id": "u-1",
+        "account": 0,
+        "status": 200,
+        "result": "ok",
+        "frames_seen": 4,
+        "saw_done": True,
+        "finish_unix_us": 100,
+    }
+    log_ok = {
+        "request_id": "srv-1",
+        "user_id": "alice",
+        "kid": "8",
+        "client": "u-1",
+        "status_code": 200,
+        "amount": 20,
+        "prompt_tokens": 16,
+        "completion_tokens": 4,
+        "estimated": False,
+        "has_content": False,
+    }
+    after_ok = {
+        ("user", "alice"): (1, 20),
+        ("key", "8"): (1, 20),
+        ("scope", "pd:"): (1, 20),
+        ("scope", "pm:"): (1, 20),
+    }
+    samples_ok = {
+        "detail_enabled": True,
+        "charges": {"u-1": [[8, 20]]},
+        "writes": {"srv-1": 200},
+        "request_id_map": {"u-1": ["srv-1"]},
+        "busy": [],
+        "cancelled": {},
+        "unattributed_charges": 0,
+    }
+    attempt_ok = _ok_attempt("u-1", prompt_tokens=16, completion_tokens=4, frames_sent=4)
+
+    # Finding 1a: Retry chain (attempt 1=503/http_error, attempt 2=200/ok) passes with multi_attempt=1.
+    retry_pass = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples=samples_ok,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream=[
+            _ok_attempt(
+                "u-1",
+                attempt_seq=1,
+                endpoint_alias="primary",
+                status=503,
+                outcome="http_error",
+                frames_sent=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                usage_reported=False,
+            ),
+            _ok_attempt(
+                "u-1",
+                attempt_seq=2,
+                endpoint_alias="fallback",
+                status=200,
+                outcome="ok",
+                frames_sent=4,
+                prompt_tokens=16,
+                completion_tokens=4,
+                usage_reported=True,
+            ),
+        ],
+        drain_state=_clean_drain_state(),
+    )
+    assert retry_pass["accounted"] is True
+    assert retry_pass["upstream_attempts"] == 2
+    assert retry_pass["multi_attempt_requests"] == 1
+
+    # Finding 1b: Missing upstream event, final leg 500, wrong usage, duplicate seq, gapped seq, unknown id, None upstream.
+    for label, bad_upstream, expected_accounted, expected_key in [
+        ("missing_all", [], False, "missing_upstream"),
+        (
+            "final_500",
+            [{**attempt_ok, "status": 500, "outcome": "http_error"}],
+            False,
+            "upstream_attempt_status",
+        ),
+        ("wrong_usage", [{**attempt_ok, "completion_tokens": 99}], False, "upstream_attempt_usage"),
+        (
+            "missing_usage",
+            [{**attempt_ok, "usage_reported": False}],
+            False,
+            "upstream_attempt_usage",
+        ),
+        ("wrong_frames", [{**attempt_ok, "frames_sent": 3}], False, "upstream_attempt_frames"),
+        ("dup_seq", [attempt_ok, attempt_ok], False, "duplicate_upstream_attempt"),
+        ("gap_seq", [{**attempt_ok, "attempt_seq": 2}], False, "upstream_attempt_sequence"),
+        (
+            "unknown_id",
+            [
+                attempt_ok,
+                _ok_attempt("ghost-99", prompt_tokens=16, completion_tokens=4, frames_sent=4),
+            ],
+            False,
+            "unexpected_upstream_attempt",
+        ),
+        ("none_upstream", None, None, "missing_upstream_events"),
+        ("legacy_dict_only", {"u-1": 50}, None, "missing_full_upstream_attempt_events"),
+    ]:
+        res = reconcile_trial(
+            requests=[req_ok],
+            logs=[log_ok],
+            samples=samples_ok,
+            owners=owners,
+            before_counters={},
+            after_counters=after_ok,
+            contract=contract,
+            upstream=bad_upstream,
+            drain_state=_clean_drain_state(),
+        )
+        assert res["accounted"] is expected_accounted, label
+        if expected_accounted is False:
+            assert res["issues"][expected_key] >= 1, label
+        else:
+            assert expected_key in res["missing_evidence"], label
+
+    # Finding 2: Degraded probe (deleted writes / deleted request_id_map / empty maps / light mode / unattributed charge).
+    no_writes_key = {k: v for k, v in samples_ok.items() if k != "writes"}
+    res_no_writes = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples=no_writes_key,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream=[attempt_ok],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_no_writes["accounted"] is None
+    assert "missing_probe_writes" in res_no_writes["missing_evidence"]
+
+    no_req_map_key = {k: v for k, v in samples_ok.items() if k != "request_id_map"}
+    res_no_req_map = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples=no_req_map_key,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream=[attempt_ok],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_no_req_map["accounted"] is None
+    assert "missing_probe_request_id_map" in res_no_req_map["missing_evidence"]
+
+    empty_maps = {**samples_ok, "writes": {}, "request_id_map": {}}
+    res_empty_maps = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples=empty_maps,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream=[attempt_ok],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_empty_maps["accounted"] is False
+    assert res_empty_maps["issues"]["missing_write_ack"] == 1
+    assert res_empty_maps["issues"]["missing_request_id_map"] == 1
+
+    res_light_clean = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples={"detail_enabled": False, "charges": {}, "writes": {}, "request_id_map": {}},
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        request_probe="light",
+        upstream=[attempt_ok],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_light_clean["accounted"] is None
+    assert "light_probe_missing_per_request_charges" in res_light_clean["missing_evidence"]
+
+    res_unattr = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples={**samples_ok, "unattributed_charges": 1},
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream=[attempt_ok],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_unattr["accounted"] is False
+    assert res_unattr["issues"]["unattributed_charge"] == 1
+
+    # Finding 3: Real-entrypoint negative tests through streaming_run._finish_streaming_trial_audit.
+    records_file = tmp_path / "stream_records.json"
+    events_file = tmp_path / "stream_mock_events.json"
+    records_file.write_text(json.dumps([req_ok]), encoding="utf-8")
+    events_file.write_text(json.dumps([attempt_ok]), encoding="utf-8")
+
+    fake_db = MagicMock()
+    good_post_tel = {
+        "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+        "upstream_http": {"acquired": 0},
+        "db_pools": {"request_pool": {"in_use": 0}},
+    }
+    good_win_tel = {"log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0}}
+    good_progress = {
+        "reserved": 0,
+        "logs": {"finished": True},
+        "ledgers": [{"confirmed": True, "finished": True}],
+    }
+
+    async def _fake_post_snap(
+        _db: Any, _last_id: int
+    ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
+        return after_ok, [log_ok], 0
+
+    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+
+    # 3a. Streaming entrypoint: leaked upstream_http.acquired=2 -> accounted=False.
+    monkeypatch.setattr(
+        streaming_run,
+        "_wait_backend_drain",
+        lambda _gw, _mock: (
+            good_progress,
+            {"active_streams": 0},
+            {**good_post_tel, "upstream_http": {"acquired": 2}},
+            0.05,
+            False,
+        ),
+    )
+    monkeypatch.setattr(streaming_run.harness, "_http_json", lambda _url, **_kw: samples_ok)
+    st_leak, _, _ = streaming_run._finish_streaming_trial_audit(
+        db_handle=fake_db,
+        gw_url="http://127.0.0.1:9999",
+        mock_url="http://127.0.0.1:9998",
+        last_log_id=0,
+        before_counters={},
+        owners=owners,
+        records_path=records_file,
+        mock_events_path=events_file,
+        contract=contract,
+        request_probe="detail",
+        window_tel=good_win_tel,
+    )
+    assert st_leak["accounted"] is False
+    assert st_leak["issues"]["leaked_upstream_http_connections"] == 2
+
+    # 3b. Streaming entrypoint: missing log_queue fields -> accounted=None (NOT filled with 0!).
+    monkeypatch.setattr(
+        streaming_run,
+        "_wait_backend_drain",
+        lambda _gw, _mock: (
+            good_progress,
+            {"active_streams": 0},
+            {"upstream_http": {"acquired": 0}, "db_pools": {"request_pool": {"in_use": 0}}},
+            0.05,
+            False,
+        ),
+    )
+    st_missing, _, _ = streaming_run._finish_streaming_trial_audit(
+        db_handle=fake_db,
+        gw_url="http://127.0.0.1:9999",
+        mock_url="http://127.0.0.1:9998",
+        last_log_id=0,
+        before_counters={},
+        owners=owners,
+        records_path=records_file,
+        mock_events_path=events_file,
+        contract=contract,
+        request_probe="detail",
+        window_tel={},
+    )
+    assert st_missing["accounted"] is None
+    assert "missing_log_queue_state" in st_missing["missing_evidence"]
+
+    # Partial log_queue missing dropped_window -> also accounted=None, never zero-filled.
+    monkeypatch.setattr(
+        streaming_run,
+        "_wait_backend_drain",
+        lambda _gw, _mock: (
+            good_progress,
+            {"active_streams": 0},
+            {
+                "log_queue": {"qsize": 0},
+                "upstream_http": {"acquired": 0},
+                "db_pools": {"request_pool": {"in_use": 0}},
+            },
+            0.05,
+            False,
+        ),
+    )
+    st_partial, _, _ = streaming_run._finish_streaming_trial_audit(
+        db_handle=fake_db,
+        gw_url="http://127.0.0.1:9999",
+        mock_url="http://127.0.0.1:9998",
+        last_log_id=0,
+        before_counters={},
+        owners=owners,
+        records_path=records_file,
+        mock_events_path=events_file,
+        contract=contract,
+        request_probe="detail",
+        window_tel={"log_queue": {"qsize": 0}},
+    )
+    assert st_partial["accounted"] is None
+    assert "missing_log_queue_dropped_window" in st_partial["missing_evidence"]
+
+    # 3c. Streaming entrypoint: empty mock_events file (deleted upstream) -> accounted=False.
+    events_file.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(
+        streaming_run,
+        "_wait_backend_drain",
+        lambda _gw, _mock: (good_progress, {"active_streams": 0}, good_post_tel, 0.05, False),
+    )
+    st_no_ev, _, _ = streaming_run._finish_streaming_trial_audit(
+        db_handle=fake_db,
+        gw_url="http://127.0.0.1:9999",
+        mock_url="http://127.0.0.1:9998",
+        last_log_id=0,
+        before_counters={},
+        owners=owners,
+        records_path=records_file,
+        mock_events_path=events_file,
+        contract=contract,
+        request_probe="detail",
+        window_tel=good_win_tel,
+    )
+    assert st_no_ev["accounted"] is False
+    assert st_no_ev["issues"]["missing_upstream"] == 1
+
+    # 3d. Real-entrypoint negative test through throughput_run.trial (deleted mock, light probe, missing drain field).
+    class _FakeProc:
+        def __init__(self, stdout_file: Any, row_payload: list[dict[str, Any]]) -> None:
+            self.returncode: int | None = None
+            stdout_file.write(json.dumps(row_payload).encode("utf-8"))
+            stdout_file.flush()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeDb:
+        async def fetchval(self, sql: str, *_a: Any) -> int:
+            return 0
+
+        async def fetch(self, sql: str, *_a: Any) -> list[dict[str, Any]]:
+            if "FROM api_logs" in sql:
+                return [
+                    {
+                        "request_id": "srv-tp-1",
+                        "user_id": "alice",
+                        "kid": "8",
+                        "client": "tp-0",
+                        "status_code": 200,
+                        "amount": 17,
+                        "prompt_tokens": 16,
+                        "completion_tokens": 1,
+                        "estimated": False,
+                        "has_content": False,
+                        "billing_day": "2026-12-25",
+                    }
+                ]
+            return []
+
+    class _FakeRss:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {"steady_rss_mb": 100.0}
+
+        def timeline(self) -> list[Any]:
+            return []
+
+    tp_rows = [
+        {
+            "ID": "tp-0",
+            "Account": 0,
+            "Result": "ok",
+            "Status": 200,
+            "Plan": 0,
+            "Dispatch": 5,
+            "Sent": 10,
+            "End": 100,
+            "Finish": 100,
+            "Active": 1,
+            "FramesSeen": 0,
+            "SawDone": False,
+        }
+    ]
+
+    async def _run_tp_entrypoint(
+        *,
+        post_tel: dict[str, Any],
+        probe_samples: dict[str, Any],
+        mock_events: list[dict[str, Any]],
+        request_probe: str = "detail",
+    ) -> dict[str, Any]:
+        async def _fake_exec(*_cmd: str, **kw: Any) -> _FakeProc:
+            return _FakeProc(kw["stdout"], tp_rows)
+
+        tel_calls = 0
+
+        async def _fake_get(url: str, method: str = "GET") -> dict[str, Any]:
+            nonlocal tel_calls
+            if url.endswith("/__bench__/begin"):
+                return {"mode": "local"}
+            if url.endswith("/__bench__/progress"):
+                return {
+                    "reserved": 0,
+                    "scheduled": 1,
+                    "logs": {"finished": True},
+                    "ledgers": [{"confirmed": True, "finished": True}],
+                }
+            if url.endswith("/__bench__/telemetry"):
+                tel_calls += 1
+                if tel_calls == 1:
+                    return good_win_tel
+                return post_tel
+            if url.endswith("/__bench__/samples"):
+                return {
+                    **probe_samples,
+                    "timeline": [],
+                    "us": {},
+                }
+            if url.endswith("/__mock__/drain"):
+                return {
+                    "active_streams": 0,
+                    "dropped_timings": 0,
+                    "dropped_events": 0,
+                    "timings_us": {"tp-0": 50} if mock_events else {},
+                    "events": mock_events,
+                }
+            return {}
+
+        async def _fake_snapshot(_mon: Any, _db: str) -> dict[str, int]:
+            return {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0}
+
+        async def _fake_counters(_db: Any, *, bucketed: bool = True) -> dict[Any, tuple[int, int]]:
+            if not _fake_counters.called:  # type: ignore[attr-defined]
+                _fake_counters.called = True  # type: ignore[attr-defined]
+                return {}
+            return {
+                ("user", "alice", "2026-12-25"): (1, 17),
+                ("key", "8", "2026-12-25"): (1, 17),
+                ("scope", "p", "d:2026-12-25"): (1, 17),
+                ("scope", "p", "m:2026-12"): (1, 17),
+            }
+
+        _fake_counters.called = False  # type: ignore[attr-defined]
+
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float) -> None:
+            await orig_sleep(0)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr(throughput_run, "get", _fake_get)
+        monkeypatch.setattr(throughput_run, "snapshot", _fake_snapshot)
+        monkeypatch.setattr(throughput_run, "snapshot_counters", _fake_counters)
+        monkeypatch.setattr(
+            throughput_run,
+            "db_stats",
+            lambda *_a: {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0},
+        )
+        monkeypatch.setattr(throughput_run.base, "_RssPoller", _FakeRss)
+        monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
+
+        args = Namespace(
+            frames=0,
+            frame_interval_ms=0.0,
+            size=64,
+            store_full_content=False,
+            price_per_million="1",
+            request_probe=request_probe,
+            slo_ms=200.0,
+            mode="local",
+            db="bench_test",
+            analytics=0,
+            limit=100,
+            keys=tmp_path / "keys.txt",
+            pid=1234,
+            block=None,
+            load_cpu="",
+            shared_cpus=False,
+            output=tmp_path,
+        )
+        return await throughput_run.trial(
+            args,
+            Path("/bin/true"),
+            "http://127.0.0.1:9998",
+            1.0,
+            1.0,
+            "tp",
+            gw="http://127.0.0.1:9999",
+            db=_FakeDb(),
+            mon=_FakeDb(),
+            owners=owners,
+        )
+
+    tp_attempt_ok = _ok_attempt("tp-0", prompt_tokens=16, completion_tokens=1, frames_sent=0)
+    tp_samples_ok = {
+        "detail_enabled": True,
+        "charges": {"tp-0": [[8, 17]]},
+        "writes": {"srv-tp-1": 150},
+        "request_id_map": {"tp-0": ["srv-tp-1"]},
+        "busy": [],
+        "cancelled": {},
+        "unattributed_charges": 0,
+    }
+
+    # Throughput entrypoint: clean run passes.
+    tp_clean = asyncio.run(
+        _run_tp_entrypoint(
+            post_tel=good_post_tel, probe_samples=tp_samples_ok, mock_events=[tp_attempt_ok]
+        )
+    )
+    assert tp_clean["accounted"] is True
+
+    # Throughput entrypoint: deleted mock events -> accounted=False (Finding 1).
+    tp_no_mock = asyncio.run(
+        _run_tp_entrypoint(post_tel=good_post_tel, probe_samples=tp_samples_ok, mock_events=[])
+    )
+    assert tp_no_mock["accounted"] is False
+    assert tp_no_mock["audit"]["issues"]["missing_upstream"] == 1
+
+    # Throughput entrypoint: light mode -> accounted=None, never True (Finding 2).
+    tp_light = asyncio.run(
+        _run_tp_entrypoint(
+            post_tel=good_post_tel,
+            probe_samples={
+                "detail_enabled": False,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+            },
+            mock_events=[tp_attempt_ok],
+            request_probe="light",
+        )
+    )
+    assert tp_light["accounted"] is None
+
+    # Throughput entrypoint: missing upstream_http field -> accounted=None (Finding 3).
+    tp_missing_tel = asyncio.run(
+        _run_tp_entrypoint(
+            post_tel={
+                "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+                "db_pools": {"request_pool": {"in_use": 0}},
+            },
+            probe_samples=tp_samples_ok,
+            mock_events=[tp_attempt_ok],
+        )
+    )
+    assert tp_missing_tel["accounted"] is None
+    assert "missing_upstream_http_acquired" in tp_missing_tel["audit"]["missing_evidence"]
