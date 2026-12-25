@@ -34,6 +34,34 @@ describe('buildRequest', () => {
     });
   });
 
+  it.each(['chat', 'responses', 'messages'] as const)(
+    'omits all controls on Auto for %s',
+    (api) => {
+      const body = buildRequest(api, OPTIONS);
+      for (const key of ['thinking', 'reasoning', 'reasoning_effort', 'output_config']) {
+        expect(body).not.toHaveProperty(key);
+        for (const { value } of CODE_LANGUAGES) {
+          expect(buildCode(value, api, 'https://test', OPTIONS)).not.toContain(key);
+        }
+      }
+    },
+  );
+
+  it('uses the protocol-specific Off switch in requests and copied examples', () => {
+    const options = { ...OPTIONS, reasoningEffort: 'none' };
+    expect(buildRequest('chat', options)).toMatchObject({ reasoning_effort: 'none' });
+    expect(buildRequest('responses', options)).toMatchObject({ reasoning: { effort: 'none' } });
+    const body = buildRequest('messages', options);
+    expect(body).toMatchObject({ thinking: { type: 'disabled' } });
+    expect(body).not.toHaveProperty('output_config');
+    for (const { value } of CODE_LANGUAGES) {
+      const code = buildCode(value, 'messages', 'https://test', options);
+      expect(code).toContain('thinking');
+      expect(code).toContain('"type": "disabled"');
+      expect(code).not.toContain('effort');
+    }
+  });
+
   it('sends the reasoning effort in each format shape', () => {
     const options = { ...OPTIONS, reasoningEffort: 'high' };
     expect(buildRequest('chat', options)).toMatchObject({ reasoning_effort: 'high' });

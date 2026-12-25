@@ -16,10 +16,11 @@ run as (see ``model_auth``).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from serving.model_access import model_access_denial
-from serving.model_effort_capabilities import model_effort_domain
+from serving.model_effort_capabilities import model_reasoning
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -27,6 +28,13 @@ if TYPE_CHECKING:
 # Agents drive chat surfaces; an embedding model would "resolve" and then be
 # useless, so it is excluded from both the picker and the validation.
 _AGENT_MODEL_TYPE = "chat"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCatalog:
+    """Route references captured before the first asynchronous access check."""
+
+    routes: dict[str, Any]
 
 
 async def _route_allows(
@@ -65,7 +73,10 @@ async def agent_visible_models(
     """
     visible: list[str] = []
     seen: set[str] = set()
-    for _model_id, route in tuple(router_exec.routes.items()):
+    routes = router_exec.routes
+    if not isinstance(router_exec, AgentCatalog):
+        routes = dict(routes)
+    for route in routes.values():
         configs = [adapter.config for adapter, _ in route.adapters]
         if not configs:
             continue
@@ -93,8 +104,8 @@ def agent_model_reasoning_efforts(router_exec: Any, models: Sequence[str]) -> di
     answer this at all. One shape for both, so the picker cannot render an
     empty control in either case.
 
-    Use the same intersection as the public model listings. An unknown
-    route or an empty intersection leaves the model out of this mapping.
+    Use the public listing's published levels. An empty or unknown domain
+    leaves the model out of this mapping.
 
     Args:
         router_exec: Model registry.
@@ -103,7 +114,15 @@ def agent_model_reasoning_efforts(router_exec: Any, models: Sequence[str]) -> di
     Returns:
         ``{model_id: [values]}`` for those models declaring a domain.
     """
+    return agent_model_reasoning(router_exec, models)[0]
+
+
+def agent_model_reasoning(
+    router_exec: Any, models: Sequence[str]
+) -> tuple[dict[str, list[str]], dict[str, str | None]]:
+    """Read levels and strict defaults together for the already authorized models."""
     efforts: dict[str, list[str]] = {}
+    defaults: dict[str, str | None] = {}
     for model_id in models:
         route = getattr(router_exec, "routes", {}).get(model_id)
         if route is None:
@@ -112,9 +131,9 @@ def agent_model_reasoning_efforts(router_exec: Any, models: Sequence[str]) -> di
         # endpoint whose actual job is the model list, so a route that cannot
         # account for its adapters costs the caller one absent effort domain —
         # not the catalog, and not the job that was about to be created.
-        declared = model_effort_domain(
-            adapter for adapter, _ in getattr(route, "adapters", None) or ()
-        )
-        if declared:
-            efforts[model_id] = declared
-    return efforts
+        reasoning = model_reasoning(route)
+        if reasoning.levels:
+            efforts[model_id] = reasoning.levels
+        if reasoning.policy is not None:
+            defaults[model_id] = reasoning.policy.default_effort
+    return efforts, defaults

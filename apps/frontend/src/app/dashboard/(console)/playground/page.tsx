@@ -133,6 +133,10 @@ function createSession(id: string, defaultModelId = ''): PlaygroundSession {
   };
 }
 
+function effortLabel(effort: string) {
+  return effort === 'none' ? 'Off' : effort;
+}
+
 function getSessionTitle(session: PlaygroundSession): string {
   const first = session.messages.find((m) => m.role === 'user')?.content.trim();
   if (first) {
@@ -387,10 +391,11 @@ export default function PlaygroundPage() {
   const temp = session?.temperature ?? 0.7;
   const maxTok = session?.maxTokens ?? 4096;
   const reasoningEffort = session?.reasoningEffort ?? null;
-  const reasoningEfforts = models.find((model) => model.id === modelId)?.reasoning_efforts ?? [];
   const msgs = session?.messages ?? NO_MESSAGES;
   const input = session?.input || '';
   const model = models.find((m) => m.id === modelId) ?? null;
+  const reasoningEfforts = model?.reasoning_efforts ?? [];
+  const defaultEffort = model?.default_effort;
   const selectedProvider = session?.selectedProvider ?? null;
   const modelProviders = model?.providers ?? [];
   const sessionServers = session?.servers ?? NO_SERVERS;
@@ -1588,7 +1593,7 @@ export default function PlaygroundPage() {
                   />
                 </div>
 
-                {reasoningEfforts.length > 0 && (
+                {(reasoningEfforts.length > 0 || defaultEffort) && (
                   <div className="mt-4">
                     <label htmlFor="playground-reasoning-effort" className={fieldLabel}>
                       Reasoning effort
@@ -1603,10 +1608,26 @@ export default function PlaygroundPage() {
                       }
                       disabled={activeStreaming}
                       options={[
-                        { value: '', label: 'Default' },
-                        ...reasoningEfforts.map((effort) => ({ value: effort, label: effort })),
+                        {
+                          value: '',
+                          label: defaultEffort ? `Auto (${effortLabel(defaultEffort)})` : 'Auto',
+                        },
+                        ...reasoningEfforts.map((effort) => ({
+                          value: effort,
+                          label: effortLabel(effort),
+                        })),
                       ]}
                     />
+                    {!reasoningEffort &&
+                      defaultEffort &&
+                      !reasoningEfforts.includes(defaultEffort) && (
+                        <p role="status" className="mt-1.5 text-xs text-amber-700">
+                          The default is temporarily unavailable.{' '}
+                          {reasoningEfforts.length
+                            ? 'Choose another level or retry later.'
+                            : 'Retry later.'}
+                        </p>
+                      )}
                   </div>
                 )}
               </section>

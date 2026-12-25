@@ -270,7 +270,11 @@ function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
 function withModelLevels(routes: ProviderRoute[], fresh: ProviderRoute): ProviderRoute[] {
   return routes.map((route) =>
     route.model_id === fresh.model_id
-      ? { ...route, model_reasoning_efforts_published: fresh.model_reasoning_efforts_published }
+      ? {
+          ...route,
+          model_reasoning_efforts_published: fresh.model_reasoning_efforts_published,
+          model_reasoning_coverage: fresh.model_reasoning_coverage,
+        }
       : route,
   );
 }
@@ -2554,6 +2558,20 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     if (failure) toast.error(`Restore failed: ${failure}`);
   };
 
+  // Weight writes return a weight row without the updated reasoning coverage.
+  // Refresh only this model, including after a partially successful bulk save.
+  const refreshCoverage = async (model: string) => {
+    try {
+      const { routes } = await listProviderRoutes();
+      replaceModelRoutes(
+        model,
+        routes.filter((route) => route.model_id === model),
+      );
+    } catch {
+      toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
+    }
+  };
+
   // The runtime override goes, and the route is back on its configured weight.
   const resetWeight = async (route: ProviderRoute) => {
     const key = weightKeyFor(route);
@@ -2564,6 +2582,12 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           const updated = await clearRouteWeight(route.model_id, route.endpoint_id);
           replaceRouteWeight(updated);
           dropWeightDraft(key);
+          if (
+            route.model_reasoning_coverage &&
+            (effectiveWeightFor(route) === 0 || updated.effective_weight === 0)
+          ) {
+            await refreshCoverage(route.model_id);
+          }
           toast.success(`Cleared ${route.endpoint_id} weight override.`);
           void loadOffloadRoutes();
         } finally {
@@ -2685,6 +2709,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
             },
           );
         } finally {
+          if (
+            pending.some(
+              ({ route, before, weight }) =>
+                route.model_reasoning_coverage && (before === 0 || weight === 0),
+            )
+          ) {
+            await refreshCoverage(model);
+          }
           void loadOffloadRoutes();
         }
         toast.success(
@@ -3707,8 +3739,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                   disabled={confirmation.busy}
                   effort={{
                     mappable: true,
-                    // A new route joins the model's others: their shared levels.
                     modelLevels: createTargetRoutes[0]?.model_reasoning_efforts_published,
+                    coverage: createTargetRoutes[0]?.model_reasoning_coverage,
+                    draftLocal: createForm.deploymentType === 'self_hosted',
                     defaultMap: selectedEffortPreset?.reasoning_effort_map,
                     presetLabel: selectedEffortPreset?.label,
                     onRestore:
@@ -4358,6 +4391,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                         ? (selectedLegacyEffort?.reasoning_efforts_published ?? null)
                         : (editingRoute.reasoning_efforts_published ?? null),
                       modelLevels: editingRoute.model_reasoning_efforts_published,
+                      coverage: editingRoute.model_reasoning_coverage,
+                      original: editingRoute,
+                      draftLocal: editDeploymentType === 'self_hosted',
                       defaultMap: editCapabilityDefaults.reasoning_effort_map,
                       presetLabel:
                         editEffortTargetChanged && !hasConfiguredEffortDefault

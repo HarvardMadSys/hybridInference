@@ -936,6 +936,16 @@ async def test_strict_stopped_default_does_not_downgrade_or_block_low(gateway, s
     policy = services.live_routing_table.resolve("overlap").reasoning_policy
     assert policy.supported_efforts == ("low",)
     assert policy.default_effort == "high"
+    models = (await gw.get("/v1/models")).json()["data"]
+    assert next(m["reasoning"] for m in models if m["id"] == "overlap") == {
+        "supported_efforts": ["low"],
+        "default_effort": "high",
+    }
+    _mount_playground(gw)
+    items = (await gw.get("/internal/playground/models")).json()["models"]
+    item = next(m for m in items if m["id"] == "overlap")
+    assert item["default_effort"] == "high"
+    assert item["reasoning_efforts"] == ["low"]
     for level in (None, "high"):
         response = await gw.post(*_request(surface, "overlap", level, stream=True))
         assert response.status_code == 503, response.text
@@ -1246,6 +1256,68 @@ def _mount_playground(gateway):
     app.include_router(playground.router)
     app.dependency_overrides[playground._require_internal] = lambda: USER
     app.dependency_overrides[playground.get_current_user] = lambda: USER
+
+
+@pytest.mark.asyncio
+async def test_completion_only_model_cannot_advertise_chat_efforts(gateway):
+    from serving.model_catalog import agent_visible_models
+
+    # A completion-only engine may inherit a map, but it has no chat template.
+    register_models_text(
+        gateway.router,
+        f"""
+models:
+  - id: base-engine
+    name: Base
+    model_type: completion
+    route:
+      - kind: vllm
+        base_url: {gateway.primary.url}
+        reasoning_effort_map: {{high: high}}
+""",
+    )
+    _mount_playground(gateway)
+    models = {m["id"]: m for m in (await gateway.get("/v1/models")).json()["data"]}
+    assert models["base-engine"]["supported_features"] == ["completions"]
+    assert models["base-engine"]["reasoning"] is None
+    anthropic = await gateway.get("/v1/models", {"anthropic-version": "2023-06-01"})
+    assert "base-engine" not in {m["id"] for m in anthropic.json()["data"]}
+    pg = await gateway.get("/internal/playground/models")
+    assert "base-engine" not in {m["id"] for m in pg.json()["models"]}
+    assert "base-engine" not in await agent_visible_models(gateway.router, user_ctx=USER)
+
+
+@pytest.mark.asyncio
+async def test_strict_catalog_uses_published_contract_on_every_surface(playground_gateway):
+    from serving.model_catalog import agent_model_reasoning
+
+    gw = playground_gateway
+    levels = ["none", "high", "low", "max"]
+    # A later config edit must not change any listing before publication.
+    gw.router.routes["overlap"].adapters[0][0].config.reasoning_effort_map = {"other": "low"}
+    models = {m["id"]: m for m in (await gw.get("/v1/models")).json()["data"]}
+    assert models["overlap"]["reasoning"] == {"supported_efforts": levels, "default_effort": "high"}
+    assert models["partial-fallback"]["reasoning"]["default_effort"] is None
+    assert models["mapped"]["reasoning"] == {"supported_efforts": ["low", "high", "max"]}
+    anthropic = await gw.get("/v1/models", {"anthropic-version": "2023-06-01"})
+    model = next(m for m in anthropic.json()["data"] if m["id"] == "overlap")
+    assert model["capabilities"]["effort"] == {
+        "supported": True,
+        "low": {"supported": True},
+        "medium": {"supported": False},
+        "high": {"supported": True},
+        "xhigh": {"supported": False},
+        "max": {"supported": True},
+    }
+    pg = {m["id"]: m for m in (await gw.get("/internal/playground/models")).json()["models"]}
+    assert pg["overlap"]["reasoning_efforts"] == levels
+    assert pg["overlap"]["default_effort"] == "high"
+    assert pg["partial-fallback"]["default_effort"] is None
+    assert "default_effort" not in pg["mapped"]
+    assert not pg["overlap"]["providers"]
+    efforts, defaults = agent_model_reasoning(gw.router, ["overlap", "mapped"])
+    assert efforts == {"overlap": levels, "mapped": ["low", "high", "max"]}
+    assert defaults == {"overlap": "high"}
 
 
 @pytest.mark.asyncio

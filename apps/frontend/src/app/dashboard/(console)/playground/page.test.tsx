@@ -31,7 +31,7 @@ vi.mock('@/lib/api/client', () => ({
   },
 }));
 
-import { chooseOption } from '@/test-utils/select';
+import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 
 import PlaygroundPage from './page';
 
@@ -1280,6 +1280,71 @@ describe('PlaygroundPage', () => {
     expect(
       fetchWithAuth.mock.calls.some(([, path]) => path === '/internal/playground/responses'),
     ).toBe(true);
+  });
+
+  it('warns about a stopped default without silently choosing another level', async () => {
+    fetchWithAuth.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'example',
+            name: 'Example',
+            provider: 'example',
+            providers: [],
+            reasoning_efforts: ['low'],
+            default_effort: 'high',
+          },
+        ],
+      }),
+    });
+    render(<PlaygroundPage />);
+    const picker = await screen.findByRole('combobox', { name: 'Reasoning effort' });
+    expect(picker).toHaveTextContent('Auto (high)');
+    expect(screen.getByText(/The default is temporarily unavailable/)).toBeVisible();
+    openOptions(picker);
+    expect(optionLabels()).toEqual(['Auto (high)', 'low']);
+    chooseOption('Reasoning effort', 'low');
+    expect(screen.queryByText(/The default is temporarily unavailable/)).toBeNull();
+  });
+
+  it('shows the strict default, preserves order and sends Off after changing API', async () => {
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) =>
+      path === '/internal/playground/models'
+        ? {
+            ok: true,
+            json: async () => ({
+              models: [
+                {
+                  id: 'glm-4.6',
+                  name: 'GLM 4.6',
+                  provider: 'zai',
+                  providers: [],
+                  reasoning_efforts: ['none', 'high', 'low', 'max'],
+                  default_effort: 'high',
+                },
+              ],
+            }),
+          }
+        : sseResponse([
+            'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"fast reply"}}\n\n',
+          ]),
+    );
+    render(<PlaygroundPage />);
+    const picker = await screen.findByRole('combobox', { name: 'Reasoning effort' });
+    expect(picker).toHaveTextContent('Auto (high)');
+    openOptions(picker);
+    expect(optionLabels()).toEqual(['Auto (high)', 'Off', 'high', 'low', 'max']);
+    chooseOption('Reasoning effort', 'Off');
+    chooseOption('API', 'Anthropic Messages');
+    await sendPrompt('hi');
+    await screen.findByText('fast reply');
+    const call = fetchWithAuth.mock.calls.find(
+      ([, path]) => path === '/internal/playground/messages',
+    );
+    const body = JSON.parse((call?.[2] as { body: string }).body);
+    expect(body.thinking).toEqual({ type: 'disabled' });
+    expect(body).not.toHaveProperty('output_config');
   });
 
   it("offers the model's reasoning efforts and sends the chosen level", async () => {

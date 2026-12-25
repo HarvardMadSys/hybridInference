@@ -10705,6 +10705,89 @@ def _stored_capabilities(op_store) -> dict | None:
 
 
 @pytest.mark.asyncio
+async def test_admin_omits_effort_controls_for_completion_only_routes(admin_client):
+    client, _, router, _, _ = admin_client
+    for adapter, _ in router.routes["minimax-fast"].adapters:
+        adapter.config.model_type = "completion"
+        adapter.config.reasoning_effort_map = {"high": "high"}
+    listing = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    assert listing.status_code == 200, listing.text
+    rows = listing.json()["routes"]
+    assert rows
+    for row in rows:
+        assert row["reasoning_effort_mappable"] is False
+        assert row.get("reasoning_efforts_published") is None
+        assert row.get("model_reasoning_efforts_published") is None
+        assert "model_reasoning_coverage" not in row
+
+
+def test_coverage_uses_deployment_ownership_and_excludes_lab_and_disabled_routes():
+    from routing.routers import RouteConfig
+    from serving.routing_runtime.reasoning import compile_policy
+
+    def route_entry(eid, deployment, levels, **kwargs):
+        config = ModelConfig(
+            id="strict",
+            name="strict",
+            endpoint_id=eid,
+            provider="shared",
+            base_url="http://localhost:8000/v1",
+            deployment_type=deployment,
+            strict_reasoning=True,
+            reasoning_effort_map={level: level for level in levels},
+            **kwargs,
+        )
+        return OpenAICompatAdapter(config), 1
+
+    route = RouteConfig(
+        adapters=[
+            route_entry("local", "self_hosted", ["max", "high"]),
+            route_entry("cloud", "provider_api", ["none", "high"]),
+            route_entry("lab", "self_hosted", ["none"], route_metadata={"lab_machine": "lab"}),
+            route_entry("stopped", "provider_api", ["max", "low"]),
+        ]
+    )
+    policy = compile_policy(route, disabled=frozenset({"stopped"}))
+    assert provider_routes._reasoning_coverage(route, policy).model_dump() == {
+        "default_effort": None,
+        "levels": [
+            {"effort": "max", "local": 1, "cloud": 0},
+            {"effort": "high", "local": 1, "cloud": 1},
+            {"effort": "none", "local": 0, "cloud": 1},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_strict_admin_save_returns_coverage_from_the_new_publication(admin_client):
+    client, _, router, _, _ = admin_client
+    for adapter, _weight in router.routes["minimax-fast"].adapters:
+        adapter.config.strict_reasoning = True
+        adapter.config.default_reasoning_effort = "high"
+        adapter.config.reasoning_effort_map = {"high": "high"}
+    _resync_catalog_seeds(client.app.state.services)
+    response = await client.put(
+        EFFORT_CAPABILITIES_PATH,
+        json=_with_effort_map(DEFAULT_CAPABILITIES, {"none": "none", "high": "high"}),
+        headers=AUTH,
+    )
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["reasoning_included"] is True
+    assert row["model_reasoning_efforts_published"] == ["high", "none"]
+    assert row["model_reasoning_coverage"] == {
+        "default_effort": "high",
+        "levels": [
+            {"effort": "high", "local": 0, "cloud": 3},
+            {"effort": "none", "local": 0, "cloud": 1},
+        ],
+    }
+    listed = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    for sibling in listed.json()["routes"]:
+        assert sibling["model_reasoning_coverage"] == row["model_reasoning_coverage"]
+
+
+@pytest.mark.asyncio
 async def test_each_row_carries_the_levels_the_model_listing_publishes(admin_client):
     """A row also says what /v1/models lists for the whole model: the levels every route takes."""
     client, _op_store, route_executor, _routewise, _verify = admin_client
@@ -11240,6 +11323,15 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     assert current is not original
     assert model not in services.routing_retry_models
     assert current.reasoning_policy.supported_efforts == ("low",)
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    rows = {row["route_id"]: row for row in listing.json()["routes"]}
+    assert rows[FEATHERLESS]["reasoning_included"] is False
+    assert rows[CHUTES]["reasoning_included"] is True
+    for row in rows.values():
+        assert row["model_reasoning_coverage"] == {
+            "default_effort": "high",
+            "levels": [{"effort": "low", "local": 0, "cloud": 2}],
+        }
     # Rebuilding from the persisted state must also publish the restricted set.
     await services.routing_reconciler.reconcile_model(model, op_store=store)
     current = table.resolve(model)
@@ -11258,6 +11350,12 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     policy = restored.reasoning_policy
     assert "high" in policy.supported_efforts
     assert policy.scope(policy.resolve(ReasoningIntent()), restored.route) == {FEATHERLESS}
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    rows = {row["route_id"]: row for row in listing.json()["routes"]}
+    assert rows[FEATHERLESS]["reasoning_included"] is True
+    assert {"effort": "high", "local": 0, "cloud": 1} in rows[CHUTES]["model_reasoning_coverage"][
+        "levels"
+    ]
 
 
 @pytest.mark.asyncio

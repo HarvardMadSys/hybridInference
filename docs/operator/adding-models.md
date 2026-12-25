@@ -158,7 +158,7 @@ and check that `/v1/chat/completions` answers `400`.
   passes any level on while the route has no map. Record which are accepted and
   the median reasoning length over a few samples of a question that needs
   thought.
-- Set `reasoning_efforts` to the levels every route accepted; `/v1/models`
+- In the default mode, set `reasoning_efforts` to the levels every route accepted; `/v1/models`
   lists only those. `/v1/chat/completions` and `/v1/responses` don't enforce
   the list, so to refuse other levels or rename them, use a
   `reasoning_effort_map` that includes `medium` (OpenAI's default) and `high`
@@ -356,7 +356,10 @@ Anthropic shape (an `anthropic-version` header, or `/anthropic/v1/models`) as
 `capabilities.effort` with `supported` plus `{"supported": true|false}` for
 each of `low`, `medium`, `high`, `xhigh` and `max`.
 
-A value is listed only if every route delivers it. A route delivers:
+By default, the listing contains only levels that every route delivers.
+[Strict models](#strict-reasoning-selection) list the union of levels from
+enabled interactive routes in first-seen order. A route delivers the following
+levels in the default mode.
 
 1. the keys of its `reasoning_effort_map`;
 2. otherwise, on the OpenAI-compatible adapter (OpenRouter included) with
@@ -415,13 +418,27 @@ must use an OpenAI-compatible adapter with a map or matching preset.
 An optional model field, `default_reasoning_effort`, supplies a public level
 when neither the caller nor Auto supplies one. At least one configured non-lab
 route must support it. Disabling its last serving route or setting that
-route's weight to zero keeps the default configured. Requests that rely
-on that default receive 503 until a route returns. Other supported levels remain available.
+route's weight to zero keeps the default configured but removes it from
+the available levels. Requests that rely on that default receive 503 until
+a route returns. Other supported levels remain available.
 
 For example, a route with `"reasoning_effort_map": {"none":"none","high":"xhigh"}`
 accepts Off and High. A second route with only `{"high":"high"}` may serve High
 and cannot take an Off request, even after the first route fails. The public
-catalog still lists the levels shared by all routes.
+catalog lists both `none` and `high`. A disabled or batch-only lab route
+cannot add a choice to this list.
+
+The OpenAI listing includes `reasoning.default_effort` for strict models.
+A null value means there is no model default. Playground shows **Auto**
+to omit the control and **Off** only when `none` is offered. Off sends
+`reasoning_effort: "none"` in Chat, `reasoning.effort: "none"` in Responses,
+and `thinking: {"type": "disabled"}` in Messages. Anthropic listings keep
+their five effort flags and never include `none` as an effort level.
+
+In Admin, check **Reasoning coverage** before saving a mapping. A single
+route has no fallback for that level. A cloud-only level may incur provider
+charges. Counts describe configured coverage, independent of current health,
+request-specific restrictions and provider quotas.
 
 Declare `none` only after verifying the engine actually disables thinking.
 For endpoints with a different switch, set `reasoning_off_mode` on that route

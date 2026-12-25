@@ -48,7 +48,7 @@ from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import VALID_ROLES
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
-from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
+from serving.model_effort_capabilities import adapter_effort_domain, can_map_effort, model_reasoning
 from serving.reserved_models import reserved_for
 from serving.routing_runtime.compiler import (
     preserved_openrouter_pricing_from_prior as _runtime_preserved_openrouter_pricing,
@@ -120,9 +120,11 @@ from serving.routing_runtime.specs import (
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
     CreateProviderRouteRequest,
+    EffortCoverage,
     ListAllProviderRoutesResponse,
     ListOpenRouterProviderOptionsResponse,
     ListProviderRoutesResponse,
+    ModelReasoningCoverage,
     OpenRouterProviderOption,
     ProviderRouteApiKeyRef,
     ProviderRouteItem,
@@ -187,6 +189,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 
     from routing.model_router_registry import ModelRouterRegistry
+    from serving.routing_runtime.reasoning import CompiledReasoningPolicy
 
 router = APIRouter(prefix="/admin")
 logger = get_logger(__name__)
@@ -3543,6 +3546,29 @@ def _concurrency_limit_for_row(adapter, override_row: dict[str, Any] | None) -> 
     return _concurrency_limit_for_adapter(adapter)
 
 
+def _reasoning_coverage(route: Any, policy: CompiledReasoningPolicy) -> ModelReasoningCoverage:
+    """Count only the endpoints contributing to this published interactive union."""
+    local, cloud = set(), set()
+    for adapter, _ in route.adapters:
+        eid = endpoint_id_for_adapter(adapter)
+        if eid not in policy.enabled or is_lab_route(adapter):
+            continue
+        config = adapter.config
+        target = resolve_deployment_type(config.deployment_type, config.base_url)
+        (local if target == "self_hosted" else cloud).add(eid)
+    return ModelReasoningCoverage(
+        default_effort=policy.default_effort,
+        levels=[
+            EffortCoverage(
+                effort=level,
+                local=len(local & policy.endpoints[level]),
+                cloud=len(cloud & policy.endpoints[level]),
+            )
+            for level in policy.supported_efforts
+        ],
+    )
+
+
 async def _route_row(
     services,
     op_store,
@@ -3616,12 +3642,15 @@ async def _route_row(
     preset = inherited_effort_map(adapter.config)
     published = adapter_effort_domain(adapter)
     live_route = services.router.routes.get(model_id)
-    # What /v1/models lists for the model: only the levels every route delivers.
-    model_published = (
-        model_effort_domain(live_adapter for live_adapter, _ in live_route.adapters)
-        if live_route is not None
-        else None
-    )
+    reasoning = model_reasoning(live_route)
+    coverage = None
+    included = None
+    if reasoning.policy is not None:
+        policy = reasoning.policy
+        coverage = _reasoning_coverage(live_route, policy)
+        included = not removed and endpoint_id in policy.enabled and not is_lab_route(adapter)
+        if included:
+            published = list(policy.bindings[endpoint_id].contract.levels)
     overrides = getattr(live_route, CAPABILITY_OVERRIDES_ATTR, None) or {}
     saved_override = overrides.get(route_id)
     removed_has_override = bool(removed and isinstance(saved_override, dict))
@@ -3687,9 +3716,11 @@ async def _route_row(
         capabilities_overridden=(
             removed_has_override or isinstance(route_metadata.get(_CAPABILITY_BASELINE), dict)
         ),
-        reasoning_effort_mappable=bool(getattr(adapter, "forwards_reasoning_effort", False)),
+        reasoning_effort_mappable=can_map_effort(adapter),
         reasoning_efforts_published=published,
-        model_reasoning_efforts_published=model_published,
+        model_reasoning_efforts_published=reasoning.levels,
+        model_reasoning_coverage=coverage,
+        reasoning_included=included,
         reasoning_effort_source=effort_source,
         reasoning_effort_preset_label=(
             adapter.config.reasoning_effort_preset_label if uses_preset_baseline else None

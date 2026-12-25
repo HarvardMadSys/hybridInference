@@ -295,18 +295,90 @@ export type RouteEffortContext = {
   mappable: boolean;
   /** The public levels the live route offers clients now (`null`: unknown). */
   published?: string[] | null;
-  /**
-   * The public levels `/v1/models` lists for the whole model now: only those
-   * every route takes (`null`: none, while any route's levels are unknown).
-   * Omitted for a new model, which lists nothing yet.
-   */
+  /** Current public levels, omitted when creating a model. */
   modelLevels?: string[] | null;
+  coverage?: ProviderRoute['model_reasoning_coverage'];
+  original?: Pick<
+    ProviderRoute,
+    'reasoning_included' | 'reasoning_efforts_published' | 'self_hosted'
+  >;
+  draftLocal?: boolean;
   /** The map the route has without a console value, kept when no rows are set. */
   defaultMap?: EffortMap | null;
   presetLabel?: string | null;
   source?: ProviderRoute['reasoning_effort_source'];
   onRestore?: () => void;
 };
+
+function CoveragePreview({
+  context,
+  levels,
+}: {
+  context: RouteEffortContext;
+  levels: string[] | null | undefined;
+}) {
+  const { coverage, original, draftLocal } = context;
+  if (!coverage) return null;
+  const included = !original || original.reasoning_included;
+  // Replace only the edited route's contribution. The server counts every
+  // eligible route, including engines hidden from the generic route editor.
+  const counts = new Map(coverage.levels.map((row) => [row.effort, { ...row }]));
+  if (coverage.default_effort && !counts.has(coverage.default_effort)) {
+    counts.set(coverage.default_effort, { effort: coverage.default_effort, local: 0, cloud: 0 });
+  }
+  if (included && levels) {
+    for (const name of original?.reasoning_efforts_published ?? []) {
+      const row = counts.get(name);
+      if (row) row[original?.self_hosted ? 'local' : 'cloud']--;
+    }
+    for (const name of levels) {
+      const row = counts.get(name) ?? { effort: name, local: 0, cloud: 0 };
+      row[draftLocal ? 'local' : 'cloud']++;
+      counts.set(name, row);
+    }
+  }
+  return (
+    <div className="mt-2 rounded-lg border border-gray-200 p-3 text-[12px]">
+      <p className="font-medium text-gray-800">Reasoning coverage</p>
+      <p className="mt-1 text-gray-500">
+        {!included
+          ? 'This route does not serve interactive requests. Coverage stays unchanged.'
+          : levels
+            ? 'Estimated coverage with this mapping on enabled interactive routes.'
+            : 'Current coverage. An enabled route needs a mapping or preset.'}
+      </p>
+      <ul className="mt-2 space-y-1">
+        {Array.from(counts.values(), ({ effort, local, cloud }) => {
+          const total = local + cloud;
+          const isDefault = coverage.default_effort === effort;
+          const label = !total
+            ? isDefault
+              ? 'No route left for the default'
+              : 'No longer listed'
+            : [
+                local && `${local} local`,
+                cloud && `${cloud} cloud`,
+                !local && 'Cloud only',
+                total === 1 && 'Single route',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+          return (
+            <li key={effort} className="flex flex-wrap justify-between gap-x-3">
+              <span className="text-gray-800">
+                {effort}
+                {isDefault && ' (default)'}
+              </span>
+              <span className={total < 2 || !local ? 'text-amber-700' : 'text-gray-600'}>
+                {label}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
 
 function ReasoningEffortFields({
   idPrefix,
@@ -355,8 +427,8 @@ function ReasoningEffortFields({
       : defaultMap || context?.source === 'configured'
         ? 'Route configuration'
         : null;
-  const modelLevels = context?.modelLevels;
-  // A model lists only the levels every route takes, so a level this route
+  const modelLevels = context?.coverage ? undefined : context?.modelLevels;
+  // A legacy model lists only the levels every route takes, so a level this route
   // leaves out is one the model's listing loses.
   const dropped =
     levels && modelLevels ? modelLevels.filter((level) => !levels.includes(level)) : [];
@@ -381,6 +453,7 @@ function ReasoningEffortFields({
             : 'This route offers no effort choices. The model keeps its usual thinking behavior.'}
       </p>
       {source && <p className="mt-1 text-[11px] text-gray-500">{source}</p>}
+      {context?.coverage && !error && <CoveragePreview context={context} levels={levels} />}
       {modelLevels !== undefined && (
         <p className="mt-1 text-[11px] leading-5 text-gray-500">
           {modelLevels === null
