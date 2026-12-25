@@ -53,7 +53,6 @@ def op_store():
     )
     store.get_project_spend = AsyncMock(return_value=(1.5, 1.5))
     store.get_project_spend_amount = AsyncMock(return_value=(Decimal("10.077"), Decimal("10.077")))
-    store.count_project_keys = AsyncMock(return_value=1)
     store.list_account_keys = AsyncMock(
         return_value=[
             {

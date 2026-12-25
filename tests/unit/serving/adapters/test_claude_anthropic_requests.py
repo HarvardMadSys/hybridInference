@@ -21,7 +21,9 @@ from aiohttp import web
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
+from serving.adapters.dispatch_watch import DispatchRecord
 from serving.http import AsyncHTTPClient
+from serving.utils import context as req_ctx
 
 pytestmark = pytest.mark.asyncio
 
@@ -33,7 +35,7 @@ class Upstream:
         self.requests: list[dict[str, Any]] = []
         self.reply: Any = {}
         self.status = 200
-        self.sse: list[dict[str, Any]] | None = None
+        self.sse: list[dict[str, Any] | str] | None = None
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.requests.append(
@@ -43,7 +45,10 @@ class Upstream:
             return web.Response(status=self.status, text=json.dumps(self.reply))
         if self.sse is not None:
             body = "".join(
-                f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in self.sse
+                f"data: {event}\n\n"
+                if isinstance(event, str)
+                else f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                for event in self.sse
             )
             return web.Response(text=body, content_type="text/event-stream")
         return web.json_response(self.reply)
@@ -211,11 +216,7 @@ async def test_a_system_parameter_wins_over_system_messages(upstream, kind, mode
     assert upstream.sent["system"] == "from the parameter"
 
 
-@pytest.mark.parametrize(
-    ("kind", "mode"),
-    # Anthropic streaming is left out: it does not pass top_k on (fixed separately).
-    [p for p in PATHS if p.id != "anthropic-stream"],
-)
+@pytest.mark.parametrize(("kind", "mode"), PATHS)
 async def test_top_k_is_passed_only_to_a_model_that_declares_it(upstream, kind, mode):
     await _send(kind, mode, upstream, USER, top_k=40)
     declared = upstream.requests.pop()["json"]
@@ -275,14 +276,29 @@ async def test_vertex_none_with_tool_history_preserves_tools_and_history(upstrea
     assert sent["messages"][1]["content"][0]["type"] == "tool_result"
 
 
-@pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_vertex_parallel_tool_calls_false_disables_parallel_tool_use(upstream, mode):
-    await _send("claude", mode, upstream, USER, tools=TOOLS, parallel_tool_calls=False)
+@pytest.mark.parametrize(
+    ("choice", "sent"),
+    [
+        pytest.param(None, {"type": "auto", "disable_parallel_tool_use": True}, id="omitted"),
+        pytest.param("required", {"type": "any", "disable_parallel_tool_use": True}, id="required"),
+        pytest.param(
+            {"type": "function", "function": {"name": "weather"}},
+            {"type": "tool", "name": "weather", "disable_parallel_tool_use": True},
+            id="function",
+        ),
+        # Anthropic's "none" has no such field.
+        pytest.param("none", {"type": "none"}, id="none"),
+    ],
+)
+@pytest.mark.parametrize(("kind", "mode"), PATHS)
+async def test_parallel_tool_calls_false_disables_parallel_tool_use(
+    upstream, kind, mode, choice, sent
+):
+    await _send(
+        kind, mode, upstream, USER, tools=TOOLS, tool_choice=choice, parallel_tool_calls=False
+    )
 
-    assert upstream.sent["tool_choice"] == {
-        "type": "auto",
-        "disable_parallel_tool_use": True,
-    }
+    assert upstream.sent["tool_choice"] == sent
 
 
 @pytest.mark.parametrize(
@@ -339,6 +355,53 @@ async def test_a_chat_stream_counts_input_reported_at_its_end(upstream, kind):
         "total_tokens": 1507,
         "cache_read_tokens": 300,
     }
+
+
+async def _reported(kind: str, upstream: Upstream) -> list[dict[str, Any] | None]:
+    """What a chat stream has reported at its first text and at its end, and the usage it sends."""
+    record = DispatchRecord()
+    with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+        stream = _adapter(kind, upstream).stream_chat_completion(USER)
+        await anext(stream)
+        at_first = record.reported_usage
+        rest = [chunk async for chunk in stream]
+    return [at_first, record.reported_usage, _data_chunks(rest)[-1]["usage"]]
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_chat_stream_reports_its_counts_as_it_reads_them(upstream, kind):
+    """For billing one that is cut off: its prompt from the start, its output from the end."""
+    events = _text_events()
+    events[0]["message"]["usage"] = {
+        "input_tokens": 1200,
+        "cache_read_input_tokens": 30_000,
+        "cache_creation_input_tokens": 5_000,
+        "output_tokens": 1,  # a placeholder
+    }
+    events[-2]["usage"] = {"output_tokens": 7}
+    upstream.sse = events
+
+    prompt = {"prompt_tokens": 36_200, "cache_read_tokens": 30_000, "cache_write_tokens": 5_000}
+    whole = {**prompt, "completion_tokens": 7, "total_tokens": 36_207}
+    assert await _reported(kind, upstream) == [prompt, whole, whole]
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_chat_stream_reports_no_prompt_its_start_did_not_count(upstream, kind):
+    upstream.sse = _late_usage_events()
+
+    at_first, at_the_end, sent = await _reported(kind, upstream)
+
+    assert at_first is None
+    assert at_the_end == sent
+
+
+async def test_a_whole_message_sent_as_the_stream_reports_all_its_counts(upstream):
+    """As Vertex answers a stream request at times."""
+    upstream.reply = _message_reply()
+
+    whole = {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+    assert (await _reported("claude", upstream))[:2] == [whole, whole]
 
 
 @pytest.mark.parametrize("late", [True, False], ids=["reported-at-end", "zero-at-end"])
@@ -592,10 +655,9 @@ def _tool_events(stop_reason: str | None, partial_json: str = "{}") -> list[dict
     ("stop_reason", "finish_reason"),
     [
         ("end_turn", "tool_calls"),
-        (None, "tool_calls"),  # the upstream closed before saying why
         ("max_tokens", "length"),  # a truncated call must not look complete
     ],
-    ids=["end-turn", "no-stop-reason", "max-tokens"],
+    ids=["end-turn", "max-tokens"],
 )
 async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reason, finish_reason):
     upstream.sse = _tool_events(stop_reason)
@@ -607,8 +669,8 @@ async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reaso
 
 @pytest.mark.parametrize(
     ("stop_reason", "arguments"),
-    [("tool_use", "{}"), (None, "{}"), ("max_tokens", "")],
-    ids=["tool-use", "no-stop-reason", "max-tokens"],
+    [("tool_use", "{}"), ("max_tokens", "")],
+    ids=["tool-use", "max-tokens"],
 )
 async def test_a_streamed_call_without_arguments_carries_an_empty_object(
     upstream, stop_reason, arguments
@@ -624,6 +686,48 @@ async def test_a_streamed_call_without_arguments_carries_an_empty_object(
         for call in chunk["choices"][0]["delta"].get("tool_calls") or []
     ]
     assert call["function"] == {"name": "weather", "arguments": arguments}
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize(
+    ("events", "relayed"),
+    [
+        (_text_events()[:1], []),
+        (_text_events("Partial ans")[:3], ["Partial ans"]),
+        (_tool_events(None), []),
+    ],
+    ids=["no-output", "text", "tool-call"],
+)
+async def test_a_stream_that_closes_before_its_answer_ended_fails(upstream, kind, events, relayed):
+    """The router falls back from an error, and the client is not told ``stop``."""
+    upstream.sse = events
+    chunks = []
+
+    with pytest.raises(aiohttp.ClientError, match="without a terminal finish_reason"):
+        async for chunk in _adapter(kind, upstream).stream_chat_completion(USER):
+            chunks.append(chunk)
+
+    assert [chunk["choices"][0]["delta"].get("content") for chunk in chunks] == relayed
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize(
+    "end",
+    [
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+        {"type": "message_stop"},
+        "[DONE]",
+    ],
+    ids=["stop-reason", "message-stop", "done"],
+)
+async def test_any_one_sign_of_the_end_completes_a_stream(upstream, kind, end):
+    """A compatible server may send only one of them."""
+    upstream.sse = [*_text_events("Whole answer")[:4], end]
+
+    chunks = [c async for c in _adapter(kind, upstream).stream_chat_completion(USER)]
+
+    assert _data_chunks(chunks)[-1]["choices"][0]["finish_reason"] == "stop"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])

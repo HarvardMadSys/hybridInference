@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 
-from serving.servers import app as app_module, restart
+from serving.servers import restart
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +88,8 @@ def test_exit_for_restart_flushes_logging_then_exits_with_the_restart_status(
 async def test_lifespan_exits_for_a_requested_restart_after_shutdown(
     monkeypatch, requested
 ) -> None:
+    from serving.servers import app as app_module
+
     order: list[str] = []
     services = object()
 

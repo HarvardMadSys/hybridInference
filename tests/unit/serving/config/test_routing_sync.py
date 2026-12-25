@@ -20,7 +20,7 @@ from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
-from serving.config import live, revisions
+from serving.config import app_config, live, revisions
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.route_states import RouteState, RouteStateResolver
@@ -174,7 +174,7 @@ async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore
     reconcile = AsyncMock()
     services = SimpleNamespace(
         router=SimpleNamespace(routes={"one": object(), "removed": object()}),
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        operational_store=Store(Database()),
         model_router_transition_locks={},
         routing_reconciler=_stub_reconciler(reconcile),
     )
@@ -201,6 +201,42 @@ async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     sync = RoutingSynchronizer(services, SimpleNamespace(acquire=lambda: Context(conn)))
     assert not await sync.refresh(model_id="one")
     assert sync.state == "failed" and sync.version is None
+
+
+async def test_housekeeping_retries_late_removals_and_catalog_retirement():
+    """Late removals wait for route states that were read, and run once they succeed."""
+    states = SimpleNamespace(
+        ready=False, load_all=AsyncMock(side_effect=[RuntimeError("database unavailable"), True])
+    )
+    removals = AsyncMock(side_effect=[RuntimeError("route table busy"), None])
+    retire = AsyncMock(side_effect=[RuntimeError("catalog unreadable"), None, None, None])
+    services = SimpleNamespace(route_state_resolver=states)
+    sync = RoutingSynchronizer(
+        services, None, late_route_removals=removals, retire_catalog_models=retire
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    removals.assert_not_awaited()  # never on a guessed (empty) snapshot
+
+    for _ in range(3):
+        states.ready = True
+        await sync._run_periodic_housekeeping(changed=False)
+
+    assert removals.await_count == 2  # the failed pass is retried, a completed one is not
+    assert [call.args for call in retire.await_args_list] == [(services,)] * 4
+
+
+async def test_housekeeping_reports_zeroed_routes_only_after_a_change():
+    router, report = object(), Mock()
+    sync = RoutingSynchronizer(
+        SimpleNamespace(router=router), None, report_weight_divergence=report
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    report.assert_not_called()
+
+    await sync._run_periodic_housekeeping(changed=True)
+    report.assert_called_once_with(router)
 
 
 async def test_unconfigured_reconciler_fails_explicitly_without_delaying_revocation(monkeypatch):
@@ -346,7 +382,7 @@ class Store:
     async def list_weight_overrides_for_model(self, _model_id):
         return []
 
-    async def list_all_provider_route_states(self):
+    async def list_provider_route_states_for_model(self, _model_id):
         return []
 
     async def list_disabled_providers(self):
@@ -423,19 +459,30 @@ class Connection:
     async def fetchrow(self, _sql, _source):
         return {"epoch": "epoch", "revision": self.db.revision, "contracts": {}}
 
-    async def fetch(self, _sql):
-        return [{"model_id": key, "revision": value} for key, value in self.db.revisions.items()]
+    async def fetch(self, sql, wanted=None):
+        if "site_settings" in sql:
+            settings = self.db.settings.items()
+            return [{"key": key, "value": value} for key, value in settings if key in wanted]
+        return [
+            {"model_id": key, "revision": value}
+            for key, value in self.db.revisions.items()
+            if wanted is None or key in wanted
+        ]
 
     async def fetchval(self, _sql, model_id):
         return self.db.ahead.get(model_id, self.db.revisions.get(model_id))
 
 
 class Pool:
+    """The database's connections, for the refresh and, as a config store, for a model's read."""
+
     def __init__(self, db: Database) -> None:
         self.db = db
 
     def acquire(self):
         return Context(Connection(self.db))
+
+    connection = acquire
 
 
 @pytest.fixture
@@ -447,6 +494,7 @@ async def world(monkeypatch):
     monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     db = Database()
+    app_config.attach(Pool(db))
     router = FixedRouter()
     dynamic_keys.register_known_provider("chutes")
     for model_id, port in CATALOG:

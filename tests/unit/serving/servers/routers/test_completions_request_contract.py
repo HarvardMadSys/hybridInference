@@ -8,6 +8,8 @@ Each test is about the gateway's own behaviour, so no provider is contacted:
 - Every sampling and tool parameter a caller sets reaches the adapter, except
   ``logprob_token_ids`` a route that may serve the request would drop: that
   request is a 400 before any adapter is called.
+- Tools are the client's to run. Any other type of tool is a 400 before any
+  adapter is called.
 - A malformed ``usage`` block from an upstream does not fail a request that
   succeeded: an unreadable count is billed as 0 and logged.
 - When the gateway buffers an upstream stream for a non-streaming caller, an
@@ -29,6 +31,7 @@ from openai.types import CompletionUsage
 
 from routing.routers import FixedRouter, ProviderPinError
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.config import provider_names
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
@@ -166,6 +169,17 @@ async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, st
     assert alpha.calls == []
 
 
+async def test_a_pin_to_an_assigned_kind_reaches_its_provider(monkeypatch):
+    monkeypatch.setattr(provider_names, "_PROVIDER_BY_KIND", {"beta_plan": "beta"})
+    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
+    app = _app(monkeypatch, [alpha, beta], user=_user(admin=True))
+
+    for _ in range(4):
+        assert (await _post(app, headers={"X-Route-Pin": "beta_plan"})).status_code == 200
+
+    assert (len(alpha.calls), len(beta.calls)) == (0, 4)
+
+
 async def test_with_auth_disabled_the_caller_is_an_admin_and_may_pin(monkeypatch):
     """By design (``verify_api_key``): no auth means an anonymous admin.
 
@@ -252,6 +266,44 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
     [received] = alpha.calls
     assert received["temperature"] == 0.3
     assert not set(_PARAMS) - {"temperature"} & set(received)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("tool", "named"),
+    [
+        ({"type": "web_search"}, "'web_search'"),
+        ({"type": "builtin_function", "function": {"name": "f"}}, "'builtin_function'"),
+        ({"type": ["function"], "function": {"name": "f"}}, "['function']"),
+        ({"name": "f"}, "None"),
+    ],
+)
+async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named, stream):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, stream=stream, tools=[*_PARAMS["tools"], tool])
+
+    assert response.status_code == 400
+    assert f"tools.1: tool type {named} is not supported" in response.json()["error"]["message"]
+    assert alpha.calls == []
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        {"type": "custom", "custom": {"name": "f"}},
+        {"function": {"name": "f"}},
+    ],
+)
+async def test_a_custom_tool_or_a_function_without_a_type_reaches_the_adapter(monkeypatch, tool):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, tools=[tool])
+
+    assert response.status_code == 200, response.text
+    assert alpha.calls[0]["tools"] == [tool]
 
 
 async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkeypatch):

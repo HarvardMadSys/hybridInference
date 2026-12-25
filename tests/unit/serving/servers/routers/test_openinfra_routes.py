@@ -17,8 +17,10 @@ from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings, settings
 from serving.openinfra import config, dashboard
 from serving.servers.deps import get_db_pool, get_operational_store, verify_admin_access
+from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import openinfra, site_config
 from serving.servers.routers.admin import openinfra as admin_openinfra
+from serving.storage import pools
 from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
 from tests.fixtures.application_documents import seed_site
 
@@ -226,6 +228,58 @@ async def test_a_large_history_is_rendered_in_turns_after_its_connection_is_rele
     assert set(held_while_encoding) == {0}
     # Ten slices of 500 points, and a turn for everyone else after each.
     assert turns >= 10
+
+
+@pytest.mark.asyncio
+async def test_histories_take_turns_and_leave_the_other_connections_free(
+    monkeypatch, tmp_path, builds, caplog
+):
+    """One without a turn waits without a connection, then is told when to ask again."""
+    _publish(monkeypatch, tmp_path)
+    monkeypatch.setattr(pools, "HISTORY_READ_WAIT_SEC", 0.05)
+    finish = asyncio.Event()
+    held = peak = 0
+
+    @asynccontextmanager
+    async def acquire():
+        nonlocal held, peak
+        held += 1
+        peak = max(peak, held)
+        try:
+            yield FakeConn()
+        finally:
+            held -= 1
+
+    async def slow_history(conn, hours, **kwargs):
+        await finish.wait()
+        return {"grain_ms": 60_000, "gpu": [], "sglang": [], "cpu": []}
+
+    monkeypatch.setattr(dashboard, "build_history", slow_history)
+    db = MagicMock()
+    db.acquire = acquire
+    app = _app(db)
+    install_exception_handlers(app)
+    paths = [f"/public-openinfra/history?hours={hours}" for hours in (0.25, 0.5, 1, 2, 3)]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        reads = [asyncio.create_task(client.get(path)) for path in paths]
+        # The first two have their turn and wait for `finish`; the others are refused.
+        await asyncio.wait(reads[2:], timeout=10)
+        refused = [read.result() for read in reads if read.done()]
+        held_by_histories = peak
+        live = await client.get("/public-openinfra")
+        finish.set()
+        await asyncio.gather(*reads)
+        again = [await client.get(path) for path in paths]
+
+    assert held_by_histories == pools.OPENINFRA_HISTORIES_MAX == 2
+    # The live figures do not wait behind the histories.
+    assert live.status_code == 200
+    assert [resp.status_code for resp in refused] == [503] * 3
+    assert {resp.headers["retry-after"] for resp in refused} == {"1"}
+    # A full house is not a fault of the database: a line each, no traceback.
+    assert not [record for record in caplog.records if record.exc_info]
+    # The turns came back, and no refusal was kept.
+    assert [resp.status_code for resp in again] == [200] * len(paths)
 
 
 @pytest.mark.asyncio
@@ -679,6 +733,15 @@ async def test_ingest_stores_a_snapshot(monkeypatch, headers):
         ({"node": {"hostname": "x"}}, "node.id is required"),
         ({"node": {"id": "a"}, "gpus": [{"index": 1.5}]}, "gpu.index must be"),
         ({"sglang": {"server": {"id": "e"}}}, "sglang requires metrics or prometheus text"),
+        (
+            {
+                "sglang": {
+                    "server": {"id": "e"},
+                    "prometheus": "\n".join(f'vllm:x{{model_name="m{i}"}} 1' for i in range(17)),
+                }
+            },
+            "sglang.prometheus names more than 16 models",
+        ),
     ],
 )
 async def test_ingest_refuses_a_body_of_the_wrong_shape(monkeypatch, body, message):

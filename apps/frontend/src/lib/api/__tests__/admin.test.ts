@@ -1663,8 +1663,6 @@ describe('routewise decisions client', () => {
           range: '7d',
           bucket_seconds: 21600,
           total_requests: 512,
-          unattributed_requests: 3,
-          lp_status_counts: { optimal: 498, cheapest_fallback: 14 },
           selection_share: [
             {
               endpoint: 'minimax-fast:openrouter[wandb]-api',
@@ -1677,7 +1675,6 @@ describe('routewise decisions client', () => {
             hedge_rate: 0.1875,
             backup_won: 61,
             backup_win_rate: 0.6354,
-            median_hedge_delay_ms: 975.0,
           },
           buckets: [
             {
@@ -1695,13 +1692,10 @@ describe('routewise decisions client', () => {
 
     expect(out.bucket_seconds).toBe(21600);
     expect(out.total_requests).toBe(512);
-    expect(out.unattributed_requests).toBe(3);
-    expect(out.lp_status_counts).toEqual({ optimal: 498, cheapest_fallback: 14 });
     expect(out.selection_share[0].endpoint).toBe('minimax-fast:openrouter[wandb]-api');
     expect(out.hedge_summary.hedged).toBe(96);
     expect(out.hedge_summary.hedge_rate).toBeCloseTo(0.1875);
     expect(out.hedge_summary.backup_win_rate).toBeCloseTo(0.6354);
-    expect(out.hedge_summary.median_hedge_delay_ms).toBe(975.0);
     expect(out.buckets[0].counts['minimax-fast:openrouter[wandb]-api']).toBe(10);
     expect(out.buckets[0].hedge).toEqual({
       not_hedged: 10,

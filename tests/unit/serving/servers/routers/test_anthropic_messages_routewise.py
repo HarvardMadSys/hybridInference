@@ -37,6 +37,7 @@ from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers import anthropic_messages, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
+from serving.spend_ledger import ledger_for
 
 MODEL = "glm-5.3-flash"
 
@@ -287,8 +288,7 @@ async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_
             assert status == 200, raw
             assert "from-cheap" in body_or_text
             await asyncio.wait_for(logged.wait(), 3)
-            if anthropic_messages._cost_increment_tasks:
-                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            await ledger_for(op_store).flush()
     finally:
         await comp_logger.stop()
 
@@ -365,8 +365,7 @@ async def test_messages_routewise_retries_pre_first_token_failure_without_duplic
                 assert raw.count("event: message_start") == 1
                 assert raw.count("event: message_stop") == 1
             await asyncio.wait_for(logged.wait(), 3)
-            if anthropic_messages._cost_increment_tasks:
-                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            await ledger_for(op_store).flush()
     finally:
         await comp_logger.stop()
 
@@ -413,8 +412,7 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
             assert status == 200, raw
             assert "baseline-ok" in body_or_text
             await asyncio.wait_for(logged.wait(), 3)
-            if anthropic_messages._cost_increment_tasks:
-                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            await ledger_for(op_store).flush()
     finally:
         await comp_logger.stop()
 
@@ -498,8 +496,7 @@ async def test_nimbus_offload_dispatches_through_cloud_pool(
             assert "cloud-cheap" in body_or_text
             assert '"nimbus"' not in raw
             await asyncio.wait_for(logged.wait(), 3)
-            if anthropic_messages._cost_increment_tasks:
-                await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            await ledger_for(op_store).flush()
             if tracker._background_tasks:
                 await asyncio.gather(*tracker._background_tasks)
     finally:
@@ -1010,7 +1007,7 @@ async def test_messages_nimbus_fixed_cancel(monkeypatch, sent, fallback, timeout
                 with pytest.raises(asyncio.CancelledError):
                     await task
             await asyncio.wait_for(logged.wait(), 3)
-            await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            await ledger_for(op).flush()
     finally:
         await logger.stop()
         await router.stop()

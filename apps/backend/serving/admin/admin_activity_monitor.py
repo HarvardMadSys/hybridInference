@@ -18,14 +18,15 @@ sends up to two cards to the configured Slack or WeCom channel
   action in :data:`DANGEROUS_ACTIONS`, an account given the admin or internal
   role it did not have, an administrator's role taken away or an
   administrator suspended, an account with the admin or internal role
-  reactivated, resumed or approved, a change to a setting in
-  :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
-  a route pointed at a new target, or an experiment started or widened, or
+  reactivated, resumed or approved, a change to a setting that needs the
+  administrator's confirmation, a model created or removed or a route
+  pointed at a new target, or an experiment started or widened, or
   experiments turned on or their limits raised, by an administrator or the
-  admin token. Refused attempts count too. So does ``ADMIN_EMAILS`` giving an
-  account the admin role, which no administrator did: the gateway records it
-  as the system (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a
-  card names it ``ADMIN_EMAILS``, with no address.
+  admin token. Refused attempts count too, and so does any refused
+  confirmation. So does ``ADMIN_EMAILS`` giving an account the admin role,
+  which no administrator did: the gateway records it as the system
+  (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a card names it
+  ``ADMIN_EMAILS``, with no address.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -65,6 +66,11 @@ from typing import TYPE_CHECKING, Any
 
 from serving.admin.daily_alert_report import _moment, _plural
 from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.config import app_config
+from serving.config.runtime_settings import (
+    RUNTIME_SETTINGS_REGISTRY,
+    runtime_setting_security_relevant,
+)
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import AlertSeverity, alert_on_transition, configured_sink
 from serving.storage.audit_schema import insert_audit_row
@@ -134,11 +140,16 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "reveal_key": "revealed an API key",
     "export_requests": "exported request logs",
     "batch.requests.read": "read a batch's prompts and answers",
+    "batch.files.download": "downloaded a batch file",
+    "batch.results.read": "read a batch's results",
+    "batch.results.download": "downloaded a batch's results",
     "config.backup": "downloaded a configuration backup",
     "config.restore": "restored a configuration backup",
     "add_provider_key": "added a provider key",
     "delete_provider_key": "deleted a provider key",
     "remove_provider_env_key": "removed a provider key set in the environment",
+    "set_provider_key_min_role": "changed which roles a provider key serves",
+    "set_provider_env_key_min_role": "changed which roles a provider key serves",
     "provider_definition.create": "added a provider definition",
     "provider_definition.update": "changed a provider definition",
     "provider_definition.delete": "deleted a provider definition",
@@ -146,6 +157,9 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     "routing.provider_routes.candidate.create": "added a route to a model",
     # With its overrides, its required role among them.
     "routing.provider_routes.model.delete": "removed a model",
+    # Whose sign-ups are approved without an administrator.
+    "signup_domain.add": "added a domain to the signup allowlist",
+    "signup_domain.remove": "removed a domain from the signup allowlist",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",
@@ -155,6 +169,10 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     ADMIN_EMAILS_PROMOTION: "gave an account the admin role",
 }
 
+#: A guarded change whose confirmation was refused; its details name the change
+#: (``serving.servers.routers.admin.reauthentication``).
+_CONFIRMATION_REFUSED = "confirmation.refused"
+
 #: Route saves that are dangerous when they send a model's requests somewhere:
 #: a new model's first route, and an edit that changed a route's target (a
 #: runtime route's audit row says ``verified``, as the save checked the new
@@ -162,6 +180,9 @@ DANGEROUS_ACTIONS: dict[str, str] = {
 _MODEL_CREATE = "routing.provider_routes.model.create"
 _ROUTE_EDIT = "routing.provider_routes.candidate.update"
 _CATALOG_ROUTE_EDIT = "routing.provider_routes.update"
+#: The check such a save makes of its new target. A refused confirmation of the
+#: save is audited as the check it did not make (``confirmation_refused``).
+_ROUTE_CHECK = "routing.provider_routes.verify"
 #: The Nimbus saves that can do the same, by what each one points elsewhere.
 #: Their audit rows say ``target_changed`` too, by the rule that decides
 #: whether the save is confirmed.
@@ -174,33 +195,6 @@ _NIMBUS_EDITS = {
 #: users' requests in shadow (``serving.servers.routers.admin.experiments``).
 _EXPERIMENT_SAVES = frozenset({"experiments.create", "experiments.update"})
 _EXPERIMENT_SETTINGS = "experiments.settings"
-
-#: Settings whose change is dangerous: where alerts go, who may sign in or sign
-#: up and how, and which addresses the gateway believes. A change to any
-#: secret setting is dangerous too. Compared upper-case.
-SENSITIVE_SETTINGS: frozenset[str] = frozenset(
-    {
-        "ALERTS_ENABLED",
-        "ALERT_RULES",
-        "SLACK_WEBHOOK_URL",
-        "SLACK_ALERTS_WEBHOOK_URL",
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "SSO_PROVIDERS",
-        "ADMIN_EMAILS",
-        "ADMIN_TWO_FACTOR_REQUIRED",
-        "USER_AUTH_ENABLED",
-        "SIGNUP_ENABLED",
-        "SIGNUP_REQUIRE_EMAIL_VERIFICATION",
-        "TRUST_PROXY_HEADERS",
-        "TRUSTED_PROXIES",
-        "TRUST_CLOUDFLARE_HEADERS",
-        "TRUSTED_CLOUDFLARE_NETWORKS",
-        "TRUST_X_REAL_IP",
-        "TRUSTED_DIRECT_CLIENT_NETWORKS",
-        "CORS_ALLOWED_ORIGINS",
-        "ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS",
-    }
-)
 
 #: Roles whose grant is dangerous, and so is giving back an account that has one.
 RAISED_ROLES = frozenset({"admin", "internal"})
@@ -264,7 +258,8 @@ def new_address_findings(
     ``action``. ``who`` is ``user:<id>`` for an account and ``token`` for the
     admin token. *known* maps each ``who`` to the address keys it used in the
     lookback. An event whose address has no key (it was not recorded) is
-    never new.
+    never new. Findings come in the order of their first event, but failed
+    attempts after everything that got in.
     """
     events = [(row["at"], True, row) for row in sign_ins]
     events += [(row["at"], False, row) for row in actions]
@@ -288,12 +283,13 @@ def new_address_findings(
             use.failures += 1
         if is_sign_in and use.client is None and row.get("user_agent"):
             use.client = row["user_agent"]
-    findings = [
-        Finding(use.first_at, _describe_use(labels[who], who, key, use))
+    # Failed attempts last: a card lists the first MAX_LISTED, and they must not
+    # take the place of a sign-in or an action.
+    ordered = sorted(
+        (not (use.sign_ins or use.actions), use.first_at, _describe_use(labels[who], who, key, use))
         for (who, key), use in uses.items()
-    ]
-    findings.sort(key=lambda finding: (finding.at, finding.text))
-    return findings
+    )
+    return [Finding(at, text) for _, at, text in ordered]
 
 
 def _describe_use(label: str, who: str, key: str, use: _Use) -> str:
@@ -315,6 +311,17 @@ def _describe_use(label: str, who: str, key: str, use: _Use) -> str:
     return text
 
 
+def _needs_confirming(key: str) -> bool:
+    """Whether the setting *key* (upper-case) changes only once an administrator confirms.
+
+    Decided by the rules the settings routes themselves ask by, so that a card
+    leaves out no setting they guard.
+    """
+    if key.lower() in RUNTIME_SETTINGS_REGISTRY:
+        return runtime_setting_security_relevant(key.lower())
+    return app_config.security_relevant(key)
+
+
 def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str | None:
     """What an audited action did, when it is dangerous; None when it is not."""
     if action in DANGEROUS_ACTIONS:
@@ -324,6 +331,8 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     # a status change (with the role the same request sets, if it sets one), a
     # resume and an approval; absent from older rows.
     held = details.get("role")
+    if action == _CONFIRMATION_REFUSED:
+        return f"tried a guarded change: {_clip(str(details.get('action')))}"
     if action == "update_user":
         values = details.get("values")
         values = values if isinstance(values, dict) else {}
@@ -349,7 +358,9 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         if details.get("required_role", "admin") != "admin" or details.get("reserved_for"):
             return "created a model that accounts other than administrators may use"
         return "created a model with a route to its target"
-    if action == _ROUTE_EDIT and details.get("verified") is True:
+    if (action == _ROUTE_EDIT and details.get("verified") is True) or (
+        action == _ROUTE_CHECK and details.get("confirmation_refused") is True
+    ):
         return "pointed a route at a new target"
     # A row from before ``target_changed`` was recorded cannot tell a limit
     # edit from a new target, so it is reported.
@@ -373,7 +384,7 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     if action in _SETTING_VERBS:
         key = str(details.get("key") or "").upper()
         secret = details.get("changed") is True or details.get("marked_secret") is True
-        if key in SENSITIVE_SETTINGS or (secret and key):
+        if key and (secret or _needs_confirming(key)):
             return f"{_SETTING_VERBS[action]} the setting {key}"
     return None
 
@@ -391,7 +402,10 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
         description = dangerous_description(row["action"], row["details"])
         if description is None:
             continue
-        target = f" ({row['target_label']})" if row.get("target_label") else ""
+        label = row.get("target_label")
+        if label and row["action"] == _CONFIRMATION_REFUSED and label in description:
+            label = None  # A refused confirmation names its account in its own words.
+        target = f" ({label})" if label else ""
         refused = ", refused," if row["success"] is False else ""
         where = (
             ""

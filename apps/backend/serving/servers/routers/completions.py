@@ -45,6 +45,7 @@ from serving.config.batch_routes import (
     batch_route_refusal,
     batch_scope_paused,
 )
+from serving.config.provider_names import current_provider_name
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.experiments.edge import capture_for
@@ -53,7 +54,7 @@ from serving.model_access import ModelAccessDenial, model_access_denial, route_c
 from serving.pricing import require_route_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.protocols.reasoning import InvalidReasoning, ReasoningIntent, parse_reasoning
-from serving.protocols.request_limits import chat_limit_problem
+from serving.protocols.request_limits import TooManyValues, chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.protocols.text_completions import (
     SURFACE as TEXT_COMPLETION_SURFACE,
@@ -86,6 +87,7 @@ from serving.servers.deps import (
     get_pricing_lookup,
     get_router,
 )
+from serving.servers.middleware.body_limit import too_large_detail
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions_cost import charge_kwargs
@@ -134,7 +136,7 @@ from serving.utils.token_utils import (
     sanitize_usage,
     usage_count,
 )
-from serving.utils.tokens import estimate_prompt_tokens_bounded
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -595,9 +597,10 @@ def _finalize_cancelled_reply(
             tool_texts: tuple[str, ...] = ()
             if isinstance(tools, list) and tools:
                 with contextlib.suppress(TypeError, ValueError):
-                    tool_texts = (json.dumps(tools),)
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
             prompt_tokens = estimate_prompt_tokens_bounded(
-                calls.pending_messages, extra_texts=tool_texts
+                calls.pending_messages,
+                extra_texts=(*tool_texts, *tool_and_reasoning_texts(calls.pending_messages)),
             )
             usages.append(
                 {
@@ -1196,6 +1199,8 @@ async def execute_chat(
     # Element counts first: validation and every later step cost per element,
     # and the byte limit alone admits millions of them (serving/protocols/request_limits.py).
     limit_problem = chat_limit_problem(body)
+    if isinstance(limit_problem, TooManyValues):
+        raise HTTPException(413, too_large_detail(limit_problem))
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)
     try:
@@ -1619,6 +1624,8 @@ async def execute_chat(
     pin_provider = ctx.origin.headers.get("X-Route-Pin")
     if pin_provider and not user_ctx.get("is_admin", False):
         pin_provider = None  # silently ignore for non-admin
+    if pin_provider:
+        pin_provider = current_provider_name(pin_provider.strip())
 
     # Typed routing context. Enriched once the adapter response surfaces its
     # ``_routing`` dict via ``merge_adapter_routing``. Frozen — every

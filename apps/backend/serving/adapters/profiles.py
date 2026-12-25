@@ -287,7 +287,10 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
 
     # Pass 2: rebuild the history with orphans filtered or downgraded.
     normalized: list[dict[str, Any]] = []
+    governing = -1  # the latest message that is not a tool result
     for i, msg in enumerate(messages):
+        if msg.get("role") != "tool":
+            governing = i
         if i in kept_ids_by_index:
             kept_ids = kept_ids_by_index[i]
             tool_calls = msg["tool_calls"]
@@ -309,10 +312,7 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
                     stripped["content"] = ""
                 normalized.append(stripped)
         elif msg.get("role") == "tool":
-            governing = i - 1
-            while governing >= 0 and messages[governing].get("role") == "tool":
-                governing -= 1
-            if governing >= 0 and msg.get("tool_call_id") in kept_ids_by_index.get(governing, ()):
+            if msg.get("tool_call_id") in kept_ids_by_index.get(governing, ()):
                 normalized.append(msg)
             else:
                 content = msg.get("content")

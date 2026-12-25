@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.protocols.request_limits import MAX_MESSAGES
+from serving.protocols.request_limits import MAX_BODY_VALUES, MAX_MESSAGES
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
@@ -333,6 +333,32 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
 
 
 @pytest.mark.asyncio
+async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_counted(
+    responses_client,
+):
+    """Two turns, each within the bound: the second continues the first, which the store keeps."""
+
+    def call(call_id: str) -> dict[str, Any]:
+        arguments = json.dumps({"rows": [0] * (MAX_BODY_VALUES // 3)})
+        return {"type": "function_call", "call_id": call_id, "name": "f", "arguments": arguments}
+
+    async def ask(**fields: Any):
+        body = {"model": TEXT_MODEL, **fields}
+        return await responses_client.post("/v1/responses", json=body, headers=_auth())
+
+    first = await ask(input=[call("c1")])
+    assert first.status_code == 200
+    TextAdapter.last_messages = []
+    second = await ask(input=[call("c2")], previous_response_id=first.json()["id"])
+
+    assert second.status_code == 413
+    error = second.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
+    assert TextAdapter.last_messages == []
+
+
+@pytest.mark.asyncio
 async def test_the_dropped_tools_warning_names_a_few_short_types(responses_client, caplog):
     """A request may send any number of hosted tools, of any type: the warning stays short."""
     tools = [{"type": f"hosted_{i}"} for i in range(20)]
@@ -568,8 +594,12 @@ async def test_a_store_failure_does_not_fail_the_request(responses_client, respo
         (b"{not json", "Invalid JSON in request body"),
         (b'["a", "list"]', "Request body must be a JSON object"),
         (json.dumps({"model": TEXT_MODEL}).encode(), "Missing required parameter: 'input'"),
+        (
+            json.dumps({"model": TEXT_MODEL, "input": "hi", "previous_response_id": 1}).encode(),
+            "Invalid 'previous_response_id': expected a string",
+        ),
     ],
-    ids=["not-json", "not-an-object", "no-input"],
+    ids=["not-json", "not-an-object", "no-input", "previous-response-not-a-string"],
 )
 async def test_a_malformed_request_is_a_400(responses_client, content, detail):
     r = await responses_client.post(

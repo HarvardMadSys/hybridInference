@@ -46,6 +46,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models, responses
 from serving.utils.errors import format_exception_for_db
+from tests.fixtures.anthropic_upstream import claude_code_requests_with_thinking_off
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import VisibilityResolver
 from tests.fixtures.model_catalog import register_models_text
@@ -667,13 +668,35 @@ async def test_auto_default_only_applies_when_unspecified(gateway, surface, stre
 @pytest.mark.parametrize("model", ["legacy-passthrough", "mapped"])
 @pytest.mark.parametrize("surface", ["chat", "messages"])
 async def test_contradictory_controls_never_reach_a_provider(gateway, model, surface):
-    path, body = _request(surface, model, "high", stream=False)
-    body["thinking"] = {"type": "disabled"}
+    path, body = _request(surface, model, None, stream=False)
+    body |= {"thinking": {"type": "disabled"}, "reasoning_effort": "high"}
     response = await gateway.post(path, body)
     assert response.status_code == 400, response.text
     assert "thinking.type" in response.text
-    assert ("reasoning_effort" if surface == "chat" else "output_config.effort") in response.text
+    assert "reasoning_effort" in response.text
     assert not gateway.primary.bodies and not gateway.legacy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["mapped", "auto-target", "legacy-dropped"])
+@pytest.mark.parametrize(
+    "recorded",
+    [pytest.param(r, id=name) for name, r in claude_code_requests_with_thinking_off()],
+)
+async def test_an_output_effort_beside_disabled_thinking_is_left_out(gateway, model, recorded):
+    """The route gets what the same request sends it without the effort.
+
+    The turn asks for ``xhigh``, the title for ``high``. Of the routes one maps
+    ``high`` and refuses ``xhigh``, one forwards ``high``, and one takes no effort.
+    """
+    body = {**recorded["body"], "model": model}
+    rest = {key: value for key, value in body["output_config"].items() if key != "effort"}
+    for each in ({**body, "output_config": rest}, body):
+        response = await gateway.post(recorded["path"], each)
+        assert response.status_code == 200, response.text
+    alone, pair = (gateway.primary if model == "mapped" else gateway.legacy).bodies
+    assert pair == alone
+    assert "reasoning_effort" not in pair
 
 
 @pytest.mark.asyncio

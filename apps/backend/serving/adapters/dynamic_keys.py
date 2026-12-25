@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from serving.adapters.key_pool import DEFAULT_MIN_ROLE, normalize_min_role
 from serving.config.app_config import config_value
+from serving.config.provider_names import assigned_kinds, current_provider_name
 from serving.config.settings import ROLE_RANK
 from serving.utils.logging import get_logger
 
@@ -683,7 +684,7 @@ def _reconcile_provider_pools_from_staged_locked(
 
 
 def _stamp_is_stale_locked(epoch: str | None, provider_revision: int | None) -> bool:
-    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+    if epoch is None or epoch == "boot" or provider_revision is None:
         return False
     if epoch in _retired_credential_epochs:
         return True
@@ -695,7 +696,7 @@ def _stamp_is_stale_locked(epoch: str | None, provider_revision: int | None) -> 
 
 def _advance_commit_stamp_locked(epoch: str | None, provider_revision: int | None) -> None:
     global _provider_commit_stamp
-    if epoch is None or epoch in ("in-memory", "boot") or provider_revision is None:
+    if epoch is None or epoch == "boot" or provider_revision is None:
         return
     if _provider_commit_stamp is None:
         _provider_commit_stamp = (epoch, provider_revision)
@@ -910,7 +911,8 @@ def env_key_id(key: str) -> str:
 
 def normalize_key_provider(provider: str) -> str:
     """Return the provider name used for shared API-key management."""
-    return _KEY_PROVIDER_ALIASES.get(provider, provider)
+    current = current_provider_name(provider)
+    return _KEY_PROVIDER_ALIASES.get(provider, _KEY_PROVIDER_ALIASES.get(current, current))
 
 
 def aliased_key_providers() -> frozenset[str]:
@@ -919,7 +921,7 @@ def aliased_key_providers() -> frozenset[str]:
     These are reserved: a custom provider by such a name would have its keys
     and routes grouped under the alias target everywhere else.
     """
-    return frozenset(_KEY_PROVIDER_ALIASES)
+    return frozenset(_KEY_PROVIDER_ALIASES) | assigned_kinds()
 
 
 def provider_env_key_setting_names(provider: str) -> list[str]:
@@ -1076,6 +1078,8 @@ def remove_key_from_pools(provider: str, key: str) -> int:
     global _credential_mutation_seq
     with _lock:
         _credential_mutation_seq += 1
+        # Or the next added key would keep its disabled env copy (``add_key_to_provider``).
+        _db_injected_keys.get(provider, set()).discard(key)
         pools = _pools_for_provider_locked(provider)
         return sum(1 for pool in pools if pool.remove_key(key))
 
@@ -1232,7 +1236,11 @@ def add_key_to_provider(provider: str, key: str, min_role: str | None = None) ->
         # except the key that route is bound to, which ``reconcile_db_keys``
         # would also put back (``sources.bound_db & active``).
         disabled_ids = _db_injection_disabled_adapter_ids.get(provider, set())
-        disabled = _disabled_env_key_hashes.get(provider, set())
+        # An env key is disabled by the hash of its value, which a DB key can
+        # share: attaching another key leaves that DB key in the pools.
+        disabled = _disabled_env_key_hashes.get(provider, set()) - {
+            env_key_hash(injected) for injected in _db_injected_keys.get(provider, ())
+        }
         sources = _adapter_key_sources.get(provider, {})
 
         def receives(adapter: object) -> bool:

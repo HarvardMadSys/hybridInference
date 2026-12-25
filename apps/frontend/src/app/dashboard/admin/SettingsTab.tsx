@@ -234,7 +234,13 @@ export function SettingsTab({
     excludeCategories: CATEGORIES_ELSEWHERE,
     sections: SETTINGS_SECTIONS,
     labelOf: configLabel,
+    onRestored: () => {
+      setRestores((count) => count + 1);
+      void loadRuntimeSettings();
+    },
   });
+  // A restored backup replaces what the other sections hold too: they start afresh.
+  const [restores, setRestores] = useState(0);
   // One confirmation for the page's confirmed writes, so only one is ever asked for.
   const confirmation = useConfirmAction();
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
@@ -719,7 +725,10 @@ export function SettingsTab({
   ): ReactNode => {
     // While a filter lists every tab's sections, each says where it lives.
     const tag = filtering ? (state === null ? tab.label : `${tab.label} · Advanced`) : undefined;
-    const key = blockKey(block);
+    const key =
+      block.kind === 'runtime' || block.kind === 'panel'
+        ? `${blockKey(block)}:${restores}`
+        : blockKey(block);
     let content: ReactNode;
     switch (block.kind) {
       case 'config':

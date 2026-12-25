@@ -27,10 +27,11 @@ back mangled; a client asks for more with more requests.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, FailFast, Field, ValidationError, field_validator
 
+from serving.protocols.request_limits import chat_limit_problem
 from serving.utils.errors import summarize_validation_error
 
 if TYPE_CHECKING:
@@ -64,6 +65,9 @@ CHAT_ONLY_BODY_FIELDS = frozenset(
     }
 )
 
+#: Token ids, read up to the first element that is not one: a refusal names no other.
+_TokenIds = Annotated[list[int], FailFast()]
+
 _ONE_PROMPT = "/v1/completions takes one prompt per request: a string or one list of token ids"
 
 
@@ -78,7 +82,10 @@ class TextCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     model_config = ConfigDict(extra="ignore")
 
     model: str
-    prompt: str | list[str] | list[list[int]] | list[int]
+    # The types are tried in turn, and each list only up to its first wrong element.
+    prompt: (
+        str | _TokenIds | Annotated[list[str], FailFast()] | Annotated[list[_TokenIds], FailFast()]
+    )
     suffix: str | None = None
     max_tokens: int | None = Field(default=None, ge=0)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -171,6 +178,10 @@ def chat_request(body: Any) -> tuple[dict[str, Any], TextCompletion]:
             )
         if len(prompt) > 1 and not isinstance(prompt[0], int):
             raise TextCompletionRequestError(_ONE_PROMPT)
+    # The lists that chat limits are counted first too.
+    counted = {name: body.get(name) for name in ("stop", "logprob_token_ids")}
+    if problem := chat_limit_problem(counted):
+        raise TextCompletionRequestError(problem)
     try:
         request = TextCompletionRequest.model_validate(body)
     except ValidationError as exc:

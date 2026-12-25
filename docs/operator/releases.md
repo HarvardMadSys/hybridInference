@@ -132,5 +132,6 @@ their files through.
 
 A release whose migration drops something older code uses says so in its
 notes, and older backends then refuse to start on that database. Going back
-past it means restoring the pre-upgrade backup and losing later writes. There's
-no schema downgrade, and deleting a volume is a reset, not a rollback.
+past it means [restoring the pre-upgrade backup](database.md#backup) before the
+older release starts, and losing later writes. There's no schema downgrade, and
+deleting a volume is a reset, not a rollback.

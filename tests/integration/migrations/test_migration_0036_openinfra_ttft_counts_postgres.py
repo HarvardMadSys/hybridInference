@@ -20,7 +20,7 @@ GRAIN_1H = 60 * MINUTE
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database("0035_user_portrait_summaries") as name:
         yield name
 
 
@@ -64,7 +64,6 @@ async def _rollups(conn) -> list[tuple]:
 
 
 async def test_rollups_with_their_samples_get_a_count_and_the_samples_mean(scratch):
-    await mig.upgrade(scratch, "0035_user_portrait_summaries")
     async with mig.connected(scratch) as conn:
         await _rollups_from_before(conn)
     await mig.upgrade(scratch, REVISION)
@@ -82,7 +81,6 @@ async def test_rollups_with_their_samples_get_a_count_and_the_samples_mean(scrat
 
 async def test_its_statements_can_run_again(scratch):
     """Going back up after a downgrade, which keeps the column, still works."""
-    await mig.upgrade(scratch, "0035_user_portrait_summaries")
     async with mig.connected(scratch) as conn:
         await _rollups_from_before(conn)
     await mig.upgrade(scratch, REVISION)

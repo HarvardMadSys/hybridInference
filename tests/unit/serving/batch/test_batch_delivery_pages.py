@@ -65,6 +65,27 @@ async def test_sealing_yields_to_the_loop_between_large_results(ticks, monkeypat
     assert turns >= 20
 
 
+async def test_other_tasks_run_after_every_few_embeddings_results(ticks):
+    """Numbers are slow to decode and encode, so little of them may go in one step."""
+    state, tick = ticks
+    store = PagedStore(["completed"] * 40)  # about 40 KiB of numbers each
+    ticker = asyncio.create_task(tick())
+    try:
+        await asyncio.sleep(0)
+        before = state["n"]
+        await _seal(store)
+        sealing = state["n"] - before
+        before = state["n"]
+        async for _ in delivery.stream_lines(store=store, batch_id="b", kind="output"):
+            pass
+        downloading = state["n"] - before
+    finally:
+        ticker.cancel()
+
+    assert sealing >= 20
+    assert downloading >= 20
+
+
 async def test_sealed_manifests_match_what_a_download_renders(monkeypatch):
     monkeypatch.setattr(delivery, "PAGE_BYTES", 50_000)
     store = PagedStore(["completed", "failed", "completed", "expired", "completed", "cancelled"])

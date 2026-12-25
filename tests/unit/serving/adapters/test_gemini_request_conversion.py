@@ -15,6 +15,7 @@ import pytest
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.gemini import GeminiAdapter
+from serving.protocols.request_limits import MAX_BODY_VALUES
 
 
 @pytest.fixture
@@ -126,6 +127,21 @@ def test_a_tool_result_becomes_a_function_response(adapter, content, response):
         "role": "user",
         "parts": [{"functionResponse": {"name": "weather", "response": response}}],
     }
+
+
+def test_tool_results_of_too_many_values_stay_text(adapter):
+    """Together the results decode into no more values than a request body may hold.
+
+    What is past that is sent as its text, like a result that is not JSON.
+    """
+    rows = [0] * (MAX_BODY_VALUES // 5)  # each counts two: two fifths of the bound
+    results = [json.dumps({"rows": rows})] * 3 + ['{"temp": 18}']
+    body = adapter._convert_messages_to_gemini(
+        [{"role": "tool", "name": "read", "content": text} for text in results]
+    )
+
+    sent = [part["functionResponse"]["response"] for part in body["contents"][0]["parts"]]
+    assert sent == [{"rows": rows}, {"rows": rows}, {"output": results[2]}, {"temp": 18}]
 
 
 def test_the_results_of_parallel_calls_answer_their_turn_together(adapter):

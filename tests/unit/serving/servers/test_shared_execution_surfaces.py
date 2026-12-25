@@ -786,6 +786,29 @@ async def test_a_malformed_messages_body_is_a_400_after_the_request_id(gateway):
     assert outcome.message == "Invalid JSON in request body"
 
 
+@pytest.mark.asyncio
+async def test_a_batch_item_without_a_batch_route_is_not_logged_as_invalid_reasoning(
+    gateway, monkeypatch
+):
+    codes: list[str] = []
+    monkeypatch.setattr(
+        anthropic_messages, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
+    )
+    body = _anthropic(MID)
+
+    outcome = await anthropic_messages.execute_messages(
+        body,
+        _direct_context(),
+        _messages_services(gateway),
+        anthropic_messages.MessagesConstraints.for_batch_item(body, None),
+    )
+
+    assert isinstance(outcome, anthropic_messages.MessagesError)
+    assert outcome.status == 400
+    assert "no route that batch requests may use" in outcome.message
+    assert codes == ["no_provider_available"]
+
+
 def test_messages_constraints_narrow_only_a_batch_item():
     online = anthropic_messages.MessagesConstraints.online()
     body = {"model": MID, "messages": [], "max_tokens": 1}

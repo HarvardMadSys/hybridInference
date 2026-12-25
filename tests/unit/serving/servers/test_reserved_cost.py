@@ -99,6 +99,18 @@ def test_the_estimate_stays_within_what_the_model_can_take():
     assert reserved == pytest.approx(_cost(50_000, 8_000, 1, 2))
 
 
+def test_a_stored_conversation_counts_as_prompt_within_the_context_window():
+    request = _request({"model": "m", "max_output_tokens": 500}, pad_to=40_000, surface="responses")
+    router = _router(_config("2", "10", context=50_000))
+
+    reserved = [
+        _reserved_cost(request, "m", router=router, embedding_adapters={}, stored_bytes=stored)
+        for stored in (0, 80_000, 8_000_000)
+    ]
+
+    assert reserved == pytest.approx([_cost(n, 500, 2, 10) for n in (10_000, 30_000, 50_000)])
+
+
 def test_an_embedding_reserves_its_input_only():
     embedding = types.SimpleNamespace(config=_config("4", "9", model_type="embedding"))
     request = _request({"model": "e", "input": "x"}, pad_to=400_000)

@@ -1,23 +1,17 @@
-"""The boot log and the override refresh loops must name zeroed routes.
+"""The boot log and the routing refresh must name zeroed routes, and survive the report.
 
 Discovering that ``deepseek-v4-flash`` was down to one live route took a direct
-query against the operational store, because the only places that knew -- the
-two resolver refresh loops and bootstrap itself -- said nothing when they
-applied an override. These tests cover the wiring; the report's own content is
-covered by ``tests/unit/routing/test_route_exclusion_observability.py``.
+query against the operational store, because the only places that knew said
+nothing when they applied an override. When the refresh reports is covered by
+``tests/unit/serving/config/test_routing_sync.py``, and the report's own content
+by ``tests/unit/routing/test_route_exclusion_observability.py``.
 """
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
-from serving.servers.bootstrap import (
-    _refresh_disabled_provider_snapshots,
-    _refresh_weight_override_snapshots,
-    _report_route_weight_divergence,
-)
+from serving.servers.bootstrap import _report_route_weight_divergence
 
 
 class _Reporter:
@@ -29,16 +23,6 @@ class _Reporter:
         self.calls += 1
         if self.raises:
             raise RuntimeError("resolver exploded mid-report")
-
-
-class _Resolver:
-    """Resolver whose ``load_all`` reports a change on the first reload only."""
-
-    def __init__(self, changes: list[bool]) -> None:
-        self.changes = list(changes)
-
-    async def load_all(self) -> bool:
-        return self.changes.pop(0) if self.changes else False
 
 
 @pytest.mark.unit
@@ -56,23 +40,3 @@ def test_a_failing_report_never_reaches_the_caller():
     _report_route_weight_divergence(reporter)
 
     assert reporter.calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "refresh",
-    [_refresh_weight_override_snapshots, _refresh_disabled_provider_snapshots],
-)
-async def test_the_refresh_loop_reports_only_when_the_snapshot_changed(refresh):
-    reporter = _Reporter()
-    resolver = _Resolver([True, False, False])
-
-    task = asyncio.create_task(refresh(resolver, None, interval_seconds=0.001, router=reporter))
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    # Many reloads ran; only the one that changed something asked for a report.
-    assert reporter.calls == 1
-    assert resolver.changes == []

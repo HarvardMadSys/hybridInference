@@ -27,12 +27,6 @@ _INDEXES = """
 """
 
 
-@pytest.fixture
-async def scratch():
-    async with mig.scratch_database() as name:
-        yield name
-
-
 async def _indexes(database: str, *names: str) -> dict[str, tuple[bool, str]]:
     async with mig.connected(database) as conn:
         return {
@@ -46,66 +40,65 @@ async def _revision(database: str) -> str | None:
         return (await read_state(conn)).revision
 
 
-async def test_a_long_transaction_stops_the_build_and_the_rerun_finishes_it(scratch):
+async def test_a_long_transaction_stops_the_build_and_the_rerun_finishes_it():
     """A concurrent build waits for older transactions; past the bounded wait it fails.
 
     The revision is then not recorded and the index it began is left invalid --
     maintained, never read. Sign-ins go on while it waits. The next run drops
     the invalid index and builds it again.
     """
-    await mig.upgrade(scratch, PREVIOUS)
-    reader = await postgres.connect(database=scratch)
-    # A snapshot older than the build, held to the end of the transaction, as
-    # pg_dump holds one.
-    reading = reader.transaction(isolation="repeatable_read")
-    await reading.start()
-    writer = await postgres.connect(database=scratch)
-    try:
-        await reader.execute("SELECT count(*) FROM auth_sessions")
-        run = asyncio.ensure_future(mig.upgrade(scratch, REVISION))
-        for _ in range(200):
-            if await writer.fetchval(
-                "SELECT count(*) FROM pg_stat_activity "
-                "WHERE query LIKE 'CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'"
-            ):
-                break
-            await asyncio.sleep(0.025)
-        else:
-            raise AssertionError("the build never waited")
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        await asyncio.wait_for(
-            writer.execute(
-                "INSERT INTO auth_sessions (id, user_id, refresh_token_hash, sid, expires_at) "
-                "VALUES ('as-1', 'u-1', 'h-1', 's-1', NOW() + INTERVAL '1 day')"
-            ),
-            2,
-        )
-        write_waited = loop.time() - started
-        with pytest.raises(Exception) as caught:
-            await asyncio.wait_for(run, 30)
-    finally:
-        await reading.rollback()
-        await reader.close()
-        await writer.close()
+    async with mig.migrated_database(PREVIOUS) as scratch:
+        reader = await postgres.connect(database=scratch)
+        # A snapshot older than the build, held to the end of the transaction, as
+        # pg_dump holds one.
+        reading = reader.transaction(isolation="repeatable_read")
+        await reading.start()
+        writer = await postgres.connect(database=scratch)
+        try:
+            await reader.execute("SELECT count(*) FROM auth_sessions")
+            run = asyncio.ensure_future(mig.upgrade(scratch, REVISION))
+            for _ in range(200):
+                if await writer.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE query LIKE 'CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'"
+                ):
+                    break
+                await asyncio.sleep(0.025)
+            else:
+                raise AssertionError("the build never waited")
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            await asyncio.wait_for(
+                writer.execute(
+                    "INSERT INTO auth_sessions (id, user_id, refresh_token_hash, sid, expires_at) "
+                    "VALUES ('as-1', 'u-1', 'h-1', 's-1', NOW() + INTERVAL '1 day')"
+                ),
+                2,
+            )
+            write_waited = loop.time() - started
+            with pytest.raises(Exception) as caught:
+                await asyncio.wait_for(run, 30)
+        finally:
+            await reading.rollback()
+            await reader.close()
+            await writer.close()
 
-    assert write_waited < 1
-    assert sqlstate(caught.value) == LOCK_NOT_AVAILABLE
-    assert await _revision(scratch) == PREVIOUS
-    ((valid, _),) = (await _indexes(scratch, "idx_auth_sessions_user_sid")).values()
-    assert not valid
+        assert write_waited < 1
+        assert sqlstate(caught.value) == LOCK_NOT_AVAILABLE
+        assert await _revision(scratch) == PREVIOUS
+        ((valid, _),) = (await _indexes(scratch, "idx_auth_sessions_user_sid")).values()
+        assert not valid
 
-    await mig.upgrade(scratch, REVISION)
+        await mig.upgrade(scratch, REVISION)
 
-    ((valid, _),) = (await _indexes(scratch, "idx_auth_sessions_user_sid")).values()
-    assert valid
-    assert await _revision(scratch) == REVISION
+        ((valid, _),) = (await _indexes(scratch, "idx_auth_sessions_user_sid")).values()
+        assert valid
+        assert await _revision(scratch) == REVISION
 
 
-async def test_the_usage_rollup_deletes_a_day_through_its_index(scratch):
+async def test_the_usage_rollup_deletes_a_day_through_its_index():
     """The refill deletes each day before it counts it again: a probe, not a table read."""
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
+    async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO user_usage_daily (user_id, day, request_count, total_tokens) "
             "SELECT 'u-' || u, CURRENT_DATE - d, 1, 1 "
@@ -121,10 +114,9 @@ async def test_the_usage_rollup_deletes_a_day_through_its_index(scratch):
     assert "idx_user_usage_daily_day" in plan, plan
 
 
-async def test_lookups_by_account_are_still_index_scans_of_the_account(scratch):
+async def test_lookups_by_account_are_still_index_scans_of_the_account():
     query = "SELECT request_id FROM api_logs WHERE user_id = 'u-1' ORDER BY timestamp DESC LIMIT 20"
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
+    async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp) "
             "SELECT 'r-' || g, 'm', 'p', 'u-' || (g % 50), NOW() - g * INTERVAL '1 minute' "

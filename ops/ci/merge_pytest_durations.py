@@ -65,8 +65,12 @@ def read_duration_manifest(path: Path) -> dict[str, float]:
     return durations
 
 
-def merge_duration_files(paths: Sequence[Path]) -> dict[str, Any]:
-    """Merge shard files while rejecting missing, empty, or overlapping input."""
+def merge_duration_files(
+    paths: Sequence[Path],
+    *,
+    allow_overlap: bool = False,
+) -> dict[str, Any]:
+    """Merge shard files while rejecting missing, empty, or unexpected overlapping input."""
     if not paths:
         raise MergeError("at least one duration manifest is required")
 
@@ -74,9 +78,10 @@ def merge_duration_files(paths: Sequence[Path]) -> dict[str, Any]:
     for path in sorted(paths):
         shard = read_duration_manifest(path)
         duplicates = sorted(set(merged).intersection(shard))
-        if duplicates:
+        if duplicates and not allow_overlap:
             raise MergeError(f"duration manifests overlap on test file(s): {', '.join(duplicates)}")
-        merged.update(shard)
+        for test_path, duration in shard.items():
+            merged[test_path] = merged.get(test_path, 0.0) + duration
 
     if not merged:
         raise MergeError("duration manifests contain no test file timings")
@@ -114,6 +119,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+", type=Path, help="shard duration JSON files")
     parser.add_argument("--output", type=Path, required=True, help="merged candidate JSON")
+    parser.add_argument(
+        "--sum-overlaps",
+        action="store_true",
+        help="sum durations for files present in multiple tier manifests (e.g. mixed unit/dbtest files)",
+    )
     return parser
 
 
@@ -121,7 +131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the duration manifest merger."""
     args = _build_parser().parse_args(argv)
     try:
-        write_duration_manifest_atomic(args.output, merge_duration_files(args.inputs))
+        write_duration_manifest_atomic(
+            args.output,
+            merge_duration_files(args.inputs, allow_overlap=args.sum_overlaps),
+        )
         return 0
     except (OSError, MergeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

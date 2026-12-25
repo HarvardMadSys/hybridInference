@@ -30,6 +30,7 @@ from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.provider_registry import RuntimeProviderDefinition
 from serving.audit import AuditActor
+from serving.config import app_config
 from serving.config.batch_routes import BatchRouteResolver, batch_endpoint_scope
 from serving.config.lab_machines import (
     LAB_MACHINES_SETTING_KEY,
@@ -38,7 +39,9 @@ from serving.config.lab_machines import (
 )
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers.admin import lab_machines, provider_routes, router as admin_router
+from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.model_catalog import register_models_text
+from tests.fixtures.routing_runtime import FakeOperationalStore, InMemoryVersionedRoutingDB
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -550,7 +553,7 @@ models:
 """
 
 
-class _RoutingStore(_SettingsStore):
+class _RoutingStore(_SettingsStore, FakeOperationalStore):
     """The switches' store, plus what a Routing tab edit reads and writes, in memory.
 
     The keys stored for each provider on the Keys tab, and the saved route edits
@@ -560,20 +563,9 @@ class _RoutingStore(_SettingsStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.provider_keys: dict[str, list[str]] = {}
-        self.route_configs: dict[tuple[str, str], dict[str, Any]] = {}
-
-    async def list_provider_keys_full(self, provider, *, exclude_ids=None) -> list[str]:
-        return list(self.provider_keys.get(provider, []))
-
-    async def list_provider_key_min_roles(self, provider, *, exclude_ids=None) -> dict[str, str]:
-        return {}
-
-    async def list_provider_env_key_min_roles(self, provider) -> dict[str, str]:
-        return {}
-
-    async def list_disabled_provider_env_key_hashes(self, provider) -> set[str]:
-        return set()
+        self.db = InMemoryVersionedRoutingDB()
+        self.db.settings = self.rows
+        self.route_configs = self.db.configs
 
     async def upsert_provider_route_config(
         self,
@@ -603,12 +595,6 @@ class _RoutingStore(_SettingsStore):
             "deployment_type": deployment_type,
             "deployment_type_inferred": deployment_type_inferred,
         }
-
-    async def list_provider_route_configs_for_model(self, model_id) -> list[dict[str, Any]]:
-        return [row for (owner, _), row in sorted(self.route_configs.items()) if owner == model_id]
-
-    async def list_all_provider_route_configs(self) -> list[dict[str, Any]]:
-        return [row for _, row in sorted(self.route_configs.items())]
 
 
 def _lab_router(proxy_base: str) -> FixedRouter:
@@ -648,7 +634,7 @@ async def routed(monkeypatch, proxy):
     with collector.serve() as base:
         collector.base = base
         store = _RoutingStore()
-        store.provider_keys["elsewhere"] = ["elsewhere-own-key"]
+        store.db.keys["own"] = ("elsewhere", "elsewhere-own-key", "active", "free")
         provider_registry.register_provider_definition(
             RuntimeProviderDefinition(
                 provider="elsewhere",
@@ -658,6 +644,7 @@ async def routed(monkeypatch, proxy):
             )
         )
         router = _lab_router(proxy.base)
+        app_config.attach(RoutingConfigStore(store, catalog_models=router.routes))
         resolver = LabMachineResolver(store)
         router.batch_route_resolver = BatchRouteResolver(store=None, lab_machines=resolver)
         services = AppServices(

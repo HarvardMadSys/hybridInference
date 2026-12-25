@@ -124,9 +124,7 @@ async def test_admin_routing_requires_admin_role(admin_routing_app, role):
         "role": role,
     }
     admin_routing_app.state.services.operational_store = op_store
-    token, _ = create_access_token(
-        "user-1", "user@example.test", role=role, is_admin=role == "admin"
-    )
+    token = create_access_token("user-1", "user@example.test", role=role, is_admin=role == "admin")
     async with AsyncClient(
         transport=ASGITransport(app=admin_routing_app), base_url="http://test"
     ) as client:
@@ -148,7 +146,7 @@ async def test_admin_routing_requires_admin_role(admin_routing_app, role):
 
 @pytest.mark.asyncio
 async def test_admin_routing_jwt_fails_closed_without_database(admin_routing_app):
-    token, _ = create_access_token("admin-1", "admin@example.test", role="admin", is_admin=True)
+    token = create_access_token("admin-1", "admin@example.test", role="admin", is_admin=True)
     async with AsyncClient(
         transport=ASGITransport(app=admin_routing_app), base_url="http://test"
     ) as client:

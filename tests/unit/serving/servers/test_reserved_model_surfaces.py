@@ -3,7 +3,7 @@
 The reservation is a reason of the shared access check
 (``tests/unit/serving/test_reserved_models.py``). These tests hold the handlers
 and the auth dependency to it: only the application's requests are served or
-shown the model, everyone else is answered as for a model that does not exist,
+shown the model, and administrators; everyone else is answered as for a model that does not exist,
 and a request comes from the application only with its key and its secret.
 """
 
@@ -137,6 +137,17 @@ async def test_the_model_listing_shows_the_model_to_the_applications_key_only(mo
     assert await _listed(_app(models, _key_ctx(AGENT), mock_db_pools)) == [RESERVED, OPEN]
     for user_ctx in (_key_ctx(None), _key_ctx("other.example.org"), None):
         assert await _listed(_app(models, user_ctx, mock_db_pools)) == [OPEN]
+
+
+@pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
+async def test_an_administrators_own_key_calls_and_lists_the_model(
+    module, path, body, mock_db_pools
+):
+    admin = {**_key_ctx(None), "role": "admin", "is_admin": True}
+
+    response = await _post(_app(module, admin, mock_db_pools), path, body(RESERVED))
+    assert response.status_code != status.HTTP_404_NOT_FOUND
+    assert await _listed(_app(models, admin, mock_db_pools)) == [RESERVED, OPEN]
 
 
 # --- where the application comes from ------------------------------------------

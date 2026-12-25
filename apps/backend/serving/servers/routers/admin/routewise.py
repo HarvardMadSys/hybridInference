@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import math
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -18,6 +17,7 @@ from serving.config.routewise_model_settings import (
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
+    check_setting,
     get_runtime_settings,
 )
 from serving.schemas_admin import (
@@ -78,21 +78,6 @@ SERVED_PROVIDER_TYPE_SQL = (
 )
 
 
-def _serialize_existing_value(raw: str | None, expected_type: str) -> Any:
-    if raw is None:
-        return None
-    if expected_type == "bool":
-        return raw.lower() in ("true", "1", "yes") if isinstance(raw, str) else raw
-    try:
-        if expected_type == "int":
-            return int(raw)
-        if expected_type == "float":
-            return float(raw)
-    except (TypeError, ValueError):
-        return raw
-    return raw
-
-
 def _routewise_setting_entry(key: str) -> dict[str, Any]:
     if key not in ROUTEWISE_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
@@ -104,42 +89,10 @@ def _routewise_setting_entry(key: str) -> dict[str, Any]:
 
 def _validate_routewise_setting_value(key: str, value: Any) -> dict[str, Any]:
     entry = _routewise_setting_entry(key)
-    expected_type = entry["type"]
-    if expected_type == "bool" and not isinstance(value, bool):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a boolean value")
-    if expected_type == "int" and (not isinstance(value, int) or isinstance(value, bool)):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects an integer value")
-    if expected_type == "float" and (
-        not isinstance(value, (int, float)) or isinstance(value, bool)
-    ):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a numeric value")
-    if expected_type == "str" and not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a string value")
-
-    if expected_type == "float":
-        try:
-            is_finite = math.isfinite(float(value))
-        except (OverflowError, TypeError, ValueError):
-            is_finite = False
-        if not is_finite:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' expects a finite numeric value",
-            )
-
-    if expected_type in ("int", "float"):
-        lo = entry.get("min")
-        hi = entry.get("max")
-        if lo is not None and value < lo:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is below min ({lo})",
-            )
-        if hi is not None and value > hi:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is above max ({hi})",
-            )
+    try:
+        check_setting(key, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return entry
 
 
@@ -312,14 +265,7 @@ async def update_routewise_setting_endpoint(
     entry = _validate_routewise_setting_value(key, value)
     expected_type = entry["type"]
 
-    old_row = await op_store.get_setting(key)
-    if old_row is not None:
-        old_value = _serialize_existing_value(old_row.get("value"), expected_type)
-    else:
-        from serving.config.settings import get_settings
-
-        old_value = getattr(get_settings(), key, entry["default"])
-
+    old_value = await rt.stored_value(key)
     await op_store.set_setting(key, str(value), expected_type, admin_id)
     for rw_key in ROUTEWISE_KEYS:
         rt.invalidate_key(rw_key)
@@ -628,9 +574,8 @@ async def get_routewise_decisions_endpoint(
     each bucket's ``counts`` attribute each request to the endpoint that actually
     served it, so a hedge backup win counts toward its backup endpoint
     (``backup_provider``) rather than the primary ``final_endpoint``.
-    ``total_requests`` counts every attributed and unattributed row;
-    ``unattributed_requests`` counts rows with no served endpoint (error paths)
-    and are excluded from ``selection_share`` and each bucket's ``counts``. A
+    ``total_requests`` counts every row; those with no served endpoint (error
+    paths) are left out of ``selection_share`` and each bucket's ``counts``. A
     bucket appears when it holds at least one routewise row, and its ``hedge``
     breakdown covers every such row. ``hedge_summary`` reports the window hedge
     rate (over all requests) and backup win rate (over hedged requests).
@@ -642,8 +587,8 @@ async def get_routewise_decisions_endpoint(
         pool: General database connection pool.
 
     Returns:
-        The aggregated decision counts, LP status mix, per-endpoint selection
-        share, window hedge KPIs, and per-bucket selection and hedge counts.
+        The aggregated decision counts, per-endpoint selection share, window
+        hedge KPIs, and per-bucket selection and hedge counts.
     """
     pool = require_db_pool(pool)
 
@@ -651,45 +596,20 @@ async def get_routewise_decisions_endpoint(
 
     async with pool.acquire() as conn:
         counts_row = await conn.fetchrow(
-            f"""
+            """
             SELECT
                 COUNT(*) AS total_requests,
-                COUNT(*) FILTER (
-                    WHERE ({SERVED_ENDPOINT_SQL}) IS NULL
-                ) AS unattributed_requests,
                 COUNT(*) FILTER (
                     WHERE (metadata->'routewise'->>'hedged') = 'true'
                 ) AS hedged,
                 COUNT(*) FILTER (
                     WHERE (metadata->'routewise'->>'hedged') = 'true'
                       AND (metadata->'routewise'->>'hedge_winner') = 'backup'
-                ) AS backup_won,
-                percentile_cont(0.5) WITHIN GROUP (
-                    ORDER BY (metadata->'routewise'->>'hedge_delay_ms')::double precision
-                ) FILTER (
-                    WHERE (metadata->'routewise'->>'hedged') = 'true'
-                      AND (metadata->'routewise'->>'hedge_delay_ms') IS NOT NULL
-                ) AS median_hedge_delay_ms
+                ) AS backup_won
             FROM api_logs
             WHERE model_id = $1
               AND timestamp >= NOW() - ($2::int * interval '1 second')
               AND metadata ? 'routewise'
-            """,
-            model_id,
-            window_seconds,
-        )
-
-        lp_status_rows = await conn.fetch(
-            """
-            SELECT
-                metadata->'routewise'->>'lp_status' AS lp_status,
-                COUNT(*) AS cnt
-            FROM api_logs
-            WHERE model_id = $1
-              AND timestamp >= NOW() - ($2::int * interval '1 second')
-              AND metadata ? 'routewise'
-              AND (metadata->'routewise'->>'lp_status') IS NOT NULL
-            GROUP BY 1
             """,
             model_id,
             window_seconds,
@@ -767,21 +687,15 @@ async def get_routewise_decisions_endpoint(
         )
 
     total_requests = int(counts_row["total_requests"] or 0) if counts_row else 0
-    unattributed_requests = int(counts_row["unattributed_requests"] or 0) if counts_row else 0
     hedged = int(counts_row.get("hedged") or 0) if counts_row else 0
     backup_won = int(counts_row.get("backup_won") or 0) if counts_row else 0
-    median_delay_raw = counts_row.get("median_hedge_delay_ms") if counts_row else None
-    median_hedge_delay_ms = float(median_delay_raw) if median_delay_raw is not None else None
 
     hedge_summary = RoutewiseHedgeSummary(
         hedged=hedged,
         hedge_rate=(hedged / total_requests) if total_requests else 0.0,
         backup_won=backup_won,
         backup_win_rate=(backup_won / hedged) if hedged else 0.0,
-        median_hedge_delay_ms=median_hedge_delay_ms,
     )
-
-    lp_status_counts = {str(row["lp_status"]): int(row["cnt"] or 0) for row in lp_status_rows}
 
     selection_share = [
         RoutewiseSelectionShareItem(
@@ -819,8 +733,6 @@ async def get_routewise_decisions_endpoint(
         range=range,
         bucket_seconds=bucket_seconds,
         total_requests=total_requests,
-        unattributed_requests=unattributed_requests,
-        lp_status_counts=lp_status_counts,
         selection_share=selection_share,
         hedge_summary=hedge_summary,
         buckets=buckets,

@@ -1,11 +1,11 @@
 """Covering indexes for the admin views over ``api_logs``, built in the background.
 
 **The performance distributions** (:data:`INDEX_NAME`).
-``/admin/performance-metrics`` computes exact percentiles and histograms over
-the successful, non-embedding requests of the last hour, day, week and month.
-Through ``idx_api_logs_timestamp`` that reads every one of those rows from the
-heap -- on production, about half of a 14 GB table of wide rows, for each of
-the four windows' two statements -- and took a minute and a half.
+``/admin/performance-metrics`` computes exact percentiles over the successful,
+non-embedding requests of the last hour, day, week and month. Through
+``idx_api_logs_timestamp`` that reads every one of those rows from the heap --
+on production, about half of a 14 GB table of wide rows, for each of the four
+windows -- and took a minute and a half.
 
 This partial index holds exactly those rows and exactly the columns the
 statements read, so they run as index-only scans over a few hundred megabytes.

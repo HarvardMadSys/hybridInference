@@ -1,8 +1,6 @@
 'use client';
 
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
+import { BoundedMarkdown } from '@/components/ui/BoundedMarkdown';
 import type { UsageInsightsResponse, UsageInsightsSamplesResponse } from '@/lib/api/admin';
 
 const MARKDOWN_CLASS =
@@ -20,9 +18,7 @@ export function UsageInsightsReport({ result }: { result: UsageInsightsResponse 
         {/* The analysis is model output written from other users' prompts, so
             its images must not load in an admin's browser: see
             rehypeImagesAsLinks. */}
-        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeImagesAsLinks]}>
-          {result.analysis}
-        </ReactMarkdown>
+        <BoundedMarkdown text={result.analysis} />
       </div>
       <p
         className="mt-5 border-t border-gray-100 pt-3 text-[11px] text-gray-500"

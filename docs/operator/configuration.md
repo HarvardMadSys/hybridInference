@@ -322,7 +322,9 @@ and override, without secrets; **Backup with secrets** includes them after
 another confirmation. Restore previews security-relevant changes and applies
 the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
-documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
+documents and `CATALOG_SECRET_*` credentials, which you reset yourself. The
+[ledger currency](accounting.md) belongs to the database: the bundle names it,
+and a restore never changes it.
 
 This isn't a database backup. It leaves out accounts, sessions, request history
 and [user tags](user-tags.md) with their limits; for those, run
@@ -449,6 +451,17 @@ so binding or removing one needs the password (or a fresh identity-provider
 sign-in) and notifies the verified email. Removing it signs out other sessions,
 and isn't allowed if it's the account's only way in. Administrators can remove
 numbers in **Admin → Users**.
+
+Before you turn it on:
+
+1. Set up the captcha, a Cloudflare Turnstile widget: first its site key, as
+   `signup.turnstile_site_key` in
+   [`SITE_BRANDING`](distribution-customization.md#runtime-branding), then its
+   secret key, as `TURNSTILE_SECRET_KEY`. Every request for a code then needs a
+   solved captcha, and so does sign-up by email. With the secret key alone, the
+   console shows no captcha and the gateway refuses those requests.
+2. Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from,
+   such as `+86`.
 
 ### SMTP
 

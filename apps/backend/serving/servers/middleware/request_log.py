@@ -84,8 +84,8 @@ def loggable_url(value: str | None) -> str | None:
         parts = urlsplit(value)
     except ValueError:
         # Not a URL Python can split (an unbalanced IPv6 bracket): keep only
-        # what precedes a query or a fragment.
-        return loggable(re.split(r"[?#]", value, maxsplit=1)[0])
+        # what follows a login and precedes a query or a fragment.
+        return loggable(re.split(r"[?#]", value, maxsplit=1)[0].rpartition("@")[2])
     host = parts.netloc.rpartition("@")[2]
     prefix = f"{parts.scheme}://{host}" if parts.scheme and host else ""
     return loggable(prefix + parts.path)

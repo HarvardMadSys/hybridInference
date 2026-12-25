@@ -151,10 +151,12 @@ What each source needs:
   read once a minute, which needs `docker` (the docker group, which the
   install commands add `openinfra` to, or `sudo -n docker`). Without it the
   page's recent requests stay empty and the reporter logs why once
-  (`journalctl -u openinfra-reporter | grep 'engine logs'`). From vLLM, they
-  come from `/metrics` histograms, which show a request's figures only when it
-  finished alone in its second, so a busy engine lists only those; time to
-  first token is queue plus prefill, from scheduling rather than arrival.
+  (`journalctl -u openinfra-reporter | grep 'engine logs'`). Keep SGLang's
+  default log format: the reporter reads a line only if its message comes
+  first or right after the `[time]` prefix. From vLLM, they come from
+  `/metrics` histograms, which show a request's figures only when it finished
+  alone in its second, so a busy engine lists only those; time to first token
+  is queue plus prefill, from scheduling rather than arrival.
 - **DCGM (optional).** Tensor-core, warp-occupancy, DRAM and NVLink charts
   need NVIDIA's dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`; the reporter reads `http://127.0.0.1:9400/metrics`.
@@ -215,7 +217,8 @@ file; see `--help`.
   clock, used if it's within a minute of the gateway's.
 - `sglang` lists every engine, vLLM included (`engine` says which), with
   parsed `metrics`, raw `prometheus` text, or both. Prometheus text exposing
-  several models becomes one engine per model, `<id>:<model>`.
+  several models becomes one engine per model, `<id>:<model>`. A text naming
+  more than 16 models is refused with the whole body.
 - An engine its proxy stopped sends `"state": "idle"` in `server` and no
   figures; it's stored as idle with no sample.
 - `metrics` may include `ttft_n`, the number of requests behind `ttft_avg_s`
@@ -247,6 +250,11 @@ engine's `endpoint`) stays in the database, and engine ids, names and models
 that look like addresses appear as aliases. The dashboard is computed at most
 every 5 seconds and a history window at most once per point spacing (up to 30
 seconds), with a matching `Cache-Control`.
+
+Each gateway process computes at most two histories at a time, an
+administrator's included, because a long one holds a database connection for
+seconds. A history that waits more than 5 seconds for its turn gets a `503`
+with `Retry-After`, and the page asks again at its next refresh.
 
 - `GET /public-openinfra`: the fleet's state (`healthy`, `busy`, `degraded` or
   `offline`), fleet-wide figures, every host, GPU and engine (engines under

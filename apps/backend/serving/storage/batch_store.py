@@ -87,6 +87,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+import msgspec
+
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
 from serving.storage.utils import like_escape
@@ -579,7 +581,8 @@ _CONTENT_PAGE_SQL = """
     WHERE page.running <= $3 OR page.position = 1
     ORDER BY page.id
 """
-# Stored JSON an administrator's page decodes between two yields to the loop.
+# Stored JSON an administrator's page or a retry decodes between two yields to
+# the loop.
 _CONTENT_YIELD_BYTES = 1024 * 1024
 # Filled by COPY in this order; every other column takes its default, and
 # ``id`` follows the order the rows arrive in.
@@ -2031,24 +2034,31 @@ class BatchStore:
 
         Returns:
             ``(items, skipped)``: the retryable items as
-            ``{"custom_id", "model_id", "request"}`` in submission order, and
-            how many of the batch's failed items are not among them.
+            ``{"custom_id", "model_id", "request", "bytes"}`` in submission
+            order (``bytes`` is the size of the request's stored JSON), and how
+            many of the batch's failed items are not among them.
         """
         error_codes = sorted(codes)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(_RETRYABLE_ITEMS_SQL, batch_id, error_codes)
             skipped = await conn.fetchval(_NON_RETRYABLE_FAILED_COUNT_SQL, batch_id, error_codes)
-        return (
-            [
+        items: list[dict[str, Any]] = []
+        decoded = 0
+        for row in rows:
+            size = len(row["request"] or "")
+            items.append(
                 {
                     "custom_id": row["custom_id"],
                     "model_id": row["model_id"],
                     "request": _load_json(row["request"]),
+                    "bytes": size,
                 }
-                for row in rows
-            ],
-            skipped or 0,
-        )
+            )
+            decoded += size
+            if decoded >= _CONTENT_YIELD_BYTES:
+                decoded = 0
+                await asyncio.sleep(0)
+        return items, skipped or 0
 
     async def result_page(
         self,
@@ -2072,8 +2082,9 @@ class BatchStore:
         prompt_tokens, completion_tokens, cost_usd, request_id, completed_at,
         usage, cost_status, attempts, model_id, bytes``. The response is left
         as its stored JSON text under ``response_text``, for the caller to
-        decode one item at a time (:func:`load_response`), and ``bytes`` is
-        the size of the item's stored text.
+        pass on (:func:`raw_response`) or to decode one item at a time
+        (:func:`load_response`), and ``bytes`` is the size of the item's
+        stored text.
 
         Returns:
             ``(rows, more)``: the rows, and whether the batch has items after
@@ -3908,9 +3919,7 @@ class BatchStore:
             }
         return activity
 
-    async def health(
-        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
-    ) -> dict[str, Any]:
+    async def health(self, *, seen_seconds: float, load_ttl_seconds: float) -> dict[str, Any]:
         """What batch work is doing across the deployment, for the admin console.
 
         Read from the database, so every process's work is in it; the
@@ -3945,11 +3954,6 @@ class BatchStore:
 
             ``paused``: one row per pause reason: ``batches``, ``users``,
             ``until`` (the latest).
-
-            ``recent``: the attempts of unfinished batches that ended within
-            ``recent_seconds``, one row per ``outcome`` and error ``code``,
-            with ``attempts``. Only unfinished batches, so the read stays on
-            the attempts index; a finished batch's outcome is in its counts.
         """
         async with self._pool.acquire() as conn:
             models = await conn.fetch(
@@ -4046,24 +4050,11 @@ class BatchStore:
                 ORDER BY 1
                 """
             )
-            recent = await conn.fetch(
-                """
-                SELECT a.outcome, a.error->>'code' AS code, count(*) AS attempts
-                FROM batch_jobs AS j
-                JOIN batch_attempts AS a ON a.batch_id = j.id
-                WHERE j.status IN ('validating', 'in_progress', 'finalizing', 'cancelling')
-                  AND a.finished_at > now() - make_interval(secs => $1)
-                GROUP BY 1, 2
-                ORDER BY 3 DESC, 1, 2
-                """,
-                float(recent_seconds),
-            )
         return {
             "models": [dict(row) for row in models],
             "interactive": {row["model_id"]: row["in_flight"] for row in interactive},
             "workers": [dict(row) for row in workers],
             "paused": [dict(row) for row in paused],
-            "recent": [dict(row) for row in recent],
         }
 
     async def item_diagnostics(
@@ -4421,6 +4412,18 @@ def load_response(row: dict[str, Any]) -> dict[str, Any]:
     if "response_text" in row:
         row["response"] = _load_json(row.pop("response_text"))
     return row
+
+
+def raw_response(row: dict[str, Any]) -> Any:
+    """The response of a :meth:`BatchStore.result_page` row, for msgspec to encode.
+
+    It goes into the encoded answer as its stored JSON text. Only a response in
+    the envelope of :func:`_dump_json` is decoded. None when the row has none.
+    """
+    text = row["response_text"]
+    if text is not None and text.startswith("{"):
+        return msgspec.Raw(text)
+    return _load_json(text)
 
 
 def load_request(row: dict[str, Any]) -> dict[str, Any]:

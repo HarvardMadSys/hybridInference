@@ -457,6 +457,7 @@ def _seed_one_chat_model(
             )
     with live_table._lock:
         live_table._bundles[canonical] = boot_bundle
+        live_table._bump_model_generation_locked(canonical)
         for alias in aliases:
             live_table._alias_to_canonical[alias] = canonical
             alias_to_catalog[alias] = canonical
@@ -595,6 +596,7 @@ def _seed_one_embedding_model(
     )
     with live_table._lock:
         live_table._bundles[canonical] = boot_bundle
+        live_table._bump_model_generation_locked(canonical)
         for alias in aliases:
             live_table._alias_to_canonical[alias] = canonical
             alias_to_catalog[alias] = canonical

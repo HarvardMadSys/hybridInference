@@ -207,7 +207,7 @@ async def test_non_admin_jwt_forbidden(admin_client):
 
     from serving.utils.jwt import create_access_token
 
-    token, _jti = create_access_token("u1", "user@example.com")
+    token = create_access_token("u1", "user@example.com")
     response = await client.get(
         "/admin/signup-domains",
         headers={"Authorization": f"Bearer {token}"},

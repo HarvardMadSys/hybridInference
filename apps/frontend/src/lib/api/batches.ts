@@ -812,13 +812,9 @@ export interface BatchHealth {
   interactive_reserve: number;
   /** Each owner's batch quota by role: their requests one worker runs at a time (0: no cap). */
   role_concurrency: Record<string, number>;
-  /** How far back `recent` counts. */
-  recent_seconds: number;
   models: BatchHealthModel[];
   workers: BatchHealthWorker[];
   paused: BatchHealthPause[];
-  /** The attempts of unfinished batches that ended within `recent_seconds`. */
-  recent: BatchHealthOutcome[];
   this_worker: BatchWorkerSnapshot | null;
 }
 

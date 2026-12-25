@@ -9,8 +9,10 @@ deletes working, or stored rows could no longer be erased.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -146,6 +148,53 @@ async def test_a_hard_delete_purges_every_response_of_that_user_only(store, user
     assert await store.delete_user_responses(alice) == 0
 
 
+async def test_a_hard_delete_stopped_part_way_goes_on_from_there(pool, store, users, monkeypatch):
+    monkeypatch.setattr(responses_store, "_ERASE_SLICE_ROWS", 2, raising=False)
+    alice, _ = users
+    for _ in range(5):
+        await _save(store, alice)
+    statements = 0
+
+    @contextlib.asynccontextmanager
+    async def acquire():
+        async with pool.acquire() as conn:
+
+            async def execute(sql, *args):
+                nonlocal statements
+                statements += 1
+                if statements == 2:
+                    raise TimeoutError
+                return await conn.execute(sql, *args)
+
+            yield SimpleNamespace(execute=execute)
+
+    with pytest.raises(TimeoutError):
+        await ResponseStore(SimpleNamespace(acquire=acquire)).delete_user_responses(alice)
+
+    assert await store.delete_user_responses(alice) == 3
+
+
+async def test_a_hard_delete_reads_the_owners_rows_not_the_table(pool, users):
+    """Even an owner of half the rows, for whom the planner would read the table."""
+    alice, _ = users
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "INSERT INTO openai_responses (id, user_id, response, messages, created_at) "
+            "SELECT $1 || '-' || g, CASE WHEN g % 2 = 0 THEN $1 ELSE $1 || '-' || g END, '{}', "
+            "'[]', now() - make_interval(mins => g) FROM generate_series(1, 4000) AS g",
+            alice,
+        )
+        await conn.execute("ANALYZE openai_responses")
+        plan = "\n".join(
+            r[0]
+            for r in await conn.fetch("EXPLAIN " + responses_store._ERASE_SLICE_SQL, alice, 200)
+        )
+        await conn.execute("DELETE FROM openai_responses WHERE id LIKE $1 || '-%'", alice)
+
+    assert "Seq Scan on openai_responses" not in plan, plan
+    assert "idx_openai_responses_user" in plan
+
+
 async def test_privacy_mode_stops_writes_but_not_reads_or_erasure(pool, store, users):
     alice, _ = users
     kept = await _save(store, alice)
@@ -269,7 +318,9 @@ async def test_a_follow_up_reads_the_owners_conversation_and_its_stored_size(sto
         )
     # Measured as the bytes of the text asyncpg hands back, non-ASCII included.
     assert size == len(stored.encode())
+    assert await store.conversation_size(rid, user_id=alice) == size
     assert await store.get_conversation(rid, user_id=bob) is None
+    assert await store.conversation_size(rid, user_id=bob) is None
 
 
 @pytest.mark.parametrize("refused", ["\x00", "\ud83d"], ids=["nul", "surrogate"])

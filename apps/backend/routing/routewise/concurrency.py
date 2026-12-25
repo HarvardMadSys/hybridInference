@@ -18,10 +18,6 @@ from __future__ import annotations
 
 import threading
 
-from serving.utils.logging import get_logger
-
-logger = get_logger(__name__)
-
 
 class ConcurrencyManager:
     """Concurrency slot manager for one S_C pool (K=0 binary gate).

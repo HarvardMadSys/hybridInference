@@ -94,11 +94,13 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake
 
 
-def _as(caller: str | None):
-    """Run as ``caller``: the identity every inference surface publishes."""
+def _as(caller: str | None, key: int = 1):
+    """Run as ``caller``, by its API key number ``key``: what every inference surface publishes."""
     if caller is None:
         return req_ctx.push(affinity_key=None, user_id=None, user_name=None)
-    return req_ctx.push(affinity_key=f"hash-of-{caller}-key", user_id=caller, user_name=caller)
+    return req_ctx.push(
+        affinity_key=f"hash-of-{caller}-key-{key}", user_id=caller, user_name=caller
+    )
 
 
 def _key(caller: str) -> str:
@@ -172,8 +174,8 @@ def _deepseek_router() -> FixedRouter:
     return router
 
 
-async def _chat(router: FixedRouter, caller: str) -> dict:
-    with _as(caller):
+async def _chat(router: FixedRouter, caller: str, key: int = 1) -> dict:
+    with _as(caller, key):
         return await router.chat_completion(_MODEL, _MESSAGES)
 
 
@@ -425,6 +427,52 @@ def test_a_lone_callers_failed_probe_leaves_the_circuit_half_open(clock: _Clock)
 
     _probe(registry, "alice", fails=False)
     assert _state(registry) == _CircuitState.CLOSED
+
+
+# ---------------------------------------------------------------------------
+# Who is one caller
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("others_served", [True, False], ids=["busy", "quiet"])
+async def test_an_account_is_one_caller_whichever_of_its_keys_it_uses(
+    clock: _Clock, others_served: bool
+) -> None:
+    router = _deepseek_router()
+
+    for key in range(10):
+        with pytest.raises(_StatusError):
+            await _chat(router, "mallory", key=key)
+        clock.now += 1
+        if others_served:
+            await _chat(router, "alice")
+            clock.now += 1
+
+    assert _state(router.endpoint_health_registry) == _CircuitState.CLOSED
+    assert (await _chat(router, "bob"))["choices"][0]["message"]["content"] == "ok"
+
+
+def test_two_accounts_are_two_callers_even_behind_one_key(clock: _Clock) -> None:
+    """The docs assistant sends every user's request with a key of its own."""
+    registry = EndpointHealthRegistry()
+
+    for account in ("alice", "bob", "alice"):
+        with req_ctx.push(affinity_key="hash-of-the-assistants-key", user_id=account):
+            registry.record_failure(_LOCAL, reason="chat_exception", exc=_StatusError(500))
+
+    assert _state(registry) == _CircuitState.OPEN
+
+
+@pytest.mark.parametrize("user_id", [None, "anonymous"])
+def test_callers_without_an_account_are_told_apart_by_address(user_id: str | None) -> None:
+    def key(affinity_key: str | None) -> str | None:
+        with req_ctx.push(affinity_key=affinity_key, user_id=user_id):
+            return endpoint_health._caller_key()
+
+    assert key("ip:192.0.2.1") == key("ip:192.0.2.1")
+    assert key("ip:192.0.2.1") != key("ip:192.0.2.2")
+    # An address that cannot be told is nobody's in particular.
+    assert key(None) is None
 
 
 # ---------------------------------------------------------------------------

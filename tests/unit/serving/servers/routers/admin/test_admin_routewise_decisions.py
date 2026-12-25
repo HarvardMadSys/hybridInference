@@ -31,11 +31,9 @@ if TYPE_CHECKING:
 
 
 def _classify(query: str) -> str:
-    """Map one of the handler's five queries to a stable key."""
+    """Map one of the handler's four queries to a stable key."""
     if "COUNT(*) AS total_requests" in query:
         return "counts"
-    if "AS lp_status" in query:
-        return "lp_status"
     # The hedge-bucket query also uses to_timestamp, so match it first.
     if "not_hedged" in query:
         return "hedge_buckets"
@@ -49,7 +47,6 @@ def _classify(query: str) -> str:
 def _make_db_pools(
     *,
     counts: dict[str, Any] | None = None,
-    lp_status: list[dict[str, Any]] | None = None,
     selection: list[dict[str, Any]] | None = None,
     buckets: list[dict[str, Any]] | None = None,
     hedge_buckets: list[dict[str, Any]] | None = None,
@@ -69,10 +66,8 @@ def _make_db_pools(
                 if counts is not None
                 else {
                     "total_requests": 0,
-                    "unattributed_requests": 0,
                     "hedged": 0,
                     "backup_won": 0,
-                    "median_hedge_delay_ms": None,
                 }
             )
         return None
@@ -80,8 +75,6 @@ def _make_db_pools(
     async def _fetch(query: str, *args: Any) -> list[Any]:
         calls["fetch"].append((query, args))
         kind = _classify(query)
-        if kind == "lp_status":
-            return lp_status or []
         if kind == "selection":
             return selection or []
         if kind == "buckets":
@@ -123,27 +116,21 @@ async def populated_client() -> AsyncGenerator[tuple[AsyncClient, dict[str, list
     ``final_endpoint``. The canned selection/bucket rows below are what the
     served-endpoint ``CASE`` yields. Underlying (conceptual) rows for
     ``minimax-fast``:
-      * 13:00 -> 2 rows served by ``...[wandb]-api`` (on_demand), lp optimal:
+      * 13:00 -> 2 rows served by ``...[wandb]-api`` (on_demand):
         one not hedged, one hedged with the primary leg winning
       * 13:00 -> 1 row hedged with the backup leg winning: primary was
         ``...[wandb]-api`` but ``backup_provider`` ``...[deepinfra]-api``
         (quota) served it, so it lands under deepinfra
-      * 14:00 -> 2 rows served by ``...[highspeed]-api`` (concurrency), lp
-        optimal, not hedged
-      * 13:00 -> 1 row with no served endpoint (error path), lp cheapest_fallback
+      * 14:00 -> 2 rows served by ``...[highspeed]-api`` (concurrency),
+        not hedged
+      * 13:00 -> 1 row with no served endpoint (error path)
     """
     logger, calls = _make_db_pools(
         counts={
             "total_requests": 6,
-            "unattributed_requests": 1,
             "hedged": 2,
             "backup_won": 1,
-            "median_hedge_delay_ms": 975.0,
         },
-        lp_status=[
-            {"lp_status": "optimal", "cnt": 5},
-            {"lp_status": "cheapest_fallback", "cnt": 1},
-        ],
         # Ordered by cnt DESC, endpoint ASC (as the served-endpoint query does).
         # The backup-won row lands under its backup endpoint (deepinfra).
         selection=[
@@ -209,19 +196,16 @@ async def test_decisions_issues_expected_sql(populated_client):
     assert resp.status_code == 200, resp.text
 
     # Counts query: exact model match, routewise-key presence, 24h window, and
-    # the hedge aggregates (hedge count + backup-won via hedge_winner, median).
+    # the hedge aggregates (hedge count + backup-won via hedge_winner).
     count_query, count_args = calls["fetchrow"][0]
     assert "model_id = $1" in count_query
     assert "metadata ? 'routewise'" in count_query
     assert "($2::int * interval '1 second')" in count_query
     assert "(metadata->'routewise'->>'hedged') = 'true'" in count_query
     assert "(metadata->'routewise'->>'hedge_winner') = 'backup'" in count_query
-    assert "percentile_cont(0.5)" in count_query
     assert count_args == ("minimax-fast", 86_400)
-    # unattributed = no SERVED endpoint (not merely no final_endpoint), so a
-    # backup win with a backup_provider stays attributed. The CASE falls back to
-    # final_endpoint via COALESCE when backup_provider is NULL.
-    assert f"WHERE ({SERVED_ENDPOINT_SQL}) IS NULL" in count_query
+    # A backup win counts toward its backup_provider; the CASE falls back to
+    # final_endpoint via COALESCE when that is NULL.
     assert (
         "COALESCE(metadata->'routewise'->>'backup_provider', "
         "metadata->'routewise'->>'final_endpoint')"

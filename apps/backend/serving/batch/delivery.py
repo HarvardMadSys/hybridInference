@@ -62,8 +62,9 @@ logger = get_logger(__name__)
 PAGE = 200
 #: ... and the most of their stored JSON one page holds (one item at least).
 PAGE_BYTES = 16 * 1024 * 1024
-#: Rendering yields to the event loop after about this much JSON.
-_YIELD_BYTES = 1024 * 1024
+#: Rendering yields to the event loop after about this much JSON. Numbers take
+#: the longest: this much of an embeddings result is 1 to 3 ms of work.
+_YIELD_BYTES = 64 * 1024
 #: A download sends what it has rendered once it holds this much.
 _SEND_BYTES = 1024 * 1024
 #: How long a download's read lease lasts without renewal.
@@ -181,15 +182,21 @@ def _statuses(kind: str) -> frozenset[str]:
     return FINAL_ITEM_STATUSES
 
 
-class _Pacer:
-    """Yields to the event loop after about :data:`_YIELD_BYTES` of JSON work."""
+class Pacer:
+    """Yields to the event loop after about ``budget`` bytes of work.
 
-    def __init__(self) -> None:
+    Each step counts ``each`` bytes more than the size it is given.
+    """
+
+    def __init__(self, budget: int, *, each: int = 0) -> None:
+        self._budget = budget
+        self._each = each
         self._since = 0
 
     async def step(self, size: int) -> None:
-        self._since += size
-        if self._since >= _YIELD_BYTES:
+        """Count one piece of work of *size* bytes, and yield if the budget is used up."""
+        self._since += size + self._each
+        if self._since >= self._budget:
             self._since = 0
             await asyncio.sleep(0)
 
@@ -205,7 +212,7 @@ async def seal_file_batch(
     lines = {"output": 0, "error": 0}
     after = 0
     last_renew = time.monotonic()
-    pacer = _Pacer()
+    pacer = Pacer(_YIELD_BYTES)
     while True:
         items, more = await store.result_page(
             batch_id, after=after, limit=PAGE, max_bytes=PAGE_BYTES
@@ -336,7 +343,7 @@ async def stream_lines(
     digest = hashlib.sha256()
     size = 0
     limit = int(expected["bytes"]) if expected is not None else None
-    pacer = _Pacer()
+    pacer = Pacer(_YIELD_BYTES)
     try:
         after = 0
         more = True
@@ -455,7 +462,7 @@ async def stream_requests(
     except LookupError:
         raise DownloadInterrupted(batch_id) from None
     keeper = LeaseKeeper(store, lease)
-    pacer = _Pacer()
+    pacer = Pacer(_YIELD_BYTES)
     try:
         after = 0
         more = True

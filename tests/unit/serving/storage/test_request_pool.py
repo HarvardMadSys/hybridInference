@@ -262,6 +262,11 @@ def test_the_wait_is_seconds_not_minutes():
     assert pools.REQUEST_COMMAND_TIMEOUT_SEC < pools.COMMAND_TIMEOUT_SEC
     # History reads leave most of the general pool to the log writers.
     assert 1 <= pools.HISTORY_READS_MAX <= pools.GENERAL_POOL_MAX_SIZE // 2
+    # With the OpenInfra histories beside them, four connections are still left.
+    assert pools.OPENINFRA_HISTORIES_MAX >= 1
+    assert (
+        pools.GENERAL_POOL_MAX_SIZE - pools.HISTORY_READS_MAX - pools.OPENINFRA_HISTORIES_MAX >= 4
+    )
     assert 1 <= pools.HISTORY_READ_WAIT_SEC <= 10
     assert pools.REQUEST_POOL_MAX_SIZE < pools.GENERAL_POOL_MAX_SIZE
     # Both pools together stay far below PostgreSQL's default of 100.

@@ -54,6 +54,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -428,9 +429,12 @@ def report_usage(usage: dict[str, Any]) -> None:
     """Tell the dispatch record the usage the upstream has reported so far.
 
     OpenAI-shaped (``prompt_tokens``, ``completion_tokens``, ``total_tokens``
-    and, when reported, ``reasoning_tokens`` and ``cache_read_tokens``), with
-    the upstream's own counts only. Call it before the frame the usage came with
-    is passed on, so a stream cut off after that frame is billed those counts.
+    and, when reported, ``reasoning_tokens``, ``cache_read_tokens`` and
+    ``cache_write_tokens``), with the upstream's own counts only. Leave
+    ``completion_tokens`` out while the upstream has not counted its output: a
+    stream cut off then is billed the prompt reported and an estimate of the
+    output. Call it before the frame the usage came with is passed on, so a
+    stream cut off after that frame is billed those counts.
     """
     _tell("on_usage", usage, key=req_ctx.UPSTREAM_DISPATCH_RECORD)
 
@@ -462,9 +466,12 @@ def _attempt() -> object:
     if scoped is not None:
         return scoped
     try:
-        return asyncio.current_task()
+        task = asyncio.current_task()
     except RuntimeError:
         return None
+    # Weak: the task's context holds the record, and what checks the request before each
+    # send. Together they would keep the request until a full garbage collection.
+    return None if task is None else weakref.ref(task)
 
 
 def _tell(hook: str, *args: Any, key: str = req_ctx.UPSTREAM_DISPATCH_WATCH) -> None:

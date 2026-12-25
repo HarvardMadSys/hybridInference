@@ -6,15 +6,14 @@ import asyncio
 import copy
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 
-from serving.config.settings import get_settings, has_role
+from serving.config.settings import get_settings
 from serving.observability import detached_tasks
 from serving.observability.alert_history import hooks as alert_history
 from serving.observability.alerts import AlertSeverity, alert_on_transition
 from serving.observability.state_alert_policy import db_disconnect_policy
 from serving.servers import handoff, restart
-from serving.servers.auth import is_user_auth_enabled, optional_verify_api_key
 from serving.servers.deps import (
     database_enabled,
     get_log_store,
@@ -589,31 +588,6 @@ def _spend_accounting(admin: bool) -> dict[str, Any]:
     if admin and spend_mode.is_shared():
         report["ledgers"] = [ledger.stats() for ledger in shared_ledger.all_ledgers()]
     return report
-
-
-@router.get("/health/model-activity")
-async def model_activity(
-    window: int = Query(default=10, ge=1, le=60),
-    user_ctx: dict[str, Any] | None = Depends(optional_verify_api_key),
-    log_store=Depends(get_log_store),
-) -> dict[str, Any]:
-    """Per-model, per-provider traffic activity over a recent window.
-
-    Internal+ endpoint used by the prober to decide whether to skip
-    synthetic probes when real user traffic provides sufficient signal.
-    Requires USER_AUTH_ENABLED=1 — always returns 403 in auth-disabled
-    deployments to prevent unintentional exposure of traffic stats.
-    """
-    if not is_user_auth_enabled():
-        raise HTTPException(status_code=403, detail="Requires USER_AUTH_ENABLED=1")
-
-    user_role = (user_ctx or {}).get("role", "free")
-    if not user_ctx or not has_role(user_role, "internal"):
-        raise HTTPException(status_code=403, detail="Internal access required")
-    if not log_store:
-        raise HTTPException(status_code=503, detail="Database not available")
-    routes = await log_store.get_model_activity(window_minutes=window)
-    return {"window_minutes": window, "routes": routes}
 
 
 @router.get("/routing")

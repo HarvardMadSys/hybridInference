@@ -40,10 +40,10 @@ def get_refresh_token_expire_days() -> int:
     """Get refresh token expiration time in days (default: 30).
 
     Reduced from 365 to 30 to limit the blast radius of a stolen refresh
-    token. /auth/refresh rotates the token JTI on every call, but the
-    underlying session (``OperationalStore.rotate_session``) keeps its
-    original ``expires_at``. A session created today therefore hard-expires
-    in ~30 days regardless of activity — users will see a forced re-login.
+    token. /auth/refresh issues a new access token on every call, but the
+    underlying session keeps its original ``expires_at``. A session created
+    today therefore hard-expires in ~30 days regardless of activity — users
+    will see a forced re-login.
     """
     from serving.config.settings import settings
 
@@ -72,7 +72,7 @@ def create_access_token(
     expires_delta: timedelta | None = None,
     is_admin: bool = False,
     role: str = "free",
-) -> tuple[str, str]:
+) -> str:
     """Create a JWT access token.
 
     Args:
@@ -83,14 +83,10 @@ def create_access_token(
         expires_delta: Custom expiration time (default: from settings).
         is_admin: Whether user has admin privileges.
         role: User permission role (free/pro/internal/admin).
-
-    Returns:
-        Tuple of (token_string, jti).
     """
     if expires_delta is None:
         expires_delta = timedelta(minutes=get_access_token_expire_minutes())
 
-    jti = generate_jti()
     sid = session_id or generate_session_id()
 
     now = datetime.now(UTC)
@@ -101,14 +97,13 @@ def create_access_token(
         "email": email or "",
         "role": role,
         "is_admin": is_admin,
-        "jti": jti,
+        "jti": generate_jti(),
         "sid": sid,
         "iat": now,
         "exp": expire,
     }
 
-    token = jwt.encode(payload, get_jwt_secret(), algorithm=get_jwt_algorithm())
-    return token, jti
+    return jwt.encode(payload, get_jwt_secret(), algorithm=get_jwt_algorithm())
 
 
 def create_refresh_token() -> str:

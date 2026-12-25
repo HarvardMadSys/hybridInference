@@ -234,6 +234,15 @@ _LOG_UNNEST_TYPES = (
     "text",
 )
 _LOG_JSONB_COLUMNS = frozenset({"request_payload", "metadata", "tools"})
+#: How much text the rows of one write hold before the next row starts another.
+#: Preparing and sending rows holds the event loop in proportion to their text,
+#: so large conversations are written one at a time; small rows share a write.
+#: The newest user message counts on its own too: it is read in full for its
+#: figures, also where conversations are not stored.
+_LOG_WRITE_MAX_CHARS = 1 << 20
+_NEWEST_MESSAGE_CHARS = [col.strip() for col in _LOG_COLUMNS.split(",")].index(
+    "last_user_msg_chars"
+)
 if len([col.strip() for col in _LOG_COLUMNS.split(",") if col.strip()]) != len(_LOG_UNNEST_TYPES):
     raise RuntimeError("_LOG_COLUMNS and _LOG_UNNEST_TYPES must stay aligned")
 
@@ -270,6 +279,42 @@ def _window_usage(window: dict[str, Any]) -> dict[str, Any]:
         "cost_amount": window["cost_amount"],
         "requests": window["requests"],
     }
+
+
+#: Log rows one statement of a hard delete removes. A row keeps up to about 8 MB
+#: of conversation (:mod:`serving.storage.bounded_log`), so that even a slice of
+#: the largest is deleted well within the pool's statement timeout.
+_ERASE_SLICE_ROWS = 200
+
+# One slice of the rows naming an account ($1), and the UTC days they were on. A
+# row is locked as it is picked, so one that another delete takes meanwhile is
+# passed over, not counted: fewer than $2 means that none is left.
+_ERASE_SLICE_SQL = """
+WITH deleted AS (
+    DELETE FROM api_logs
+    WHERE id = ANY(ARRAY(SELECT id FROM api_logs WHERE {picked} LIMIT $2 FOR UPDATE))
+    RETURNING timestamp
+)
+SELECT COUNT(*) AS n,
+       COALESCE(
+           array_agg(DISTINCT (timestamp AT TIME ZONE 'UTC')::date)
+               FILTER (WHERE timestamp IS NOT NULL),
+           '{{}}'
+       ) AS days
+FROM deleted
+"""
+
+# One statement for each of the two columns that name an account, read through that
+# column's own index. For a caller's rows that takes the order (see
+# :mod:`serving.storage.account_rows`): left to its estimates, the planner reads the
+# table itself for a heavy account, and all of it to find that no row is left.
+_ERASE_SLICES_SQL = tuple(
+    _ERASE_SLICE_SQL.format(picked=picked)
+    for picked in (
+        f"user_id = $1 ORDER BY {account_rows.newest_first()}",
+        "metadata->>'credential_owner_id' = $1",
+    )
+)
 
 
 class PostgresLogStore(LogStore):
@@ -365,7 +410,7 @@ class PostgresLogStore(LogStore):
 
     # -- request logging -----------------------------------------------------
 
-    def _prepare_log_row(
+    async def _prepare_log_row(
         self,
         *,
         request_id: str,
@@ -483,7 +528,9 @@ class PostgresLogStore(LogStore):
         # derived from the inbound prompt like conversation shape so it is
         # recorded independent of full-content storage and lets the automation
         # score read cheap columns instead of de-TOASTing the payload per row.
-        last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = user_message_stats(prompt)
+        last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = await user_message_stats(
+            prompt
+        )
         # Agent identity declared in the system prompt (e.g. "You are Claude
         # Code, ..."). Stored in metadata so the admin list query can label the
         # client by its declared name, falling back to User-Agent parsing when
@@ -637,7 +684,7 @@ class PostgresLogStore(LogStore):
         Nothing is written under an experiment's shadow, which keeps its row
         (:mod:`serving.experiments.isolation`).
         """
-        prepared = self._prepare_log_row(
+        prepared = await self._prepare_log_row(
             request_id=request_id,
             model_id=model_id,
             provider=provider,
@@ -661,15 +708,32 @@ class PostgresLogStore(LogStore):
         await self._write_single_prepared(*prepared)
 
     async def log_requests(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Insert a batch of request log rows in one pool checkout and transaction.
+        """Insert a batch of request log rows, many to a pool checkout and transaction.
 
         Applies the exact same per-row sanitization, pricing, derived metadata
         and erasure-fence semantics as :meth:`log_request`, amortizing pool
-        acquisition, advisory shared locks and WAL commit across the batch.
+        acquisition, advisory shared locks and WAL commit across the rows of a
+        write. A batch with more text than ``_LOG_WRITE_MAX_CHARS`` takes
+        several writes: when one fails, the rows of those before it are stored.
         """
         if not rows or isolation.breach(isolation.API_LOG):
             return
-        prepared = [shaped for row in rows if (shaped := self._prepare_log_row(**row)) is not None]
+        prepared: list[tuple[str, tuple[Any, ...], list[str]]] = []
+        chars = 0
+        for row in rows:
+            shaped = await self._prepare_log_row(**row)
+            if shaped is None:
+                continue
+            prepared.append(shaped)
+            chars += sum(len(value) for value in shaped[1] if isinstance(value, str))
+            chars += shaped[1][_NEWEST_MESSAGE_CHARS] or 0
+            if chars >= _LOG_WRITE_MAX_CHARS:
+                await self._write_prepared(prepared)
+                prepared, chars = [], 0
+        await self._write_prepared(prepared)
+
+    async def _write_prepared(self, prepared: list[tuple[str, tuple[Any, ...], list[str]]]) -> None:
+        """Insert the rows of :meth:`_prepare_log_row` in one pool checkout and transaction."""
         if not prepared:
             return
         if len(prepared) == 1:
@@ -1101,86 +1165,6 @@ class PostgresLogStore(LogStore):
 
     # -- analytics -----------------------------------------------------------
 
-    async def get_model_activity(self, window_minutes: int = 10) -> dict[str, Any]:
-        """Aggregate recent real-user traffic per (model_id, provider).
-
-        Synthetic probe rows (``metadata.synthetic_probe``, persisted when
-        ``log_synthetic_probes`` is on) are excluded so probe traffic can't be
-        mistaken for real activity — which feeds ``/health/model-activity`` and
-        would otherwise let a probe suppress subsequent probes.
-        """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT model_id, provider,
-                       COUNT(*)                                           AS request_count,
-                       COUNT(*) FILTER (WHERE status_code < 400)          AS success_count,
-                       MAX(timestamp)                                     AS last_request_at,
-                       AVG(latency_ms) FILTER (WHERE status_code < 400)   AS avg_latency_ms,
-                       COUNT(*) FILTER (WHERE stream = TRUE)              AS stream_count,
-                       COUNT(*) FILTER (WHERE stream IS NOT TRUE)         AS non_stream_count,
-                       COUNT(*) FILTER (WHERE stream = TRUE AND status_code < 400)
-                           AS stream_success_count,
-                       COUNT(*) FILTER (WHERE stream IS NOT TRUE AND status_code < 400)
-                           AS non_stream_success_count,
-                       MAX(timestamp) FILTER (WHERE stream = TRUE AND status_code < 400)
-                           AS stream_last_success_at,
-                       MAX(timestamp) FILTER (WHERE stream IS NOT TRUE AND status_code < 400)
-                           AS non_stream_last_success_at,
-                       AVG(ttft_ms) FILTER (WHERE stream = TRUE AND status_code < 400 AND ttft_ms IS NOT NULL)
-                           AS stream_avg_ttft_ms,
-                       AVG(completion_tokens) FILTER (WHERE status_code < 400 AND completion_tokens IS NOT NULL)
-                           AS avg_completion_tokens,
-                       AVG(completion_tokens) FILTER (WHERE stream = TRUE AND status_code < 400 AND completion_tokens IS NOT NULL)
-                           AS stream_avg_completion_tokens,
-                       AVG(completion_tokens) FILTER (WHERE stream IS NOT TRUE AND status_code < 400 AND completion_tokens IS NOT NULL)
-                           AS non_stream_avg_completion_tokens
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 || ' minutes')::interval
-                  AND user_id IS NOT NULL
-                  AND (metadata->>'synthetic_probe') IS DISTINCT FROM 'true'
-                  AND provider NOT IN ('', 'router')
-                GROUP BY model_id, provider
-                """,
-                str(window_minutes),
-            )
-
-        def _iso(ts: object) -> str | None:
-            if ts is None:
-                return None
-            return ts.isoformat().replace("+00:00", "Z")  # type: ignore[union-attr]
-
-        def _round_or_none(val: object) -> float | None:
-            if val is None:
-                return None
-            return round(float(val), 1)
-
-        result: dict[str, Any] = {}
-        for row in rows:
-            provider = row["provider"]
-            if provider in ("", "router"):
-                continue
-            key = f"{row['model_id']}::{row['provider']}"
-            result[key] = {
-                "request_count": row["request_count"],
-                "success_count": row["success_count"],
-                "last_request_at": _iso(row["last_request_at"]),
-                "avg_latency_ms": _round_or_none(row["avg_latency_ms"]),
-                "stream_count": row["stream_count"],
-                "non_stream_count": row["non_stream_count"],
-                "stream_success_count": row["stream_success_count"],
-                "non_stream_success_count": row["non_stream_success_count"],
-                "stream_last_success_at": _iso(row["stream_last_success_at"]),
-                "non_stream_last_success_at": _iso(row["non_stream_last_success_at"]),
-                "stream_avg_ttft_ms": _round_or_none(row["stream_avg_ttft_ms"]),
-                "avg_completion_tokens": _round_or_none(row["avg_completion_tokens"]),
-                "stream_avg_completion_tokens": _round_or_none(row["stream_avg_completion_tokens"]),
-                "non_stream_avg_completion_tokens": _round_or_none(
-                    row["non_stream_avg_completion_tokens"]
-                ),
-            }
-        return result
-
     async def get_routewise_bootstrap_rows(
         self,
         *,
@@ -1368,17 +1352,21 @@ class PostgresLogStore(LogStore):
     async def hard_delete_user_data(self, user_id: str) -> dict[str, int]:
         """Wipe ``api_logs``, ``user_usage_daily`` and ``email_broadcast_recipients`` for *user_id*.
 
-        All DELETEs run in a single transaction.  Returns row counts parsed
-        from asyncpg command tags.  Retained public-stats language and client
-        rows for the account are removed too.
+        The erasure fence commits first; then ``api_logs`` goes a slice at a
+        time (:meth:`_erase_account_logs`), and everything else in one
+        transaction.  What a failed run deleted stays deleted, and the next run
+        goes on from there.  Returns the row counts.  Retained public-stats
+        language and client rows for the account are removed too.
         ``user_usage_daily`` is the daily rollup of
         the user's ``api_logs`` rows, so it names the user too; it is purged
         under the rollup's lock so that no fill can write back what it read
         before the purge (see :func:`user_usage_rollup.purge_user`).  The
         growth series' ``daily_activity`` lists the user on the days they were
         active, so those days are dropped too, to be counted again without them
-        (:func:`daily_activity_rollup.invalidate_days`), and the admin views'
-        stored results, computed over every row, are dropped
+        (:func:`daily_activity_rollup.invalidate_days`); a day whose rows were
+        deleted before, all or in part, keeps its totals and loses the name
+        (:func:`daily_activity_rollup.purge_user`).  The admin views' stored
+        results, computed over every row, are dropped
         (:func:`admin_view_results.clear`).  Experiment results naming the
         account as caller or credential owner are deleted too
         (:func:`experiment_store.purge_user`).
@@ -1395,12 +1383,11 @@ class PostgresLogStore(LogStore):
 
         Erasure fence (issue #1421): before the purge, establish a durable
         tombstone in ``erasure_fence`` so any fire-and-forget log write that
-        started before this transaction — or starts during it — cannot commit
-        an identifying row after the purge. The fence is established
-        *inside the same transaction* as the DELETE, so once this method
-        returns, the invariant holds: no already-running, queued, delayed,
-        or subsequently scheduled log write may create an ``api_logs`` row
-        identifying the deleted account.
+        started before this method — or starts while it runs — cannot commit
+        an identifying row after the purge. The fence is committed *before*
+        the first DELETE, so from then on the invariant holds: no
+        already-running, queued, delayed, or subsequently scheduled log write
+        may create an ``api_logs`` row identifying the deleted account.
 
         The fence digest is a non-reversible HMAC of the user_id, so the
         fence row does not itself store the identity being erased.
@@ -1408,68 +1395,56 @@ class PostgresLogStore(LogStore):
         The OperationalStore claims the deleted user before this method is
         called. This LogStore deliberately never queries ``users`` because
         the stores may use different databases. The durable claim prevents
-        resume while this fence-and-purge transaction is in progress.
+        resume while this method runs.
         """
         from serving.analytics.public_stats import purge_retained_account
 
-        async with self.pool.acquire() as conn, conn.transaction():
-            # Acquire the EXCLUSIVE advisory lock. This blocks until all
-            # in-flight shared-lock holders (concurrent log writers and any
-            # resume) commit, then prevents new shared lockers from
-            # crossing the fence.
-            _fence_key = fence_account_digest(user_id, self.fence_secret)
-            # Establish the erasure fence BEFORE the purge.
-            await establish_erasure_fence(conn, fence_key=_fence_key)
-            # The first tombstone is the point at which the derivation secret
-            # becomes durable. If an existing pinned fingerprint disagrees,
-            # abort the transaction and preserve the fail-closed invariant.
-            await validate_or_init_fingerprint(conn, secret=self.fence_secret)
-
-            purged = await conn.fetchrow(
-                """
-                WITH deleted AS (
-                    DELETE FROM api_logs
-                    WHERE user_id = $1 OR metadata->>'credential_owner_id' = $1
-                    RETURNING timestamp
+        _fence_key = fence_account_digest(user_id, self.fence_secret)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                # Acquire the EXCLUSIVE advisory lock. This blocks until all
+                # in-flight shared-lock holders (concurrent log writers and any
+                # resume) commit, then prevents new shared lockers from
+                # crossing the fence.
+                first_run = await establish_erasure_fence(conn, fence_key=_fence_key)
+                # The first tombstone is the point at which the derivation secret
+                # becomes durable. If an existing pinned fingerprint disagrees,
+                # abort the transaction and preserve the fail-closed invariant.
+                await validate_or_init_fingerprint(conn, secret=self.fence_secret)
+            # Committed: no row naming the account is written from here on.
+            logs_count = await self._erase_account_logs(conn, user_id)
+            async with conn.transaction():
+                usage_count = await user_usage_rollup.purge_user(conn, user_id)
+                # The growth series' stored days list the user. The days of the rows
+                # just deleted are gone already, to be counted again without them;
+                # this takes the user off the days whose rows were pruned before, all
+                # or in part. After user usage, the order Clear errors takes the two
+                # rollups' locks in too: the reverse deadlocks with it.
+                await daily_activity_rollup.purge_user(conn, user_id)
+                # The admin views' stored results were computed over the account's
+                # rows too (the scatter keeps single requests): drop them, to be
+                # computed again on next view. Once, after the last of the rows: each
+                # drop supersedes a computation that is running, which gives up after
+                # three. A run that finds no rows may go on from one that deleted them.
+                if logs_count or not first_run:
+                    await admin_view_results.clear(conn)
+                # Alert history names the account only through its fence digest;
+                # the rows about it go in this transaction, after the fence, so a
+                # history write still buffered anywhere finds the tombstone.
+                history_count = await alert_history_store.purge_subject(conn, _fence_key)
+                # Experiment results name the account as the caller or the
+                # credential's owner, as api_logs rows do; their writes check the
+                # tombstone under its lock (experiment_store), so one still in
+                # flight committed before the fence and goes here, or writes nothing.
+                experiment_count = await experiment_store.purge_user(conn, user_id)
+                # Language and client checkpoints name the account only by digest.
+                retained_count = await purge_retained_account(conn, user_id)
+                recipients_status = await conn.execute(
+                    "DELETE FROM email_broadcast_recipients WHERE user_id = $1", user_id
                 )
-                SELECT COUNT(*) AS n,
-                       COALESCE(
-                           array_agg(DISTINCT (timestamp AT TIME ZONE 'UTC')::date)
-                               FILTER (WHERE timestamp IS NOT NULL),
-                           '{}'
-                       ) AS days
-                FROM deleted
-                """,
-                user_id,
-            )
-            usage_count = await user_usage_rollup.purge_user(conn, user_id)
-            # The growth series' stored days list the user and count their
-            # requests: drop the days their rows were on, to be counted again
-            # without them. After user usage, the order Clear errors takes the
-            # two rollups' locks in too: the reverse deadlocks with it.
-            await daily_activity_rollup.invalidate_days(conn, list(purged["days"]))
-            # The admin views' stored results were computed over their rows
-            # too (the scatter keeps single requests): drop them, to be
-            # computed again on next view.
-            if purged["n"]:
-                await admin_view_results.clear(conn)
-            # Alert history names the account only through its fence digest;
-            # the rows about it go in this transaction, after the fence, so a
-            # history write still buffered anywhere finds the tombstone.
-            history_count = await alert_history_store.purge_subject(conn, _fence_key)
-            # Experiment results name the account as the caller or the
-            # credential's owner, as api_logs rows do; their writes check the
-            # tombstone under its lock (experiment_store), so one still in
-            # flight committed before the fence and goes here, or writes nothing.
-            experiment_count = await experiment_store.purge_user(conn, user_id)
-            # Language and client checkpoints name the account only by digest.
-            retained_count = await purge_retained_account(conn, user_id)
-            recipients_status = await conn.execute(
-                "DELETE FROM email_broadcast_recipients WHERE user_id = $1", user_id
-            )
 
         counts = {
-            "api_logs": int(purged["n"]),
+            "api_logs": logs_count,
             "user_usage_daily": usage_count,
             "alert_history_events": history_count,
             "experiment_results": experiment_count,
@@ -1478,6 +1453,34 @@ class PostgresLogStore(LogStore):
         if retained_count:
             counts["api_log_retained"] = retained_count
         return counts
+
+    async def _erase_account_logs(self, conn: asyncpg.Connection, user_id: str) -> int:
+        """Delete the account's ``api_logs`` rows, a slice at a time; return how many.
+
+        Each slice is a transaction of its own, with the growth series' days
+        its rows were on (:func:`daily_activity_rollup.invalidate_days`). An
+        account can hold more than one statement deletes within the statement
+        timeout, and a statement that times out undoes everything it did: what
+        a failed run deleted stays deleted, and the next one goes on from there.
+        """
+        # The day the log begins on stays stored: where older rows were pruned, it
+        # can no longer be counted in full. Looked up once, not with every slice: the
+        # look-up reads each pruned row that is not vacuumed yet.
+        first_day = await conn.fetchval(
+            "SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs"
+        )
+        deleted = 0
+        for sql in _ERASE_SLICES_SQL:
+            count = _ERASE_SLICE_ROWS
+            while count == _ERASE_SLICE_ROWS:
+                async with conn.transaction():
+                    await conn.execute(account_rows.NEWEST_FIRST_READ_SETTINGS)
+                    row = await conn.fetchrow(sql, user_id, _ERASE_SLICE_ROWS)
+                    count = int(row["n"])
+                    days = [day for day in row["days"] if day > first_day]
+                    await daily_activity_rollup.invalidate_days(conn, days)
+                deleted += count
+        return deleted
 
     async def account_has_erasure_fence(self, user_id: str) -> bool:
         """Return True after synchronizing with in-flight fence writers."""

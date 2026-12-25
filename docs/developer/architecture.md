@@ -142,8 +142,11 @@ budget; at most four bodies are read at once per caller). A body with more JSON
 values than any request needs gets `413` before decoding (`body_values_problem`
 in `apps/backend/serving/protocols/request_limits.py`). Only what is outside
 its strings counts, so a prompt's text costs nothing however much punctuation
-it holds, and the refusal gives the count. The body is decoded once and no raw
-copy is kept (`apps/backend/serving/servers/request_body.py`).
+it holds, and the refusal gives the count. Tool-call arguments are JSON in a
+string, which the conversion to a provider's format decodes, so the values in
+all of a request's calls are counted the same way once the body is decoded
+(`chat_limit_problem`, `messages_limit_problem`). The body is decoded once and
+no raw copy is kept (`apps/backend/serving/servers/request_body.py`).
 
 #### What a request keeps while it is served
 
@@ -207,9 +210,15 @@ A stream cut off by the client or a timeout is billed the upstream's reported
 usage or an estimate marked `metadata.usage_estimated`. A request the upstream
 fails isn't billed.
 
+- The estimate of the prompt counts all of its text: messages, tool calls and
+  their results, reasoning, documents and tool definitions. It has no cache
+  counts, so all of it is priced as uncached input.
 - A cut-off Gemini stream is billed the last usage its frames reported,
   thinking included, and at least an estimate of the relayed output; without
   frame usage it's estimated, without its thinking.
+- A Claude stream reports the size of its prompt as it starts. Cut off after
+  that, it's billed that prompt, with cache reads and writes at their own
+  prices, and an estimate of the output.
 - The estimate includes `<think>` blocks the `think_block` processor withheld
   from the client, here and for finished streams with no reported usage. A
   route uses that processor when its `processor` names it or, by default,
@@ -396,9 +405,10 @@ trying factories from [backend extensions](backend-extensions.md) first.
 
 An `api_keys:` list gives a route a key pool. On 429, 401, 402, 403, 408, 425,
 a 5xx or a timeout the request moves to the next key, muting the failed key for
-20 seconds only when no untried key is left. Errors such as 400 and 422 aren't
-rotated. A completion is never re-sent to the same key, which would bill it
-twice.
+20 seconds only when no untried key is left. A 402 or 403 may be about the
+request, so it mutes the key for that caller alone until a second caller has met
+one there. Errors such as 400 and 422 aren't rotated. A completion is never
+re-sent to the same key, which would bill it twice.
 
 ### Streaming timeouts
 

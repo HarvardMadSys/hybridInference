@@ -377,42 +377,98 @@ describe('the client module type check', () => {
   );
   if (!baseConfig) throw new Error('tsconfig.json could not be read');
 
-  // Cache parsed SourceFiles for immutable library and host files across
-  // candidate checks so TypeScript does not re-parse lib.dom and @types/react
-  // on every test case. Avoid matching `tmpdir()` directly because worktrees
-  // themselves can live under `/tmp`; only bypass the cache for the dynamic
-  // client file and per-test scratch directories.
+  // Cache parsed SourceFiles and module resolutions for immutable library and
+  // host files across candidate checks, and keep `fixedOptions` identical so
+  // TypeScript can reuse `oldProgram` instead of re-checking lib.dom and
+  // @types/react on every test case. Avoid matching `tmpdir()` directly because
+  // worktrees themselves can live under `/tmp`; only bypass the cache for the
+  // dynamic client file and per-test scratch directories.
+  const fixedOptions: ts.CompilerOptions = {
+    ...baseConfig.options,
+    noEmit: true,
+    incremental: false,
+  };
+  const baseHost = ts.createCompilerHost(fixedOptions);
+  const baseGetSourceFile = baseHost.getSourceFile.bind(baseHost);
+  const baseFileExists = baseHost.fileExists.bind(baseHost);
+  const baseReadFile = baseHost.readFile.bind(baseHost);
+  const baseDirectoryExists = baseHost.directoryExists?.bind(baseHost);
   const sourceFileCache = new Map<string, ts.SourceFile | undefined>();
+  const fileExistsCache = new Map<string, boolean>();
+  const readFileCache = new Map<string, string | undefined>();
+  const dirExistsCache = new Map<string, boolean>();
+  const resolutionCache = ts.createModuleResolutionCache(
+    frontend,
+    (fileName) => fileName,
+    fixedOptions,
+  );
   let oldProgram: ts.Program | undefined;
 
   function typeCheckAgainst(client: string, scratchDir?: string): string[] {
     const realScratchDir = scratchDir ? realpathSync(scratchDir) : null;
-    const options: ts.CompilerOptions = {
-      ...baseConfig!.options,
-      noEmit: true,
-      incremental: false,
-      paths: { ...baseConfig!.options.paths, '@site-ui/client': [client] },
+    const isVolatile = (fileName: string) =>
+      fileName === client ||
+      (scratchDir !== undefined && fileName.startsWith(scratchDir)) ||
+      (realScratchDir !== null && fileName.startsWith(realScratchDir));
+
+    const host: ts.CompilerHost = {
+      ...baseHost,
+      fileExists(fileName) {
+        if (isVolatile(fileName)) return baseFileExists(fileName);
+        let exists = fileExistsCache.get(fileName);
+        if (exists === undefined) {
+          exists = baseFileExists(fileName);
+          fileExistsCache.set(fileName, exists);
+        }
+        return exists;
+      },
+      readFile(fileName) {
+        if (isVolatile(fileName)) return baseReadFile(fileName);
+        if (!readFileCache.has(fileName)) {
+          readFileCache.set(fileName, baseReadFile(fileName));
+        }
+        return readFileCache.get(fileName);
+      },
+      directoryExists: baseDirectoryExists
+        ? (dirName) => {
+            if (isVolatile(dirName)) return baseDirectoryExists(dirName);
+            let exists = dirExistsCache.get(dirName);
+            if (exists === undefined) {
+              exists = baseDirectoryExists(dirName);
+              dirExistsCache.set(dirName, exists);
+            }
+            return exists;
+          }
+        : undefined,
+      getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile) {
+        if (isVolatile(fileName)) {
+          return baseGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+        }
+        const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
+        if (!sourceFileCache.has(key)) {
+          sourceFileCache.set(
+            key,
+            baseGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+          );
+        }
+        return sourceFileCache.get(key);
+      },
+      resolveModuleNameLiterals(moduleLiterals, containingFile, _redirectedReference, options) {
+        return moduleLiterals.map((literal) => {
+          if (literal.text === '@site-ui/client') {
+            return {
+              resolvedModule: {
+                resolvedFileName: client,
+                extension: client.endsWith('.tsx') ? ts.Extension.Tsx : ts.Extension.Ts,
+                isExternalLibraryImport: false,
+              },
+            };
+          }
+          return ts.resolveModuleName(literal.text, containingFile, options, host, resolutionCache);
+        });
+      },
     };
-    const host = ts.createCompilerHost(options);
-    const originalGetSourceFile = host.getSourceFile.bind(host);
-    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
-      if (
-        fileName === client ||
-        (scratchDir && fileName.startsWith(scratchDir)) ||
-        (realScratchDir && fileName.startsWith(realScratchDir))
-      ) {
-        return originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
-      }
-      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
-      if (!sourceFileCache.has(key)) {
-        sourceFileCache.set(
-          key,
-          originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
-        );
-      }
-      return sourceFileCache.get(key);
-    };
-    const program = ts.createProgram([hostModule], options, host, oldProgram);
+    const program = ts.createProgram([hostModule], fixedOptions, host, oldProgram);
     oldProgram = program;
     return ts
       .getPreEmitDiagnostics(program)

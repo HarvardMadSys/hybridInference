@@ -472,6 +472,34 @@ async def test_an_error_event_mid_stream_fails_the_vertex_stream():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"Code": 403, "Error": "test-api-key may not use this model"},
+        {"type": "error", "error": {"message": "test-api-key may not use this model"}},
+    ],
+    ids=["code", "event"],
+)
+async def test_an_error_in_the_vertex_stream_does_not_repeat_the_key(error, caplog):
+    """A provider may repeat the key it was sent. A line that is not JSON is logged as well."""
+    adapter = _make_vertex_adapter()
+
+    async def mock_stream(*args, **kwargs):
+        yield json.dumps(error)[:-2]
+        yield json.dumps(error)
+
+    adapter.http.stream_post = mock_stream
+
+    with pytest.raises(Exception, match=r"\*\*\* may not use this model") as raised:
+        async for _ in adapter.stream_chat_completion([{"role": "user", "content": "Hi"}]):
+            pass
+
+    assert "test-api-key" not in str(raised.value)
+    assert "Failed to parse JSON: " in caplog.text
+    assert "test-api-key" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("terminator", ["", "data: [DONE]\n\n"])
 async def test_an_event_stream_answer_is_read_like_json_lines(terminator, caplog):
     """The shared client hands over SSE events as ``data: {...}`` lines; each was dropped."""

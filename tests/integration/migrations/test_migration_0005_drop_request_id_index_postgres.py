@@ -31,7 +31,7 @@ _INDEXES = """
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
@@ -48,7 +48,6 @@ async def _revision(database: str) -> str | None:
 
 
 async def test_a_database_whose_request_id_is_not_unique_keeps_its_only_index(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await conn.execute("ALTER TABLE api_logs DROP CONSTRAINT api_logs_request_id_key")
 
@@ -67,7 +66,6 @@ async def test_writes_pass_while_it_waits_and_a_long_reader_stops_it_until_the_r
     left invalid: still maintained by writes, no longer read. The next run
     finishes the drop.
     """
-    await mig.upgrade(scratch, PREVIOUS)
     reader = await postgres.connect(database=scratch)
     reading = reader.transaction()
     await reading.start()

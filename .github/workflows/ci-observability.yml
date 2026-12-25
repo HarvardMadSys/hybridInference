@@ -61,14 +61,23 @@ jobs:
         if: github.event.workflow_run.conclusion == 'success'
         run: |
           shopt -s nullglob
-          timing_files=("${RUNNER_TEMP}"/pytest-file-durations/*.json)
-          if [ "${#timing_files[@]}" -ne 4 ]; then
-            echo "Expected 4 pytest duration artifacts; found ${#timing_files[@]}." \
+          unit_files=("${RUNNER_TEMP}"/pytest-file-durations/pytest-file-durations-[0-9]*.json)
+          db_files=("${RUNNER_TEMP}"/pytest-file-durations/pytest-file-durations-db-*.json)
+          if [ "${#unit_files[@]}" -ne 4 ] || [ "${#db_files[@]}" -ne 2 ]; then
+            echo "Expected 4 unit and 2 db pytest duration artifacts; found ${#unit_files[@]} unit and ${#db_files[@]} db." \
               >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
           python3 ops/ci/merge_pytest_durations.py \
-            "${timing_files[@]}" \
+            "${unit_files[@]}" \
+            --output "${RUNNER_TEMP}/pytest-file-durations-unit.json"
+          python3 ops/ci/merge_pytest_durations.py \
+            "${db_files[@]}" \
+            --output "${RUNNER_TEMP}/pytest-file-durations-db.json"
+          python3 ops/ci/merge_pytest_durations.py \
+            --sum-overlaps \
+            "${RUNNER_TEMP}/pytest-file-durations-unit.json" \
+            "${RUNNER_TEMP}/pytest-file-durations-db.json" \
             --output "${RUNNER_TEMP}/pytest-file-durations.json"
           timing_count=$(jq '.durations | length' "${RUNNER_TEMP}/pytest-file-durations.json")
           echo "Collected timings for ${timing_count} pytest files." \

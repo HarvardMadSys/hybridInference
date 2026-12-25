@@ -55,8 +55,8 @@ def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] 
 
     API key authorization writes those fields
     (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
-    and a model reserved for the application is served to those keys alone. An
-    administrator's metadata may hold anything else.
+    and besides administrators only those keys are served a model reserved for
+    the application. An administrator's metadata may hold anything else.
     """
     named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
     if named:
@@ -439,14 +439,6 @@ class UserCostHistoryPoint(MoneyResponse):
     requests: int = 0
 
     cost: Decimal | None = None
-
-
-class UserCostHistoryResponse(BaseModel):
-    """Daily cost history for a single user."""
-
-    user_id: str
-    days: int
-    points: list[UserCostHistoryPoint]
 
 
 class BulkUserCostHistoryResponse(BaseModel):
@@ -1149,16 +1141,8 @@ class AdminRequestMetricsResponse(BaseModel):
     windows: list[AdminRequestMetricsWindow]
 
 
-class AdminHistogramBucket(BaseModel):
-    """A single histogram bucket for a metric distribution."""
-
-    lower_bound: float
-    upper_bound: float | None = None
-    count: int
-
-
 class AdminMetricDistribution(BaseModel):
-    """Distribution summary (count, percentiles, histogram) for a single metric."""
+    """Distribution summary (count, percentiles) for a single metric."""
 
     count: int
     mean: float | None = None
@@ -1168,7 +1152,6 @@ class AdminMetricDistribution(BaseModel):
     p90: float | None = None
     p95: float | None = None
     p99: float | None = None
-    histogram: list[AdminHistogramBucket] = Field(default_factory=list)
 
 
 class AdminPerformanceMetricsWindow(BaseModel):
@@ -2103,7 +2086,10 @@ class RuntimeSettingItem(NativeOnlyFields):
                 ("min", "min_amount"),
                 ("max", "max_amount"),
             ):
-                converted = native_amount(getattr(self, source))
+                try:
+                    converted = native_amount(getattr(self, source))
+                except (ValueError, ArithmeticError):  # a stored value that is no amount
+                    converted = None
                 setattr(self, target, None if converted is None else float(converted))
             self.description = self.description.replace("USD", self.currency)
         return self
@@ -2341,15 +2327,12 @@ class RoutewiseHedgeSummary(BaseModel):
     ``hedge_rate`` is that count over ``total_requests`` (0.0 when there are no
     requests). ``backup_won`` counts hedged rows the backup leg won and
     ``backup_win_rate`` is that count over ``hedged`` (0.0 when nothing hedged).
-    ``median_hedge_delay_ms`` is the median hedge delay across hedged rows with a
-    non-null delay, or ``None`` when there are no such samples.
     """
 
     hedged: int
     hedge_rate: float
     backup_won: int
     backup_win_rate: float
-    median_hedge_delay_ms: float | None = None
 
 
 class NimbusDecisionBucket(BaseModel):
@@ -2404,8 +2387,6 @@ class RoutewiseDecisionsResponse(BaseModel):
     range: str
     bucket_seconds: int
     total_requests: int
-    unattributed_requests: int
-    lp_status_counts: dict[str, int]
     selection_share: list[RoutewiseSelectionShareItem]
     hedge_summary: RoutewiseHedgeSummary
     buckets: list[RoutewiseDecisionBucket]
@@ -2419,7 +2400,7 @@ class ModelVisibilityItem(BaseModel):
     override_required_role: str | None = None
     effective_required_role: str
     #: The applications the model is reserved for (``API_KEY_AUTHORIZATION_RESERVED_MODELS``):
-    #: only their requests reach it. Empty when it is not reserved.
+    #: only their requests and administrators reach it. Empty when it is not reserved.
     reserved_for: list[str] = Field(default_factory=list)
 
 
@@ -3879,7 +3860,6 @@ __all__ = [
     "APIKeyDetailUsage",
     "APIKeyListItem",
     "AdminAnalyticsResponse",
-    "AdminHistogramBucket",
     "AdminMetricDistribution",
     "AdminPerformanceMetricsResponse",
     "AdminPerformanceMetricsWindow",
@@ -4029,7 +4009,6 @@ __all__ = [
     "UpstreamConcurrencyConfig",
     "UpstreamConcurrencyResponse",
     "UserCostHistoryPoint",
-    "UserCostHistoryResponse",
     "UserDetailResponse",
     "UserListItem",
     "UsersSummaryResponse",

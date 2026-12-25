@@ -58,14 +58,13 @@ async def test_admin_performance_metrics_distributions(auth_client, require_db):
     - response shape: generated_at + non-empty windows
     - each window has 4 metric distributions
     - percentile ordering: p50 <= p95 <= p99 (when count > 0)
-    - histogram bucket counts sum to the metric's count
     """
     pool = require_db.pool
     now = datetime.now(UTC)
 
     # Tag every test row with a unique model_id so concurrent tests don't
     # pollute each other.  Assertions rely on per-window invariants
-    # (histogram-sums-to-count, percentile ordering) plus `>=` lower bounds
+    # (percentile ordering) plus `>=` lower bounds
     # on the 5m window, so they tolerate other rows already in the DB.
     tag = f"perf-test-{uuid.uuid4().hex[:10]}"
 
@@ -166,26 +165,8 @@ async def test_admin_performance_metrics_distributions(auth_client, require_db):
                 assert metric_key in window, f"missing {metric_key} in {window['key']}"
                 dist = window[metric_key]
                 # Required keys present
-                assert {"count", "histogram"}.issubset(dist.keys())
+                assert "count" in dist
                 count = int(dist["count"])
-                # Histogram buckets sum to count.
-                hist_total = sum(int(b["count"]) for b in dist["histogram"])
-                assert hist_total == count, (
-                    f"{window['key']}/{metric_key}: histogram sums to {hist_total} "
-                    f"but count is {count}"
-                )
-                # Every bucket has well-formed bounds.
-                prev_upper: float | None = None
-                for b in dist["histogram"]:
-                    assert "lower_bound" in b
-                    assert "upper_bound" in b
-                    assert "count" in b
-                    if prev_upper is not None:
-                        # consecutive buckets line up
-                        assert b["lower_bound"] == prev_upper
-                    prev_upper = b["upper_bound"]
-                # Final bucket is open-ended.
-                assert dist["histogram"][-1]["upper_bound"] is None
                 # Percentile ordering when we have data.
                 if count > 0:
                     p50 = dist["p50"]

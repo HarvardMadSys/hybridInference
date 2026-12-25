@@ -64,8 +64,10 @@ from serving.experiments import isolation
 from serving.observability import detached_tasks
 from serving.observability.tracked_tasks import tracked_task
 from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
+from serving.storage.utils import calculate_cost
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
+from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -1197,6 +1199,28 @@ def ledger_for(store: Any) -> Any:
         if pinned is None or pinned[0] is not store:
             pinned = _PINNED[id(store)] = (store, SpendLedger(store))
         return pinned[1]
+
+
+def charge(
+    store: Any,
+    user_id: str | None,
+    usage: dict[str, Any] | None,
+    pricing: dict[str, str] | None,
+    *,
+    api_key_id: int | None = None,
+) -> Money | None:
+    """Price a finished request's *usage* and record the cost; return the charge.
+
+    The quota gates read the counters this feeds, never ``api_logs.cost_usd``:
+    a surface that only logged a request would let it past every daily limit.
+    Priced by :func:`~serving.storage.utils.calculate_cost`, as the log row is,
+    in the ledger currency. None when the price or the usage is unknown. A free
+    request, or one without an account or a store, is priced and not recorded.
+    """
+    cost = calculate_cost(normalize_usage(usage), pricing)
+    if cost and user_id and store is not None:
+        ledger_for(store).record(user_id, cost, api_key_id=api_key_id)
+    return cost
 
 
 def handoff_report() -> list[dict[str, Any]]:

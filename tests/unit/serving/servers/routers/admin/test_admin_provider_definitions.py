@@ -155,7 +155,7 @@ def confirmations(monkeypatch):
     """Confirm every guarded change, recording what was confirmed and with which password."""
     seen: list[tuple[str, str | None]] = []
 
-    async def confirm(_request, _store, password, *, action):
+    async def confirm(_request, _store, password, *, action, **_):
         seen.append((action, password))
 
     monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
@@ -1536,7 +1536,7 @@ async def test_a_server_that_takes_no_key_moves_without_one(wiring, monkeypatch)
     store = _KeyStore({"acme": _acme_row("http://10.20.30.40:8000/v1")})
     confirmed: list[str] = []
 
-    async def confirm(_request, _store, _password, *, action):
+    async def confirm(_request, _store, _password, *, action, **_):
         confirmed.append(action)
 
     monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", confirm)
@@ -1567,7 +1567,7 @@ async def test_a_base_url_change_is_probed_before_it_is_saved(wiring, monkeypatc
     store = _KeyStore({"acme": _acme_row()})
     confirmed: list[tuple[str, str | None]] = []
 
-    async def confirm(_request, _store, password, *, action):
+    async def confirm(_request, _store, password, *, action, **_):
         # Confirmed before anything is sent to the new Base URL.
         assert wiring["probes"] == []
         confirmed.append((action, password))
@@ -1969,7 +1969,9 @@ async def _delete(api, provider: str, password: str | None = None, headers=TOKEN
 
 
 @pytest.mark.asyncio
-async def test_the_admin_token_cannot_delete_a_built_in_provider(registry_api):
+async def test_the_admin_token_cannot_delete_a_built_in_provider(
+    registry_api, refused_confirmations
+):
     """Deleting a built-in provider rewrites MODEL_CATALOG, which the admin token cannot confirm."""
     response = await _delete(registry_api, "kimi", "anything")
 
@@ -1989,6 +1991,7 @@ async def test_the_admin_token_cannot_delete_a_built_in_provider(registry_api):
             "success": False,
         }
     ]
+    refused_confirmations.assert_not_awaited()
 
 
 @pytest.mark.asyncio

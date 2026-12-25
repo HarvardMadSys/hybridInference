@@ -610,6 +610,7 @@ class CachedOperationalStore(OperationalStore):
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Delegate, then invalidate auth caches."""
         row = await self._store.create_project(
@@ -623,6 +624,7 @@ class CachedOperationalStore(OperationalStore):
             max_concurrent_requests=max_concurrent_requests,
             budget_daily_amount=budget_daily_amount,
             budget_monthly_amount=budget_monthly_amount,
+            max_active_projects=max_active_projects,
         )
         await self.invalidate_user_auth_caches(user_id)
         return row
@@ -647,7 +649,6 @@ class CachedOperationalStore(OperationalStore):
 
     get_project_spend = _forward(OperationalStore.get_project_spend)
     get_project_spend_amount = _forward(OperationalStore.get_project_spend_amount)
-    count_project_keys = _forward(OperationalStore.count_project_keys)
     get_account_budgets = _forward(OperationalStore.get_account_budgets)
     get_account_budget_amounts = _forward(OperationalStore.get_account_budget_amounts)
 
@@ -747,7 +748,7 @@ class CachedOperationalStore(OperationalStore):
 
     # Session creation checks the account against current database state.
     create_session = _forward(OperationalStore.create_session)
-    rotate_session = _forward(OperationalStore.rotate_session)
+    touch_session = _forward(OperationalStore.touch_session)
 
     async def revoke_session(self, session_id: str) -> str | None:
         """Delegate, then forget the owning account's session liveness.
@@ -1321,19 +1322,9 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete(self._user_key(user_id))
         await self.invalidate_user_auth_caches(user_id)
 
-    async def set_user_preference(
-        self, user_id: str, key: str, value: Any, *, max_total_bytes: int | None = None
-    ) -> bool:
+    async def set_user_preference(self, user_id: str, key: str, value: Any) -> bool:
         """Delegate then invalidate user and auth caches."""
-        found = await self._store.set_user_preference(
-            user_id, key, value, max_total_bytes=max_total_bytes
-        )
-        await self._invalidate_preferences(user_id)
-        return found
-
-    async def delete_user_preference(self, user_id: str, key: str) -> bool:
-        """Delegate then invalidate user and auth caches."""
-        found = await self._store.delete_user_preference(user_id, key)
+        found = await self._store.set_user_preference(user_id, key, value)
         await self._invalidate_preferences(user_id)
         return found
 

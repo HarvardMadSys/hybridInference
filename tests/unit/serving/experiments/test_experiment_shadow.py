@@ -352,3 +352,22 @@ async def test_a_router_target_learns_from_its_shadows_and_the_users_router_neve
     assert (paired.target_mode, paired.target_model) == ("router", "lab")
     assert paired.shadow.endpoint_id == "lab:one"
     assert paired.shadow.status == "ok"
+
+
+async def test_a_router_target_only_admins_may_use_gets_copies_of_a_users_requests():
+    lab = Upstream(model_config("one", model="lab"), text="B answer")
+    variant = engine_variant(mode="router", model="lab", route_id=None)
+    gw = await gateway(
+        experiments=(running_experiment(variant=variant),),
+        extra_routes={"lab": [(lab, 1.0)]},
+        roles={"lab": "admin"},
+        user_ctx=CALLER,
+    )
+    # As bootstrap does: from then on each attempt is checked against its model's role.
+    gw.services.routing_reconciler.seed_from_services()
+    try:
+        assert (await gw.post()).status_code == 200
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    assert len(lab.calls) == 1

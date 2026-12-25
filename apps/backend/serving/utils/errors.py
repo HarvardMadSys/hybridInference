@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any
 
+from starlette.exceptions import HTTPException
+
 if TYPE_CHECKING:
     from pydantic import ValidationError
 
@@ -22,7 +24,12 @@ def categorize_exception(exc: BaseException) -> str:
 
     Returns one of: timeout|rate_limited|network|server_error|validation|unknown
     """
-    s = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, HTTPException):
+        # Of an HTTP error only the status counts as a number. Its message can
+        # hold any other: a limit, a model's name, the digits of a request id.
+        s = f"{exc.status_code}: {re.sub('[0-9]+', ' ', str(exc.detail))}"
+    else:
+        s = f"{type(exc).__name__}: {exc}"
     ls = s.lower()
     for cat, needles in _CATEGORIES.items():
         for needle in needles:

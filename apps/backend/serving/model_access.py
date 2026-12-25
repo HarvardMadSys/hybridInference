@@ -360,7 +360,8 @@ async def model_access_denial(
 
     The check every surface applies before it serves or lists a model: the
     route is published, the model is not reserved for an application whose key
-    the caller does not present (:mod:`serving.reserved_models`), the caller's
+    the caller does not present, unless the caller is an administrator
+    (:mod:`serving.reserved_models`), the caller's
     role meets the role the model requires (unless the request comes from an
     application the model is reserved for)
     (after the runtime visibility override), the caller has not disabled the

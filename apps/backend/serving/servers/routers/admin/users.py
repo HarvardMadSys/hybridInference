@@ -79,7 +79,6 @@ from serving.schemas_admin import (
     UserAskQuestionFraction,
     UserAutomationScore,
     UserCostHistoryPoint,
-    UserCostHistoryResponse,
     UserDetailResponse,
     UserFilterProvider,
     UserListItem,
@@ -150,7 +149,9 @@ async def _confirm_against_administrator(
     :func:`_confirm_restoring`'s.
     """
     if _is_administrator(user_row):
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 def _role_given_back(user_row: dict, role: str | None = None) -> str:
@@ -255,7 +256,9 @@ async def _confirm_restoring(
     """
     action = _restoring(verb, user_row)
     if action is not None:
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 async def _refuse_restoring_without_authenticator(op_store: Any, user_row: dict) -> None:
@@ -794,35 +797,6 @@ async def admin_get_users_summary(
     )
 
 
-@router.get("/users/{user_id}/cost-history", response_model=UserCostHistoryResponse)
-async def admin_get_user_cost_history(
-    user_id: str,
-    days: int = 7,
-    admin_id: str = Depends(verify_admin_access),
-    op_store=Depends(get_operational_store),
-) -> UserCostHistoryResponse:
-    """Daily cost history for a single user (1..90 days, default 7)."""
-    if not op_store:
-        raise HTTPException(500, "Database not configured")
-    if days < 1 or days > 90:
-        raise HTTPException(422, "days must be between 1 and 90")
-
-    raw = await op_store.get_user_cost_history(user_id, days=days)
-    return UserCostHistoryResponse(
-        user_id=user_id,
-        days=days,
-        points=[
-            UserCostHistoryPoint(
-                day=p["day"],
-                cost_usd=Decimal(str(p["cost_usd"])),
-                requests=p["requests"],
-                **primary_amounts(p),
-            )
-            for p in raw
-        ],
-    )
-
-
 #: What a login name derived from a one- or two-character display name is
 #: padded with to reach the three-character minimum ("CI" becomes "ci-svc").
 _DERIVED_LOGIN_NAME_SUFFIX = "-svc"
@@ -995,6 +969,7 @@ async def rotate_service_account_key(
         op_store,
         payload.password,
         action=f"Rotating the API key of service account {label}",
+        target=AuditTarget.user(user_id),
     )
 
     plaintext_key = generate_api_key()
@@ -1500,6 +1475,7 @@ async def unlink_user_sso_identity(
         op_store,
         payload.password if payload else None,
         action=f"Unlinking single sign-on from {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unlink_user_identity(
         identity_id=identity_id, user_id=user_id, keep_last_sign_in=False
@@ -1704,9 +1680,16 @@ async def update_user(
             op_store,
             payload.password,
             action=f"Giving {label} the {new_role} role",
+            target=AuditTarget.user(user_id),
         )
     elif confirming is not None:
-        await ask_then_confirm_administrator(request, op_store, payload.password, action=confirming)
+        await ask_then_confirm_administrator(
+            request,
+            op_store,
+            payload.password,
+            action=confirming,
+            target=AuditTarget.user(user_id),
+        )
 
     # Collect all users-table fields for a single round-trip
     user_table_updates: dict[str, object] = {}
@@ -1785,8 +1768,8 @@ async def update_user(
         disabled_models = [
             model_id for model_id in normalized_disabled_models if model_id in known_model_ids
         ]
-        # One key, written in the database: the user's own preferences (their
-        # language, their prober layout) may change while this request runs.
+        # One key, written in the database: the user's own preference (their
+        # language) may change while this request runs.
         await op_store.set_user_preference(user_id, DISABLED_MODELS_PREFERENCE_KEY, disabled_models)
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
@@ -1861,6 +1844,7 @@ async def reset_user_two_factor(
         op_store,
         payload.password if payload else None,
         action=f"Removing the authenticator of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     removed = await op_store.delete_two_factor(user_id)
     await log_admin_action(
@@ -1911,6 +1895,7 @@ async def remove_user_phone(
         op_store,
         payload.password if payload else None,
         action=f"Removing the phone number of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unbind_user_phone(user_id, phone, keep_last_sign_in=False)
     if outcome != phone_store.PHONE_UNBOUND:
@@ -2192,14 +2177,15 @@ async def hard_delete_user(
     erased.
 
     Failure modes:
-    - LogStore wipe fails: operational state and audit log are untouched;
-      the pre-fence claim is released when this request still owns it, the
-      user remains soft-deleted (``status='deleted'``), and the admin can
-      retry the hard-delete. The fence is NOT established (the whole
-      LogStore transaction is rolled back), so a retry can re-attempt both
-      the fence and the purge. A retry takes ownership with a fresh token,
-      so an older in-flight attempt cannot release or complete the newer
-      claim.
+    - LogStore wipe fails before its fence is committed: nothing is deleted
+      and operational state and audit log are untouched; the claim is
+      released when this request still owns it, the user remains soft-deleted
+      (``status='deleted'``), and the admin can retry or resume the account.
+    - LogStore wipe fails after that: the fence and what was deleted stay, so
+      the account can no longer be resumed; the claim is kept and the admin
+      retries, which goes on where the failed attempt stopped. A retry takes
+      ownership with a fresh token, so an older in-flight attempt cannot
+      release or complete the newer claim.
     - LogStore wipe succeeds but op_store wipe fails: log rows are gone and
       the fence is established, but the user row + prior audit entries
       remain — the user is still soft-deleted, so the admin can retry
@@ -2293,9 +2279,9 @@ async def hard_delete_user(
         )
     except Exception:
         if claim_token and not fence_established:
-            # A LogStore transaction normally rolls back its fence before
-            # raising. Check explicitly so an ambiguous post-commit failure
-            # cannot clear a claim that protects an already-erased account.
+            # The LogStore commits its fence before it deletes anything, so
+            # what failed may be either side of it. Check explicitly: a claim
+            # that protects a fenced account must not be cleared.
             if log_store is not None:
                 try:
                     fence_established = await log_store.account_has_erasure_fence(user_id)

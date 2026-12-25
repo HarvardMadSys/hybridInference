@@ -1,5 +1,6 @@
 """Regression tests for CI filtering and CD trigger safety."""
 
+import functools
 import hashlib
 import os
 import re
@@ -39,6 +40,7 @@ PUBLISH_JOBS = (
 )
 
 
+@functools.cache
 def _workflow(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
@@ -600,23 +602,43 @@ def test_a_superseded_run_stops_its_jobs() -> None:
 def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() -> None:
     """The unit shards start no PostgreSQL, and a test there that wants one fails, not skips."""
     job = _workflow("ci.yml")["jobs"]["test"]
-    assert job["services"]["postgres"]["image"] == (
-        "${{ matrix.shard == 'db' && 'postgres:15' || '' }}"
+    assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, "db-1", "db-2"]
+    postgres = job["services"]["postgres"]
+    assert postgres["image"] == "${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}"
+    assert postgres["env"]["POSTGRES_HOST_AUTH_METHOD"] == "trust"
+
+    prepare_db = next(
+        step for step in job["steps"] if step.get("name") == "Prepare PostgreSQL test databases"
     )
+    assert prepare_db["if"] == "startsWith(matrix.shard, 'db-')"
+    for setting in (
+        "ALTER SYSTEM SET fsync = off",
+        "ALTER SYSTEM SET synchronous_commit = off",
+        "ALTER SYSTEM SET full_page_writes = off",
+        "ALTER SYSTEM SET checkpoint_timeout = '30min'",
+        "ALTER SYSTEM SET max_wal_size = '2GB'",
+        "ALTER SYSTEM SET autovacuum = off",
+        "SELECT pg_reload_conf()",
+    ):
+        assert setting in prepare_db["run"]
 
     runs = {step["if"]: step for step in job["steps"] if "uv run pytest" in step.get("run", "")}
     assert len(runs) == 2
-    database = runs["matrix.shard == 'db'"]
-    units = runs["matrix.shard != 'db' && steps.pytest-shard.outputs.has_tests == 'true'"]
+    database = runs[
+        "startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true'"
+    ]
+    units = runs[
+        "${{ !startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true' }}"
+    ]
     # Between them the two selections leave out only the external tier.
     assert '-m "not external and dbtest"' in database["run"]
     assert '-m "not external and not dbtest"' in units["run"]
     for step in (database, units):
         assert step["env"]["TEST_DB_REQUIRED"] == "1"
+        # CI Observability and the shard balance read these from both tiers.
+        assert "-p ops.ci.pytest_file_durations" in step["run"]
+        assert "PYTEST_FILE_DURATIONS_OUTPUT" in step["env"]
     assert units["env"]["TEST_DB_PORT"] == "1"
-    # CI Observability and the shard balance read these.
-    assert "-p ops.ci.pytest_file_durations" in units["run"]
-    assert "PYTEST_FILE_DURATIONS_OUTPUT" in units["env"]
 
 
 def test_tutorial_e2e_is_isolated_cleans_up_and_reaches_the_gate() -> None:
@@ -679,7 +701,7 @@ def test_every_workflow_states_its_token_permissions(path: Path) -> None:
 
     That default can be read-write on every scope.
     """
-    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    workflow = _workflow(path.name)
 
     assert "permissions" in workflow, path.name
 
@@ -714,7 +736,7 @@ def test_every_action_is_pinned_to_a_commit(path: Path) -> None:
 def _jobs() -> list[tuple[str, str, dict, dict]]:
     out = []
     for path in _workflow_files():
-        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        workflow = _workflow(path.name)
         for name, job in workflow["jobs"].items():
             out.append((path.name, name, job, workflow))
     return out

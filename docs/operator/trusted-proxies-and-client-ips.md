@@ -266,6 +266,11 @@ addresses forever, set one and run it with these calls:
   [Secrets for deleting accounts](database.md#secrets-for-deleting-accounts));
 - `POST /admin/recent-requests/clear-errors` drops recent error rows.
 
+No call deletes `api_logs` rows by age. If you do it with your own SQL, delete
+every row older than one point in time. Each account's usage totals, the growth
+chart and the request volume then keep what they counted before, also for the
+day that is deleted only in part.
+
 Prompts and responses are stored only with `DB_STORE_FULL_CONTENT` on; see
 [Request logging and privacy](database.md#request-logging-and-privacy).
 

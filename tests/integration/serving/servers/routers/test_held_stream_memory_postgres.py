@@ -58,56 +58,27 @@ CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
 
-#: A pad within the bound of an option it is put in (MAX_OPTION_CHARS).
-_SMALL_PAD = b'"' + b"a" * 60_000 + "\U0001f600".encode() + b'"'
-
-#: Where the pad goes, the status its requests get, and the most three of them
-#: may add while held, in MiB.
+#: Representative E2E shapes across all three routes (full field/shape matrix
+#: lives in ``test_completions_held_body.py``): where the pad goes, the status
+#: its requests get, and the most three of them may add while held, in MiB.
 CASES = [
-    # A content field chat neither reads nor forwards.
+    # Chat 200: a content field chat neither reads nor forwards is dropped.
     (CHAT, "system", _PAD, 200, PAD_MIB),
-    # Under a field chat reads, which ignores the rest of it.
-    (CHAT, "messages.0.pad", _PAD, 200, PAD_MIB),
-    # Options chat reads and this route drops: refused past their bounds ...
-    (CHAT, "reasoning_effort", _PAD, 400, PAD_MIB),
+    # Chat 400: an option past its bound is refused before serving, not held.
     (CHAT, "thinking.pad", _PAD, 400, PAD_MIB),
-    (CHAT, "tool_choice.pad", _PAD, 400, PAD_MIB),
-    (CHAT, "response_format.json_schema.pad", _PAD, 400, PAD_MIB),
-    (CHAT, "stop.0", _PAD, 400, PAD_MIB),
-    # ... and held within them.
-    (CHAT, "thinking.pad", _SMALL_PAD, 200, PAD_MIB),
-    (CHAT, "tool_choice.pad", _SMALL_PAD, 200, PAD_MIB),
-    # Under fields a Responses stream echoes: it echoes what the API defines.
+    # Responses 200: unforwarded pad under an echoed field is dropped.
     (RESPONSES, "reasoning.pad", _PAD, 200, PAD_MIB),
-    (RESPONSES, "tools.0.pad", _PAD, 200, PAD_MIB),
-    # The level it asks for, which becomes the chat request's reasoning_effort.
-    (RESPONSES, "reasoning.effort", _PAD, 400, PAD_MIB),
-    # Messages dispatches the body as it was decoded, so each stream holds its
-    # pad once, and the snapshot its log row reads shares the text: a second
-    # copy of the text would make six pads. (Not measured here: on a route
-    # that translates the request for an OpenAI-style upstream, the
-    # translation joins a system prompt of several text blocks, or a
-    # message's text blocks, into a new string, a second copy of that text.)
+    # Messages 200: forwarded body is held once per stream, shared with the log snapshot.
     (MESSAGES, "pad", _PAD, 200, STREAMS * PAD_MIB * 3 / 2),
-    (MESSAGES, "metadata.pad", _PAD, 200, STREAMS * PAD_MIB * 3 / 2),
 ]
 
-#: Responses turns whose system-level text the chat request joins into one new
-#: string, which it forwards, so each stream holds the pad once
-#: (``serving.protocols.responses_translator.turn_messages``): the echo's
-#: instructions and a stored turn's conversation share it, and each held its
-#: own copy besides.
+#: Representative Responses joined system-text case persisted to PostgreSQL
+#: (``store=True``); the remaining join shapes and ``store=False`` variants are
+#: covered in ``test_completions_held_body.py``.
 JOINED = {
     "instructions and a developer item": {
         "instructions": _PLACEHOLDER,
         "input": [
-            {"role": "developer", "content": "Use tools."},
-            {"role": "user", "content": "hi"},
-        ],
-    },
-    "two developer items": {
-        "input": [
-            {"role": "developer", "content": _PLACEHOLDER},
             {"role": "developer", "content": "Use tools."},
             {"role": "user", "content": "hi"},
         ],
@@ -309,13 +280,12 @@ async def test_held_streams_keep_no_pad_they_do_not_forward(
         # Turns are stored as a deployment that keeps full content stores them.
         monkeypatch.setattr(auth_app.state.services.responses_store, "persist_enabled", True)
         for case, fields in JOINED.items():
-            for store in (True, False):
-                body = _joined_body(fields, store=store)
-                mib, streams = await _added_while_held(
-                    auth_app, client, upstream, RESPONSES, body, free_key
-                )
-                added[f"{RESPONSES} {case} store={store}"] = (round(mib), STREAMS * PAD_MIB * 3 / 2)
-                stored = await _stored(auth_app, streams)
-                assert stored == (STREAMS if store else 0), (case, store, stored)
+            body = _joined_body(fields, store=True)
+            mib, streams = await _added_while_held(
+                auth_app, client, upstream, RESPONSES, body, free_key
+            )
+            added[f"{RESPONSES} {case} store=True"] = (round(mib), STREAMS * PAD_MIB * 3 / 2)
+            stored = await _stored(auth_app, streams)
+            assert stored == STREAMS, (case, stored)
 
     assert {case: mib for case, (mib, most) in added.items() if mib >= most} == {}, added

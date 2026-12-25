@@ -258,32 +258,80 @@ describe('the server bridge', () => {
     { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
   );
   if (!baseConfig) throw new Error('tsconfig.json could not be read');
+  const fixedOptions: ts.CompilerOptions = {
+    ...baseConfig.options,
+    noEmit: true,
+    incremental: false,
+  };
+  const baseHost = ts.createCompilerHost(fixedOptions);
+  const baseGetSourceFile = baseHost.getSourceFile.bind(baseHost);
+  const baseFileExists = baseHost.fileExists.bind(baseHost);
+  const baseReadFile = baseHost.readFile.bind(baseHost);
+  const baseDirectoryExists = baseHost.directoryExists?.bind(baseHost);
   const sourceFileCache = new Map<string, ts.SourceFile | undefined>();
+  const fileExistsCache = new Map<string, boolean>();
+  const readFileCache = new Map<string, string | undefined>();
+  const dirExistsCache = new Map<string, boolean>();
+  const resolutionCache = ts.createModuleResolutionCache(
+    frontend,
+    (fileName) => fileName,
+    fixedOptions,
+  );
   let oldProgram: ts.Program | undefined;
 
   function typeErrors(bridge: string, scratchRoot: string): string[] {
     const realScratchRoot = realpathSync(scratchRoot);
-    const options: ts.CompilerOptions = {
-      ...baseConfig!.options,
-      noEmit: true,
-      incremental: false,
-    };
-    const host = ts.createCompilerHost(options);
-    const originalGetSourceFile = host.getSourceFile.bind(host);
-    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
-      if (fileName.startsWith(scratchRoot) || fileName.startsWith(realScratchRoot)) {
-        return originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
-      }
-      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
-      if (!sourceFileCache.has(key)) {
-        sourceFileCache.set(
-          key,
-          originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+    const isVolatile = (fileName: string) =>
+      fileName.startsWith(scratchRoot) || fileName.startsWith(realScratchRoot);
+    const host: ts.CompilerHost = {
+      ...baseHost,
+      fileExists(fileName) {
+        if (isVolatile(fileName)) return baseFileExists(fileName);
+        let exists = fileExistsCache.get(fileName);
+        if (exists === undefined) {
+          exists = baseFileExists(fileName);
+          fileExistsCache.set(fileName, exists);
+        }
+        return exists;
+      },
+      readFile(fileName) {
+        if (isVolatile(fileName)) return baseReadFile(fileName);
+        if (!readFileCache.has(fileName)) {
+          readFileCache.set(fileName, baseReadFile(fileName));
+        }
+        return readFileCache.get(fileName);
+      },
+      directoryExists: baseDirectoryExists
+        ? (dirName) => {
+            if (isVolatile(dirName)) return baseDirectoryExists(dirName);
+            let exists = dirExistsCache.get(dirName);
+            if (exists === undefined) {
+              exists = baseDirectoryExists(dirName);
+              dirExistsCache.set(dirName, exists);
+            }
+            return exists;
+          }
+        : undefined,
+      getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile) {
+        if (isVolatile(fileName)) {
+          return baseGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+        }
+        const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
+        if (!sourceFileCache.has(key)) {
+          sourceFileCache.set(
+            key,
+            baseGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+          );
+        }
+        return sourceFileCache.get(key);
+      },
+      resolveModuleNameLiterals(moduleLiterals, containingFile, _redirectedReference, options) {
+        return moduleLiterals.map((literal) =>
+          ts.resolveModuleName(literal.text, containingFile, options, host, resolutionCache),
         );
-      }
-      return sourceFileCache.get(key);
+      },
     };
-    const program = ts.createProgram([bridge], options, host, oldProgram);
+    const program = ts.createProgram([bridge], fixedOptions, host, oldProgram);
     oldProgram = program;
     return ts
       .getPreEmitDiagnostics(program)

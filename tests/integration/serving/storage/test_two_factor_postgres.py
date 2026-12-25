@@ -9,7 +9,6 @@ authenticator never verifies a session after another has replaced it.
 from __future__ import annotations
 
 import asyncio
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -45,8 +44,6 @@ async def _session(store, user_id: str, sid: str, *, days: int = 1) -> None:
     await store.create_session(
         session_id=f"{user_id}-{sid}",
         user_id=user_id,
-        refresh_token_hash=uuid.uuid4().hex,
-        jti=uuid.uuid4().hex,
         sid=sid,
         expires_at=datetime.now(UTC) + timedelta(days=days),
     )
