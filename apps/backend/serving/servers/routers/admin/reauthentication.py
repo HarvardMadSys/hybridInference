@@ -22,7 +22,7 @@ which confirms one action of this session within five minutes.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, Request
 
@@ -33,12 +33,20 @@ from serving.auth.two_factor import (
     step_up_window,
 )
 from serving.exceptions import AdminConfirmationRequiredError, TwoFactorRequiredError
+from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_admin_session_id, get_admin_user_id
 from serving.servers.routers.reauth import confirm_account_owner
+
+if TYPE_CHECKING:
+    from serving.audit import AuditTarget
 
 #: What a fresh sign-in at an identity provider confirms for an administrator:
 #: one guarded change of the session that made it.
 ADMIN_REAUTH_PURPOSE = "admin_action"
+
+#: The audit action of a refused confirmation. Its details say of what
+#: (``action``) and with which HTTP ``status``.
+CONFIRMATION_REFUSED = "confirmation.refused"
 
 
 async def confirmed_by_two_factor(request: Request, op_store: Any, *, action: str) -> bool:
@@ -73,7 +81,13 @@ async def _has_identity(op_store: Any, user_id: str) -> bool:
 
 
 async def confirm_administrator(
-    request: Request, op_store: Any, password: str | None, *, action: str
+    request: Request,
+    op_store: Any,
+    password: str | None,
+    *,
+    action: str,
+    target: AuditTarget | None = None,
+    record_refusal: bool = True,
 ) -> None:
     """Raise unless the administrator behind this request proves it is still them.
 
@@ -88,12 +102,18 @@ async def confirm_administrator(
     password but with a verified phone is refused: confirming by phone code
     would need a new code purpose.
 
+    A refusal is audited (:data:`CONFIRMATION_REFUSED`), without the password.
+    Asking for a code is not one: that is how the console gets a confirmation.
+
     Args:
         request: The admin request; ``verify_admin_access`` has run on it.
         op_store: The operational store, to read the account.
         password: What the administrator typed, if anything.
         action: What is being confirmed, as the start of a sentence
             ("Exporting secret values").
+        target: The account *action* is about, if it is about one: a refusal is
+            recorded against it, and so erased with it.
+        record_refusal: False for a caller that audits a refusal itself.
 
     Raises:
         HTTPException: 403 for the admin token; 400 for an account without a
@@ -102,6 +122,23 @@ async def confirm_administrator(
         TwoFactorRequiredError: 403 when the account has an authenticator and
             the session owes a code.
     """
+    try:
+        await _confirm(request, op_store, password, action=action)
+    except HTTPException as exc:
+        if record_refusal:
+            await log_admin_action(
+                op_store,
+                action=CONFIRMATION_REFUSED,
+                actor=getattr(request.state, "audit_actor", None),
+                target=target,
+                details={"action": action, "status": exc.status_code},
+                success=False,
+            )
+        raise
+
+
+async def _confirm(request: Request, op_store: Any, password: str | None, *, action: str) -> None:
+    """Do what :func:`confirm_administrator` says, but for the audit row of a refusal."""
     user_id = get_admin_user_id(request)
     if user_id is None:
         raise HTTPException(
@@ -145,7 +182,13 @@ async def confirm_administrator(
 
 
 async def ask_then_confirm_administrator(
-    request: Request, op_store: Any, password: str | None, *, action: str
+    request: Request,
+    op_store: Any,
+    password: str | None,
+    *,
+    action: str,
+    target: AuditTarget | None = None,
+    record_refusal: bool = True,
 ) -> None:
     """Confirm *action* as :func:`confirm_administrator` does, asking for it first.
 
@@ -155,7 +198,8 @@ async def ask_then_confirm_administrator(
     any proof is checked, so asking spends no sign-in attempt, and the console
     sends the request again with one. An empty ``password`` confirms with a
     recent authenticator code or a fresh single sign-on instead. ``ADMIN_TOKEN``
-    has no account and is refused, as by :func:`confirm_administrator`.
+    has no account and is refused, as by :func:`confirm_administrator`. Asking
+    is not audited; a refusal is, as there.
 
     Raises:
         AdminConfirmationRequiredError: 403, asking the signed-in administrator
@@ -166,4 +210,11 @@ async def ask_then_confirm_administrator(
     """
     if password is None and get_admin_user_id(request) is not None:
         raise AdminConfirmationRequiredError(action)
-    await confirm_administrator(request, op_store, password or None, action=action)
+    await confirm_administrator(
+        request,
+        op_store,
+        password or None,
+        action=action,
+        target=target,
+        record_refusal=record_refusal,
+    )

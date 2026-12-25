@@ -233,8 +233,8 @@ def install(store: Any) -> BrowserSessionFake:
     ):
         setattr(store, name, AsyncMock(side_effect=getattr(fake, name)))
 
-    if not isinstance(getattr(store, "rotate_session", None), AsyncMock):
-        store.rotate_session = AsyncMock()
+    if not isinstance(getattr(store, "touch_session", None), AsyncMock):
+        store.touch_session = AsyncMock()
     if not isinstance(getattr(store, "revoke_session", None), AsyncMock):
         store.revoke_session = AsyncMock(side_effect=fake.revoke_session)
     return fake

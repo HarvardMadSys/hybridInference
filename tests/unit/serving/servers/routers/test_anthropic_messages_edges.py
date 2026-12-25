@@ -25,8 +25,13 @@ from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.anthropic_upstream import record_upstream
-from tests.fixtures.request_bodies import record_decodes, with_too_many_values
+from tests.fixtures.request_bodies import (
+    record_decodes,
+    text_of_too_many_values,
+    with_too_many_values,
+)
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -175,6 +180,19 @@ def test_the_output_text_skips_what_is_not_a_block():
 
     assert amod._accumulated_output_text(acc) == "araw-args"
     assert amod._accumulated_output_text(None) == ""
+
+
+def test_tool_text_outside_ascii_is_counted_as_it_was_written():
+    """Escaped, a Chinese character is six characters long, and a cut-off request paid for them."""
+    acc = {"content": [{"type": "tool_use", "name": "write", "input": {"text": "北京天气"}}]}
+    assert amod._accumulated_output_text(acc) == 'write{"text": "北京天气"}'
+
+    tools = [{"name": "weather", "description": "查询一个城市的天气预报。" * 20}]
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    added = amod._estimate_request_input_tokens(
+        {**body, "tools": tools}
+    ) - amod._estimate_request_input_tokens(body)
+    assert added == estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
 
 
 # --- the SSE splitter -------------------------------------------------------------------
@@ -475,6 +493,24 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
     }
     assert r.json()["error"]["message"].endswith(f". {request_limits.VALUES_ADVICE}.")
     assert decoded == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+async def test_a_tool_input_sent_as_text_of_too_many_values_gets_an_anthropic_413(
+    anthropic_test_client, path
+):
+    """One string of the body, and JSON that the translation to a chat request decodes."""
+    use = {"type": "tool_use", "id": "t", "name": "f", "input": text_of_too_many_values()}
+    messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [use]}]
+    body = {"model": OPENAI_MODEL, "max_tokens": 5, "messages": messages}
+
+    r = await anthropic_test_client.post(path, json=body, headers=_auth())
+
+    assert r.status_code == 413
+    error = r.json()["error"]
+    assert error["type"] == "request_too_large"
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
 
 
 @pytest.mark.asyncio

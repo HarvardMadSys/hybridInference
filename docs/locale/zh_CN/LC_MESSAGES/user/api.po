@@ -146,6 +146,15 @@ msgstr ""
 "`tools` 接受 `function` 和 `custom` 两种类型的工具，它们由你的客户端执行。"
 "其他类型的工具（例如提供方自带的网页搜索）会返回 `400`。"
 
+#: ../user/api.md:87
+msgid ""
+"A prompt-cache marker (`cache_control`) can leave out `ttl` or set it to "
+"`5m`. The gateway prices cache writes for five minutes only, so a marker "
+"with any other `ttl` gets a `400` if it would reach the provider."
+msgstr ""
+"提示词缓存标记（`cache_control`）可以省略 `ttl`，或把它设为 `5m`。"
+"网关只有五分钟缓存写入的价格，因此带有其他 `ttl` 的标记如果会被发送到提供方，就会返回 `400`。"
+
 #: ../user/api.md:84
 msgid "Complete raw text"
 msgstr "补全原始文本"

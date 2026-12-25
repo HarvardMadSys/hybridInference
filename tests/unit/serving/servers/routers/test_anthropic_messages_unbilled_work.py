@@ -21,6 +21,7 @@ import pytest
 from serving.adapters.anthropic_translator import normalize_inline_system
 from serving.servers.routers import anthropic_messages
 from tests.fixtures.anthropic_upstream import (
+    claude_code_requests_with_thinking_off,
     claude_code_session_requests,
     record_upstream,
 )
@@ -221,3 +222,32 @@ async def test_disabled_thinking_with_effort_is_only_native_for_output_config(
     (sent,) = upstream
     assert sent["json"]["thinking"] == body["thinking"]
     assert sent["json"]["output_config"] == body["output_config"]
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.0], ids=["serving", "switched-off"])
+@pytest.mark.parametrize(
+    "recorded",
+    [pytest.param(r, id=name) for name, r in claude_code_requests_with_thinking_off()],
+)
+async def test_thinking_off_reaches_anthropic_beside_a_translated_endpoint(
+    anthropic_test_client, anthropic_compat_router, upstream, rejections, recorded, weight
+):
+    """The endpoint that serves gets both fields, whatever other endpoints the model has."""
+    [(native, _)] = anthropic_compat_router.eligible_adapters(NATIVE_MODEL)
+    [(translated, _)] = anthropic_compat_router.eligible_adapters("glm-4.7")
+    anthropic_compat_router.register_route(NATIVE_MODEL, [(native, 1.0), (translated, weight)])
+    body = {**recorded["body"], "model": NATIVE_MODEL}
+
+    status, raw = await _post(
+        anthropic_test_client,
+        True,
+        body,
+        {"anthropic-beta": recorded["anthropic-beta"]},
+        recorded["path"],
+    )
+
+    assert status == 200, raw[:300]
+    (sent,) = upstream
+    assert sent["json"]["thinking"] == {"type": "disabled"}
+    assert sent["json"]["output_config"] == body["output_config"]
+    assert rejections == []

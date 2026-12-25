@@ -29,15 +29,6 @@ from tests.fixtures import browser_sessions
 PHONE = "+8613800138000"
 
 
-@pytest.fixture(autouse=True)
-def _no_send_wait(monkeypatch):
-    """A request that sends nothing waits like a send; here, not at all unless a test says."""
-    monkeypatch.setattr(routes, "_DEFAULT_SEND_SECONDS", 0)
-    monkeypatch.setattr(
-        routes, "_recent_send_seconds", type(routes._recent_send_seconds)(maxlen=32)
-    )
-
-
 def request(authorization=None, cookie=None, client="127.0.0.1"):
     headers = [(b"user-agent", b"phone-auth-test")]
     if authorization:
@@ -130,7 +121,7 @@ class Store:
         self.mark_verification_used = AsyncMock()
         self.delete_user_reset_tokens = AsyncMock()
         self.record_phone_login_event = AsyncMock()
-        self.rotate_session = AsyncMock()
+        self.touch_session = AsyncMock()
         self.browser_sessions = browser_sessions.install(self)
 
 
@@ -171,7 +162,7 @@ async def test_disabled_phone_feature_never_sends(enabled, monkeypatch):
     store = Store()
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), BackgroundTasks(), store
         )
     assert exc.value.status_code == 503
     sender.assert_not_called()
@@ -184,7 +175,7 @@ async def test_closed_signup_blocks_code_and_submit(enabled, monkeypatch):
     store = Store()
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), BackgroundTasks(), store
         )
     assert exc.value.status_code == 403
     with pytest.raises(HTTPException) as exc:
@@ -252,7 +243,7 @@ async def test_signup_code_waits_for_first_run_setup(enabled, setup_pending, mon
     store = Store()
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), BackgroundTasks(), store
         )
     assert (exc.value.status_code, exc.value.detail) == NOT_SET_UP
     routes.verify_turnstile_token.assert_not_awaited()
@@ -283,20 +274,27 @@ async def test_failed_captcha_prevents_send(enabled, monkeypatch):
     store = Store()
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), BackgroundTasks(), store
         )
     assert exc.value.status_code == 400
     store.reserve_phone_code.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_send_failure_invalidates_inactive_code_and_preserves_quota(enabled, monkeypatch):
-    sender = AsyncMock(return_value=False)
-    monkeypatch.setattr(routes, "run_in_threadpool", sender)
-    store = Store()
+@pytest.mark.parametrize("purpose", OWNER_PURPOSES)
+async def test_a_code_to_the_accounts_own_number_says_that_it_was_not_sent(
+    enabled, monkeypatch, purpose
+):
+    monkeypatch.setattr(routes, "run_in_threadpool", AsyncMock(return_value=False))
+    store = Store(user())
+    store.session_is_live = AsyncMock(return_value=True)
+    token = create_access_token(user_id="existing-user", email=None)
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request("Bearer " + token),
+            PhoneCodeRequest(phone=PHONE, purpose=purpose),
+            BackgroundTasks(),
+            store,
         )
     assert exc.value.status_code == 503
     store.reserve_phone_code.assert_awaited_once()
@@ -307,7 +305,7 @@ async def test_send_failure_invalidates_inactive_code_and_preserves_quota(enable
 
 
 @pytest.mark.asyncio
-async def test_send_success_waits_for_provider_then_activates(enabled, monkeypatch):
+async def test_a_code_works_only_once_the_provider_took_it(enabled, monkeypatch):
     store = Store()
 
     async def send(*args):
@@ -315,22 +313,81 @@ async def test_send_success_waits_for_provider_then_activates(enabled, monkeypat
         return True
 
     monkeypatch.setattr(routes, "run_in_threadpool", send)
+    tasks = BackgroundTasks()
     result = await routes.send_phone_code(
-        request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+        request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), tasks, store
     )
     assert set(result.model_dump()) == {"message", "retry_after"}
+    await tasks()
     store.activate_phone_code.assert_awaited_once()
+    store.invalidate_phone_code.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_unknown_login_and_existing_signup_do_not_send(enabled, monkeypatch):
+@pytest.mark.parametrize("failure", [None, RuntimeError("provider detail")])
+@pytest.mark.parametrize("purpose", ["login", "signup", "bind"])
+async def test_every_number_is_answered_before_the_text_and_whatever_becomes_of_it(
+    enabled, monkeypatch, purpose, failure
+):
+    """The number may be anyone's: the answer does not tell whether it has an account."""
+    sender = AsyncMock(return_value=False, side_effect=failure)
+    monkeypatch.setattr(routes, "run_in_threadpool", sender)
+    token = create_access_token(user_id="existing-user", email=None)
+
+    async def ask(holder):
+        sender.reset_mock()
+        store = Store(user())
+        store.get_user_by_phone.return_value = holder
+        store.session_is_live = AsyncMock(return_value=True)
+        tasks = BackgroundTasks()
+        answer = await routes.send_phone_code(
+            request("Bearer " + token),
+            PhoneCodeRequest(phone=PHONE, purpose=purpose),
+            tasks,
+            store,
+        )
+        sender.assert_not_awaited()
+        store.reserve_phone_code.assert_awaited_once()
+        await tasks()
+        # Sent or not, the code of a text that nobody got is dropped.
+        store.invalidate_phone_code.assert_awaited_once()
+        store.activate_phone_code.assert_not_called()
+        return answer, sender.await_count
+
+    (taken, sent_to_taken), (free, sent_to_free) = [
+        await ask(holder) for holder in ({**user(), "id": "someone-else"}, None)
+    ]
+    assert taken == free
+    assert (sent_to_taken, sent_to_free) == ((1, 0) if purpose == "login" else (0, 1))
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_accounts_number_is_answered_as_one_without_an_account(
+    enabled, monkeypatch
+):
     sender = AsyncMock(return_value=True)
     monkeypatch.setattr(routes, "run_in_threadpool", sender)
-    await routes.send_phone_code(request(), PhoneCodeRequest(phone=PHONE, purpose="login"), Store())
-    await routes.send_phone_code(
-        request(), PhoneCodeRequest(phone=PHONE, purpose="signup"), Store(user())
-    )
-    sender.assert_not_called()
+
+    async def answers(row):
+        store = Store(row)
+        # Asked about a deleted account, the store refuses before it counts.
+        store.reserve_phone_code.side_effect = lambda **kw: 86400 if kw["user_id"] else 0
+        store.consume_phone_code.side_effect = lambda **kw: (
+            "invalid" if kw["user_id"] else "rate_limited"
+        )
+        tasks = BackgroundTasks()
+        sent = await routes.send_phone_code(
+            request(), PhoneCodeRequest(phone=PHONE, purpose="login"), tasks, store
+        )
+        await tasks()
+        with pytest.raises(HTTPException) as exc:
+            await routes.phone_login(
+                request(), Response(), PhoneVerifyRequest(phone=PHONE, code="123456"), store
+            )
+        return sent, exc.value.status_code, exc.value.detail, exc.value.headers
+
+    assert await answers(user(status="deleted")) == await answers(None)
+    sender.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -340,7 +397,10 @@ async def test_code_quotas_count_an_ipv6_client_by_its_slash_64(enabled, monkeyp
     store = Store()
     for host in ("2001:4860:1:2::5", "2001:4860:1:2:aaaa::7"):
         await routes.send_phone_code(
-            request(client=host), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+            request(client=host),
+            PhoneCodeRequest(phone=PHONE, purpose="signup"),
+            BackgroundTasks(),
+            store,
         )
         await routes.verify_phone_code(
             request(client=host), PhoneVerifyRequest(phone=PHONE, code="123456"), "signup", store
@@ -360,7 +420,10 @@ async def test_unresolved_clients_share_a_budget_of_their_own_not_one_address(en
     store = Store()
 
     await routes.send_phone_code(
-        request(client="127.0.0.1"), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+        request(client="127.0.0.1"),
+        PhoneCodeRequest(phone=PHONE, purpose="signup"),
+        BackgroundTasks(),
+        store,
     )
     await routes.verify_phone_code(
         request(client="127.0.0.1"), PhoneVerifyRequest(phone=PHONE, code="123456"), "signup", store
@@ -381,7 +444,10 @@ async def test_a_public_ipv4_client_keeps_its_own_address_quota(enabled, monkeyp
     store = Store()
 
     await routes.send_phone_code(
-        request(client="8.8.8.8"), PhoneCodeRequest(phone=PHONE, purpose="signup"), store
+        request(client="8.8.8.8"),
+        PhoneCodeRequest(phone=PHONE, purpose="signup"),
+        BackgroundTasks(),
+        store,
     )
 
     send = store.reserve_phone_code.await_args.kwargs
@@ -391,39 +457,11 @@ async def test_a_public_ipv4_client_keeps_its_own_address_quota(enabled, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_number_with_nothing_to_send_answers_no_sooner_than_a_send(enabled, monkeypatch):
-    """Answering at once when nothing was sent told registered numbers apart."""
-    clock = {"slept": None}
-
-    async def provider_call(*args):
-        return True
-
-    async def fake_sleep(seconds):
-        clock["slept"] = seconds
-
-    monkeypatch.setattr(routes, "run_in_threadpool", provider_call)
-    monkeypatch.setattr(routes.asyncio, "sleep", fake_sleep)
-    # A real send to a registered number is timed...
-    await routes.send_phone_code(
-        request(), PhoneCodeRequest(phone=PHONE, purpose="login"), Store(user())
-    )
-    assert len(routes._recent_send_seconds) == 1
-    assert clock["slept"] is None
-    routes._recent_send_seconds.clear()
-    routes._recent_send_seconds.append(0.42)
-
-    # ...and a login code for a number with no account waits as long.
-    await routes.send_phone_code(request(), PhoneCodeRequest(phone=PHONE, purpose="login"), Store())
-
-    assert clock["slept"] == 0.42
-
-
-@pytest.mark.asyncio
 async def test_bind_code_requires_authenticated_user(enabled):
     store = Store()
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="bind"), store
+            request(), PhoneCodeRequest(phone=PHONE, purpose="bind"), BackgroundTasks(), store
         )
     assert exc.value.status_code == 401
     store.reserve_phone_code.assert_not_called()
@@ -437,22 +475,22 @@ async def test_a_confirmation_code_for_another_number_is_answered_but_not_counte
     """A number's allowance is for its owner; the answer is the same for any number."""
     sender = AsyncMock(return_value=True)
     monkeypatch.setattr(routes, "run_in_threadpool", sender)
-    wait = AsyncMock()
-    monkeypatch.setattr(routes, "_wait_like_a_send", wait)
     store = Store(user())
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="existing-user", email=None)
+    token = create_access_token(user_id="existing-user", email=None)
 
     async def ask(holder):
         store.get_user_by_phone.return_value = holder
         return await routes.send_phone_code(
-            request("Bearer " + token), PhoneCodeRequest(phone=PHONE, purpose=purpose), store
+            request("Bearer " + token),
+            PhoneCodeRequest(phone=PHONE, purpose=purpose),
+            BackgroundTasks(),
+            store,
         )
 
     others = [await ask({**user(), "id": "someone-else"}), await ask(None)]
     store.reserve_phone_code.assert_not_called()
     sender.assert_not_called()
-    assert wait.await_count == 2
 
     own = await ask(user())
     assert others == [own, own]
@@ -654,7 +692,7 @@ async def test_phone_only_unverified_identity_refused_even_when_email_gate_disab
     store = Store(user(phone_verified=False))
     # A session the token names is live; only the identity check refuses it.
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="existing-user", email=None)
+    token = create_access_token(user_id="existing-user", email=None)
     with pytest.raises(HTTPException) as exc:
         await get_current_user("Bearer " + token, store)
     assert exc.value.status_code == 403

@@ -152,7 +152,11 @@ def test_the_application_is_named_as_its_keys_are():
     "user_ctx",
     [
         pytest.param(None, id="anonymous"),
-        pytest.param({"user_id": "owner-1", "role": "admin"}, id="console-session-of-an-admin"),
+        pytest.param({"user_id": "owner-1", "role": "internal"}, id="console-session"),
+        pytest.param(
+            {"user_id": "anonymous", "role": "admin", "authenticated": False, "is_admin": True},
+            id="anonymous-with-user-auth-off",
+        ),
         pytest.param(_key_from(None), id="another-key-of-the-account"),
         pytest.param(_key_from("other.example.org"), id="another-applications-key"),
         pytest.param(_key_from(None, **{KEY_ALLOWED_MODELS_KEY: [RESERVED]}), id="allowlisted-key"),
@@ -168,6 +172,28 @@ async def test_no_other_caller_reaches_the_model(user_ctx):
             await model_access_denial(_route(), RESERVED, user_ctx, grant_scope=grant_scope)
             is ModelAccessDenial.RESERVED
         )
+
+
+@pytest.mark.parametrize(
+    "user_ctx",
+    [
+        pytest.param({"user_id": "owner-1", "role": "admin"}, id="console-session"),
+        pytest.param(_key_from(None, role="admin"), id="own-key"),
+        pytest.param(_key_from("other.example.org", role="admin"), id="another-applications-key"),
+    ],
+)
+async def test_an_administrator_reaches_every_reserved_model(user_ctx, monkeypatch):
+    route = _route(required_role="admin")
+    assert await model_access_denial(route, RESERVED, user_ctx) is None
+    # An entry that names no application keeps it from everyone else only.
+    monkeypatch.setenv(ENV_RESERVED_MODELS, RESERVED)
+    assert await model_access_denial(route, RESERVED, user_ctx) is None
+
+
+async def test_an_administrators_key_still_keeps_to_its_own_models():
+    """The reservation is lifted, not what the key was narrowed to."""
+    key = _key_from(None, role="admin", **{KEY_ALLOWED_MODELS_KEY: [OPEN]})
+    assert await model_access_denial(_route(), RESERVED, key) is ModelAccessDenial.OUTSIDE_KEY
 
 
 async def test_an_unreserved_model_is_untouched():
@@ -244,13 +270,14 @@ async def test_the_application_is_matched_whatever_its_case():
     assert await model_access_denial(_route(), RESERVED, _key_from("Agent.Example.org")) is None
 
 
-async def test_the_agent_catalog_leaves_a_reserved_model_out():
-    """A grant is not the application's key, so the catalog must not offer the model."""
+async def test_the_agent_catalog_offers_a_reserved_model_to_administrators_only():
+    """A grant is not the application's key, so only an administrator's may name the model."""
     router_exec = SimpleNamespace(
         routes={RESERVED: _route(), OPEN: _route(OPEN)}, embedding_routes={}
     )
 
-    assert await agent_visible_models(router_exec, user_ctx={"role": "admin"}) == [OPEN]
+    assert await agent_visible_models(router_exec, user_ctx={"role": "internal"}) == [OPEN]
+    assert await agent_visible_models(router_exec, user_ctx={"role": "admin"}) == [RESERVED, OPEN]
 
 
 # --- the lookup row -------------------------------------------------------------

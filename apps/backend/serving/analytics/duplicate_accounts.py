@@ -140,7 +140,8 @@ _REQUESTS_SQL = f"""
 
 #: The browsers holding more than one account, one of them active in the window
 #: (``$1``). Not bound to the window otherwise: a row exists while the account
-#: is signed in there.
+#: is signed in there, and goes about a day after the browser's session ended
+#: (:mod:`serving.storage.session_retention`).
 _BROWSERS_SQL = """
     SELECT browser_session_id, user_id, added_at
     FROM browser_session_accounts

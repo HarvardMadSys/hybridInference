@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -96,6 +97,7 @@ def _make_mock_pool(rows_per_batch: list[list[dict]]):
     pool = MagicMock()
     conn = pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(side_effect=itertools.chain(rows_per_batch, itertools.repeat([])))
+    conn.transaction = MagicMock()
     return pool
 
 
@@ -125,18 +127,6 @@ def test_export_requires_both_data_and_audit_stores(missing):
 @pytest.mark.parametrize(
     ("name", "value", "predicates"),
     [
-        # A substring match across user id, name, email and login name, as on
-        # /admin/recent-requests, so the export matches what the admin filtered
-        # in the Requests tab.
-        pytest.param(
-            "user_id",
-            "user-1",
-            [
-                f"{column} ILIKE '%' || $3 || '%' ESCAPE '\\'"
-                for column in ("l.user_id", "u.user_name", "u.email", "u.login_name")
-            ],
-            id="user-id",
-        ),
         pytest.param(
             "model_id", "gpt-4o", ["l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'"], id="model-id"
         ),
@@ -180,6 +170,31 @@ def test_export_applies_a_filter_and_audits_it(name, value, predicates):
         assert predicate in query
     store.log_admin_action.assert_awaited_once()
     assert store.log_admin_action.await_args.kwargs["details"][name] == value
+
+
+def test_export_takes_the_requests_of_every_account_a_search_names():
+    """The accounts are looked up as /admin/recent-requests looks them up, by a
+    substring of the id, name, email or login name, and their ids select the rows:
+    the export holds what the admin filtered in the Requests tab."""
+    store = AsyncMock()
+    pool = _make_mock_pool([[{"id": "u-ada"}, {"id": "u-adam"}], [_make_mock_row()]])
+    resp = _client(pool, store).get(
+        "/admin/export/requests",
+        params={
+            "start_time": "2024-01-01T00:00:00Z",
+            "end_time": "2024-12-31T23:59:59Z",
+            "user_id": "ada",
+        },
+    )
+
+    assert resp.status_code == 200
+    assert len(resp.text.strip().split("\n")) == 1
+    lookup, page = pool.acquire.return_value.__aenter__.return_value.fetch.call_args_list
+    assert "FROM users WHERE" in lookup.args[0]
+    assert lookup.args[1] == "ada"
+    assert "l.user_id = ANY($3::text[])" in page.args[0]
+    assert page.args[3] == ("ada", "u-ada", "u-adam")
+    assert store.log_admin_action.await_args.kwargs["details"]["user_id"] == "ada"
 
 
 def test_export_matches_the_model_exactly_when_asked():
@@ -361,6 +376,7 @@ def _tracking_pool(rows_per_batch: list[list[dict]]):
 
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(side_effect=lambda *a, **kw: next(fetch_results, []))
+    mock_conn.transaction = MagicMock()
 
     class _Acquire:
         async def __aenter__(self):
@@ -409,6 +425,48 @@ def test_export_sends_a_page_per_chunk_with_the_same_lines():
     assert [json.loads(line)["request_id"] for line in lines[:-1]] == [
         f"req-{i}" for i in range(502)
     ]
+
+
+class _Row(dict):
+    """A row a test can ask about after the export is done with it."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("allow_exports")
+@pytest.mark.parametrize(("include_content", "page_size"), [(True, 20), (False, 500)])
+async def test_a_page_is_short_with_content_and_freed_before_the_next_is_read(
+    include_content, page_size
+):
+    """A page is held in memory whole, and with content one row can be megabytes."""
+    pages = [[_Row(_make_mock_row(request_id=f"req-{i}")) for i in range(page_size)]]
+    sent = [weakref.ref(row) for row in pages[0]]
+    limits: list[int] = []
+    held: list[str] = []
+
+    async def fetch(_query: str, *params: Any) -> list[dict]:
+        limits.append(params[-1])
+        if pages:
+            return pages.pop()
+        held.extend(row["request_id"] for ref in sent if (row := ref()) is not None)
+        return []
+
+    pool = MagicMock()
+    conn = pool.acquire.return_value.__aenter__.return_value
+    conn.fetch = fetch
+    conn.transaction = MagicMock()
+
+    response = await export.admin_export_requests(
+        request=_request(),
+        filters=_filters(include_content=include_content),
+        actor=ADMIN_ACTOR,
+        pool=pool,
+        op_store=AsyncMock(),
+    )
+    lines = "".join([chunk async for chunk in response.body_iterator]).splitlines()
+
+    assert len(lines) == page_size
+    assert limits == [page_size, page_size]
+    assert held == []
 
 
 # --- the export never builds a page on the event loop (review M2) -----------
@@ -544,6 +602,7 @@ class _Pool:
         self.pages = pages
         conn = MagicMock()
         conn.fetch = AsyncMock(side_effect=lambda *a, **k: self.pages.pop(0) if self.pages else [])
+        conn.execute = AsyncMock()
         ctx = MagicMock()
         ctx.__aenter__ = AsyncMock(return_value=conn)
         ctx.__aexit__ = AsyncMock(return_value=None)

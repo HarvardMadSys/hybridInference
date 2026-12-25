@@ -42,6 +42,7 @@ from serving.config.batch_routes import (
 from serving.config.nimbus_catalog import validate_override, validate_target
 from serving.config.nimbus_instances import load_document as load_nimbus_document
 from serving.config.offload_routes import decode_offload_policy, offload_route_setting_key
+from serving.config.provider_names import current_provider_name
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import VALID_ROLES
@@ -49,10 +50,10 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
 from serving.reserved_models import reserved_for
-from serving.routing_runtime import snapshot as _runtime_snapshot
 from serving.routing_runtime.compiler import (
     preserved_openrouter_pricing_from_prior as _runtime_preserved_openrouter_pricing,
     runtime_route_ids_for_target as _runtime_route_ids_for_target_core,
+    without_unusable_strategy,
 )
 from serving.routing_runtime.credentials import (
     ResolvedCredentials,
@@ -104,8 +105,6 @@ from serving.routing_runtime.specs import (
     preserved_catalog_route_metadata as _preserved_catalog_route_metadata,
     refuse_openrouter_pin_elsewhere as _runtime_refuse_openrouter_pin_elsewhere,
     refuse_query_or_fragment as _runtime_refuse_query_or_fragment,
-    relabelled_analytics_label as _runtime_relabelled_analytics_label,
-    reset_unresolved_host_state as _runtime_reset_unresolved_host_state,
     resolve_base_url_host as _runtime_resolve_base_url_host,
     resolve_openrouter_endpoint_pricing_with_status as _runtime_resolve_openrouter_pricing,
     route_type_policy as _route_type_policy,
@@ -164,7 +163,10 @@ from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
     confirm_administrator,
 )
-from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
+from serving.servers.routers.admin.strategy_snapshot import (
+    StrategySnapshot,
+    require_config_store,
+)
 from serving.servers.routewise_compat import (
     EnvelopeNotCalibratedError,
     model_routewise_setting_keys,
@@ -189,13 +191,10 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/admin")
 logger = get_logger(__name__)
 VERIFY_TIMEOUT_SEC = 20.0
-MANAGED_ROUTER_STOP_TIMEOUT_SEC = 10.0
 BASE_URL_DNS_TIMEOUT_SEC = 5.0
 # How long a rebuild waits before it looks up again a host it could not
 # resolve (_resolve_base_url_host).
 UNRESOLVED_HOST_RETRY_SEC = 60.0
-OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
-OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
 BASELINE_ENTRIES_ATTR = "_provider_route_baseline_entries"
 # Route attribute holding its model's admin capability overrides by route id, as
 # last read from the store. It lives on the route so every path that installs
@@ -205,16 +204,7 @@ CAPABILITY_OVERRIDES_ATTR = "_provider_route_capability_overrides"
 # serving when it was deleted. Its endpoint id is where the route's saved edit
 # puts it back, so it stays reserved along with the route's models.yaml ids.
 REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
-# Adapter attribute holding the stored override row a config route's adapter
-# was built from (see _override_row_key). The adapter does not say which key
-# row it uses, so this is how a reconcile tells that it already serves the row.
-OVERRIDE_ROW_ATTR = "_provider_route_override_row"
-DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
-OPENROUTER_MODEL_ID_RE = re.compile(
-    r"^[A-Za-z0-9_.:-]*[A-Za-z0-9][A-Za-z0-9_.:-]*/"
-    r"[A-Za-z0-9_.:-]*[A-Za-z0-9][A-Za-z0-9_.:-]*$"
-)
 _T = TypeVar("_T")
 
 
@@ -405,32 +395,19 @@ def _require_model_router_registry(services: AppServices) -> ModelRouterRegistry
     return registry
 
 
-def _offload_route_id(
-    services: Any,
-    model_id: str,
-    *,
-    snapshot: RoutingModelSnapshot | None = None,
-) -> str | None:
+def _offload_route_id(model_id: str, snapshot: RoutingModelSnapshot) -> str | None:
     """Return the route id of the model's stored offload route, if it has one.
 
-    When *snapshot* is a DB-backed :class:`RoutingModelSnapshot`, read the
-    offload setting from *snapshot* so an unsynced worker never makes
-    protection decisions from stale process memory.
+    Read from *snapshot* so an unsynced worker never makes protection
+    decisions from stale process memory.
     """
-    if snapshot is not None and snapshot.version.epoch != "in-memory":
-        raw = snapshot.settings.get(offload_route_setting_key(model_id))
-        if raw is None:
-            return None
-        try:
-            return decode_offload_policy(raw).route_id
-        except ValueError:
-            return None
-    resolver = getattr(services, "offload_route_resolver", None)
-    get_policy = getattr(resolver, "get_offload_policy", None)
-    if not callable(get_policy):
+    raw = snapshot.settings.get(offload_route_setting_key(model_id))
+    if raw is None:
         return None
-    policy = get_policy(model_id)
-    return policy.route_id if policy is not None else None
+    try:
+        return decode_offload_policy(raw).route_id
+    except ValueError:
+        return None
 
 
 class _OffloadStrategyConflict(HTTPException):
@@ -444,7 +421,7 @@ def _validate_model_router_strategy(
     *,
     nimbus_params: dict | None = None,
     restoring_nimbus: bool = False,
-    snapshot: RoutingModelSnapshot | None = None,
+    snapshot: RoutingModelSnapshot,
 ) -> tuple[str, Any]:
     if strategy not in MODEL_ROUTER_STRATEGIES and strategy != "nimbus":
         raise HTTPException(status_code=422, detail="strategy must be fixed or routewise")
@@ -487,7 +464,7 @@ def _validate_model_router_strategy(
                     "before switching to nimbus"
                 ),
             )
-    if strategy != "fixed" and _offload_route_id(services, model_id, snapshot=snapshot) is not None:
+    if strategy != "fixed" and _offload_route_id(model_id, snapshot) is not None:
         # Offload is a FixedRouter behavior; switching away would leave the
         # model's reserved route silently back in ordinary selection.
         raise _OffloadStrategyConflict(
@@ -924,7 +901,7 @@ def _target_provider_from_request(
     upstream_provider: str,
     openrouter_provider: str | None,
 ) -> str:
-    provider = upstream_provider.strip()
+    provider = current_provider_name(upstream_provider.strip().lower())
     pin = openrouter_provider.strip().lower() if openrouter_provider else None
     if not provider:
         raise HTTPException(status_code=422, detail="upstream_provider must not be blank")
@@ -1212,25 +1189,16 @@ class _PrivateUpstreamRefused(HTTPException):
     """HTTP-facing wrapper for private/loopback upstream refusal."""
 
 
-_RoutesNotResolved = RoutesNotResolvedError
-
-
 async def _committed_view(
     services: AppServices, op_store, model_id: str
-) -> tuple[AppServices, str | None, StrategySnapshot | None]:
+) -> tuple[AppServices, str | None, StrategySnapshot]:
     """The model's stored routes and strategy, and the snapshot to write them under.
 
     For an edit that takes a route out of service: another gateway process may
     already have taken out the others. Pass the snapshot to
-    :func:`_fenced_store`, which refuses the write if the model changed since.
-    Without a configuration store there is one process: its live routes, and None.
+    :func:`_commit_in_transaction`, which refuses the write if the model changed since.
     """
-    store = app_config.attached_store()
-    if store is None:
-        if services.routing_sync is not None:
-            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
-        return services, None, None
-    snapshot = await StrategySnapshot.read(store, op_store, model_id)
+    snapshot = await read_strategy_snapshot(services, op_store, model_id)
     view, created = await _strategy_view(services, op_store, snapshot, strict=False)
     if created:
         services.routing_reconciler._discard_unused_adapters(created)
@@ -1243,9 +1211,18 @@ async def _committed_view(
     return view, strategy, snapshot
 
 
+async def read_strategy_snapshot(
+    services: AppServices, op_store: Any, model_id: str
+) -> StrategySnapshot:
+    """Read the stored rows of *model_id* as routing applies them, for a check before a write."""
+    snapshot = await StrategySnapshot.read(require_config_store(), op_store, model_id)
+    seeds = services.routing_reconciler.catalog_seeds
+    return without_unusable_strategy(snapshot, seeds.get(model_id))
+
+
 async def _check_route_delete(
     services: AppServices, op_store, model_id: str, route, route_id: str
-) -> StrategySnapshot | None:
+) -> StrategySnapshot:
     """Refuse a delete the stored routes do not allow; return the snapshot to write it under."""
     # Deleting the only route removes the model, which this process must not
     # decide from a table another process has since changed.
@@ -1257,20 +1234,14 @@ async def _check_route_delete(
     stored = view.router.routes[model_id]
     if not only_route:
         _ensure_not_last_usable_route(view, model_id, stored, route_id, "delete", strategy=strategy)
-    if snapshot is not None:
-        others = {
-            _route_id_for_entry(adapter, endpoint_id)
-            for adapter, _weight, endpoint_id in _raw_route_entries(stored)
-        } - {route_id}
-        others = {other for other in others if not snapshot.states.get(model_id, other).removed}
-        if only_route == bool(others):
-            raise HTTPException(409, "The model's routes changed. Reload before deleting one.")
+    others = {
+        _route_id_for_entry(adapter, endpoint_id)
+        for adapter, _weight, endpoint_id in _raw_route_entries(stored)
+    } - {route_id}
+    others = {other for other in others if not snapshot.states.get(model_id, other).removed}
+    if only_route == bool(others):
+        raise HTTPException(409, "The model's routes changed. Reload before deleting one.")
     return snapshot
-
-
-def reset_unresolved_host_state() -> None:
-    """Clear the process-wide negative DNS cache used during background rebuilds."""
-    _runtime_reset_unresolved_host_state()
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -1430,32 +1401,6 @@ async def _resolve_credentials_http(
         _raise_http(exc)
 
 
-async def _resolve_key_material(
-    op_store,
-    *,
-    key_provider: str,
-    api_key_id: str | None,
-    restoring: bool = False,
-) -> tuple[str | None, list[str] | None]:
-    creds = await _resolve_credentials_http(
-        op_store,
-        key_provider=key_provider,
-        api_key_id=api_key_id,
-        restoring=restoring,
-    )
-    if (
-        api_key_id is None
-        and creds.api_key is None
-        and creds.api_keys == []
-        and not creds.serves_without_key
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=f"No API keys configured for provider {key_provider!r}",
-        )
-    return creds.api_key, creds.api_keys
-
-
 async def _api_key_ref(
     op_store,
     *,
@@ -1569,10 +1514,6 @@ def _resolve_provider_model_id(
     )
 
 
-def _relabelled_analytics_label(adapter) -> str | None:
-    return _runtime_relabelled_analytics_label(getattr(adapter, "config", None))
-
-
 def _quota_limit_for_adapter(adapter) -> int | None:
     if _route_type(adapter) != "quota":
         return None
@@ -1620,7 +1561,6 @@ def _validate_positive_weight(weight: float) -> float:
 
 _DECLARED_CAPABILITIES = "declared_capabilities"
 _CAPABILITY_BASELINE = "capability_baseline"
-_BASELINE_TOKEN_LIMITS_DECLARED = "capability_baseline_token_limits_declared"
 
 
 def _config_capabilities(config) -> dict[str, Any]:
@@ -1642,11 +1582,9 @@ def _config_capabilities(config) -> dict[str, Any]:
 
 
 def _stored_capability_override_from_snapshot(
-    snapshot: RoutingModelSnapshot | None, route_id: str
+    snapshot: RoutingModelSnapshot, route_id: str
 ) -> dict[str, Any] | None:
     """Return the parsed DB capability override dict for *route_id* in *snapshot*, if any."""
-    if snapshot is None or snapshot.version.epoch == "in-memory":
-        return None
     for row in snapshot.capabilities:
         if str(row.get("route_id")) != route_id:
             continue
@@ -1662,12 +1600,11 @@ def _stored_capability_override_from_snapshot(
 
 
 def _with_kept_effort_map(
-    route,
     route_id: str,
     capabilities: dict[str, Any] | None,
     *,
     sent: bool,
-    snapshot: RoutingModelSnapshot | None = None,
+    snapshot: RoutingModelSnapshot,
 ) -> dict[str, Any] | None:
     """``capabilities``, keeping the route's current effort override when the body named none.
 
@@ -1675,15 +1612,12 @@ def _with_kept_effort_map(
     route keeps the effort setting it has -- its console map if one is set --
     so a client that only knows the four (an older console, a script) never
     clears one. ``null`` asks for the route's own map (models.yaml or its
-    creation); a map sets it. When *snapshot* is DB-backed, the current
-    override is read from *snapshot* instead of stale process memory.
+    creation); a map sets it. The current override is read from *snapshot*,
+    not from stale process memory.
     """
     if sent or capabilities is None:
         return capabilities
-    if snapshot is not None and snapshot.version.epoch != "in-memory":
-        current = _stored_capability_override_from_snapshot(snapshot, route_id) or {}
-    else:
-        current = (getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}).get(route_id) or {}
+    current = _stored_capability_override_from_snapshot(snapshot, route_id) or {}
     kept = current.get(EFFORT_MAP_FIELD)
     return {**capabilities, EFFORT_MAP_FIELD: kept} if kept else capabilities
 
@@ -1785,10 +1719,8 @@ def _validate_route_type_for_strategy(
 
 async def _refuse_reserved_engine(base_url: str) -> None:
     """Check before the verification request. Persistence repeats this under the DB lock."""
-    store = app_config.attached_store()
-    if store is None:
-        return
-    models = nimbus_routes.decode(await store.fetch_setting(nimbus_routes.SETTING_KEY))
+    raw = await require_config_store().fetch_setting(nimbus_routes.SETTING_KEY)
+    models = nimbus_routes.decode(raw)
     if models and nimbus_routes.address(base_url) in nimbus_routes.engine_addresses(models):
         raise HTTPException(409, "This engine requires a Nimbus lease")
 
@@ -3025,8 +2957,13 @@ async def _audit_check(
     route_id: str | None,
     prepared: PreparedRouteUpdate | PreparedRouteCandidate,
     error: str | None = None,
+    confirmation_refused: bool = False,
 ) -> None:
-    """Record one upstream check of *prepared*, or its refusal, and where it points."""
+    """Record one upstream check of *prepared*, or its refusal, and where it points.
+
+    *confirmation_refused* marks the refusal of the administrator's confirmation,
+    which the hourly report of dangerous actions lists.
+    """
     details: dict[str, Any] = {
         "model_id": model_id,
         "route_id": route_id,
@@ -3034,6 +2971,8 @@ async def _audit_check(
         "base_url": prepared.base_url,
         "api_key_id": prepared.api_key_id,
     }
+    if confirmation_refused:
+        details["confirmation_refused"] = True
     await log_admin_action(
         op_store,
         action="routing.provider_routes.verify",
@@ -3206,7 +3145,9 @@ async def _verify_for_save(
         if password is None and get_admin_user_id(request) is not None:
             raise AdminConfirmationRequiredError(action)
         try:
-            await confirm_administrator(request, op_store, password or None, action=action)
+            await confirm_administrator(
+                request, op_store, password or None, action=action, record_refusal=False
+            )
         except HTTPException as exc:
             # The admin token, a wrong password, too many attempts: nothing was
             # sent or saved, but the attempt is on record.
@@ -3219,6 +3160,7 @@ async def _verify_for_save(
                     route_id=route_id,
                     prepared=prepared,
                     error=error,
+                    confirmation_refused=True,
                 )
             if also_confirm is not None:
                 await log_admin_action(
@@ -3414,28 +3356,6 @@ async def _delete_weight_override_for_route(
         )
 
 
-async def _clear_capability_override_for_route(
-    services,
-    op_store,
-    *,
-    model_id: str,
-    route_id: str,
-) -> None:
-    """Drop a route id's capability override, so a route added later under it starts clean.
-
-    Called once a runtime route has left the route table, and before a new
-    route takes an id: the new route declares its own capabilities, and a row
-    left behind by an earlier route (or one a failed cleanup kept) must not
-    replace them. A failed delete raises, so each caller decides whether it
-    can go on with the row still stored.
-    """
-    route = services.router.routes.get(model_id)
-    overrides = getattr(route, CAPABILITY_OVERRIDES_ATTR, None) if route is not None else None
-    if overrides:
-        overrides.pop(route_id, None)
-    await op_store.delete_route_capability_override(model_id, route_id)
-
-
 async def _delete_weight_overrides_for_model(
     services,
     op_store,
@@ -3496,11 +3416,8 @@ async def _teardown_runtime_model_locked(
     entries = _raw_route_entries(route)
     adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
 
-    is_runtime = _is_runtime_created_route(route)
     services.routing_reconciler.tombstone_model_fail_closed(
-        model_id,
-        drop_catalog_seed=not is_runtime,
-        schedule_recovery=is_runtime and not persistence_cleared,
+        model_id, schedule_recovery=not persistence_cleared
     )
 
     if not persistence_cleared:
@@ -3805,46 +3722,29 @@ def _rows_by_route_id(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {str(row["route_id"]): row for row in rows}
 
 
-def _can_bind_to_config_tx(config_store: Any, op_store: Any) -> bool:
-    """Return True when *op_store* can share PostgreSQL transactions with *config_store*."""
-    from unittest.mock import NonCallableMock
-
-    if config_store is None or not callable(getattr(config_store, "transaction", None)):
-        return False
-    on_conn = getattr(op_store, "on_connection", None)
-    if not callable(on_conn):
-        return False
-    if isinstance(op_store, NonCallableMock):
-        return (
-            getattr(on_conn, "_mock_return_value", None) is op_store
-            or getattr(on_conn, "side_effect", None) is not None
-        )
-    return True
-
-
 async def _read_write_snapshot(
     services: AppServices,
     op_store: Any,
     model_id: str,
 ) -> RoutingModelSnapshot:
     """Read a consistent routing snapshot for preflight and optimistic write fencing."""
+    reconciler = services.routing_reconciler
     try:
-        return await services.routing_reconciler.read_snapshot(model_id, op_store=op_store)
+        snapshot = await reconciler.read_snapshot(model_id, op_store=op_store)
+        return without_unusable_strategy(snapshot, reconciler.catalog_seeds.get(snapshot.model_id))
     except RoutingRuntimeError as exc:
         _raise_http(exc)
 
 
 async def _ensure_model_exists_in_tx(
     bound,
-    tx: Any | None,
+    tx: Any,
     *,
     model_id: str,
     is_config_model: bool,
     existing_candidates: Mapping[str, Any] | None = None,
 ) -> None:
     """Refuse mutating routes or settings inside a locked DB transaction if the model was deleted."""
-    if tx is None:
-        return
     if is_config_model:
         # A reset can fall back to an environment catalog. Resolve it under the
         # write lock and use the same empty-catalog rules as worker retirement.
@@ -3887,34 +3787,15 @@ async def _ensure_model_exists_in_tx(
 
 async def _commit_in_transaction(
     op_store: Any,
-    write_fn: Callable[[Any, Any | None, Any | None], Awaitable[_T]],
+    write_fn: Callable[[Any, Any, Any], Awaitable[_T]],
     *,
-    snapshot: RoutingModelSnapshot | None,
+    snapshot: RoutingModelSnapshot,
 ) -> _T:
-    """Execute *write_fn* inside one optimistic-locked DB transaction when DB-backed."""
-    config_store = app_config.attached_store()
-    should_lock = snapshot is not None and snapshot.version.epoch != "in-memory"
+    """Execute *write_fn* inside one optimistic-locked DB transaction."""
     try:
-        if _can_bind_to_config_tx(config_store, op_store):
-            assert config_store is not None
-            async with config_store.transaction() as tx, tx.connection() as conn:
-                if should_lock:
-                    assert snapshot is not None
-                    await snapshot.lock_for_write(conn)
-                return await write_fn(op_store.on_connection(conn), tx, conn)
-        if (
-            should_lock
-            and config_store is not None
-            and callable(getattr(config_store, "transaction", None))
-        ):
-            assert snapshot is not None
-            async with config_store.transaction() as tx, tx.connection() as conn:
-                await snapshot.lock_for_write(conn)
-                bound = (
-                    op_store.on_connection(conn) if hasattr(op_store, "on_connection") else op_store
-                )
-                return await write_fn(bound, tx, conn)
-        return await write_fn(op_store, None, None)
+        async with require_config_store().transaction() as tx, tx.connection() as conn:
+            await snapshot.lock_for_write(conn)
+            return await write_fn(op_store.on_connection(conn), tx, conn)
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RoutingRuntimeError as exc:
@@ -3963,7 +3844,7 @@ async def _save_provider_route_config_on_store(
 
 async def _write_provider_route_config_on_store(
     bound_store,
-    tx: Any | None,
+    tx: Any,
     *,
     model_id: str,
     route_id: str,
@@ -3971,10 +3852,7 @@ async def _write_provider_route_config_on_store(
     instance_id: str | None = None,
 ) -> None:
     """Validate against managed catalog edits and persist one route override on *bound_store*."""
-    if tx is None:
-        if instance_id:
-            raise HTTPException(503, "Nimbus configuration needs a database")
-    elif snapshot is not None:
+    if snapshot is not None:
         try:
             await validate_override(tx, model_id, route_id, str(snapshot["base_url"]), instance_id)
         except RoutingRuntimeError as exc:
@@ -4333,47 +4211,32 @@ async def update_provider_route_strategy(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    store = app_config.attached_store()
-    snapshot = await StrategySnapshot.read(store, op_store, model_id) if store is not None else None
-    if snapshot and model_id in nimbus_routes.decode(
-        snapshot.settings.get(nimbus_routes.SETTING_KEY)
-    ):
+    snapshot = await read_strategy_snapshot(services, op_store, model_id)
+    if model_id in nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)):
         raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
     route = _validate_canonical_route(services, model_id)
     strategy_key = _model_strategy_setting_key(model_id)
-
-    def guard(view: AppServices) -> None:
-        _guard_strategy_switch(
-            view,
-            model_id,
-            payload.strategy,
-            snapshot,
-            remote_routewise=payload.strategy == "nimbus"
-            and _nimbus_uses_routewise(view, model_id),
-        )
 
     async with model_router_transition_lock(services, model_id):
         route = _validate_canonical_route(services, model_id)
         if any(_nimbus_engine(a) for a, _, _ in _raw_route_entries(route)):
             raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
-        if snapshot is not None:
-            view, created = await _strategy_view(services, op_store, snapshot)
-            try:
-                _validate_model_router_strategy(view, model_id, payload.strategy, snapshot=snapshot)
-                guard(view)
-            finally:
-                services.routing_reconciler._discard_unused_adapters(created)
-        else:
-            _validate_model_router_strategy(services, model_id, payload.strategy)
-            guard(services)
+        view, created = await _strategy_view(services, op_store, snapshot)
+        try:
+            _validate_model_router_strategy(view, model_id, payload.strategy, snapshot=snapshot)
+            _guard_strategy_switch(
+                view,
+                model_id,
+                payload.strategy,
+                snapshot,
+                remote_routewise=payload.strategy == "nimbus"
+                and _nimbus_uses_routewise(view, model_id),
+            )
+        finally:
+            services.routing_reconciler._discard_unused_adapters(created)
 
         # Preflight the proposed strategy offline (including calibration) before any DB write.
-        base_snap = (
-            snapshot
-            if snapshot is not None
-            else await _read_write_snapshot(services, op_store, model_id)
-        )
-        proposed_settings = dict(base_snap.settings)
+        proposed_settings = dict(snapshot.settings)
         if payload.strategy in MODEL_ROUTER_STRATEGIES:
             proposed_settings[strategy_key] = payload.strategy
         else:
@@ -4381,7 +4244,7 @@ async def update_provider_route_strategy(
         await _preflight_proposed_snapshot(
             services,
             op_store,
-            replace(base_snap, settings=proposed_settings),
+            replace(snapshot, settings=proposed_settings),
             validate_calibration=True,
         )
 
@@ -4394,9 +4257,7 @@ async def update_provider_route_strategy(
                 model_id=model_id,
                 is_config_model=is_config_model,
             )
-            if tx is not None and model_id in nimbus_routes.decode(
-                await tx.fetch_setting(nimbus_routes.SETTING_KEY)
-            ):
+            if model_id in nimbus_routes.decode(await tx.fetch_setting(nimbus_routes.SETTING_KEY)):
                 raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
             if payload.strategy not in MODEL_ROUTER_STRATEGIES:
                 await bound.delete_setting(strategy_key)
@@ -4414,9 +4275,8 @@ async def update_provider_route_strategy(
             )
 
         async def persist_and_reconcile_strategy() -> None:
-            await _commit_in_transaction(op_store, write_strategy, snapshot=base_snap)
-            if store is not None:
-                await _reload_committed_exclusions(services)
+            await _commit_in_transaction(op_store, write_strategy, snapshot=snapshot)
+            await _reload_committed_exclusions(services)
             await _refresh_committed_model_write(
                 services,
                 op_store,
@@ -4881,21 +4741,17 @@ async def create_provider_route_candidate(
             async def write_candidate(bound, tx, _conn) -> None:
                 # Re-check inside the locked transaction so concurrent creates never overwrite
                 # and a lagged worker can never insert an orphan candidate for a deleted model.
-                existing: dict[str, dict[str, Any]] | None = None
-                if _runtime_snapshot.has_async_store_method(
-                    bound, "list_provider_route_candidates_for_model"
-                ):
-                    existing = _rows_by_route_id(
-                        await bound.list_provider_route_candidates_for_model(canonical_model_id)
+                existing = _rows_by_route_id(
+                    await bound.list_provider_route_candidates_for_model(canonical_model_id)
+                )
+                if candidate.route_id in existing:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Persisted provider route candidate already exists: "
+                            f"{candidate.route_id}"
+                        ),
                     )
-                    if candidate.route_id in existing:
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                "Persisted provider route candidate already exists: "
-                                f"{candidate.route_id}"
-                            ),
-                        )
                 await _ensure_model_exists_in_tx(
                     bound,
                     tx,
@@ -5431,7 +5287,7 @@ def _route_capability_write(
     route,
     adapter,
     serving_adapter,
-    snapshot: RoutingModelSnapshot | None = None,
+    snapshot: RoutingModelSnapshot,
 ) -> RouteCapabilityWrite | None:
     """Read an edit body's capability change for the live route, or None if it has none.
 
@@ -5446,7 +5302,6 @@ def _route_capability_write(
         None
         if payload.capabilities is None
         else _with_kept_effort_map(
-            route,
             route_id,
             payload.capabilities.model_dump(exclude_none=True),
             sent=EFFORT_MAP_FIELD in payload.capabilities.model_fields_set,
@@ -5483,7 +5338,7 @@ async def _change_route_capabilities(
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         base_snap = await _read_write_snapshot(services, op_store, model_id)
         capabilities = _with_kept_effort_map(
-            route, route_id, capabilities, sent=effort_map_sent, snapshot=base_snap
+            route_id, capabilities, sent=effort_map_sent, snapshot=base_snap
         )
         _refuse_unmappable_effort(adapter, capabilities)
         if (
@@ -6073,12 +5928,7 @@ async def _delete_unserved_candidate(
     """
     route = services.router.routes[model_id]
     snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
-    base_snap = (
-        snapshot
-        if snapshot is not None
-        else await _read_write_snapshot(services, op_store, model_id)
-    )
-    if _offload_route_id(services, model_id, snapshot=base_snap) == route_id:
+    if _offload_route_id(model_id, snapshot) == route_id:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -6090,19 +5940,18 @@ async def _delete_unserved_candidate(
     await _preflight_candidate_delete(
         services,
         op_store,
-        base_snap,
+        snapshot,
         model_id=model_id,
         route_id=route_id,
         endpoint_id=endpoint_id,
     )
 
-    async def write_delete(bound, tx, _conn) -> None:
+    async def write_delete(bound, _tx, _conn) -> None:
         deleted = await bound.delete_provider_route_candidate_with_config(model_id, route_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Provider route candidate not found")
-        if tx is not None:
-            await bound.delete_weight_override(model_id, endpoint_id)
-            await bound.delete_route_capability_override(model_id, route_id)
+        await bound.delete_weight_override(model_id, endpoint_id)
+        await bound.delete_route_capability_override(model_id, route_id)
 
     async def audit_unserved_delete(refresh_error: BaseException | None = None) -> None:
         await _audit_committed_action(
@@ -6119,65 +5968,21 @@ async def _delete_unserved_candidate(
             refresh_error=refresh_error,
         )
 
-    await _commit_in_transaction(op_store, write_delete, snapshot=base_snap)
-    if _can_bind_to_config_tx(app_config.attached_store(), op_store):
-        await _refresh_committed_model_write(
-            services,
-            op_store,
-            model_id,
-            strict=False,
-            audit_on_refresh_failure=audit_unserved_delete,
-        )
-        route_states = _route_state_resolver(services)
-        if route_states is not None:
-            route_states.set_state(model_id, route_id, ENABLED)
-        batch_routes = _batch_route_resolver(services)
-        if batch_routes is not None:
-            batch_routes.clear_route(model_id, route_id)
-    else:
-        await _forget_deleted_candidate(
-            services, op_store, model_id=model_id, route_id=route_id, endpoint_id=endpoint_id
-        )
-    await audit_unserved_delete()
-
-
-async def _forget_deleted_candidate(
-    services, op_store, *, model_id: str, route_id: str, endpoint_id: str
-) -> None:
-    """Drop the state, batch choice, weight and capabilities of a deleted runtime route."""
+    await _commit_in_transaction(op_store, write_delete, snapshot=snapshot)
+    await _refresh_committed_model_write(
+        services,
+        op_store,
+        model_id,
+        strict=False,
+        audit_on_refresh_failure=audit_unserved_delete,
+    )
     route_states = _route_state_resolver(services)
     if route_states is not None:
         route_states.set_state(model_id, route_id, ENABLED)
     batch_routes = _batch_route_resolver(services)
     if batch_routes is not None:
         batch_routes.clear_route(model_id, route_id)
-    await _delete_weight_override_for_route(
-        services,
-        op_store,
-        model_id=model_id,
-        endpoint_id=endpoint_id,
-    )
-    try:
-        await _clear_capability_override_for_route(
-            services,
-            op_store,
-            model_id=model_id,
-            route_id=route_id,
-        )
-    except Exception:
-        # The route is already out of the table and its
-        # candidate row deleted, so the delete stands: failing
-        # here would put that row back for a route this process
-        # no longer serves. Adding a route under this id clears
-        # the override first.
-        logger.error(
-            "Failed to delete capability override of removed runtime route "
-            "model=%s route_id=%s; a row left behind is cleared before a "
-            "route is added under this id",
-            model_id,
-            route_id,
-            exc_info=True,
-        )
+    await audit_unserved_delete()
 
 
 @router.delete(
@@ -6239,17 +6044,7 @@ async def delete_provider_route_candidate(
         # candidate creation and strategy changes, fencing against concurrent
         # edits from other workers before mutating local state.
         snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
-        persisted_candidates_by_id = (
-            _rows_by_route_id(await op_store.list_provider_route_candidates_for_model(model_id))
-            if _runtime_snapshot.has_async_store_method(
-                op_store, "list_provider_route_candidates_for_model"
-            )
-            else {}
-        )
-        other_persisted_ids = {rid for rid in persisted_candidates_by_id if rid != route_id}
-        deleting_model = len(current_entries) == 1 and (
-            _is_config_model(route) or snapshot is not None or not other_persisted_ids
-        )
+        deleting_model = len(current_entries) == 1
         if deleting_model and _is_config_model(route):
             # The last live route of a catalog model is this runtime route: the
             # catalog entry is what a restart would serve, so it has to go too.
@@ -6268,10 +6063,7 @@ async def delete_provider_route_candidate(
                 )
             )
             return await _gone_model_response(services, op_store, model_id)
-        if (
-            not deleting_model
-            and _offload_route_id(services, model_id, snapshot=snapshot) == route_id
-        ):
+        if not deleting_model and _offload_route_id(model_id, snapshot) == route_id:
             # Refused rather than cleared as a side effect: the admin chose this
             # route to take the model's overflow, and deleting it would quietly
             # change where queued requests go.
@@ -6284,17 +6076,11 @@ async def delete_provider_route_candidate(
             )
         target_entry = current_entries[_route_index_for_id(current_entries, route_id)]
         target_endpoint_id = target_entry[2]
-        delete_base_snap: RoutingModelSnapshot | None = snapshot
         if not deleting_model:
-            delete_base_snap = (
-                snapshot
-                if snapshot is not None
-                else await _read_write_snapshot(services, op_store, model_id)
-            )
             await _preflight_candidate_delete(
                 services,
                 op_store,
-                delete_base_snap,
+                snapshot,
                 model_id=model_id,
                 route_id=route_id,
                 endpoint_id=target_endpoint_id,
@@ -6323,8 +6109,6 @@ async def delete_provider_route_candidate(
             )
 
         async def persist_and_remove() -> tuple[object, float, str]:
-            from unittest.mock import NonCallableMock
-
             if deleting_model:
                 delete_setting_keys = (
                     _model_required_role_setting_key(model_id),
@@ -6333,21 +6117,17 @@ async def delete_provider_route_candidate(
                     offload_route_setting_key(model_id),
                 )
 
-                async def write_model_delete(bound, tx, _conn) -> None:
-                    if tx is not None and not isinstance(
-                        getattr(op_store, "delete_runtime_model_state", None), NonCallableMock
-                    ):
-                        tx_candidates = _rows_by_route_id(
-                            await bound.list_provider_route_candidates_for_model(model_id)
+                async def write_model_delete(bound, _tx, _conn) -> None:
+                    tx_candidates = _rows_by_route_id(
+                        await bound.list_provider_route_candidates_for_model(model_id)
+                    )
+                    if any(rid != route_id for rid in tx_candidates):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Model {model_id!r} has another persisted route; reload and retry"
+                            ),
                         )
-                        if any(rid != route_id for rid in tx_candidates):
-                            raise HTTPException(
-                                status_code=409,
-                                detail=(
-                                    f"Model {model_id!r} has another persisted route; "
-                                    "reload and retry"
-                                ),
-                            )
                     await bound.delete_runtime_model_state(model_id, delete_setting_keys)
 
                 try:
@@ -6393,38 +6173,35 @@ async def delete_provider_route_candidate(
                     route_id=route_id,
                     persistence_cleared=True,
                 )
-                if not isinstance(
-                    getattr(op_store, "delete_runtime_model_state", None), NonCallableMock
-                ):
-                    try:
-                        await services.routing_reconciler.reconcile_after_committed_write(
-                            model_id,
-                            op_store=op_store,
-                            already_locked=True,
-                        )
-                    except BaseException as exc:
-                        _retry_in_routing_refresh(services, canonical_model_id)
-                        await audit_delete(removed, refresh_error=exc)
-                        if isinstance(exc, HTTPException):
-                            raise HTTPException(
-                                status_code=503,
-                                detail=(
-                                    "Configuration was saved, but live routing refresh failed "
-                                    f"and is queued for retry: {exc.detail}"
-                                ),
-                            ) from exc
-                        if isinstance(exc, Exception):
-                            raise HTTPException(
-                                status_code=503,
-                                detail=(
-                                    "Configuration was saved, but live routing refresh failed "
-                                    f"and is queued for retry: {exc}"
-                                ),
-                            ) from exc
-                        raise
+                try:
+                    await services.routing_reconciler.reconcile_after_committed_write(
+                        model_id,
+                        op_store=op_store,
+                        already_locked=True,
+                    )
+                except BaseException as exc:
+                    _retry_in_routing_refresh(services, canonical_model_id)
+                    await audit_delete(removed, refresh_error=exc)
+                    if isinstance(exc, HTTPException):
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "Configuration was saved, but live routing refresh failed "
+                                f"and is queued for retry: {exc.detail}"
+                            ),
+                        ) from exc
+                    if isinstance(exc, Exception):
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "Configuration was saved, but live routing refresh failed "
+                                f"and is queued for retry: {exc}"
+                            ),
+                        ) from exc
+                    raise
             else:
 
-                async def write_candidate_delete(bound, tx, _conn) -> None:
+                async def write_candidate_delete(bound, _tx, _conn) -> None:
                     deleted = await bound.delete_provider_route_candidate_with_config(
                         model_id,
                         route_id,
@@ -6434,39 +6211,13 @@ async def delete_provider_route_candidate(
                             status_code=404,
                             detail="Provider route candidate not found",
                         )
-                    if tx is not None:
-                        await bound.delete_weight_override(model_id, target_endpoint_id)
-                        await bound.delete_route_capability_override(model_id, route_id)
-                    else:
-                        await _delete_weight_override_for_route(
-                            services,
-                            bound,
-                            model_id=model_id,
-                            endpoint_id=target_endpoint_id,
-                        )
-                        try:
-                            await _clear_capability_override_for_route(
-                                services,
-                                bound,
-                                model_id=model_id,
-                                route_id=route_id,
-                            )
-                        except Exception:
-                            logger.error(
-                                "Failed to delete capability override of removed runtime route "
-                                "model=%s route_id=%s; a row left behind is cleared before a "
-                                "route is added under this id",
-                                model_id,
-                                route_id,
-                                exc_info=True,
-                            )
+                    await bound.delete_weight_override(model_id, target_endpoint_id)
+                    await bound.delete_route_capability_override(model_id, route_id)
 
                 async def audit_delete_failure(exc: BaseException) -> None:
                     await audit_delete(target_entry, refresh_error=exc)
 
-                await _commit_in_transaction(
-                    op_store, write_candidate_delete, snapshot=delete_base_snap
-                )
+                await _commit_in_transaction(op_store, write_candidate_delete, snapshot=snapshot)
                 removed = target_entry
                 await _refresh_committed_model_write(
                     services,
@@ -6599,21 +6350,17 @@ async def update_provider_route_state(
                 status_code=409,
                 detail=f"route {route_id!r} is deleted from this deployment; restore it first",
             )
-        snapshot: RoutingModelSnapshot | None = None
         if payload.disabled:
             # Another worker may already have zeroed the only other cloud route.
             # Keep the target's original CAS as well as fencing the whole pool.
-            view, strategy, snapshot = await _committed_view(services, op_store, model_id)
+            view, strategy, base_snap = await _committed_view(services, op_store, model_id)
             stored = view.router.routes[model_id]
             _route_index_for_id(_raw_route_entries(stored), route_id)
             _ensure_not_last_usable_route(
                 view, model_id, stored, route_id, "disable", strategy=strategy
             )
-        base_snap = (
-            snapshot
-            if snapshot is not None
-            else await _read_write_snapshot(services, op_store, model_id)
-        )
+        else:
+            base_snap = await _read_write_snapshot(services, op_store, model_id)
         state = RouteState(disabled=payload.disabled)
         # Always decide legacy-zero cleanup from the fresh DB snapshot, never
         # stale worker memory, so a concurrent or unsynced canary weight edit
@@ -6647,16 +6394,11 @@ async def update_provider_route_state(
                 bound, model_id, route_id, state, expected=previous, updated_by=admin_id
             )
             if legacy_zero:
-                should_delete = True
-                if _runtime_snapshot.has_async_store_method(
-                    bound, "list_weight_overrides_for_model"
-                ):
-                    current_weights = {
-                        str(row["endpoint_id"]): float(row["weight"])
-                        for row in (await bound.list_weight_overrides_for_model(model_id) or ())
-                    }
-                    should_delete = current_weights.get(endpoint_id) == 0.0
-                if should_delete:
+                current_weights = {
+                    str(row["endpoint_id"]): float(row["weight"])
+                    for row in (await bound.list_weight_overrides_for_model(model_id) or ())
+                }
+                if current_weights.get(endpoint_id) == 0.0:
                     await bound.delete_weight_override(model_id, endpoint_id)
                     cleared_zero_weight = True
 
@@ -6792,8 +6534,8 @@ async def _remove_model_from_catalog(
     model_id: str,
     *,
     updated_by: str,
-    before_commit: Callable[[Any], Awaitable[None]] | None = None,
-    on_commit: Callable[[], None] | None = None,
+    before_commit: Callable[[Any], Awaitable[None]],
+    on_commit: Callable[[], None],
 ) -> bool:
     """Drop *model_id* from the stored model catalog; return whether the catalog changed.
 
@@ -6801,10 +6543,10 @@ async def _remove_model_from_catalog(
     the next start does not register the model and the deployment can stop
     shipping that file. A catalog that does not list the model is left as it is.
 
-    When *before_commit* is supplied, it runs inside ``app_config.update``'s
-    write transaction so catalog removal and routing-table cleanup commit or
-    roll back atomically. *on_commit*, when supplied, runs right after commit
-    and before the post-commit ``app_config`` reload.
+    *before_commit* runs inside ``app_config.update``'s write transaction so
+    catalog removal and routing-table cleanup commit or roll back atomically.
+    *on_commit* runs right after commit and before the post-commit
+    ``app_config`` reload.
 
     Raises:
         HTTPException: The catalog lists the model and cannot be saved. The
@@ -6826,21 +6568,14 @@ async def _remove_model_from_catalog(
         ) from None
     if not removed:
         return False
-    if app_config.attached_store() is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Configuration storage is unavailable: the database is not connected.",
-        )
-    update_kwargs: dict[str, Any] = {
-        "updated_by": updated_by,
-        "expected_version": app_config.source_version(),
-    }
-    if before_commit is not None:
-        update_kwargs["before_commit"] = before_commit
-    if on_commit is not None:
-        update_kwargs["on_commit"] = on_commit
     try:
-        await app_config.update({"MODEL_CATALOG": encode(updated)}, **update_kwargs)
+        await app_config.update(
+            {"MODEL_CATALOG": encode(updated)},
+            updated_by=updated_by,
+            expected_version=app_config.source_version(),
+            before_commit=before_commit,
+            on_commit=on_commit,
+        )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     except nimbus_routes.NimbusRouteConflict as exc:
@@ -6915,7 +6650,7 @@ async def _remove_config_model_locked(
     admin_id: str,
     actor: AuditActor,
     password: str | None,
-    snapshot: RoutingModelSnapshot | None = None,
+    snapshot: RoutingModelSnapshot,
 ) -> None:
     """Remove a catalog model from the stored catalog and from this process.
 
@@ -6925,16 +6660,14 @@ async def _remove_config_model_locked(
     (:func:`ask_then_confirm_administrator`): a request without ``password``
     is asked for one, and ``ADMIN_TOKEN``, which cannot confirm, is refused.
     A refused confirmation is audited as a failed
-    ``routing.provider_routes.model.delete``. On PostgreSQL, the catalog update
-    and model-state cleanup share one transaction fenced by *snapshot* so a
+    ``routing.provider_routes.model.delete``. The catalog update and
+    model-state cleanup share one transaction fenced by *snapshot* so a
     route added by another worker during confirmation causes a 409 and leaves
     both the catalog and the new route intact.
     """
-    from unittest.mock import NonCallableMock
-
     try:
         await ask_then_confirm_administrator(
-            request, op_store, password, action=_CATALOG_MODEL_REMOVAL
+            request, op_store, password, action=_CATALOG_MODEL_REMOVAL, record_refusal=False
         )
     except HTTPException as exc:
         await log_admin_action(
@@ -6953,38 +6686,28 @@ async def _remove_config_model_locked(
         raise
 
     setting_keys = _config_model_setting_keys(model_id)
-    config_store = app_config.attached_store()
-    can_bind = _can_bind_to_config_tx(config_store, op_store)
-    effective_snap = (
-        snapshot
-        if snapshot is not None
-        else (await _read_write_snapshot(services, op_store, model_id) if can_bind else None)
-    )
 
-    async def write_catalog_model_delete(bound, tx, _conn) -> None:
-        if tx is not None and not isinstance(
-            getattr(op_store, "delete_runtime_model_state", None), NonCallableMock
-        ):
-            tx_candidates = _rows_by_route_id(
-                await bound.list_provider_route_candidates_for_model(model_id)
+    async def write_catalog_model_delete(bound, _tx, _conn) -> None:
+        tx_candidates = _rows_by_route_id(
+            await bound.list_provider_route_candidates_for_model(model_id)
+        )
+        if any(rid != route_id for rid in tx_candidates):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model {model_id!r} has another persisted route; reload and retry",
             )
-            if any(rid != route_id for rid in tx_candidates):
+        seed = services.routing_reconciler.catalog_seeds.get(model_id)
+        if seed is not None:
+            state_rows = await bound.list_provider_route_states_for_model(model_id)
+            removed_ids = {str(r["route_id"]) for r in state_rows if bool(r.get("removed"))}
+            if any(
+                r_seed.route_id != route_id and r_seed.route_id not in removed_ids
+                for r_seed in seed.routes
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail=f"Model {model_id!r} has another persisted route; reload and retry",
                 )
-            seed = services.routing_reconciler.catalog_seeds.get(model_id)
-            if seed is not None:
-                state_rows = await bound.list_provider_route_states_for_model(model_id)
-                removed_ids = {str(r["route_id"]) for r in state_rows if bool(r.get("removed"))}
-                if any(
-                    r_seed.route_id != route_id and r_seed.route_id not in removed_ids
-                    for r_seed in seed.routes
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Model {model_id!r} has another persisted route; reload and retry",
-                    )
         await bound.delete_runtime_model_state(model_id, setting_keys)
 
     async def audit_model_delete(refresh_error: BaseException | None = None) -> None:
@@ -7033,64 +6756,30 @@ async def _remove_config_model_locked(
 
     async def persist_and_remove() -> None:
         committed_in_catalog_tx = False
-        deleted_with_catalog = False
-        if can_bind:
 
-            def mark_catalog_tx_committed() -> None:
-                nonlocal committed_in_catalog_tx
-                committed_in_catalog_tx = True
+        def mark_catalog_tx_committed() -> None:
+            nonlocal committed_in_catalog_tx
+            committed_in_catalog_tx = True
 
-            async def lock_and_delete_in_catalog_tx(tx) -> None:
-                async with tx.connection() as conn:
-                    if effective_snap is not None and effective_snap.version.epoch != "in-memory":
-                        await effective_snap.lock_for_write(conn)
-                    await write_catalog_model_delete(op_store.on_connection(conn), tx, conn)
+        async def lock_and_delete_in_catalog_tx(tx) -> None:
+            async with tx.connection() as conn:
+                await snapshot.lock_for_write(conn)
+                await write_catalog_model_delete(op_store.on_connection(conn), tx, conn)
 
-            try:
-                deleted_with_catalog = await _remove_model_from_catalog(
-                    model_id,
-                    updated_by=admin_id,
-                    before_commit=lock_and_delete_in_catalog_tx,
-                    on_commit=mark_catalog_tx_committed,
-                )
-            except BaseException as exc:
-                if committed_in_catalog_tx:
-                    await handle_post_commit_refresh_failure(exc)
-                raise
-        else:
-            await _remove_model_from_catalog(model_id, updated_by=admin_id)
+        try:
+            deleted_with_catalog = await _remove_model_from_catalog(
+                model_id,
+                updated_by=admin_id,
+                before_commit=lock_and_delete_in_catalog_tx,
+                on_commit=mark_catalog_tx_committed,
+            )
+        except BaseException as exc:
+            if committed_in_catalog_tx:
+                await handle_post_commit_refresh_failure(exc)
+            raise
 
         if not deleted_with_catalog:
-            try:
-                if can_bind:
-                    await _commit_in_transaction(
-                        op_store, write_catalog_model_delete, snapshot=effective_snap
-                    )
-                else:
-                    await op_store.delete_runtime_model_state(model_id, setting_keys)
-            except HTTPException:
-                raise
-            except BaseException:
-                if not can_bind:
-                    # The catalog already omits the model. Tombstone it here too, so a
-                    # cleanup that may have committed is not left serving.
-                    try:
-                        await _teardown_runtime_model_locked(
-                            services,
-                            op_store,
-                            model_id=model_id,
-                            route=route,
-                            route_id=route_id,
-                            persistence_cleared=False,
-                        )
-                        _drop_model_aliases(services, model_id, route)
-                    except BaseException:
-                        logger.error(
-                            "Failed to finish removal of catalog model=%s after a cleanup error",
-                            model_id,
-                            exc_info=True,
-                        )
-                raise
+            await _commit_in_transaction(op_store, write_catalog_model_delete, snapshot=snapshot)
         try:
             await services.routing_reconciler.retire_catalog_model_and_cleanup_visibility(
                 model_id,
@@ -7183,8 +6872,8 @@ async def remove_config_provider_route(
                 status_code=400,
                 detail="Runtime-added provider routes must be deleted as candidates",
             )
+        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         if len(entries) == 1:
-            snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
             await _remove_config_model_locked(
                 request,
                 services,
@@ -7198,13 +6887,7 @@ async def remove_config_provider_route(
                 snapshot=snapshot,
             )
             return await _gone_model_response(services, op_store, model_id)
-        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
-        base_snap = (
-            snapshot
-            if snapshot is not None
-            else await _read_write_snapshot(services, op_store, model_id)
-        )
-        if _offload_route_id(services, model_id, snapshot=base_snap) == route_id:
+        if _offload_route_id(model_id, snapshot) == route_id:
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -7217,11 +6900,11 @@ async def remove_config_provider_route(
         _baseline_route_entries(route)
 
         removed_state = RouteState(disabled=previous.disabled, removed=True)
-        proposed_states = {**base_snap.route_states, (model_id, route_id): removed_state}
+        proposed_states = {**snapshot.route_states, (model_id, route_id): removed_state}
         await _preflight_proposed_snapshot(
             services,
             op_store,
-            replace(base_snap, route_states=proposed_states),
+            replace(snapshot, route_states=proposed_states),
             strict=False,
             validate_calibration=True,
         )
@@ -7247,7 +6930,7 @@ async def remove_config_provider_route(
             )
 
         async def persist_and_remove() -> None:
-            await _commit_in_transaction(op_store, write_remove, snapshot=base_snap)
+            await _commit_in_transaction(op_store, write_remove, snapshot=snapshot)
             await _refresh_committed_model_write(
                 services,
                 op_store,

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 from llm_routewise.core import CheckpointBackupDispatch, CheckpointBackupSelector
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.routers import drop_tracebacks
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
     chunk_buffer_size,
@@ -55,7 +56,9 @@ class HedgedAdapter(BaseAdapter):
     to produce a result wins; the loser is cancelled.
 
     Per-provider outcomes are recorded directly in the ``event_sink`` endpoint
-    health registry so circuit breakers see individual provider results.
+    health registry so circuit breakers see individual provider results. A leg
+    refused before anything was sent is recorded like any other: the registry
+    charges no endpoint for it, and logs it under the name alerts count.
 
     Attributes:
         primary: The primary adapter (launched immediately).
@@ -140,7 +143,10 @@ class HedgedAdapter(BaseAdapter):
         self.failed_attempts: list[dict[str, Any]] = []
         # Each failed leg's endpoint and exception, in order: what
         # ``failed_attempts`` records, with the exception kept for the caller's
-        # retry rules (``routing.routers.request_refusals_end_fallback``).
+        # retry rules (``routing.routers.request_refusals_end_fallback``). The
+        # caller takes the list over: an exception's traceback holds this
+        # adapter, and the two would keep the request until a full garbage
+        # collection.
         self.leg_failures: list[tuple[str, BaseException]] = []
         self.leg_first_content_ttft_ms: dict[str, float] = {}
         # Event-loop time the leg that won the stream race was started.
@@ -435,12 +441,11 @@ class HedgedAdapter(BaseAdapter):
                     exc = task.exception()
                     if exc is not None:
                         if task is primary_task:
-                            if not getattr(exc, "uncharged_policy_refusal", False):
-                                self.event_sink.record_failure(
-                                    primary_endpoint,
-                                    reason=exc.__class__.__name__,
-                                    exc=exc,
-                                )
+                            self.event_sink.record_failure(
+                                primary_endpoint,
+                                reason=exc.__class__.__name__,
+                                exc=exc,
+                            )
                             self._record_leg_failure(self.primary, primary_endpoint, exc)
                             primary_error = exc
                             # The primary's call is over; a backup may still be
@@ -454,8 +459,7 @@ class HedgedAdapter(BaseAdapter):
                             # real request, let it continue.
                             if not backup_past_sleep:
                                 if backup_task in pending:
-                                    backup_task.cancel()
-                                    await _safe_await_task(backup_task)
+                                    await _stop_tasks(backup_task)
                                     pending.discard(backup_task)
                                 if self._backs_up_failure(exc):
                                     backup_task = asyncio.ensure_future(_run_backup_immediate())
@@ -463,12 +467,11 @@ class HedgedAdapter(BaseAdapter):
                         else:
                             if not isinstance(exc, HedgeBackupUnavailable):
                                 backup_endpoint = _endpoint_id_from_adapter(self.backup)
-                                if not getattr(exc, "uncharged_policy_refusal", False):
-                                    self.event_sink.record_failure(
-                                        backup_endpoint,
-                                        reason=exc.__class__.__name__,
-                                        exc=exc,
-                                    )
+                                self.event_sink.record_failure(
+                                    backup_endpoint,
+                                    reason=exc.__class__.__name__,
+                                    exc=exc,
+                                )
                                 self._record_leg_failure(self.backup, backup_endpoint, exc)
                     else:
                         # Winner found -- cancel the loser.
@@ -499,6 +502,11 @@ class HedgedAdapter(BaseAdapter):
             for t in pending:
                 await _safe_await_task(t)
             raise
+        finally:
+            # The primary's error, raised here, holds this frame: nothing in it
+            # may lead back to that error (see ``leg_failures``).
+            primary_error = exc = None
+            primary_task = task = done = None
 
     # ---------------------------------------------------------------
     # Streaming race
@@ -766,12 +774,9 @@ class HedgedAdapter(BaseAdapter):
                         primary_next_task = None
                         # Its answer, if any, will not be relayed.
                         dispatch_watch.report_attempt_ended(primary_leg)
-                        if not (
-                            not primary_buffer and getattr(e, "uncharged_policy_refusal", False)
-                        ):
-                            self.event_sink.record_failure(
-                                primary_endpoint, reason=e.__class__.__name__, exc=e
-                            )
+                        self.event_sink.record_failure(
+                            primary_endpoint, reason=e.__class__.__name__, exc=e
+                        )
                         self._record_leg_failure(self.primary, primary_endpoint, e)
                         # The primary's stream raised, so it has stopped; a
                         # backup may carry the request on its own capacity.
@@ -820,12 +825,9 @@ class HedgedAdapter(BaseAdapter):
                         )
                         if not isinstance(e, HedgeBackupUnavailable):
                             endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                            if not (
-                                not backup_buffer and getattr(e, "uncharged_policy_refusal", False)
-                            ):
-                                self.event_sink.record_failure(
-                                    endpoint, reason=e.__class__.__name__, exc=e
-                                )
+                            self.event_sink.record_failure(
+                                endpoint, reason=e.__class__.__name__, exc=e
+                            )
                             self._record_leg_failure(self.backup, endpoint, e)
                         backup_next_task = None
 
@@ -924,23 +926,22 @@ class HedgedAdapter(BaseAdapter):
                 # client left while they ran, and what they did is billed.
                 dispatch_watch.report_attempt_ended(primary_leg)
                 dispatch_watch.report_attempt_ended(backup_leg)
-            _cancel_task(primary_next_task)
-            _cancel_task(backup_next_task)
-            _cancel_task(hedge_timer_task)
-            _cancel_task(race_deadline_task)
-            for task in (
-                primary_next_task,
-                backup_next_task,
-                hedge_timer_task,
-                race_deadline_task,
-            ):
-                if task is not None:
-                    await _safe_await_task(task)
-            await self._finish_stream_backup(
-                next_task=backup_next_task,
-                close_generator=True,
-            )
+            try:
+                await _stop_tasks(
+                    primary_next_task,
+                    backup_next_task,
+                    hedge_timer_task,
+                    race_deadline_task,
+                )
+            finally:
+                await self._finish_stream_backup(
+                    next_task=backup_next_task,
+                    close_generator=True,
+                )
             raise
+        finally:
+            # As in chat_completion: a leg's error holds this frame.
+            primary_error = done = None
 
 
 # ---------------------------------------------------------------------------
@@ -948,10 +949,26 @@ class HedgedAdapter(BaseAdapter):
 # ---------------------------------------------------------------------------
 
 
-async def _safe_await_task(task: asyncio.Task[Any]) -> None:
-    """Await a task, suppressing any exception (CancelledError or otherwise)."""
-    with contextlib.suppress(BaseException):
-        await task
+async def _safe_await_task(task: asyncio.Task[Any] | None) -> None:
+    """Wait for a task to end, suppressing any exception (CancelledError or otherwise)."""
+    if task is None:
+        return
+    # Awaiting a task that has already failed would chain its error to the one a
+    # caller is handling.
+    if not task.done():
+        with contextlib.suppress(BaseException):
+            await task
+    _let_go_of_error(task)
+
+
+def _let_go_of_error(task: asyncio.Task[Any]) -> None:
+    """Drop the traceback of a task's error that ends here.
+
+    It holds the callers' frames, they hold the task, and the task holds the error:
+    a cycle that would keep the request until a full garbage collection.
+    """
+    if task.done() and not task.cancelled():
+        drop_tracebacks([task.exception()])
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -976,11 +993,10 @@ async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
             return
 
         close_task.cancel()
-        with contextlib.suppress(BaseException):
-            await close_task
+        await _safe_await_task(close_task)
         raise
     except Exception:
-        pass
+        _let_go_of_error(close_task)
 
 
 _chunk_buffer_size = chunk_buffer_size
@@ -1005,6 +1021,32 @@ def _cancel_task(task: asyncio.Task[Any] | None) -> None:
     """Cancel a task if it exists and is not done."""
     if task is not None and not task.done():
         task.cancel()
+
+
+async def _stop_tasks(*tasks: asyncio.Task[Any] | None) -> None:
+    """Cancel the tasks and wait until they have stopped, whatever they end with.
+
+    As in ``_safe_aclose``, a cancellation delivered to this task remains
+    observable to the caller: it is raised once the tasks have stopped.
+    Awaiting a cancelled task would hide it, since both end that wait alike.
+    """
+    for task in tasks:
+        _cancel_task(task)
+    try:
+        if running := [task for task in tasks if task is not None and not task.done()]:
+            # Raises this task's own cancellation, and nothing the tasks end with.
+            await asyncio.wait(running)
+    except asyncio.CancelledError:
+        # Passed on to a task that is still closing, as in ``_safe_aclose``.
+        for task in running:
+            _cancel_task(task)
+        raise
+    finally:
+        for task in tasks:
+            if task is not None:
+                # Also reads the error of a task that had already failed, which
+                # asyncio would otherwise log as never retrieved.
+                await _safe_await_task(task)
 
 
 def _normalize_checkpoints(checkpoints: Sequence[float]) -> tuple[float, ...]:

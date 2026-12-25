@@ -477,7 +477,8 @@ active ([Settings that apply without a restart](configuration.md#settings-that-a
 platform's official HTTPS endpoint (`hooks.slack.com`, `hooks.slack-gov.com` or
 `qyapi.weixin.qq.com/cgi-bin/webhook/send`) so an admin session can't make the
 server call arbitrary addresses. A saved HTTPS URL may point elsewhere, such as
-a Slack-compatible Mattermost.
+a Slack-compatible Mattermost. A WeCom message holds at most 4,096 bytes; a
+longer card says how many of its lines were cut to fit.
 
 Rules and thresholds live in the `ALERT_RULES` document (**Advanced** in the
 same page); empty means built-in thresholds, and changes need a restart.
@@ -498,8 +499,10 @@ the sockets that forwarded the addresses. `(capped)` counts are lower bounds.
 
 ### When email or SMS stops going out
 
-A failed email or SMS doesn't fail the sign-up, password reset or approval that
-triggered it. `outbound_delivery:<channel>:<provider>`
+A failed email or SMS doesn't fail the sign-up, password reset, approval or
+phone code request that triggered it. Only a phone code that confirms a change
+to an account answers 503 when it can't be sent.
+`outbound_delivery:<channel>:<provider>`
 (`rules.outbound_delivery`, on by default) pages at once when the provider
 refuses the gateway's settings, such as a revoked API token, and after three
 failures in a row in one backend process otherwise. A bounce or a suppressed
@@ -529,6 +532,7 @@ internal accounts can't open Admin) did, in up to two separately mutable cards:
 failed sign-in or session action from an address the account hadn't used in 30
 days, or the admin token acting from a new address. A session acting from an
 address the account never signed in from is flagged, as a stolen cookie would.
+The card lists failed sign-ins last.
 
 **Dangerous administrator actions** (`admin_dangerous_action`), including
 refused attempts:
@@ -536,20 +540,26 @@ refused attempts:
 - Accounts and keys: deleting an account; removing its authenticator, mobile
   number or single sign-on identity; service-account creation or key rotation;
   revealing an API key.
-- Data: exporting request logs, reading batch prompts, downloading or
-  restoring a configuration backup.
-- Providers and models: provider key or definition changes, creating or
-  removing a model, adding or retargeting a route.
+- Data: exporting request logs, reading or downloading users' batch prompts or
+  results, downloading or restoring a configuration backup.
+- Providers and models: adding or removing a provider key or changing which
+  roles it serves, provider definition changes, creating or removing a model,
+  adding or retargeting a route.
 - Operations: muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend.
 - Roles: granting admin or internal, removing admin, suspending an
   administrator, reactivating, resuming or approving an admin or internal
   account, `ADMIN_EMAILS` promotions.
 - Experiments: starting or widening one, enabling them or raising limits.
-- Settings: alert routing, sign-in and sign-up policy, client-address trust,
-  and any secret.
+- Settings: any change that
+  [needs confirming](configuration.md#confirming-a-security-relevant-change),
+  such as to a secret, the model catalog, a provider's address, sign-in or
+  sign-up policy, client-address trust or alert routing; and changes to the
+  signup allowlist.
 - An administrator's own sign-in: authenticator, recovery-code, single sign-on,
   email or mobile changes.
+- Any change that needs confirming, when the confirmation is refused: a wrong
+  password, too many attempts, or `ADMIN_TOKEN`, which can't confirm.
 
 An address is an IPv4 address or an IPv6 /64. A card lists up to 20 findings
 (who, what, from where, when) and counts the rest. Each finding is reported

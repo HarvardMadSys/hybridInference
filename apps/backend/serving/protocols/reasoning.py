@@ -28,16 +28,6 @@ class ReasoningIntent:
         return self.mode != "auto"
 
 
-class NativeOutputEffortConflict(InvalidReasoning):
-    """Claude Code combines output effort and disabled thinking on native Messages.
-
-    The pair cannot be translated into a single reasoning effort. Only a
-    native Anthropic passthrough can preserve both fields unchanged.
-    """
-
-    intent = ReasoningIntent("off", source_fields=("thinking.type", "output_config.effort"))
-
-
 def _field(body: Mapping[str, Any], name: str, key: str) -> Any:
     group = body.get(name)
     return group.get(key) if isinstance(group, dict) else None
@@ -50,7 +40,8 @@ def parse_reasoning(
 
     Leave provider-specific extensions and the validation of allowed levels to
     their existing protocols. An effort can accompany a positive budget or
-    adaptive thinking. Neither can accompany an explicit switch-off.
+    adaptive thinking. Neither can accompany an explicit switch-off, except for
+    ``output_config.effort`` beside disabled thinking in Messages: that is off.
     """
     sources: list[str] = []
     efforts: set[str] = set()
@@ -102,7 +93,9 @@ def parse_reasoning(
             and budget is None
             and body.get("reasoning_effort") is None
         ):
-            raise NativeOutputEffortConflict(message)
+            # Anthropic's API takes the two together, and Claude Code sends them:
+            # its effort is about all the tokens a model spends, not only thinking.
+            return ReasoningIntent("off", source_fields=tuple(sources))
         raise InvalidReasoning(message)
     fields = tuple(sources)
     if off:

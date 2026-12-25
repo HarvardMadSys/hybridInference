@@ -48,10 +48,10 @@ Pages
     samples (:class:`MinuteSampleLimitReached`).
 
 Deletion
-    An account's hard delete removes the rows naming it, in the transaction
-    that establishes its tombstone (:func:`purge_user`). An hourly job deletes
-    the rows older than the configured retention and those of deleted
-    experiments (:func:`register_retention_job`).
+    An account's hard delete removes the rows naming it once its tombstone is
+    committed (:func:`purge_user`). An hourly job deletes the rows older than
+    the configured retention and those of deleted experiments
+    (:func:`register_retention_job`).
 """
 
 from __future__ import annotations
@@ -1335,10 +1335,10 @@ def _minute_of(moment: datetime) -> datetime:
 async def purge_user(conn: Any, user_id: str) -> int:
     """Delete the rows naming *user_id*, on *conn*; return how many.
 
-    Called by the account hard delete in the transaction that establishes the
-    account's tombstone (``PostgresLogStore.hard_delete_user_data``), so a
-    write still in flight either committed before and is deleted here, or
-    finds the tombstone and writes nothing.
+    Called by the account hard delete once the account's tombstone is
+    committed (``PostgresLogStore.hard_delete_user_data``), so a write still
+    in flight either committed before and is deleted here, or finds the
+    tombstone and writes nothing.
     """
     return command_tag_count(await conn.execute(_PURGE_USER_SQL, user_id))
 

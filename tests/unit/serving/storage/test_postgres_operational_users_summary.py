@@ -541,7 +541,9 @@ class TestDeferredUsageTotals:
         # No lifetime request, token or token-sum read; the page's spend reads
         # the rollup only from the month's first day on.
         assert not any("request_count" in sql or "prompt_tokens" in sql for sql in sqls)
+        # Apart from the lookups of the oldest row left, which say which stored days are kept.
         (spend_sql,) = [sql for sql in sqls if "user_usage_daily" in sql]
+        spend_sql = spend_sql.replace(user_usage_rollup._KEPT, "")
         assert "MIN(timestamp)" not in spend_sql and "timestamp IS NULL" not in spend_sql
 
     async def test_bulk_totals_keeps_zero_cost_requests_and_fills_empty_users(self, store, pg_conn):

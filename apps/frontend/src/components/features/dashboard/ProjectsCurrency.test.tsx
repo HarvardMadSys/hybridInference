@@ -39,7 +39,6 @@ const RESEARCH = {
   spent_month: 10.077,
   allowed_models: null,
   max_concurrent_requests: null,
-  key_count: 1,
   created_at: '2026-11-01T00:00:00Z',
 } as unknown as Project;
 

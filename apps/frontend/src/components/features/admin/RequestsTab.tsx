@@ -1,17 +1,7 @@
 'use client';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import {
-  Fragment,
-  type MouseEvent,
-  type PointerEvent,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -32,6 +22,7 @@ import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
+import { DragScrollArea } from '@/components/ui/DragScrollArea';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
@@ -54,7 +45,6 @@ const REQ_PAGE_SIZE = 50;
 // handlers log whatever status the upstream exception carried, so a provider
 // that answers 499 lands here as an ordinary failure.
 const CLIENT_DISCONNECT_TERMINAL_STATE = 'client_disconnect';
-const REQUEST_TABLE_DRAG_THRESHOLD_PX = 4;
 
 // The batch worker never streams and is its own client, so no caller hangs up
 // on a batch attempt: the client-disconnect outcomes describe nothing there.
@@ -77,19 +67,6 @@ const BATCH_DISCONNECT_TITLE =
   'The batch worker stopped this attempt before an answer came, for example while its gateway process shut down.';
 // The batch list's columns; Time first, since a log is read by when.
 const BATCH_COLUMNS = ['Time', 'Batch', 'Model', 'Status', 'Latency', 'Tokens', 'Cost'];
-
-type RequestTableScrollMetrics = {
-  clientWidth: number;
-  scrollWidth: number;
-};
-
-type RequestTableDragState = {
-  active: boolean;
-  moved: boolean;
-  pointerId: number | null;
-  startScrollLeft: number;
-  startX: number;
-};
 
 export function parseClientTool(ua: string | null | undefined): string | null {
   if (!ua) return null;
@@ -193,200 +170,6 @@ function applyOffsetJump(
 
 function formatTokens(n: number): string {
   return Math.round(n).toLocaleString();
-}
-
-function isInteractiveTarget(target: EventTarget | null): boolean {
-  return (
-    target instanceof Element &&
-    target.closest('a, button, input, select, textarea, summary, [role="button"]') !== null
-  );
-}
-
-function RequestTableScrollArea({ children }: { children: ReactNode }) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const topScrollRef = useRef<HTMLDivElement | null>(null);
-  const clearMovedTimerRef = useRef<number | null>(null);
-  const dragRef = useRef<RequestTableDragState>({
-    active: false,
-    moved: false,
-    pointerId: null,
-    startScrollLeft: 0,
-    startX: 0,
-  });
-  const [scrollMetrics, setScrollMetrics] = useState<RequestTableScrollMetrics>({
-    clientWidth: 0,
-    scrollWidth: 0,
-  });
-  const hasOverflow = scrollMetrics.scrollWidth > scrollMetrics.clientWidth + 1;
-
-  const updateScrollMetrics = useCallback(() => {
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer) return;
-
-    const table = scrollContainer.querySelector('table');
-    const scrollWidth = Math.max(scrollContainer.scrollWidth, table?.scrollWidth ?? 0);
-    const clientWidth = scrollContainer.clientWidth;
-    setScrollMetrics((prev) =>
-      prev.scrollWidth === scrollWidth && prev.clientWidth === clientWidth
-        ? prev
-        : { clientWidth, scrollWidth },
-    );
-  }, []);
-
-  const syncScroll = useCallback((source: HTMLDivElement) => {
-    const tableScroll = scrollRef.current;
-    const topScroll = topScrollRef.current;
-    const target = source === tableScroll ? topScroll : tableScroll;
-    if (!target) return;
-    if (Math.abs(target.scrollLeft - source.scrollLeft) > 1) {
-      target.scrollLeft = source.scrollLeft;
-    }
-  }, []);
-
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    // Mouse only. Touch/pen scroll natively now (the explicit touch-action:
-    // pan-y class was removed from the container) so they keep inertial/momentum
-    // scrolling — driving scrollLeft from pointer events would pin the table 1:1
-    // to the finger with no fling, which felt like "each swipe only moves a bit".
-    // The click-drag affordance and synced top scrollbar are still useful for
-    // mouse users.
-    if (event.pointerType !== 'mouse' || event.button !== 0 || isInteractiveTarget(event.target))
-      return;
-
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer || scrollContainer.scrollWidth <= scrollContainer.clientWidth) return;
-
-    if (clearMovedTimerRef.current !== null) {
-      window.clearTimeout(clearMovedTimerRef.current);
-      clearMovedTimerRef.current = null;
-    }
-    // Record the drag origin but do NOT capture the pointer yet. Capturing on
-    // pointerdown retargets the follow-up `click` to this container, so the
-    // row's onClick never fires and clicking a request stops expanding its
-    // details. Capture is deferred to handlePointerMove, once the gesture
-    // passes the slop threshold and is unambiguously a drag.
-    dragRef.current = {
-      active: true,
-      moved: false,
-      pointerId: event.pointerId,
-      startScrollLeft: scrollContainer.scrollLeft,
-      startX: event.clientX,
-    };
-  }, []);
-
-  const handlePointerMove = useCallback(
-    (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag.active || drag.pointerId !== event.pointerId) return;
-
-      const scrollContainer = scrollRef.current;
-      if (!scrollContainer) return;
-
-      const deltaX = event.clientX - drag.startX;
-      if (Math.abs(deltaX) <= REQUEST_TABLE_DRAG_THRESHOLD_PX) return;
-
-      if (!drag.moved) {
-        // First movement past the threshold: now that this is a real drag,
-        // capture the pointer so panning keeps tracking even if it leaves the
-        // scroll area. Plain clicks never reach here, so their `click` event is
-        // left untouched and row expansion keeps working.
-        drag.moved = true;
-        try {
-          scrollContainer.setPointerCapture(event.pointerId);
-        } catch {
-          // setPointerCapture throws if the pointer is no longer active (e.g.
-          // released between this move being queued and handled). Panning still
-          // works without capture, so there's nothing to recover from.
-        }
-      }
-      scrollContainer.scrollLeft = drag.startScrollLeft - deltaX;
-      syncScroll(scrollContainer);
-      event.preventDefault();
-    },
-    [syncScroll],
-  );
-
-  const endDrag = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag.active || drag.pointerId !== event.pointerId) return;
-
-    drag.active = false;
-    drag.pointerId = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    if (drag.moved) {
-      clearMovedTimerRef.current = window.setTimeout(() => {
-        dragRef.current.moved = false;
-        clearMovedTimerRef.current = null;
-      }, 300);
-    }
-  }, []);
-
-  const handleClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    if (!dragRef.current.moved) return;
-    if (clearMovedTimerRef.current !== null) {
-      window.clearTimeout(clearMovedTimerRef.current);
-      clearMovedTimerRef.current = null;
-    }
-    dragRef.current.moved = false;
-    event.preventDefault();
-    event.stopPropagation();
-  }, []);
-
-  useEffect(() => {
-    updateScrollMetrics();
-
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer) return undefined;
-
-    const table = scrollContainer.querySelector('table');
-    const resizeObserver =
-      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollMetrics) : null;
-    resizeObserver?.observe(scrollContainer);
-    if (table) resizeObserver?.observe(table);
-
-    window.addEventListener('resize', updateScrollMetrics);
-    return () => {
-      resizeObserver?.disconnect();
-      window.removeEventListener('resize', updateScrollMetrics);
-      if (clearMovedTimerRef.current !== null) {
-        window.clearTimeout(clearMovedTimerRef.current);
-        clearMovedTimerRef.current = null;
-      }
-    };
-  }, [updateScrollMetrics]);
-
-  return (
-    <>
-      {hasOverflow && (
-        <div className="sticky top-0 z-20 border-b border-gray-100 bg-white/95 backdrop-blur">
-          <div
-            ref={topScrollRef}
-            className="h-4 overflow-x-auto [scrollbar-width:thin]"
-            onScroll={(event) => syncScroll(event.currentTarget)}
-            tabIndex={0}
-            aria-label="Scroll request columns horizontally"
-          >
-            <div aria-hidden="true" className="h-px" style={{ width: scrollMetrics.scrollWidth }} />
-          </div>
-        </div>
-      )}
-      <div
-        ref={scrollRef}
-        className={`overflow-x-auto overscroll-x-contain ${hasOverflow ? 'cursor-grab active:cursor-grabbing' : ''}`}
-        onScroll={(event) => syncScroll(event.currentTarget)}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        onClickCapture={handleClickCapture}
-        aria-label="Recent requests table"
-      >
-        {children}
-      </div>
-    </>
-  );
 }
 
 function SearchInput({
@@ -506,15 +289,22 @@ function barWindow(bucket: AdminRequestMetricsBucket, bucketMinutes: number): Re
   };
 }
 
+const REQUEST_WINDOW_DAY_FORMAT = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+});
+const REQUEST_WINDOW_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /** A stretch in the browser's time zone: "Nov 7, 16:00 – 16:05", or across days in full. */
 export function formatRequestWindow(window: RequestWindow): string {
   const start = new Date(window.start);
   const end = new Date(window.end);
-  const day = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const time = (d: Date) =>
-    d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const sameDay = start.toDateString() === end.toDateString();
-  return `${day(start)}, ${time(start)} – ${sameDay ? '' : `${day(end)}, `}${time(end)}`;
+  return `${REQUEST_WINDOW_DAY_FORMAT.format(start)}, ${REQUEST_WINDOW_TIME_FORMAT.format(start)} – ${sameDay ? '' : `${REQUEST_WINDOW_DAY_FORMAT.format(end)}, `}${REQUEST_WINDOW_TIME_FORMAT.format(end)}`;
 }
 
 /**
@@ -1433,7 +1223,11 @@ export function RequestsTab({
             </p>
           </div>
         ) : (
-          <RequestTableScrollArea>
+          <DragScrollArea
+            drag="mouse"
+            ariaLabel="Recent requests table"
+            topScrollbarLabel="Scroll request columns horizontally"
+          >
             <table className="min-w-full">
               <thead className="bg-gray-50/80">
                 {isBatch ? (
@@ -1957,7 +1751,7 @@ export function RequestsTab({
                 })}
               </tbody>
             </table>
-          </RequestTableScrollArea>
+          </DragScrollArea>
         )}
 
         {/* Pagination. Driven by has_more rather than the total, which is

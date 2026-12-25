@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from serving import organizations
 from serving.accounting import get_accounting_policy
-from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
+from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.config import sso_switch
 from serving.schemas_organization import (
@@ -587,6 +587,7 @@ async def set_member_role(
                     "Giving the administrator role of the organization "
                     f"{membership['organization_name']}"
                 ),
+                target=AuditTarget.user(user_id),
             )
     outcome = await store.set_organization_member_role(
         organization_id, user_id, payload.role, actor=actor

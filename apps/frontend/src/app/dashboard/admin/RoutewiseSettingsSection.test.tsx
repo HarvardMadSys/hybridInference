@@ -157,7 +157,7 @@ describe('RoutewiseSettingsSection', () => {
 
     const picker = await screen.findByLabelText('Selected model');
     expect(picker).toHaveTextContent('routewise-remote');
-    expect(listRoutewiseSettings).toHaveBeenCalledWith('routewise-remote');
+    await waitFor(() => expect(listRoutewiseSettings).toHaveBeenCalledWith('routewise-remote'));
     expect(listRoutewiseSettings).not.toHaveBeenCalledWith('fixed-remote');
     fireEvent.click(picker);
     expect(screen.getByRole('option', { name: 'routewise-remote' })).toBeInTheDocument();

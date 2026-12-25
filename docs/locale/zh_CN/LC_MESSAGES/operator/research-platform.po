@@ -79,10 +79,14 @@ msgstr ""
 "UTC 过期时间。轮换时先添加新条目，让调用方切换后再移除旧条目。管理员凭据不授予平台访问权限。"
 
 #: ../operator/research-platform.md:17
+msgid "If the stored credential list cannot be parsed, the gateway refuses all tokens with `503` (`research_auth_unavailable`), even if the environment contains a valid list."
+msgstr "如果保存的凭据列表无法解析，即便环境中有有效列表，网关也会拒绝所有令牌并返回 `503`（`research_auth_unavailable`）。"
+
+#: ../operator/research-platform.md:19
 msgid "Existing experiments"
 msgstr "现有实验"
 
-#: ../operator/research-platform.md:19
+#: ../operator/research-platform.md:21
 msgid ""
 "The `oe-` prefix remains reserved for existing research records. The "
 "gateway enforces consent filtering, an explicit route, a daily request "

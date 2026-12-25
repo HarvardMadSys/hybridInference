@@ -20,6 +20,7 @@ import pytest_asyncio
 from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.analytics import duplicate_accounts
 from serving.analytics.duplicate_accounts import gather_duplicate_scan
+from serving.storage import session_retention
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres
 from tests.fixtures.accounting_schema import add_native_columns
@@ -204,6 +205,20 @@ async def test_only_candidates_get_hourly_data(pool):
     assert sum(row[3] for row in report["hours"]) == 6
     assert any(set(users) == {"alias-a", "alias-b"} for _, users in report["mailboxes"])
     assert {row[1] for row in report["browsers"]} == {"browser-a", "browser-b"}
+
+
+async def test_a_browser_stops_linking_once_its_ended_session_is_purged(pool):
+    """The scan reads every browser that has a row, so an ended one's must go."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE browser_sessions SET expires_at = NOW() - INTERVAL '2 days' WHERE id = 'bs-1'"
+        )
+
+    await session_retention.purge_ended_browsers(pool)
+
+    async with pool.acquire() as conn:
+        window = await gather_duplicate_scan(conn, scan_factory=_Evidence, days=14, now=NOW)
+    assert window.report(min_score=4, limit=12)["browsers"] == []
 
 
 async def test_features_have_no_score_and_obey_account_filter(pool):

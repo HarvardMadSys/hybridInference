@@ -233,6 +233,10 @@ original value; never delete fence rows to get past it.
 Leave `ERASURE_FENCE_PROTOCOL_READY` off until every process that writes
 `api_logs` runs a version that checks the fence.
 
+The fingerprint is written before anything is deleted. If the deletion fails
+after that, permanently delete the user again: it goes on from where it
+stopped, and the account can no longer be resumed.
+
 ## Backup
 
 ```bash
@@ -255,13 +259,26 @@ in it, from other accounts on the host:
   sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hybridinference-$(date +%F).dump)
 ```
 
-To restore over a running database, stop only the backend first,
-`docker stop hybridinference-backend` (`make down` stops Postgres too):
+To restore, first run `make restore-check` on the dump: the command below
+deletes the whole database, with everything written since the backup, and
+creates it again from the dump. Then stop every client of the database: the
+backend with `docker stop hybridinference-backend`, pgAdmin and your own tools
+(`make down` stops Postgres too).
 
 ```bash
 docker exec -i hybridinference-postgres \
-  sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hybridinference-2026-01-01.dump
+  sh -c 'exec pg_restore -U "$POSTGRES_USER" -d postgres --clean --if-exists --create --exit-on-error' < hybridinference-2026-01-01.dump
 ```
+
+If a client is still connected, the command stops and changes nothing. After
+any other error the database is incomplete: fix the cause and run the command
+again. If the error names a role this server lacks, create the role or add
+`--no-owner --no-privileges`.
+
+The database returns with the name and schema revision it had then. `make up`
+migrates it to the installed release and starts the backend again. To go back
+to an older release, run `make rollback` instead, or `make build` in that
+release's checkout: `make up` would migrate the backup forward again.
 
 ```{warning}
 The database stores every setting in plaintext, including provider keys, the

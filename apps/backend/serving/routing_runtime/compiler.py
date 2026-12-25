@@ -112,6 +112,7 @@ __all__ = [
     "preflight_proposed_snapshot",
     "preserved_openrouter_pricing_from_prior",
     "runtime_route_ids_for_target",
+    "without_unusable_strategy",
 ]
 
 
@@ -309,10 +310,17 @@ def _prior_matches_base_spec(
     return declared_capabilities_from_adapter(prior_adapter) == thaw_value(ep_spec.capabilities)
 
 
-def discard_unused_adapters(created: Sequence[tuple[Any, str]]) -> None:
+def discard_unused_adapters(
+    created: Sequence[tuple[Any, str]],
+    *,
+    live_table: LiveRoutingTable | None = None,
+) -> None:
     """Close and unregister adapters created during a discarded or failed compile."""
     for adapter, key_prov in created:
-        close_exclusive_adapter(adapter, key_prov or None)
+        if live_table is not None:
+            live_table.close_adapter(adapter, key_prov or None)
+        else:
+            close_exclusive_adapter(adapter, key_prov or None)
 
 
 def _existing_adapters_by_route_and_fp(
@@ -958,15 +966,20 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
             if ctx.strict or route_id in ctx.required_set:
                 raise
             ctx.unresolved.append((route_id, exc))
+            # The earlier target stands in for the moved one, whose weight is stored
+            # under an endpoint id of its own: a weight of zero there holds here too.
+            moved_id = _make_provider_id(ctx.model_id, target.kind, raw_url)
+            parked = ctx.snapshot.weight_overrides.get(moved_id) == 0
+            weight = 0.0 if parked else r_seed.yaml_weight
             prior = ctx.live_by_route.get(route_id)
             if prior is not None and prior[2] not in ctx.occupied_ids(route_id):
-                pa, pw, pep = prior
+                pa, _, pep = prior
                 ep_spec = spec_from_existing_adapter(
                     model_id=ctx.model_id,
                     model_type=ctx.model_type,
                     route_id=route_id,
                     endpoint_id=pep,
-                    weight=pw,
+                    weight=weight,
                     adapter=pa,
                     origin="catalog_override",
                     disabled=is_disabled,
@@ -983,7 +996,7 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
                     model_type=ctx.model_type,
                     route_id=route_id,
                     endpoint_id=r_seed.endpoint_id,
-                    weight=r_seed.yaml_weight,
+                    weight=weight,
                     adapter=r_seed.adapter,
                     origin="catalog",
                     disabled=is_disabled,
@@ -1362,6 +1375,7 @@ def _build_strategy_router_offline(
             prev_router = previous_bundle.router
             if (
                 isinstance(prev_router, RouteWiseRouter)
+                and not ctx.live_table.is_router_retired(prev_router)
                 and prev_router.config == _RWC(**validated_rw.model_dump())
                 and (
                     not ctx.validate_calibration
@@ -1397,6 +1411,8 @@ def _build_strategy_router_offline(
             prev_router = previous_bundle.router
             if (
                 isinstance(prev_router, NimbusRouter)
+                and not ctx.live_table.is_router_retired(prev_router)
+                and not ctx.live_table.is_router_retired(prev_router.cloud_routewise_router)
                 and prev_router.params == validated_np
                 and (not ctx.validate_calibration or getattr(prev_router, "_started", False))
             ):
@@ -1585,7 +1601,7 @@ async def compile_candidate_bundle_with_creds(
     try:
         return await _compile_candidate_bundle_inner(ctx)
     except BaseException:
-        discard_unused_adapters(ctx.newly_created)
+        discard_unused_adapters(ctx.newly_created, live_table=live_table)
         raise
 
 
@@ -1724,6 +1740,39 @@ async def _compile_candidate_bundle_inner(
     return bundle, all_unresolved, ctx.newly_created, ctx.staged_creds, ctx.empty_pool_on_commit
 
 
+def without_unusable_strategy(
+    snapshot: RoutingModelSnapshot, seed: CatalogModelSeed | None
+) -> RoutingModelSnapshot:
+    """Leave out of *snapshot* a stored strategy that the catalog's routes do not allow.
+
+    The catalog can gain a plan route after ``fixed`` was chosen in Admin. The model then
+    runs on its configured strategy, with every other stored row in force. A strategy
+    that is only proposed is not left out: the build refuses it.
+    """
+    key = model_strategy_setting_key(snapshot.model_id)
+    strategy = snapshot.settings.get(key)
+    if seed is None or strategy not in MODEL_ROUTER_STRATEGIES:
+        return snapshot
+    try:
+        validate_model_type_for_strategy(seed.model_type, strategy)
+        for route in seed.routes:
+            state = snapshot.route_states.get((snapshot.model_id, route.route_id))
+            if state is None or not state.removed:
+                validate_route_for_strategy(
+                    route.adapter, strategy, expected_model_type=seed.model_type
+                )
+    except RoutingValidationError as exc:
+        logger.warning(
+            "Skipping stored strategy %s for model=%s, its catalog routes do not allow it: %s",
+            strategy,
+            snapshot.model_id,
+            exc,
+        )
+        settings = {name: value for name, value in snapshot.settings.items() if name != key}
+        return replace(snapshot, settings=settings)
+    return snapshot
+
+
 async def compile_validation_table(
     snapshot: RoutingModelSnapshot,
     *,
@@ -1745,7 +1794,9 @@ async def compile_validation_table(
     stripped_settings = {
         k: v for k, v in snapshot.settings.items() if k != nimbus_routes.SETTING_KEY
     }
-    cloud_snapshot = replace(snapshot, settings=stripped_settings)
+    cloud_snapshot = without_unusable_strategy(
+        replace(snapshot, settings=stripped_settings), catalog_seeds.get(snapshot.model_id)
+    )
     if compile_bundle_fn is not None:
         (
             bundle,
@@ -1779,7 +1830,7 @@ async def compile_validation_table(
             openrouter_payload_fetcher=openrouter_payload_fetcher,
         )
     if unresolved and strict:
-        discard_unused_adapters(newly_created)
+        discard_unused_adapters(newly_created, live_table=live_table)
         raise RoutesNotResolvedError(snapshot.model_id, unresolved)
     if bundle is None:
         return None, newly_created
@@ -1861,4 +1912,4 @@ async def preflight_proposed_snapshot(
                     raise RoutingValidationError(str(problems[0]))
     finally:
         if newly_created:
-            discard_unused_adapters(newly_created)
+            discard_unused_adapters(newly_created, live_table=live_table)

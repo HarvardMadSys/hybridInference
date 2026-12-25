@@ -16,6 +16,7 @@ import asyncio
 import json
 import uuid
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 import asyncpg
 import pytest
@@ -389,6 +390,71 @@ async def test_days_counted_under_another_definition_are_counted_again(db):
             == 0
         )
     await _assert_matches_oracle(pool, op_store)
+
+
+@pytest.mark.parametrize(
+    "kept", [timedelta(days=8), timedelta(hours=12)], ids=["whole days", "a day cut in the middle"]
+)
+async def test_days_whose_logs_were_pruned_are_read_under_any_definition(db, kept):
+    """Nothing can count them again, so what they were stored as is all that is left of them."""
+    pool, _, _, settled = db
+    await _seed(pool, settled)
+    await user_usage_rollup.backfill_missing(pool)
+
+    async def usage(user_id: str) -> tuple:
+        async with pool.acquire() as conn:
+            window = (await user_usage_rollup.fetch_usage_windows(conn, user_id, ("alltime",)))[
+                "alltime"
+            ]
+            totals = await user_usage_rollup.fetch_totals(conn, [user_id])
+            days = await conn.fetch(
+                user_usage_rollup.request_counts_sql("= $3"),
+                settled - timedelta(days=60),
+                settled,
+                user_id,
+            )
+        return window["requests"], window["prompt_tokens"], totals, sorted(map(tuple, days))
+
+    before = {user: await usage(user) for user in ("heavy", "light")}
+    async with pool.acquire() as conn:
+        pruned = await conn.execute(
+            "DELETE FROM api_logs WHERE timestamp < $1::timestamp AT TIME ZONE 'UTC'",
+            _midnight(settled) - kept,
+        )
+        # What a release that changes both definitions finds.
+        await conn.execute(
+            "UPDATE user_usage_daily_coverage SET definition = 'retired', usage_definition = 'retired'"
+        )
+    assert pruned != "DELETE 0"
+
+    assert {user: await usage(user) for user in before} == before
+    await user_usage_rollup.backfill_missing(pool)
+    assert {user: await usage(user) for user in before} == before
+
+
+async def test_a_pruned_day_from_before_the_ledger_amount_counts_its_dollars(db):
+    """The column was added with a default of 0: such a day has its USD sum alone."""
+    pool, _, _, settled = db
+    pruned = settled - timedelta(days=20)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO user_usage_daily (user_id, day, request_count, total_tokens, cost_usd) "
+            "VALUES ('heavy', $1, 1, 10, 2.5)",
+            pruned,
+        )
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage (day, definition, usage_definition) "
+            "VALUES ($1, 'retired', 'retired')",
+            pruned,
+        )
+        windows = await user_usage_rollup.fetch_usage_windows(conn, "heavy", ("alltime",))
+        days = await user_usage_rollup.fetch_usage_days(conn, "heavy", pruned, pruned)
+        costs = await user_usage_rollup.fetch_costs(conn, ["heavy"], ("alltime",))
+
+    assert windows["alltime"]["cost_amount"] == Decimal("2.5")
+    assert days[0]["cost_amount"] == Decimal("2.5")
+    # What the Users list sorts and filters by, beside the USD it shows.
+    assert costs["heavy"]["alltime_cost_amount"] == costs["heavy"]["alltime_cost"] == Decimal("2.5")
 
 
 async def test_token_sums_are_read_under_both_fingerprints(db):

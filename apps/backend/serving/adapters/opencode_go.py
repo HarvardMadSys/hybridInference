@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
 from .openai_compat import OpenAICompatAdapter
 
@@ -12,6 +13,19 @@ from .openai_compat import OpenAICompatAdapter
 OPENCODE_GO_USER_AGENT = "hybridinference/1.0"
 #: Go requires a session id that stays the same for a whole conversation.
 OPENCODE_SESSION_HEADER = "x-opencode-session"
+_OPENCODE_HOST = "opencode.ai"
+
+
+def is_opencode_url(base_url: str | None) -> bool:
+    """Whether *base_url* is OpenCode's own API, whatever the provider is called.
+
+    An administrator can add Go as a custom provider too, and OpenCode refuses
+    a request without its headers there just the same.
+    """
+    try:
+        return urlsplit((base_url or "").strip()).hostname == _OPENCODE_HOST
+    except ValueError:  # not a URL
+        return False
 
 
 def opencode_session(messages: list[dict[str, Any]]) -> str:

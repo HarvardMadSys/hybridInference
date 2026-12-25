@@ -89,5 +89,5 @@ def on_behalf_request(
     request.headers = Headers(
         {**(headers or {}), **({on_behalf.ASSERTION_HEADER: assertion} if assertion else {})}
     )
-    request.json = AsyncMock(return_value={"model": model})
+    request.body = AsyncMock(return_value=json.dumps({"model": model}).encode())
     return request

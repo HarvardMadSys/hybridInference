@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 import type { GeoAnalyticsResponse, GeoBucketRow } from '@/lib/api/admin';
 import {
   buildColumnIndex,
-  buildContinentSeries,
   buildOriginSeries,
   deriveGeoMetricModel,
   hourOriginSummary,
@@ -52,12 +51,11 @@ describe('geo column contract', () => {
     const data = makeData([{ b: [bucket('SGP', 'AS', 7, 20)] }]);
 
     expect(buildColumnIndex(data.bucket_cols)).toEqual({ c: 0, cont: 1, n: 2, tout: 3 });
-    expect(buildContinentSeries(data, 'n').get('AS')).toEqual([7]);
   });
 });
 
-describe('continent series and fixed scales', () => {
-  it('uses positive nearest-rank p99 values and keeps globe and timeline caps separate', () => {
+describe('fixed scales', () => {
+  it('uses positive nearest-rank p99 values and leaves unlocated traffic out', () => {
     expect(positiveNearestRankPercentile([0, -1, Number.NaN, 1, 2, 100], 0.5)).toBe(2);
 
     const data = makeData([
@@ -68,8 +66,6 @@ describe('continent series and fixed scales', () => {
     const model = deriveGeoMetricModel(data, 'n');
 
     expect(model.countryHourP99).toBe(5);
-    expect(model.continentHourP99).toBe(10);
-    expect(model.continentSeries.get('AS')).toEqual([10]);
   });
 });
 
@@ -101,7 +97,6 @@ describe('hourOriginSummary', () => {
     expect(summary.totalRequests).toBe(15);
     expect(summary.totalValue).toBe(15);
     expect(summary.activeCountries).toBe(2);
-    expect(summary.unlocatedFraction).toBeCloseTo(0.2);
     expect(summary.origins.map((origin) => origin.country)).toEqual(['CHN', 'USA']);
     expect(summary.top).toMatchObject({ country: 'CHN', continent: 'AS', requests: 10 });
     expect(summary.topShare).toBeCloseTo(10 / 15);
@@ -160,7 +155,6 @@ describe('windowOriginSummary', () => {
       totalValue: 445,
       activeCountries: 3,
     });
-    expect(summary.unlocatedFraction).toBeCloseTo(8 / 36);
     expect(summary.origins).toEqual([
       { country: 'USA', continent: 'NA', requests: 12, value: 220 },
       { country: 'CHN', continent: 'AS', requests: 12, value: 105 },

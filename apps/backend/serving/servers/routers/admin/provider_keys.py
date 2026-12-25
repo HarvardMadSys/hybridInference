@@ -51,6 +51,8 @@ from serving.utils.upstream_errors import mask_provider_key
 
 router = APIRouter(prefix="/admin")
 
+_REMOVED_ENV_KEY = "This environment key was removed. Set the provider key again to use it."
+
 logger = get_logger(__name__)
 
 
@@ -473,6 +475,10 @@ async def disable_provider_env_key(
     if target_key is None:
         raise HTTPException(404, "Env provider key not found")
 
+    target_hash = dynamic_keys.env_key_hash(target_key)
+    if await _is_removed_env_key(op_store, payload.provider, target_hash):
+        raise HTTPException(409, _REMOVED_ENV_KEY)
+
     pools_updated = await _tombstone_env_key(
         op_store, payload.provider, target_key, admin_id, actor
     )
@@ -518,6 +524,21 @@ async def _tombstone_env_key(
     return pools_updated
 
 
+async def _is_removed_env_key(op_store, provider: str, key_hash: str) -> bool:
+    """Whether an env key was removed and is not configured again.
+
+    Its reservation was dropped with it, so enabling it would open it to every
+    tier. Disabling it would replace the record that it was removed.
+    """
+    try:
+        removed_hashes = set(await op_store.list_removed_provider_env_key_hashes(provider))
+    except Exception as exc:
+        raise HTTPException(503, f"Failed to load provider keys for {provider}: {exc}") from exc
+    return key_hash in removed_hashes and key_hash not in dynamic_keys.configured_env_key_hashes(
+        provider
+    )
+
+
 @router.post("/provider-keys/enable-env", response_model=EnableProviderEnvKeyResponse)
 async def enable_provider_env_key(
     payload: EnableProviderEnvKeyRequest,
@@ -549,20 +570,8 @@ async def enable_provider_env_key(
     if target_hash is None:
         raise HTTPException(404, "Disabled env provider key not found")
 
-    try:
-        removed_hashes = set(await op_store.list_removed_provider_env_key_hashes(payload.provider))
-    except Exception as exc:
-        raise HTTPException(
-            503,
-            f"Failed to load provider keys for {payload.provider}: {exc}",
-        ) from exc
-    if target_hash in removed_hashes and target_hash not in dynamic_keys.configured_env_key_hashes(
-        payload.provider
-    ):
-        raise HTTPException(
-            409,
-            "This environment key was removed. Set the provider key again before enabling it.",
-        )
+    if await _is_removed_env_key(op_store, payload.provider, target_hash):
+        raise HTTPException(409, _REMOVED_ENV_KEY)
 
     pools_updated = await _clear_env_tombstone(op_store, payload.provider, target_hash, actor)
 
@@ -1003,12 +1012,15 @@ async def _clear_env_tombstone_for_key(
 
     Unlike :func:`_clear_env_tombstone` this is a no-op — no store write, no
     audit entry — when the key was never disabled, so it is safe to call on
-    every add. A store failure is logged and treated as "no tombstone": the add
-    itself must not fail because the tombstone table was unreadable.
+    every add. An env copy that was removed stays removed: the added row serves
+    the value on its own, and nothing serves it once that row is gone. A store
+    failure is logged and treated as "no tombstone": the add itself must not
+    fail because the tombstone table was unreadable.
     """
     key_hash = dynamic_keys.env_key_hash(raw_key)
     try:
         tombstones = await op_store.list_disabled_provider_env_keys(provider)
+        removed = await _is_removed_env_key(op_store, provider, key_hash)
     except Exception as exc:
         logger.warning(
             "failed to check disabled env keys for provider=%r while adding a key: %s",
@@ -1018,7 +1030,7 @@ async def _clear_env_tombstone_for_key(
         return False
 
     tombstoned = any(key_hash == existing for existing, _prefix in tombstones)
-    if not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash):
+    if removed or (not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash)):
         return False
 
     await _clear_env_tombstone(op_store, provider, key_hash, actor)
@@ -1164,6 +1176,39 @@ async def _resolve_key_ref(op_store, provider: str, key_ref: str) -> _KeyRefTarg
     )
 
 
+async def _reserve_env_copy(
+    op_store, provider: str, key_id: str, raw_key: str, admin_id: str
+) -> str | None:
+    """Reserve the env copy of a key for the tier of its active row *key_id*.
+
+    Called before the row is disabled or deleted, which ends its reservation while
+    the copy stays in service or can be enabled. Only an administrator's confirmed
+    change opens a reserved key to more roles, so the copy is reserved first: if the
+    next write fails, the key stays reserved. Returns the tier if it was written.
+    """
+    min_role = await op_store.get_provider_key_min_role(key_id) or "free"
+    if min_role == "free":
+        return None
+    key_hash = dynamic_keys.env_key_hash(raw_key)
+    sources = await _resolve_key_ref(op_store, provider, key_hash[:32])
+    if key_id not in sources.db_ids or sources.env_hash is None:
+        return None
+    if await _is_removed_env_key(op_store, provider, key_hash):
+        return None
+    reserved = (await op_store.list_provider_env_key_min_roles(provider)).get(key_hash, "free")
+    if ROLE_RANK.get(min_role, 0) <= ROLE_RANK.get(reserved, 0):
+        return None
+    await op_store.set_provider_env_key_min_role(
+        provider=provider,
+        key_hash=key_hash,
+        key_prefix=mask_provider_key(raw_key),
+        min_role=min_role,
+        updated_by=admin_id,
+    )
+    dynamic_keys.set_env_key_min_role(provider, key_hash, min_role)
+    return min_role
+
+
 @router.post("/provider-keys/by-ref/disable", response_model=ProviderKeyByRefResponse)
 async def disable_provider_key_by_ref(
     payload: ProviderKeyByRefRequest,
@@ -1200,7 +1245,7 @@ async def disable_provider_key_by_ref(
             op_store, payload.provider, targets.raw_key, admin_id, actor
         )
     for key_id in targets.db_ids:
-        db_result = await disable_provider_key(key_id, actor, op_store)
+        db_result = await disable_provider_key(key_id, admin_id, actor, op_store)
         pools_updated += db_result.pools_updated
 
     return ProviderKeyByRefResponse(
@@ -1223,6 +1268,8 @@ async def enable_provider_key_by_ref(
     Clears the disabled state at every source holding the credential, so no
     stale tombstone or disabled row is left behind to strip the key from its
     pool at the next restart — or to render a second, disabled card for it.
+    An env copy that was removed stays removed: a DB row with the same value is
+    enabled on its own, at its own tier, and without one the call is refused.
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
@@ -1240,9 +1287,12 @@ async def enable_provider_key_by_ref(
 
     pools_updated = 0
     if targets.env_hash is not None and targets.env_disabled:
-        pools_updated += await _clear_env_tombstone(
-            op_store, payload.provider, targets.env_hash, actor
-        )
+        if not await _is_removed_env_key(op_store, payload.provider, targets.env_hash):
+            pools_updated += await _clear_env_tombstone(
+                op_store, payload.provider, targets.env_hash, actor
+            )
+        elif targets.source == "env":
+            raise HTTPException(409, _REMOVED_ENV_KEY)
     for key_id in targets.disabled_db_ids:
         db_result = await enable_provider_key(key_id, actor, op_store)
         pools_updated += db_result.pools_updated
@@ -1259,10 +1309,14 @@ async def enable_provider_key_by_ref(
 @router.post("/provider-keys/{key_id}/disable", response_model=SetProviderApiKeyStatusResponse)
 async def disable_provider_key(
     key_id: str,
+    admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
 ) -> SetProviderApiKeyStatusResponse:
-    """Disable a DB-sourced provider key (reversible) and drop it from pools."""
+    """Disable a DB-sourced provider key (reversible) and drop it from pools.
+
+    An env copy of the key stays in service, reserved as this row was.
+    """
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
@@ -1271,6 +1325,7 @@ async def disable_provider_key(
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
 
+    env_copy_min_role = await _reserve_env_copy(op_store, provider, key_id, raw_key, admin_id)
     updated = await op_store.set_provider_key_status(key_id, "disabled")
     if not updated:
         raise HTTPException(404, f"Provider key {key_id!r} not found")
@@ -1285,9 +1340,9 @@ async def disable_provider_key(
         active_after = set()
     shared = raw_key in active_after or dynamic_keys.is_active_env_static_key(provider, raw_key)
     pools_updated = 0 if shared else dynamic_keys.remove_key_from_pools(provider, raw_key)
-    # The pool keeps one entry per raw value, so this row's reservation outlives
-    # it when another source shares the value — re-derive the tier from what is
-    # left instead of stranding a restriction nobody owns any more.
+    # The pool keeps one entry per raw value, so it still has this row's tier when
+    # another source shares the value. Derive it again from the sources that are
+    # left: an env copy has taken the reservation over by now.
     # Drop this row's tier declaration either way: a stale one would re-apply if the
     # same credential is added back later. Only report it when the value survives
     # through another source, where the resolved tier is what the pool now enforces.
@@ -1305,6 +1360,7 @@ async def disable_provider_key(
             "key_prefix": mask_provider_key(raw_key),
             "pools_updated": pools_updated,
             "reconciled_min_role": reconciled_min_role,
+            "env_copy_min_role": env_copy_min_role,
         },
     )
 
@@ -1464,10 +1520,14 @@ async def set_provider_key_min_role(
 @router.delete("/provider-keys/{key_id}", response_model=DeleteProviderApiKeyResponse)
 async def delete_provider_key(
     key_id: str,
+    admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
 ) -> DeleteProviderApiKeyResponse:
-    """Hard-delete a DB-sourced provider key and remove it from pools."""
+    """Hard-delete a DB-sourced provider key and remove it from pools.
+
+    An env copy of the key stays in service, reserved as this row was.
+    """
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
@@ -1477,6 +1537,9 @@ async def delete_provider_key(
     provider, raw_key = target
 
     try:
+        # The deletion checks this again; asked first, a refusal changes no reservation.
+        await nimbus_routes.refuse_pinned_key(op_store, key_id)
+        env_copy_min_role = await _reserve_env_copy(op_store, provider, key_id, raw_key, admin_id)
         deleted = await op_store.delete_provider_key(key_id)
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -1498,7 +1561,7 @@ async def delete_provider_key(
     # When shared, leave both the pool entry and the ``_db_injected_keys``
     # bookkeeping intact: the surviving source still owns the value, and a later
     # delete of *that* row re-runs this same guard. The tier is re-derived from
-    # the surviving sources, so this row's reservation leaves with the row.
+    # the surviving sources; an env copy has taken over this row's reservation.
     pools_updated = 0 if shared else dynamic_keys.remove_key_from_provider(provider, raw_key)
     # Drop this row's tier declaration either way: a stale one would re-apply if the
     # same credential is added back later. Only report it when the value survives
@@ -1517,6 +1580,7 @@ async def delete_provider_key(
             "key_prefix": mask_provider_key(raw_key),
             "pools_updated": pools_updated,
             "reconciled_min_role": reconciled_min_role,
+            "env_copy_min_role": env_copy_min_role,
         },
     )
 

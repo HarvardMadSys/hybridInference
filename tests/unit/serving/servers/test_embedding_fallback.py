@@ -8,6 +8,9 @@ in order and falls through on failure.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import weakref
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -166,6 +169,62 @@ async def test_any_other_failure_falls_back_to_the_next_route(make_failure):
     assert primary.calls == 1
     assert secondary.calls == 1
     assert wrapper.serving_config.provider == "staging"
+
+
+class _Down(_StubAdapter):
+    async def embeddings(self, input_data, **params):
+        raise _upstream_error(503)
+
+
+class _Unreachable(_StubAdapter):
+    async def embeddings(self, input_data, **params):
+        # As the HTTP library does, keep the error in the frame that raises it.
+        refused = OSError("connection refused")
+        raise refused
+
+
+class _ClientLeaves(_StubAdapter):
+    async def embeddings(self, input_data, **params):
+        raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("routes", "outcome"),
+    [
+        ([_Down, _StubAdapter], None),
+        ([_Unreachable, _Unreachable, _StubAdapter], None),
+        ([_Down, _Down], aiohttp.ClientResponseError),
+        ([_Unreachable, _Down], aiohttp.ClientResponseError),
+        ([_Down, _ClientLeaves], asyncio.CancelledError),
+    ],
+    ids=["second_serves", "third_serves", "every_route_fails", "first_unreachable", "cancelled"],
+)
+async def test_a_request_with_a_failed_route_releases_its_input(monkeypatch, routes, outcome):
+    """A failed route's error, kept, would hold the input until a full garbage collection."""
+
+    class _Input(list):
+        """An input a weak reference can follow."""
+
+    # pytest keeps each log record, and with it the error the record names.
+    monkeypatch.setattr("serving.servers.embedding_fallback.logger.disabled", True)
+    wrapper = FallbackEmbeddingAdapter(
+        [route(provider=f"p{number}") for number, route in enumerate(routes)]
+    )
+
+    async def request():
+        input_data = _Input(["hello"])
+        with contextlib.nullcontext() if outcome is None else pytest.raises(outcome):
+            await wrapper.embeddings(input_data)
+        return weakref.ref(input_data)
+
+    gc.collect()
+    gc.disable()
+    try:
+        input_data = await request()
+        assert input_data() is None
+    finally:
+        gc.enable()
 
 
 @pytest.mark.asyncio

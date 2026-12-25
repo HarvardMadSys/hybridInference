@@ -104,6 +104,26 @@ class TestExtractCacheTokens:
                 (50, 25),
                 id="read-and-write",
             ),
+            pytest.param(
+                {"prompt_tokens_details": {"cached_tokens": 80, "cache_write_tokens": 15}},
+                (80, 15),
+                id="openrouter-nested-read-and-write",
+            ),
+            pytest.param(
+                {"prompt_tokens_details": {"cache_creation_input_tokens": 25}},
+                (None, 25),
+                id="nested-anthropic-write",
+            ),
+            pytest.param(
+                {"cache_write_tokens": 0, "prompt_tokens_details": {"cache_write_tokens": 15}},
+                (None, 0),
+                id="direct-write-before-nested",
+            ),
+            pytest.param(
+                {"prompt_tokens_details": {"cached_tokens": 80, "cache_write_tokens": -5}},
+                (80, None),
+                id="negative-nested-write-ignored",
+            ),
             # --- invalid values ---
             pytest.param(
                 {"cache_read_input_tokens": "not_a_number"}, (None, None), id="non-numeric-ignored"
@@ -261,6 +281,7 @@ class TestNormalizeUsageCacheTokens:
         (-1, 0),
         (math.nan, 0),
         (math.inf, 0),
+        pytest.param(10**400, 0, id="beyond-a-float"),
         (True, 0),
         ([3], 0),
     ],
@@ -317,12 +338,15 @@ class TestExplicitCacheReportedFlag:
     and the api_logs cache columns.
     """
 
-    def test_flag_false_does_not_suppress_cache_write_accounting(self):
-        usage = {
-            "input_tokens": 100,
-            "cache_read_reported": False,
-            "cache_write_tokens": 12,
-        }
+    @pytest.mark.parametrize(
+        "writes",
+        [
+            pytest.param({"cache_write_tokens": 12}, id="direct"),
+            pytest.param({"prompt_tokens_details": {"cache_write_tokens": 12}}, id="nested"),
+        ],
+    )
+    def test_flag_false_does_not_suppress_cache_write_accounting(self, writes):
+        usage = {"input_tokens": 100, "cache_read_reported": False, **writes}
         read, write = extract_cache_tokens(usage)
         assert read is None
         assert write == 12

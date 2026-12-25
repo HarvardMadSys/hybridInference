@@ -68,6 +68,10 @@ is bounded:
   the collection's indexes are read back, and the new index is dropped again
   when the collection is past its share, when they cannot be read back or
   when it is not there yet;
+- a read names at most :data:`MAX_RETRIEVED_POINTS` points by id, or gives at
+  most :data:`MAX_RECOMMEND_EXAMPLES` examples to recommend from: strict mode
+  counts neither. A point or a vector it names more than once is forwarded
+  once, as Qdrant answers with it once (:func:`_bound_read`);
 - an account keeps at most :data:`MAX_COLLECTIONS_PER_USER` collections. Its
   creates are serialized in the process, and a collection a create made is
   read back and followed by a count of the account's collections: one past
@@ -109,6 +113,7 @@ import hashlib
 import json
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -192,6 +197,14 @@ STRICT_MODE: dict[str, Any] = {
     "search_allow_exact": False,
     "max_query_limit": 1000,
 }
+
+#: Most points one retrieve may name by id: as many as a query may return.
+MAX_RETRIEVED_POINTS: int = STRICT_MODE["max_query_limit"]
+
+#: Most examples, positive and negative together, one recommendation may give.
+#: Qdrant reads the vector of each: 100 of :data:`MAX_VECTOR_SIZE` dimensions
+#: are 1.6 MB.
+MAX_RECOMMEND_EXAMPLES = 100
 
 #: Most payload bytes one payload update may write: its payload times the
 #: points it names. Qdrant writes the payload to every one of them.
@@ -451,6 +464,8 @@ _BODY_COLLECTION_FIELDS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 _COLLECTION_PATH_RE = re.compile(r"^collections/[^/]+$")
 #: PUT upserts points (POST retrieves them).
 _POINTS_PATH_RE = re.compile(r"^collections/[^/]+/points$")
+#: POST reads points: a retrieve by id, a search, a scroll or a recommendation.
+_READ_PATH_RE = re.compile(r"^collections/[^/]+/points(?:/(?:search|scroll|recommend))?$")
 #: POST sets, PUT overwrites, the payload of points.
 _PAYLOAD_PATH_RE = re.compile(r"^collections/[^/]+/points/payload$")
 #: PUT creates a payload index.
@@ -713,6 +728,44 @@ def _bounded_payload_update(data: dict[str, Any]) -> dict[str, Any]:
     return {"payload": payload, "points": points}
 
 
+def _point_id(given: Any) -> int | str:
+    """A point's id as Qdrant reads it: a whole number, or a UUID in its canonical spelling."""
+    if isinstance(given, int) and not isinstance(given, bool):
+        return given
+    try:
+        return str(uuid.UUID(given.lower()))
+    except (AttributeError, ValueError):
+        raise _Refused("A point's id must be a whole number or a UUID") from None
+
+
+def _bound_read(data: dict[str, Any], *, by_id: bool) -> None:
+    """Hold, in place, a read to a bounded number of ids and examples, or refuse it.
+
+    A point (``ids``, of a retrieve *by_id*) or a vector to return
+    (``with_vector``, which Qdrant also takes as ``with_vectors``) named more
+    than once is kept once: Qdrant would read it each time and answer with it
+    once. Examples or vector names in any other form than a list of them are
+    left for Qdrant to refuse.
+    """
+    if by_id:
+        ids = data.get("ids")
+        if not isinstance(ids, list) or len(ids) > MAX_RETRIEVED_POINTS:
+            raise _Refused(
+                f"A retrieve names its points by id (ids), at most {MAX_RETRIEVED_POINTS} of them"
+            )
+        data["ids"] = list(dict.fromkeys(_point_id(given) for given in ids))
+    examples = (data.get("positive"), data.get("negative"))
+    if sum(len(given) for given in examples if isinstance(given, list)) > MAX_RECOMMEND_EXAMPLES:
+        raise _Refused(
+            f"A recommendation takes at most {MAX_RECOMMEND_EXAMPLES} examples "
+            "(positive and negative together)"
+        )
+    for field in ("with_vector", "with_vectors"):
+        names = data.get(field)
+        if isinstance(names, list) and all(isinstance(name, str) for name in names):
+            data[field] = list(dict.fromkeys(names))
+
+
 def _bounded_index(data: dict[str, Any]) -> dict[str, Any]:
     """The payload index to create, of an allowed type and kept on disk, or refused.
 
@@ -756,7 +809,7 @@ def _is_collection_name(name: object) -> bool:
 def _scope_body(
     body: bytes, path: str, user_id: str, *, method: str = "PUT", changed: list[str] | None = None
 ) -> bytes:
-    """Return *body* as Qdrant may have it: the collections it names scoped, its writes bounded.
+    """Return *body* as Qdrant may have it: the collections it names scoped, its request bounded.
 
     For an endpoint whose body the proxy need not read, or an empty one,
     *body* itself. Otherwise the body is parsed and written out again, so
@@ -764,14 +817,14 @@ def _scope_body(
     original repeated or escaped. A body that creates or changes a collection
     is held to the proxy's bounds (:func:`_check_collection_shape`), loses the
     options that size the shared instance (what it lost is appended to
-    *changed*), is kept on disk, and a create gets :data:`STRICT_MODE`. A
-    payload update or a payload index is bounded too.
+    *changed*), is kept on disk, and a create gets :data:`STRICT_MODE`. A read
+    of points, a payload update or a payload index is bounded too.
 
     Raises :class:`_Refused` for a body that is not a JSON object, a reference
     that is not an object with a collection name, or a body past those bounds.
 
-    A body this parses is a collection's options, a recommendation's
-    examples, a payload update or an index, a few KiB, but it comes under the
+    A body this parses is a collection's options, a query with its vector, a
+    payload update or an index, at most some 100 KiB, but it comes under the
     body limit that point uploads need, 32 MiB, and decoding that much takes
     seconds and hundreds of MiB: one of more JSON values than an inference
     request may hold
@@ -782,7 +835,8 @@ def _scope_body(
     configures = method in ("PUT", "PATCH") and _COLLECTION_PATH_RE.match(path) is not None
     updates_payload = method in ("POST", "PUT") and _PAYLOAD_PATH_RE.match(path) is not None
     indexes = method == "PUT" and _INDEX_PATH_RE.match(path) is not None
-    if not (fields or configures or updates_payload or indexes):
+    reads = method == "POST" and _READ_PATH_RE.match(path) is not None
+    if not (fields or configures or updates_payload or indexes or reads):
         return body
     if not body.strip() and not (updates_payload or indexes):
         return body
@@ -815,6 +869,8 @@ def _scope_body(
         data = _bounded_payload_update(data)
     elif indexes:
         data = _bounded_index(data)
+    elif reads:
+        _bound_read(data, by_id=_POINTS_PATH_RE.match(path) is not None)
     for field in fields:
         reference = data.get(field)
         if reference is None:

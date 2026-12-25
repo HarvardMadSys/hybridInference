@@ -85,15 +85,19 @@ async def test_a_stored_boolean_reads_as_every_spelling_a_restore_accepts(stored
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_row_keeps_the_previous_value() -> None:
-    store = _store([_row("user_concurrency_free", "5", "int")])
+@pytest.mark.parametrize(
+    ("key", "value_type", "text"),
+    [("user_concurrency_free", "int", "five"), ("user_daily_quota_free", "float", "nan")],
+)
+async def test_an_unreadable_row_keeps_the_previous_value(key, value_type, text) -> None:
+    store = _store([_row(key, "5", value_type)])
     runtime = RuntimeSettings(store)
     await runtime.refresh()
 
-    store.list_settings.return_value = [_row("user_concurrency_free", "five", "int")]
+    store.list_settings.return_value = [_row(key, text, value_type)]
     await runtime.refresh()
 
-    assert runtime.get_cached("user_concurrency_free") == (True, 5)
+    assert runtime.get_cached(key) == (True, 5)
 
 
 @pytest.mark.asyncio

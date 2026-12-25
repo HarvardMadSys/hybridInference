@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
@@ -11,6 +12,36 @@ vi.mock('@/lib/api/updates', () => ({
 }));
 
 import { UpdatesBanner } from './UpdatesBanner';
+// Loaded here, not on demand inside a test: loading the Markdown renderer can
+// outlast the second that `findBy` waits.
+import './UpdatesBannerBody';
+
+describe('UpdatesBanner', () => {
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    getPublicSiteUpdates.mockReset();
+  });
+
+  it('appears once and whole', async () => {
+    getPublicSiteUpdates.mockResolvedValue({
+      banner: { id: 'b', title: 'Maintenance', body: 'Tonight at **ten**.', link_url: '' },
+      updates: [],
+    });
+
+    const drawn: string[] = [];
+    render(
+      <SiteConfigProvider initialConfig={buildTimeSiteConfig}>
+        <Profiler id="banner" onRender={() => drawn.push(document.body.textContent ?? '')}>
+          <UpdatesBanner />
+        </Profiler>
+      </SiteConfigProvider>,
+    );
+
+    expect(await screen.findByText('ten')).toBeInTheDocument();
+    expect(drawn.filter((text) => text && !text.includes('Tonight at ten.'))).toEqual([]);
+  });
+});
 
 describe('UpdatesBanner runtime storage namespace', () => {
   beforeEach(() => {

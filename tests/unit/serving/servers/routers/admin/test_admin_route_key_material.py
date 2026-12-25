@@ -1,6 +1,6 @@
 """Which key a route install uses, and what an admin sees when verification fails.
 
-``_resolve_key_material`` picks the key material for every route, candidate and
+``_resolve_credentials_http`` picks the key material for every route, candidate and
 model install: all of the provider's active keys, one settings ("env") key by
 id, or one row from the Keys tab. A disabled key must not be selectable, by id
 or otherwise, a row belonging to another provider must not be borrowed, and a
@@ -41,15 +41,27 @@ class Store:
         self.rows = rows or {}
         self.fail = set(fail)
 
+    async def list_provider_env_key_min_roles(self, provider):
+        return {}
+
+    async def list_provider_key_min_roles(self, provider):
+        return {}
+
     async def list_disabled_provider_env_key_hashes(self, provider):
         if "disabled" in self.fail:
             raise RuntimeError("disabled list down")
         return self.disabled
 
-    async def list_provider_keys_full(self, provider):
+    async def list_provider_keys_full(self, provider, *, exclude_ids=None):
         if "db" in self.fail:
             raise RuntimeError("keys table down")
         return list(self.db_keys)
+
+    async def list_all_provider_route_configs(self):
+        return []
+
+    async def list_all_provider_route_candidates(self):
+        return []
 
     async def get_provider_key_full(self, key_id):
         return self.rows.get(key_id)
@@ -99,9 +111,10 @@ def _unique(values: list[str]) -> list[str]:
 
 
 async def _resolve(store, api_key_id=None, provider="zai"):
-    return await provider_routes._resolve_key_material(
+    credentials = await provider_routes._resolve_credentials_http(
         store, key_provider=provider, api_key_id=api_key_id
     )
+    return credentials.api_key, credentials.api_keys
 
 
 async def _status(store, api_key_id=None) -> tuple[int, str]:

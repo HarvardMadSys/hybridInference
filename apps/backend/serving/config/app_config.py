@@ -2009,6 +2009,29 @@ class _Damage:
         return detail
 
 
+#: The alert-history API reads these two lists together.
+_HISTORY_LISTS = ("ALERT_HISTORY_READ_CREDENTIALS", "ALERT_HISTORY_WRITER_CREDENTIALS")
+
+
+def _history_lists_clash(rows: Mapping[str, ConfigRow]) -> bool:
+    """Whether the alert-history lists, each valid by itself, share an id or a hash."""
+    from serving.servers.routers.alert_history_auth import parse_readers, parse_writers
+    from serving.servers.routers.digest_credentials import require_distinct
+
+    readers, writers = (
+        _resolve(rows, key, registry.static_entry(key)) or "" for key in _HISTORY_LISTS
+    )
+    try:
+        credentials = (*parse_readers(readers), *parse_writers(writers))
+    except ValueError:
+        return False  # The list that does not parse is judged by itself.
+    try:
+        require_distinct(credentials)
+    except ValueError:
+        return True
+    return False
+
+
 def _damage(
     rows: Mapping[str, ConfigRow], after: Mapping[str, ConfigRow], written: Sequence[str]
 ) -> _Damage | None:
@@ -2020,6 +2043,8 @@ def _damage(
     unrelated change. Worse is any of:
 
     - a written value that cannot apply;
+    - a written alert-history list with an id or a hash of the other list, which
+      would refuse every token of both;
     - a stored value that applies now and would not;
     - an environment value that applies now and would be set aside, because
       it breaks a rule with a written value;
@@ -2051,6 +2076,12 @@ def _damage(
                     "variable first"
                 )
             return _Damage(key, (problem,))
+    for key, other in (_HISTORY_LISTS, _HISTORY_LISTS[::-1]):
+        if key in written and _history_lists_clash(after):
+            return _Damage(
+                key,
+                (f"an id or hash in it is also in {other}, so every token would be refused",),
+            )
     # Only the complete proposed snapshot can decide which strategy owns
     # inherited router_params. This covers saves, resets and backup restores.
     if {"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"}.intersection(written):

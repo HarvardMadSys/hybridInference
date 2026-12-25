@@ -179,6 +179,8 @@ async def test_synthetic_probe_not_logged_but_still_billed():
     assert logger.calls == []
     # ...but still billed (5 prompt tokens * $1.0 / 1M).
     assert op_store.increments == [("user-emb", pytest.approx(5 * 1.0 / 1_000_000))]
+    # To the key as well as to the account.
+    assert op_store.key_ids == [9]
 
 
 @pytest.mark.asyncio

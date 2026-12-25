@@ -54,7 +54,7 @@ from routing.model_selection import is_auto_model_id
 from serving.batch.admission import MAX_JSON_DEPTH, has_invalid_unicode, nests_too_deeply
 from serving.batch.delivery import READ_LEASE_SECONDS, LeaseKeeper
 from serving.batch.schemas import MAX_CUSTOM_ID_LENGTH
-from serving.batch.targets import TARGET_URLS, ItemRejected, resolve_model
+from serving.batch.targets import TARGET_URLS, ItemRejected, check_pacer, resolve_model
 from serving.batch.validation import LineTooLong, iter_lines
 from serving.protocols.request_limits import (
     chat_limit_problem,
@@ -92,8 +92,6 @@ PREVIEW_BYTES = 16 * 1024
 MAX_SCANS = 2
 #: The longest one scan may take.
 SCAN_TIMEOUT_SECONDS = 120.0
-#: Lines read between two yields to the event loop.
-_YIELD_EVERY = 500
 #: Distinct values a parameter's distribution lists before "other".
 _MAX_VALUES = 10
 #: Distinct file models listed.
@@ -627,12 +625,12 @@ class ConsoleScan:
 
     async def _lines(self) -> Any:
         """``(line number, bytes)`` of the source, stopping at a line over the limit."""
+        pacer = check_pacer()
         try:
             async for line_no, raw in iter_lines(
                 self._file_store, self._source["id"], max_line_bytes=self._config.max_line_bytes
             ):
-                if line_no % _YIELD_EVERY == 0:
-                    await asyncio.sleep(0)
+                await pacer.step(len(raw))
                 yield line_no, raw
         except LineTooLong as exc:
             if not self._stopped:

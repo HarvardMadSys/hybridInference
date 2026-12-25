@@ -23,6 +23,7 @@ from serving.adapters.key_pool import KeyPool
 from serving.adapters.openrouter import openrouter_attribution_headers
 from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map
 from serving.adapters.upstream_limiter import is_local_endpoint
+from serving.config.provider_names import by_current_provider, current_provider_name
 from serving.config.settings import ROUTE_TYPE_ORDER, get_settings, parse_provider_route_types
 from serving.servers.registry import (
     ADAPTER_FACTORIES,
@@ -74,8 +75,6 @@ __all__ = [
     "preserved_catalog_route_metadata",
     "refuse_openrouter_pin_elsewhere",
     "refuse_query_or_fragment",
-    "relabelled_analytics_label",
-    "reset_unresolved_host_state",
     "resolve_base_url_host",
     "resolve_openrouter_endpoint_pricing_with_status",
     "route_type_policy",
@@ -174,7 +173,7 @@ _SAME_PROVIDER_PROTOCOL_FIELDS: frozenset[str] = frozenset(
 
 def route_type_policy() -> dict[str, frozenset[str]]:
     """Return the parsed provider-to-allowed-route-types policy from settings."""
-    return parse_provider_route_types(get_settings().provider_route_types)
+    return by_current_provider(parse_provider_route_types(get_settings().provider_route_types))
 
 
 def allowed_route_types(provider: str, policy: Mapping[str, frozenset[str]]) -> list[str]:
@@ -223,7 +222,7 @@ def _capability_config_fields(
     }
 
 
-def relabelled_analytics_label(config: Any) -> str | None:
+def _relabelled_analytics_label(config: Any) -> str | None:
     """Return a catalog route's custom ``config.provider`` analytics label, if relabelled."""
     label = str(getattr(config, "provider", "") or "")
     meta = getattr(config, "route_metadata", None) or {}
@@ -247,7 +246,7 @@ def preserved_catalog_route_metadata(config: Any) -> dict[str, Any] | None:
         for key in ("explicit_endpoint_id", "local_quota_fallback"):
             if key in meta and meta[key] is not None:
                 kept[key] = thaw_value(meta[key])
-    analytics_label = relabelled_analytics_label(config)
+    analytics_label = _relabelled_analytics_label(config)
     if analytics_label is not None:
         kept["_analytics_label"] = analytics_label
     return kept or None
@@ -742,6 +741,11 @@ def _openrouter_endpoint_pricing(endpoint: Mapping[str, Any]) -> dict[str, str] 
     completion = _openrouter_price_per_million(raw_pricing.get("completion"))
     if prompt is None or completion is None:
         return None
+    cache_writes = _openrouter_price_per_million(raw_pricing.get("input_cache_write")) or "0"
+    if 0 < Decimal(cache_writes) < Decimal(prompt):
+        # No provider writes a cache for less than plain input. For Gemini, OpenRouter
+        # lists the storage alone, which it charges on top of the input price.
+        cache_writes = format(Decimal(prompt) + Decimal(cache_writes), "f")
     return {
         "prompt": prompt,
         "completion": completion,
@@ -749,8 +753,7 @@ def _openrouter_endpoint_pricing(endpoint: Mapping[str, Any]) -> dict[str, str] 
         "request": "0",
         "input_cache_reads": _openrouter_price_per_million(raw_pricing.get("input_cache_read"))
         or "0",
-        "input_cache_writes": _openrouter_price_per_million(raw_pricing.get("input_cache_write"))
-        or "0",
+        "input_cache_writes": cache_writes,
     }
 
 
@@ -949,7 +952,7 @@ def origin_text(origin: _UrlOrigin) -> str:
     return f"{scheme}://{shown}" if port == _DEFAULT_PORTS[scheme] else f"{scheme}://{shown}:{port}"
 
 
-def reset_unresolved_host_state() -> None:
+def _reset_unresolved_host_state() -> None:
     """Clear the negative DNS cache used during background rebuilds (for tests)."""
     _UNRESOLVED_HOSTS.clear()
 
@@ -1193,6 +1196,8 @@ def _validate_endpoint_target_and_admission(spec: EndpointSpec, target: Provider
     elif (
         base_kind != target_base_kind
         and base_kind != "openai_compat"
+        # A provider may have a second kind, and a route keeps the one it was built with.
+        and current_provider_name(base_kind) != target.provider
         and not (
             spec.origin == "catalog_override"
             and base_kind not in ADAPTER_FACTORIES
@@ -1323,7 +1328,7 @@ def compile_endpoint(
     if analytics_label is None and spec.origin in ("catalog", "catalog_override"):
         if template_config is not None:
             if spec.extra_route_metadata is None:
-                analytics_label = relabelled_analytics_label(template_config)
+                analytics_label = _relabelled_analytics_label(template_config)
         elif spec.origin == "catalog" and spec.route_provider:
             try:
                 base_up, _pin = parse_openrouter_kind(spec.upstream_provider)

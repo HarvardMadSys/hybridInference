@@ -24,6 +24,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.app_config_store import CONFIG_WRITE_LOCK_SQL, AppConfigStore
+from serving.config.provider_names import current_provider_name, stored_provider_names
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
@@ -40,7 +41,7 @@ from serving.exceptions import (
     KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
-    PreferencesTooLargeError,
+    ProjectLimitReachedError,
     ProjectNotFoundError,
     SelfDeleteRefused,
 )
@@ -72,7 +73,7 @@ from serving.storage.organizations import (
     signs_in_through_sso_only,
     suspended_for,
 )
-from serving.storage.phone_auth import PostgresPhoneAuthMixin
+from serving.storage.phone_auth import INSERT_SESSION_SQL, PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
@@ -338,6 +339,11 @@ ORDER BY provider
 """
 
 
+def _with_current_provider(row: asyncpg.Record) -> Row:
+    """A stored row as a dict, its ``provider`` under the name it goes by now."""
+    return {**row, "provider": current_provider_name(row["provider"])}
+
+
 def _preferences_subset(column: str, *keys: str) -> str:
     """SQL for the entries *keys* of the preferences *column*, as a JSON object.
 
@@ -368,10 +374,10 @@ _ADMIN_EMAILS_PROMOTION_SQL = f"action = '{ADMIN_EMAILS_PROMOTION}'"
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
-# select these and never the whole document. Its other entries (the prober
-# layout) are the account holder's to fill, and decoding them on every request,
-# and copying them on every cache hit, would put work in proportion to their
-# size on the event loop each time.
+# select these and never the whole document. An older version let the account
+# holder fill other entries, and decoding them on every request, and copying
+# them on every cache hit, would put work in proportion to their size on the
+# event loop each time.
 _REQUEST_PREFERENCE_KEYS = ("disabled_models", "locale")
 _USER_ROW_PREFERENCES = _preferences_subset("preferences", *_REQUEST_PREFERENCE_KEYS)
 #: With the list of the member's organization (``om``, the membership that
@@ -426,14 +432,13 @@ _USER_SELECT = ", ".join(
 _USER_TAGS_JOIN = user_tags_join("users.id")
 
 # A stored preferences document this large (its stored size, which reading
-# costs nothing) is one written before writes were bounded; a whole-document
-# read takes the request entries alone from it. Far above
-# USER_PREFERENCES_MAX_BYTES, so an administrator's entries added to a full
-# document never push it over.
+# costs nothing) is one an older version wrote; a whole-document read takes the
+# request entries alone from it. Far above USER_PREFERENCES_MAX_BYTES, so an
+# ordinary document never reaches it.
 _PREFERENCES_READ_MAX_BYTES = 4 * USER_PREFERENCES_MAX_BYTES
 
 # The preferences column as a JSON object, whatever an older row holds there
-# (SQL NULL, or a JSON scalar), so a key can be set on it or removed from it.
+# (SQL NULL, or a JSON scalar), so a key can be set on it.
 _PREFERENCES_OBJECT = (
     "(CASE WHEN jsonb_typeof(preferences) = 'object' THEN preferences ELSE '{}'::jsonb END)"
 )
@@ -3087,12 +3092,16 @@ class PostgresOperationalStore(
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Create a project owned by the account.
 
         The budgets are written in the ledger's columns
         (:func:`_ledger_budget_changes`): the native ``budget_*_amount``, when
         given, on a non-USD ledger.
+
+        Raises:
+            ProjectLimitReachedError: The account already holds ``max_active_projects``.
         """
         budgets = _ledger_budget_changes(
             {
@@ -3106,7 +3115,17 @@ class PostgresOperationalStore(
         placeholders = ", ".join(
             f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=7)
         )
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Counted under the account lock, so that creates arriving together
+            # each see the projects of the ones before them.
+            await _lock_account_keys(conn, user_id)
+            if max_active_projects is not None:
+                active = await conn.fetchval(
+                    "SELECT COUNT(*) FROM projects WHERE user_id = $1 AND status = 'active'",
+                    user_id,
+                )
+                if active >= max_active_projects:
+                    raise ProjectLimitReachedError(max_active_projects)
             row = await conn.fetchrow(
                 "INSERT INTO projects "
                 f"(id, user_id, name, allowed_models, max_concurrent_requests, description, "
@@ -3273,15 +3292,6 @@ class PostgresOperationalStore(
         async with self._request_connection() as conn:
             row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
         return dict(row) if row is not None else None
-
-    async def count_project_keys(self, project_id: str) -> int:
-        """Count active keys attached to a project."""
-        async with self._pool.acquire() as conn:
-            count = await conn.fetchval(
-                "SELECT COUNT(*) FROM api_keys WHERE project_id = $1 AND status <> 'revoked'",
-                project_id,
-            )
-        return int(count or 0)
 
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """Read the project's current UTC daily and monthly spend."""
@@ -3705,8 +3715,6 @@ class PostgresOperationalStore(
         *,
         session_id: str,
         user_id: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         password_hash: str | None = None,
@@ -3734,18 +3742,7 @@ class PostgresOperationalStore(
                     or await signs_in_through_sso_only(conn, user_id)
                 ):
                     return False
-            await conn.execute(
-                "INSERT INTO auth_sessions "
-                "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                session_id,
-                user_id,
-                refresh_token_hash,
-                jti,
-                sid,
-                expires_at,
-                False,
-            )
+            await conn.execute(INSERT_SESSION_SQL, session_id, user_id, sid, expires_at)
         return True
 
     async def session_is_live(self, user_id: str, sid: str) -> bool:
@@ -3765,22 +3762,11 @@ class PostgresOperationalStore(
                 )
             )
 
-    async def rotate_session(
-        self,
-        session_id: str,
-        *,
-        new_refresh_token_hash: str,
-        new_jti: str,
-    ) -> None:
-        """Update the session with a new refresh token hash and JTI."""
+    async def touch_session(self, session_id: str) -> None:
+        """Set ``last_used_at = NOW()`` on the session."""
         async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE auth_sessions "
-                "SET last_used_at = NOW(), jti = $1, refresh_token_hash = $2 "
-                "WHERE id = $3",
-                new_jti,
-                new_refresh_token_hash,
-                session_id,
+                "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = $1", session_id
             )
 
     async def revoke_session(self, session_id: str) -> str | None:
@@ -4675,47 +4661,16 @@ class PostgresOperationalStore(
         coerced = _coerce_user_row(row)
         return coerced["preferences"] if coerced else {}
 
-    async def set_user_preference(
-        self, user_id: str, key: str, value: Any, *, max_total_bytes: int | None = None
-    ) -> bool:
-        """Set one preference key in place, leaving every other key as it is.
-
-        The size bound is in the UPDATE's WHERE, so it is measured on the
-        document as it is when the write lands, other keys' concurrent writes
-        included.
-        """
-        updated = f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true)"
+    async def set_user_preference(self, user_id: str, key: str, value: Any) -> bool:
+        """Set one preference key in place, leaving every other key as it is."""
         async with self._pool.acquire() as conn:
-            if max_total_bytes is None:
-                status = await conn.execute(
-                    f"UPDATE users SET preferences = {updated} WHERE id = $1",
-                    user_id,
-                    key,
-                    json.dumps(value),
-                )
-                return status == "UPDATE 1"
-            written = await conn.fetchval(
-                f"UPDATE users SET preferences = {updated} "
-                f"WHERE id = $1 AND octet_length({updated}::text) <= $4 RETURNING true",
+            status = await conn.execute(
+                f"UPDATE users SET preferences = "
+                f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true) "
+                "WHERE id = $1",
                 user_id,
                 key,
                 json.dumps(value),
-                max_total_bytes,
-            )
-            if written:
-                return True
-            exists = await conn.fetchval("SELECT true FROM users WHERE id = $1", user_id)
-        if exists:
-            raise PreferencesTooLargeError(max_total_bytes)
-        return False
-
-    async def delete_user_preference(self, user_id: str, key: str) -> bool:
-        """Remove one preference key in place, leaving every other key as it is."""
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(
-                f"UPDATE users SET preferences = {_PREFERENCES_OBJECT} - $2::text WHERE id = $1",
-                user_id,
-                key,
             )
         return status == "UPDATE 1"
 
@@ -5053,12 +5008,22 @@ class PostgresOperationalStore(
         return [dict(r) for r in rows]
 
     async def list_disabled_providers(self) -> list[Row]:
-        """Return all disabled-provider rows ordered by provider."""
+        """Return all disabled-provider rows ordered by provider.
+
+        One row per provider, under its current name: a provider switched off
+        under a name it no longer goes by stays off.
+        """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT provider, updated_at, updated_by FROM disabled_providers ORDER BY provider"
             )
-        return [dict(r) for r in rows]
+        by_provider: dict[str, Row] = {}
+        for stored in rows:
+            row = _with_current_provider(stored)
+            # Of two rows, the one under the current name says who switched it off last.
+            if row["provider"] == stored["provider"] or row["provider"] not in by_provider:
+                by_provider[row["provider"]] = row
+        return [by_provider[provider] for provider in sorted(by_provider)]
 
     async def set_provider_disabled(self, provider: str, updated_by: str | None) -> None:
         """Mark an upstream provider disabled (upsert)."""
@@ -5068,16 +5033,20 @@ class PostgresOperationalStore(
                 "VALUES ($1, NOW(), $2) "
                 "ON CONFLICT (provider) DO UPDATE SET "
                 "updated_at = NOW(), updated_by = EXCLUDED.updated_by",
-                provider,
+                current_provider_name(provider),
                 updated_by,
             )
 
     async def clear_provider_disabled(self, provider: str) -> bool:
-        """Re-enable a provider by deleting its row. Returns True if removed."""
+        """Re-enable a provider by deleting its row. Returns True if removed.
+
+        A row stored under a former name of the provider goes too, or the
+        provider would stay off.
+        """
         async with self._pool.acquire() as conn:
             tag = await conn.execute(
-                "DELETE FROM disabled_providers WHERE provider = $1",
-                provider,
+                "DELETE FROM disabled_providers WHERE provider = ANY($1::text[])",
+                stored_provider_names(provider),
             )
         return _parse_command_tag_count(tag) > 0
 
@@ -5243,7 +5212,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_configs WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_configs(self) -> list[Row]:
         """Return all provider route override rows ordered by model_id and route_id."""
@@ -5254,7 +5223,7 @@ class PostgresOperationalStore(
                 "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def _guard_nimbus_target(
         self,
@@ -5378,7 +5347,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_candidates WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_candidates(self) -> list[Row]:
         """Return all runtime provider route candidate rows ordered by model and route."""
@@ -5389,7 +5358,7 @@ class PostgresOperationalStore(
                 "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def upsert_provider_route_candidate(
         self,
@@ -6913,12 +6882,7 @@ class PostgresOperationalStore(
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(CONFIG_WRITE_LOCK_SQL)
-            if key_id in nimbus_routes.pinned_keys(
-                await nimbus_routes.load(self.on_connection(conn))
-            ):
-                raise nimbus_routes.NimbusRouteConflict(
-                    "Unbind the API key from its Nimbus engine first"
-                )
+            await nimbus_routes.refuse_pinned_key(self.on_connection(conn), key_id)
             tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE id = $1",
                 key_id,

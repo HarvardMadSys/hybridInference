@@ -9,7 +9,8 @@ from typing import Any
 
 import aiohttp
 
-from serving.http import stream_post_validated
+from serving.http import mask_sent_keys, stream_post_validated
+from serving.protocols.request_limits import MAX_BODY_VALUES, text_values
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
@@ -216,6 +217,8 @@ class GeminiAdapter(BaseAdapter):
         # Map an assistant tool_call id -> function name so a later role:"tool"
         # message can name its functionResponse to match the prior functionCall.
         tool_call_names: dict[str, str] = {}
+        # What the tool results decoded so far hold (request_limits.text_values).
+        result_values = 0
 
         for msg in messages:
             role = msg.get("role")
@@ -284,8 +287,16 @@ class GeminiAdapter(BaseAdapter):
                         if isinstance(part, dict) and part.get("type") == "text"
                     )
                 else:
+                    result = raw_content or "{}"
                     try:
-                        response_payload = loads_tool_json(raw_content or "{}")
+                        # Together the decoded results hold no more values than a
+                        # request body may; one that would pass that stays text.
+                        values = result_values + text_values(result)
+                        if values <= MAX_BODY_VALUES:
+                            result_values = values
+                            response_payload = loads_tool_json(result)
+                        else:
+                            response_payload = result
                     except Exception:
                         response_payload = str(raw_content) if raw_content is not None else ""
                 # FunctionResponse.response is a Struct: Gemini refuses an array
@@ -528,7 +539,8 @@ class GeminiAdapter(BaseAdapter):
         # MAX_TOKENS while thinking, or the answer was filtered. The answer is
         # empty then, and its usage is billed.
         if "content" not in candidate and not candidate.get("finishReason"):
-            raise ValueError(f"No content in candidate: {json.dumps(candidate)}")
+            shown = mask_sent_keys(json.dumps(candidate), self._auth_headers())
+            raise ValueError(f"No content in candidate: {shown}")
 
         content_parts = (candidate.get("content") or {}).get("parts", [])
 
@@ -700,7 +712,8 @@ class GeminiAdapter(BaseAdapter):
                     if isinstance(data, dict) and data.get("error"):
                         error = data["error"]
                         raise UpstreamStreamError(
-                            _stream_error_message(error), _stream_error_status(error)
+                            mask_sent_keys(_stream_error_message(error), headers),
+                            _stream_error_status(error),
                         )
                     if _prompt_blocked(data):
                         finish_reason_raw = "SAFETY"

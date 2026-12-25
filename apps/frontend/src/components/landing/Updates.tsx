@@ -1,8 +1,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { getPublicSiteUpdates, type PublicSiteUpdate } from '@/lib/api/updates';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
@@ -19,6 +17,8 @@ import { SectionHeading } from './SectionHeading';
 
 export function Updates(): JSX.Element | null {
   const [updates, setUpdates] = useState<PublicSiteUpdate[]>([]);
+  // Carries the Markdown renderer, which a page without an update has no use for.
+  const [UpdateBody, setUpdateBody] = useState<typeof import('./UpdateBody').default>();
   const t = useT();
   const fmt = useFormatter();
   const fmtDate = (s: string): string =>
@@ -26,9 +26,18 @@ export function Updates(): JSX.Element | null {
 
   useEffect(() => {
     let active = true;
-    getPublicSiteUpdates().then((res) => {
-      if (active) setUpdates(res.updates);
-    });
+    void getPublicSiteUpdates()
+      .then(async ({ updates: published }) => {
+        // The renderer first, so the section appears once and whole. Not through
+        // `next/dynamic`, which draws an empty body before the loaded one.
+        const loaded = published.some((update) => update.body) && (await import('./UpdateBody'));
+        if (!active) return;
+        if (loaded) setUpdateBody(() => loaded.default);
+        setUpdates(published);
+      })
+      .catch(() => {
+        // The renderer did not load: no section, rather than a broken page.
+      });
     return () => {
       active = false;
     };
@@ -49,11 +58,11 @@ export function Updates(): JSX.Element | null {
               {fmtDate(u.created_at)}
             </time>
             <h3 className={`mt-4 ${LANDING_CARD_TITLE}`}>{u.title}</h3>
-            {u.body && (
+            {u.body && UpdateBody && (
               <div
                 className={`mt-1.5 ${LANDING_CARD_BODY} [&_a]:text-crimson [&_a]:underline [&_h2]:mt-2 [&_h2]:text-sm [&_h2]:font-semibold [&_ol]:my-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-1 [&_ul]:my-1 [&_ul]:list-disc [&_ul]:pl-5`}
               >
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{u.body}</ReactMarkdown>
+                <UpdateBody text={u.body} />
               </div>
             )}
             {u.link_url && (

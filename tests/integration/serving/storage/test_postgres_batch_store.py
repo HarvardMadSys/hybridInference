@@ -227,7 +227,7 @@ async def _rows(pool: Any, batch_id: str) -> list[dict[str, Any]]:
     """The batch's items as stored, in id order, JSON columns still encoded."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, custom_id, status, attempts, claimed_by, lease_expires_at, "
+            "SELECT id, custom_id, status, attempts, claimed_by, started_at, lease_expires_at, "
             "next_attempt_at, error FROM batch_items WHERE batch_id = $1 ORDER BY id",
             batch_id,
         )
@@ -825,8 +825,8 @@ async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
     assert (item["user_id"], item["key_hash"]) == ("alice", "hash-of-key")
     stored = (await _rows(pool, created["id"]))[0]
     assert (stored["status"], stored["claimed_by"]) == ("running", "worker-a")
-    lease_left = stored["lease_expires_at"] - datetime.now(UTC)
-    assert timedelta(seconds=100) < lease_left <= timedelta(seconds=120)
+    # The first claim sets both timestamps from the same PostgreSQL now().
+    assert stored["lease_expires_at"] - stored["started_at"] == timedelta(seconds=120)
     batch = await store.get_batch(created["id"])
     assert batch["status"] == "in_progress"
     assert batch["in_progress_at"] is not None
@@ -2738,7 +2738,7 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
     await store.publish_interactive_load(process_id="worker-1", load={model: 2})
     await store.publish_interactive_load(process_id="worker-idle", load={})
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     counts = {key: row[key] for key in ("running", "stalled", "ready", "backing_off")}
@@ -2759,8 +2759,6 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
 
     [pause] = health["paused"]
     assert (pause["reason"], pause["batches"], pause["users"]) == ("quota", 1, 1)
-    # Only finished attempts count: the retried one; the running ones have none yet.
-    assert health["recent"] == [{"outcome": "retry", "code": "rate_limited", "attempts": 1}]
 
 
 async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, store):
@@ -2778,7 +2776,7 @@ async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, 
         "WHERE process_id = 'worker-quiet'",
     )
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     listed = {worker["worker_id"] for worker in health["workers"]}
     assert "worker-gone" not in listed
@@ -2794,7 +2792,7 @@ async def test_health_counts_only_a_batch_that_would_run_as_paused(pool, store):
     # A cancel under way leaves the pause behind: its requests are held, not paused.
     await _execute(pool, "UPDATE batch_jobs SET status = 'cancelling' WHERE id = $1", paused["id"])
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     assert (row["paused"], row["held"]) == (0, 2)

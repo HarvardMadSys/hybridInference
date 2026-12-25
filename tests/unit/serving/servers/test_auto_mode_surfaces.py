@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from serving.servers.sse import SSEParser
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     FRONTIER,
@@ -253,6 +254,35 @@ async def test_an_anthropic_native_model_is_not_sent_another_models_thinking(
     assert [b["type"] for b in second["messages"][3]["content"]] == ["thinking", "tool_use"]
     prompts = [call.kwargs["prompt"] for call in gateway.log_store.log_request.call_args_list]
     assert all(p[1]["content"][0] == _thinking("mid") for p in prompts if len(p) > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [1, 4])
+async def test_a_native_stream_names_the_auto_model_wherever_it_is_cut(
+    mock_db_pools, mock_log_store, length
+):
+    """Its reads are cut inside lines, and it ends without the last blank line."""
+    events = [
+        {"type": "message_start", "message": {"id": "msg_1", "model": FRONTIER, "content": []}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "message_stop"},
+    ][:length]
+    stream = b"\n\n".join(f"data: {json.dumps(event)}".encode() for event in events)
+
+    async def _stream_messages(_body, **_kwargs):
+        for offset in range(0, len(stream), 20):
+            yield stream[offset : offset + 20]
+
+    gateway = _Gateway(mock_db_pools, mock_log_store, native_frontier=True)
+    gateway.adapters[FRONTIER].stream_messages = _stream_messages
+    gateway.down(MID)
+
+    response = await gateway.post("/v1/messages", _anthropic("auto-balance", stream=True))
+
+    events[0]["message"]["model"] = "auto-balance"
+    received = [json.loads(event.data) for event in SSEParser().feed(response.content)]
+    assert received[:length] == events
 
 
 @pytest.mark.asyncio

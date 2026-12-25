@@ -3,6 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildTimeSiteConfig } from '@/config/site-config';
 
+const preload = vi.hoisted(() => vi.fn());
+vi.mock('react-dom', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('react-dom')>()),
+  preload,
+}));
+
 const state = vi.hoisted(() => ({
   siteConfig: undefined as unknown,
   error: null as Error | null,
@@ -49,28 +55,20 @@ vi.mock('@/config/site-config.server', () => ({
 // The request's language comes from its cookie and `Accept-Language`, which
 // only exist inside a request; `src/lib/i18n/choice.test.ts` covers that
 // resolution, and this file what the layout does with its answer.
-vi.mock('@/lib/i18n/request.server', () => ({
-  requestLocale: async () => state.locale,
-  catalogFor: (locale: string) =>
-    locale === 'zh-CN' ? { 'chrome.header.stats': { source: 'Stats', text: '统计' } } : undefined,
-}));
+vi.mock('@/lib/i18n/request.server', () => ({ requestLocale: async () => state.locale }));
 
 vi.mock('@/components/providers', () => ({
   Providers: ({
     children,
     initialSiteConfig,
-    locale,
-    catalog,
+    ...props
   }: {
     children: React.ReactNode;
     initialSiteConfig: typeof buildTimeSiteConfig;
-    locale: string;
-    catalog?: object;
   }) => (
     <div
       data-initial-app-name={initialSiteConfig.branding.appName}
-      data-locale={locale}
-      data-catalog-slots={catalog ? Object.keys(catalog).length : 0}
+      data-other-props={JSON.stringify(props)}
     >
       {children}
     </div>
@@ -136,6 +134,7 @@ describe('RootLayout runtime identity', () => {
     state.locale = 'en';
     state.nonce = 'request-nonce';
     state.cookies = [];
+    preload.mockClear();
   });
 
   it('propagates configuration failures to the global error boundary before rendering the app', async () => {
@@ -159,8 +158,23 @@ describe('RootLayout runtime identity', () => {
     expect(html).toContain(
       '<html data-module-locale="" data-console-locale="en" class="h-full runtime-font">',
     );
-    // English is the source: no catalog crosses to the client.
-    expect(html).toContain('data-locale="en" data-catalog-slots="0"');
+    // English is the source: there is no catalog to load.
+    expect(preload).not.toHaveBeenCalled();
+  });
+
+  // Every prop of `Providers` is written into the page, where no browser can
+  // keep it for the next one.
+  it('gives a Chinese reader the address of the catalog, not its texts', async () => {
+    state.locale = 'zh-CN';
+    const html = renderToStaticMarkup(await RootLayout({ children: null }));
+
+    expect(preload).toHaveBeenCalledWith(expect.stringMatching(/zh-CN[^/]*\.json$/), {
+      as: 'fetch',
+      crossOrigin: 'anonymous',
+    });
+    expect(html).toContain(
+      `data-other-props="${'{"locale":"zh-CN","moduleLocale":""}'.replaceAll('"', '&quot;')}"`,
+    );
   });
 
   it('renders analytics only when the runtime document enables it', async () => {

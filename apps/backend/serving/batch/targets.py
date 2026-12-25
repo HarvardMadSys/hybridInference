@@ -53,6 +53,7 @@ from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.base import LOGPROB_TOKEN_IDS, logprob_token_ids_refusal
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
+from serving.batch.delivery import Pacer
 from serving.batch.profiles import AnthropicProfile, profile_violation
 from serving.config.batch_routes import (
     BATCH_ROUTE_UNAVAILABLE,
@@ -65,6 +66,7 @@ from serving.config.batch_routes import (
     routes_paused,
 )
 from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import (
     chat_limit_problem,
     messages_limit_problem,
@@ -548,6 +550,17 @@ async def _admit_route_model(
     return canonical, route
 
 
+def check_pacer() -> Pacer:
+    """Return the pacer of a loop that checks a batch's requests, one step for each.
+
+    A check costs what its request holds, so the event loop gets a turn by the
+    bytes checked, not by the number of requests: 128 KiB take 3 to 30 ms, the
+    longer the more messages are in them. A request counts 1 KiB more than it
+    holds, for the part of a check that is the same for every request.
+    """
+    return Pacer(128 * 1024, each=1024)
+
+
 @dataclass(frozen=True)
 class ItemProblem:
     """Why an item was refused, as a value: the stored error and the caller's message."""
@@ -594,8 +607,15 @@ async def _admit_body(target: str, body: Any, ctx: AdmissionContext) -> str:
         TARGET_MESSAGES: messages_limit_problem,
         TARGET_RESPONSES: responses_limit_problem,
     }.get(target)
-    if check_limits is not None and (problem := check_limits(body)) is not None:
-        raise ItemRejected("invalid_request", problem)
+    if check_limits is not None:
+        if (problem := check_limits(body)) is not None:
+            raise ItemRejected("invalid_request", problem)
+        # Each of these endpoints asks this too, before it picks a route. It names
+        # its surfaces as the targets are named.
+        try:
+            parse_reasoning(body, target)
+        except InvalidReasoning as exc:
+            raise ItemRejected("invalid_request", str(exc)) from None
     if target == TARGET_CHAT:
         return await _admit_chat(body, ctx)
     if target == TARGET_COMPLETIONS:

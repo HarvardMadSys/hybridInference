@@ -33,6 +33,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
+from routing.routers import drop_tracebacks
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -76,6 +77,7 @@ from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
     estimate_texts_tokens_bounded,
+    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -852,6 +854,7 @@ class StreamSession:
                     },
                 )
             await self._finalize_failure(exc)
+            drop_tracebacks([exc])
             if self._refusal is not None:
                 # Nothing was sent: say why in the client's terms, naming no
                 # endpoint, rather than as an internal error.
@@ -1324,12 +1327,14 @@ class StreamSession:
 
         A usage chunk the upstream sent is used as reported. The counts an
         adapter read mid-stream and reported to the dispatch record
-        (``dispatch_watch.report_usage``: Gemini's usage metadata) are the
-        upstream's too, but their completion count can trail what the stream
-        relayed, or be missing, so the completion is at least an estimate of the
-        relayed output (``token_utils.with_completion_at_least``; estimated when
-        that raised it). Without either the counts are estimated, as
-        ``/v1/messages`` estimates them for the same case
+        (``dispatch_watch.report_usage``: Gemini's usage metadata, a Claude
+        stream's events) are the upstream's too, but their completion count can
+        trail what the stream relayed, so the completion is at least an estimate
+        of the relayed output (``token_utils.with_completion_at_least``;
+        estimated when that raised it). A Claude stream counts its prompt at the
+        start and its completion only at the end: cut off in between, it is
+        billed the prompt it counted. What the upstream did not count is
+        estimated, as ``/v1/messages`` estimates it for the same case
         (``_resolve_stream_usage``): the prompt from the request (messages, plus
         the tool definitions sent with them), the output from what the stream
         produced before it stopped (content, reasoning, tool calls, and text a
@@ -1344,19 +1349,21 @@ class StreamSession:
         if self._usage_data:
             normalized = normalize_usage(self._usage_data)
             return (normalized if normalized is not None else dict(self._usage_data)), False
-        reported = self._dispatch.reported_usage
-        if reported:
-            normalized = normalize_usage(reported)
-            usage = normalized if normalized is not None else dict(reported)
+        reported = normalize_usage(self._dispatch.reported_usage) or {}
+        if "completion_tokens" in reported:
             # Reasoning text is the reported reasoning count's, when there is one.
-            relayed = self._relayed_output_tokens(reasoning=not usage.get("reasoning_tokens"))
-            return with_completion_at_least(usage, relayed)
-        tool_texts: tuple[str, ...] = ()
-        tools = self._params.get("tools")
-        if isinstance(tools, list) and tools:
-            with suppress(TypeError, ValueError):
-                tool_texts = (json.dumps(tools),)
-        prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
+            relayed = self._relayed_output_tokens(reasoning=not reported.get("reasoning_tokens"))
+            return with_completion_at_least(reported, relayed)
+        prompt_tokens = reported.get("prompt_tokens")
+        if not prompt_tokens:
+            tool_texts: tuple[str, ...] = ()
+            tools = self._params.get("tools")
+            if isinstance(tools, list) and tools:
+                with suppress(TypeError, ValueError):
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
+            prompt_tokens = estimate_prompt_tokens_bounded(
+                self._messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(self._messages))
+            )
         relayed = self._relayed_output_tokens()
         try:
             floor = self._hidden_reasoning_floor()
@@ -1373,6 +1380,7 @@ class StreamSession:
             self._output_floor = floor
         completion_tokens = max(relayed, floor.tokens)
         return {
+            **reported,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,

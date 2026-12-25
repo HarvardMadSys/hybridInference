@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.protocols.request_limits import MAX_MESSAGES
+from serving.protocols.request_limits import MAX_BODY_VALUES, MAX_MESSAGES
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
@@ -330,6 +330,32 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
     assert r.json()["error"]["message"] == (
         f"Too many input items: {MAX_MESSAGES + 1}, at most {MAX_MESSAGES}"
     )
+
+
+@pytest.mark.asyncio
+async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_counted(
+    responses_client,
+):
+    """Two turns, each within the bound: the second continues the first, which the store keeps."""
+
+    def call(call_id: str) -> dict[str, Any]:
+        arguments = json.dumps({"rows": [0] * (MAX_BODY_VALUES // 3)})
+        return {"type": "function_call", "call_id": call_id, "name": "f", "arguments": arguments}
+
+    async def ask(**fields: Any):
+        body = {"model": TEXT_MODEL, **fields}
+        return await responses_client.post("/v1/responses", json=body, headers=_auth())
+
+    first = await ask(input=[call("c1")])
+    assert first.status_code == 200
+    TextAdapter.last_messages = []
+    second = await ask(input=[call("c2")], previous_response_id=first.json()["id"])
+
+    assert second.status_code == 413
+    error = second.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
+    assert TextAdapter.last_messages == []
 
 
 @pytest.mark.asyncio

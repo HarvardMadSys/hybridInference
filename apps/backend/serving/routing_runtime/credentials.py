@@ -20,12 +20,12 @@ from .provider_specs import (
     config_route_provider_labels,
     configured_provider_specs,
 )
-from .snapshot import SnapshotStamp, has_async_store_method
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .bundle import PublishedModelBundle
+    from .snapshot import SnapshotStamp
 
 __all__ = [
     "ResolvedCredentials",
@@ -134,6 +134,17 @@ async def load_unsynced_provider(op_store: Any, provider: str) -> None:
     provider_registry.register_provider_definition(row)
 
 
+async def _shared_db_keys(
+    op_store: Any, key_provider: str, bound_db_key_ids: frozenset[str] | set[str] | None
+) -> list[str]:
+    """Return the provider's active keys that no route has taken for itself."""
+    if bound_db_key_ids is None:
+        bound_db_key_ids = await dynamic_keys._list_route_bound_db_key_ids(op_store)
+    return list(
+        await op_store.list_provider_keys_full(key_provider, exclude_ids=set(bound_db_key_ids))
+    )
+
+
 async def resolve_route_credentials(
     op_store: Any,
     *,
@@ -154,29 +165,22 @@ async def resolve_route_credentials(
             key_provider=key_provider,
         )
 
-    env_min_roles: dict[str, str] | None = None
-    db_min_roles: dict[str, str] | None = None
-    if has_async_store_method(op_store, "list_provider_env_key_min_roles"):
-        try:
-            env_min_roles = dict(await op_store.list_provider_env_key_min_roles(key_provider))
-        except Exception as exc:
-            raise RoutingUnavailableError(
-                f"Failed to read env key tier reservations for {key_provider}: {exc}"
-            ) from exc
-    if has_async_store_method(op_store, "list_provider_key_min_roles"):
-        try:
-            db_min_roles = dict(await op_store.list_provider_key_min_roles(key_provider))
-        except Exception as exc:
-            raise RoutingUnavailableError(
-                f"Failed to read DB key tier reservations for {key_provider}: {exc}"
-            ) from exc
-
-    has_disabled_env_api = has_async_store_method(op_store, "list_disabled_provider_env_key_hashes")
     try:
-        disabled_hashes = (
-            set(await op_store.list_disabled_provider_env_key_hashes(key_provider))
-            if has_disabled_env_api
-            else set()
+        env_min_roles = dict(await op_store.list_provider_env_key_min_roles(key_provider))
+    except Exception as exc:
+        raise RoutingUnavailableError(
+            f"Failed to read env key tier reservations for {key_provider}: {exc}"
+        ) from exc
+    try:
+        db_min_roles = dict(await op_store.list_provider_key_min_roles(key_provider))
+    except Exception as exc:
+        raise RoutingUnavailableError(
+            f"Failed to read DB key tier reservations for {key_provider}: {exc}"
+        ) from exc
+
+    try:
+        disabled_hashes = frozenset(
+            await op_store.list_disabled_provider_env_key_hashes(key_provider)
         )
     except Exception as exc:
         raise RoutingUnavailableError(
@@ -184,26 +188,7 @@ async def resolve_route_credentials(
         ) from exc
     try:
         active_db_list = list(await op_store.list_provider_keys_full(key_provider))
-        if bound_db_key_ids is not None:
-            bound_ids = set(bound_db_key_ids)
-        elif has_async_store_method(
-            op_store, "list_all_provider_route_configs"
-        ) and has_async_store_method(op_store, "list_all_provider_route_candidates"):
-            bound_ids = set(await dynamic_keys._list_route_bound_db_key_ids(op_store))
-        else:
-            bound_ids = set()
-        excluded_key_ids = bound_ids
-        try:
-            shared_db_list = list(
-                await op_store.list_provider_keys_full(
-                    key_provider,
-                    exclude_ids=excluded_key_ids,
-                )
-            )
-        except TypeError:
-            if bound_ids and api_key_id is None:
-                raise
-            shared_db_list = list(active_db_list)
+        shared_db_list = await _shared_db_keys(op_store, key_provider, bound_db_key_ids)
     except Exception as exc:
         raise RoutingUnavailableError(
             f"Failed to load provider keys for {key_provider}: {exc}"
@@ -211,7 +196,6 @@ async def resolve_route_credentials(
 
     active_db_set = frozenset(active_db_list)
     shared_db_set = frozenset(shared_db_list)
-    authoritative_disabled_hashes = frozenset(disabled_hashes) if has_disabled_env_api else None
     configured_provider_env = tuple(
         _unique_strings(
             [k for k in dynamic_keys.configured_env_keys_for_provider(key_provider) if k.strip()]
@@ -224,8 +208,7 @@ async def resolve_route_credentials(
     for raw in all_env_candidates:
         h = dynamic_keys.env_key_hash(raw)
         if h in disabled_hashes or (
-            (respect_live_disabled_cache or not has_disabled_env_api)
-            and dynamic_keys.is_env_key_disabled(key_provider, h)
+            respect_live_disabled_cache and dynamic_keys.is_env_key_disabled(key_provider, h)
         ):
             continue
         active_env.append(raw)
@@ -245,7 +228,7 @@ async def resolve_route_credentials(
                     owned_env_keys=configured_provider_env,
                     active_db_keys=active_db_set,
                     shared_db_keys=shared_db_set,
-                    disabled_env_hashes=authoritative_disabled_hashes,
+                    disabled_env_hashes=disabled_hashes,
                     provider_serves_without_key=True,
                     staged_env_tiers=env_min_roles,
                     staged_db_tiers=db_min_roles,
@@ -260,7 +243,7 @@ async def resolve_route_credentials(
                     owned_env_keys=configured_provider_env,
                     active_db_keys=active_db_set,
                     shared_db_keys=shared_db_set,
-                    disabled_env_hashes=authoritative_disabled_hashes,
+                    disabled_env_hashes=disabled_hashes,
                     provider_serves_without_key=False,
                     staged_env_tiers=env_min_roles,
                     staged_db_tiers=db_min_roles,
@@ -275,7 +258,7 @@ async def resolve_route_credentials(
             owned_env_keys=configured_provider_env,
             active_db_keys=active_db_set,
             shared_db_keys=shared_db_set,
-            disabled_env_hashes=authoritative_disabled_hashes,
+            disabled_env_hashes=disabled_hashes,
             staged_env_tiers=env_min_roles,
             staged_db_tiers=db_min_roles,
         )
@@ -291,7 +274,7 @@ async def resolve_route_credentials(
                     owned_env_keys=(raw,),
                     active_db_keys=active_db_set,
                     shared_db_keys=shared_db_set,
-                    disabled_env_hashes=authoritative_disabled_hashes,
+                    disabled_env_hashes=disabled_hashes,
                     staged_env_tiers=env_min_roles,
                     staged_db_tiers=db_min_roles,
                 )
@@ -307,7 +290,7 @@ async def resolve_route_credentials(
                         owned_env_keys=(raw,),
                         active_db_keys=active_db_set,
                         shared_db_keys=shared_db_set,
-                        disabled_env_hashes=authoritative_disabled_hashes,
+                        disabled_env_hashes=disabled_hashes,
                         staged_env_tiers=env_min_roles,
                         staged_db_tiers=db_min_roles,
                     )
@@ -334,7 +317,7 @@ async def resolve_route_credentials(
             bound_db_keys=(raw_key,),
             active_db_keys=active_db_set,
             shared_db_keys=shared_db_set,
-            disabled_env_hashes=authoritative_disabled_hashes,
+            disabled_env_hashes=disabled_hashes,
             staged_env_tiers=env_min_roles,
             staged_db_tiers=db_min_roles,
         )
@@ -347,7 +330,7 @@ async def resolve_route_credentials(
         bound_db_keys=(raw_key,),
         active_db_keys=active_db_set,
         shared_db_keys=shared_db_set,
-        disabled_env_hashes=authoritative_disabled_hashes,
+        disabled_env_hashes=disabled_hashes,
         staged_env_tiers=env_min_roles,
         staged_db_tiers=db_min_roles,
     )
@@ -360,39 +343,13 @@ async def stage_provider_credential_state(
     bound_db_key_ids: frozenset[str] | None,
 ) -> ResolvedCredentials | None:
     """Stage authoritative DB credential revocations/restorations for catalog endpoints."""
-    if (
-        op_store is None
-        or not key_provider
-        or not has_async_store_method(op_store, "list_provider_keys_full")
-        or not has_async_store_method(op_store, "list_disabled_provider_env_key_hashes")
-    ):
+    if op_store is None or not key_provider:
         return None
-    env_min_roles: dict[str, str] | None = None
-    db_min_roles: dict[str, str] | None = None
-    if has_async_store_method(op_store, "list_provider_env_key_min_roles"):
-        env_min_roles = dict(await op_store.list_provider_env_key_min_roles(key_provider))
-    if has_async_store_method(op_store, "list_provider_key_min_roles"):
-        db_min_roles = dict(await op_store.list_provider_key_min_roles(key_provider))
+    env_min_roles = dict(await op_store.list_provider_env_key_min_roles(key_provider))
+    db_min_roles = dict(await op_store.list_provider_key_min_roles(key_provider))
     disabled_hashes = frozenset(await op_store.list_disabled_provider_env_key_hashes(key_provider))
     active_db_list = list(await op_store.list_provider_keys_full(key_provider))
-    if bound_db_key_ids is not None:
-        bound_ids = set(bound_db_key_ids)
-    elif has_async_store_method(
-        op_store, "list_all_provider_route_configs"
-    ) and has_async_store_method(op_store, "list_all_provider_route_candidates"):
-        bound_ids = set(await dynamic_keys._list_route_bound_db_key_ids(op_store))
-    else:
-        bound_ids = set()
-    excluded_key_ids = bound_ids
-    try:
-        shared_db_list = list(
-            await op_store.list_provider_keys_full(
-                key_provider,
-                exclude_ids=excluded_key_ids,
-            )
-        )
-    except TypeError:
-        shared_db_list = list(active_db_list)
+    shared_db_list = await _shared_db_keys(op_store, key_provider, bound_db_key_ids)
     configured_provider_env = tuple(
         _unique_strings(
             [k for k in dynamic_keys.configured_env_keys_for_provider(key_provider) if k.strip()]

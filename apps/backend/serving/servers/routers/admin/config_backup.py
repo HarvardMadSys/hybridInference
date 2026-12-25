@@ -46,9 +46,11 @@ from serving.config.provider_labels import (
     DISPLAY_NAME_SETTING_PREFIX,
     provider_from_display_name_setting_key,
 )
+from serving.config.provider_names import current_provider_name
 from serving.config.route_states import RouteState
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
+    read_setting,
     runtime_setting_security_relevant,
 )
 
@@ -178,8 +180,9 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 # guards too), these keys and the keys under these prefixes: a runtime
 # model's required role, an alert type's mute, and the experiments and their
 # global settings, which run users' requests again in shadow. The plan also
-# lists a change to who may use a model or a provider key, and to where and how
-# a route sends requests and keys (:func:`_restore_plan`).
+# lists a change to who may use a model or a provider key, the return of a
+# removed environment key, and a change to where and how a route sends requests
+# and keys (:func:`_restore_plan`).
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
@@ -237,36 +240,17 @@ async def _call_store(
     return default
 
 
-def _validate_runtime_setting_string(key: str, raw: str) -> str:
-    entry = RUNTIME_SETTINGS_REGISTRY[key]
-    expected_type = str(entry["type"])
-    if expected_type == "bool":
-        normalized = raw.strip().lower()
-        if normalized not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
-            raise ValueError(f"Setting '{key}' expects a boolean value")
-        return expected_type
-    if expected_type == "int":
-        try:
-            num: int | float = int(raw.strip())
-        except ValueError as exc:
-            raise ValueError(f"Setting '{key}' expects an integer value") from exc
-    elif expected_type == "float":
-        try:
-            num = float(raw.strip())
-        except ValueError as exc:
-            raise ValueError(f"Setting '{key}' expects a numeric value") from exc
-        if not math.isfinite(num):
-            raise ValueError(f"Setting '{key}' expects a finite numeric value")
-    else:
-        return expected_type
-
-    lo = entry.get("min")
-    hi = entry.get("max")
-    if lo is not None and num < lo:
-        raise ValueError(f"Setting '{key}' value {num} is below min ({lo})")
-    if hi is not None and num > hi:
-        raise ValueError(f"Setting '{key}' value {num} is above max ({hi})")
-    return expected_type
+async def _removed_env_keys(
+    op_store: Any, disabled: list[tuple[str, str, str]]
+) -> set[tuple[str, str]]:
+    """The ``(provider, key_hash)`` of the *disabled* environment keys that were removed."""
+    return {
+        (provider, str(key_hash))
+        for provider in {str(row[0]) for row in disabled}
+        for key_hash in await _call_store(
+            op_store, "list_removed_provider_env_key_hashes", provider, default=()
+        )
+    }
 
 
 def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | None, str]:
@@ -303,14 +287,11 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
 
     if key in RUNTIME_SETTINGS_REGISTRY:
         try:
-            expected_type = _validate_runtime_setting_string(key, value)
+            typed = read_setting(key, value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if expected_type == "bool":
-            # Stored the way the admin API writes it, not as the word the backup
-            # held: a reader that missed ``on`` read user_auth_enabled as false.
-            value = str(value.strip().lower() in {"true", "1", "yes", "on"})
-        return key, value, expected_type
+        # Stored the way the admin API writes it, not as the word the backup held.
+        return key, str(typed), RUNTIME_SETTINGS_REGISTRY[key]["type"]
 
     if key.startswith(MODEL_ROUTEWISE_SETTING_PREFIX):
         if _parse_model_setting_key is not None and _coerce_setting_value is not None:
@@ -321,10 +302,10 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
                 )
             routewise_key, _model_id = parsed
             try:
-                _coerce_setting_value(routewise_key, value)
+                typed = _coerce_setting_value(routewise_key, value)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
-            return key, value, str(RUNTIME_SETTINGS_REGISTRY[routewise_key]["type"])
+            return key, str(typed), str(RUNTIME_SETTINGS_REGISTRY[routewise_key]["type"])
         return key, value, value_type
 
     if key.startswith(MODEL_OFFLOAD_ROUTE_SETTING_PREFIX):
@@ -658,11 +639,13 @@ async def _build_backup(
         "list_all_disabled_provider_env_keys",
         default=[],
     )
+    removed_env_keys = await _removed_env_keys(op_store, disabled_env_rows)
     disabled_provider_env_keys = [
         ConfigBackupDisabledEnvKey(
             provider=str(provider),
             key_hash=str(key_hash),
             key_prefix=str(key_prefix),
+            removed=(str(provider), str(key_hash)) in removed_env_keys,
         )
         for provider, key_hash, key_prefix in disabled_env_rows
     ]
@@ -1021,7 +1004,9 @@ def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_ty
     current_base_url = str(current.get("base_url") or "")
     return (
         current_base_url != target.base_url
-        or str(current.get("provider") or "") != target.provider
+        # A backup from before a kind was given to a provider holds the kind's name.
+        or current_provider_name(str(current.get("provider") or ""))
+        != current_provider_name(target.provider)
         or current.get("api_key_id") != target.api_key_id
         or _normalized_backup_deployment_classification(
             current.get("deployment_type"),
@@ -1078,6 +1063,19 @@ async def _changed_route_targets(
     return changed
 
 
+def _target_route_states(payload: ConfigBackupPayload) -> dict[tuple[str, str], RouteState]:
+    """The disabled and deleted routes after a restore of *payload*, by model and route id.
+
+    The restore and its check of the routes it brings back both read them here:
+    of two such entries for one route, the last one counts.
+    """
+    return {
+        (s.model_id, s.route_id): RouteState(disabled=s.disabled, removed=s.removed)
+        for s in payload.provider_route_states
+        if s.disabled or s.removed
+    }
+
+
 async def _moved_routes(
     payload: ConfigBackupPayload, op_store: Any, services: Any
 ) -> list[tuple[str, Any]]:
@@ -1095,7 +1093,7 @@ async def _moved_routes(
         if row.get("removed")
     }
     brought_back = deleted - {
-        (s.model_id, s.route_id) for s in payload.provider_route_states if s.removed
+        key for key, state in _target_route_states(payload).items() if state.removed
     }
     moved: list[tuple[str, Any]] = []
     for domain, method, routes in (
@@ -1253,6 +1251,20 @@ def _restored_without_key(payload: ConfigBackupPayload) -> set[str]:
     }
 
 
+def _target_disabled_env_keys(
+    payload: ConfigBackupPayload,
+) -> dict[tuple[str, str], ConfigBackupDisabledEnvKey]:
+    """The environment keys that a restore of *payload* leaves disabled, by provider and hash.
+
+    The restore and the changes it asks to confirm both read them here: of two
+    entries for one key, the last one counts.
+    """
+    return {
+        (item.provider.strip(), item.key_hash.strip()): item
+        for item in payload.disabled_provider_env_keys
+    }
+
+
 async def _restore_labels(
     payload: ConfigBackupPayload, op_store: Any, summary: app_config.RestoreSummary
 ) -> tuple[list[str], list[str]]:
@@ -1311,6 +1323,22 @@ async def _restore_labels(
         after = target_env_roles.get(env_key, ("", "free"))
         if before[1] != after[1]:
             changes.add(f"provider_env_key_min_roles:{env_key[0]}/{after[0] or before[0]}")
+
+    # Admin turns a removed environment key on only once it is set again. A backup
+    # that would serve it, or list it as merely disabled, undoes the removal.
+    disabled_env_keys = await _call_store(
+        op_store, "list_all_disabled_provider_env_keys", default=[]
+    )
+    returning = await _removed_env_keys(op_store, disabled_env_keys) - {
+        env_key
+        for env_key, item in _target_disabled_env_keys(payload).items()
+        if item.removed is not False
+    }
+    for provider, key_hash, prefix in disabled_env_keys:
+        if (provider, key_hash) not in returning:
+            continue
+        if key_hash not in dynamic_keys.configured_env_key_hashes(provider):
+            changes.add(f"disabled_provider_env_keys:{provider}/{prefix}")
 
     current_defs = {
         defn.provider: defn
@@ -1578,10 +1606,7 @@ async def _apply_operational_and_batch_stores(
             "list_all_disabled_provider_env_keys",
             default=[],
         )
-        target_disabled_env = {
-            (item.provider.strip(), item.key_hash.strip()): item
-            for item in payload.disabled_provider_env_keys
-        }
+        target_disabled_env = _target_disabled_env_keys(payload)
         for provider, key_hash, _prefix in current_disabled_env:
             if (str(provider), str(key_hash)) not in target_disabled_env:
                 await _call_store(
@@ -1590,6 +1615,7 @@ async def _apply_operational_and_batch_stores(
                     str(provider),
                     str(key_hash),
                 )
+        removed_env_keys = await _removed_env_keys(op_store, current_disabled_env)
         for (provider, key_hash), item in target_disabled_env.items():
             await _call_store(
                 op_store,
@@ -1598,6 +1624,9 @@ async def _apply_operational_and_batch_stores(
                 key_hash=key_hash,
                 key_prefix=item.key_prefix,
                 disabled_by=admin_id,
+                removed=(provider, key_hash) in removed_env_keys
+                if item.removed is None
+                else item.removed,
             )
 
         # 5. provider_env_key_min_roles
@@ -1656,11 +1685,7 @@ async def _apply_operational_and_batch_stores(
             )
             for row in current_route_state_rows
         }
-        target_route_states = {
-            (s.model_id, s.route_id): RouteState(disabled=s.disabled, removed=s.removed)
-            for s in payload.provider_route_states
-            if s.disabled or s.removed
-        }
+        target_route_states = _target_route_states(payload)
         for key in current_route_states:
             if key not in target_route_states:
                 await _call_store(

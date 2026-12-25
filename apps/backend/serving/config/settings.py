@@ -263,7 +263,8 @@ class Settings(BaseSettings):
     # on this path is the larger cost of the two. Set false to spend nothing.
     auth_failure_identify_caller: bool = True
 
-    # Cloudflare Turnstile (signup captcha). The console has its own site key.
+    # Cloudflare Turnstile, the captcha of email sign-up and of each request for
+    # an SMS code. The console has its own site key.
     turnstile_secret_key: str = ""
 
     # Email (optional). Provider names are validated against the built-in
@@ -617,6 +618,8 @@ class Settings(BaseSettings):
         case_sensitive = False
         # Allow extra fields for forward compatibility
         extra = "ignore"
+        # An error between settings would quote part of all their values, secrets included.
+        hide_input_in_errors = True
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod

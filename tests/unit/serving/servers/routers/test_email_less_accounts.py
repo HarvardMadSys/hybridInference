@@ -96,7 +96,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
     store.get_organization_membership = AsyncMock(return_value=None)
     store.set_user_avatar = AsyncMock()
     store.create_session = AsyncMock(return_value=True)
-    store.rotate_session = AsyncMock()
+    store.touch_session = AsyncMock()
     # No account here has an authenticator app, so each confirms by password.
     store.get_session_two_factor = AsyncMock(return_value=None)
     store.get_two_factor = AsyncMock(return_value=None)
@@ -170,7 +170,7 @@ async def client(op_store: MagicMock, db_pools: MagicMock, monkeypatch):
 
 
 def _admin_headers() -> dict[str, str]:
-    token, _jti = create_access_token(
+    token = create_access_token(
         user_id=ADMIN_ID, email=None, session_id="sess", is_admin=True, role="admin"
     )
     return {"Authorization": f"Bearer {token}"}
@@ -178,7 +178,7 @@ def _admin_headers() -> dict[str, str]:
 
 class TestJwt:
     def test_email_claim_is_empty_without_an_email(self):
-        token, _jti = create_access_token(user_id=ADMIN_ID, email=None, role="admin")
+        token = create_access_token(user_id=ADMIN_ID, email=None, role="admin")
         claims = jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
         assert claims["email"] == ""
         assert claims["sub"] == ADMIN_ID

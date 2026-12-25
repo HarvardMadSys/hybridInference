@@ -210,6 +210,10 @@ instance hold (the limits are constants in
   change: at most 100,000 points, 512 MiB of vectors, 256 MiB of payload and
   256 points an upsert, and no exact search, `hnsw_ef` past 512 or more than
   1000 results a query;
+- strict mode counts neither the points a read names by id nor its examples,
+  so the proxy does: at most 1000 ids, and at most 100 examples (`positive`
+  and `negative` together) to recommend from. A point or a vector
+  (`with_vector`) that a read names more than once is forwarded once;
 - a payload update names its points by id, sets their payload rather than a
   path inside it (a `key`, which can name every element of an array), and
   writes at most 4 MiB; a collection has at most 16 payload indexes, of the

@@ -34,9 +34,11 @@ the request is attributed to the presented key. The access check
 (:func:`serving.model_access.model_access_denial`) reads that name and never
 sees the secret.
 
-**A reservation offers the model through its applications, and nowhere else.**
-A reserved model is refused to every other caller: another API key of the same
-account, the console's own session, an inference grant, an anonymous caller.
+**A reservation offers the model through its applications, and to administrators.**
+An administrator reaches every reserved model with any of their credentials, so
+that whoever runs the deployment can see and try what it serves. A reserved
+model is refused to every other caller: another API key of the same account, the
+console's own session, an inference grant, an anonymous caller.
 The application's requests are not held to the role the model requires, so a
 model kept for internal accounts everywhere else is offered to every user of
 the application; removing the reservation returns it to its role. Every other
@@ -56,6 +58,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from serving.config.app_config import config_value
+from serving.config.settings import has_role
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -201,7 +204,7 @@ def _parse(raw: str) -> dict[str, frozenset[str]]:
                 "reserved_model_without_application",
                 extra={
                     "reason": f"{ENV_RESERVED_MODELS} reserves {model!r} for no application; "
-                    "no caller can use it"
+                    "only administrators can use it"
                 },
             )
     return {model: frozenset(applications) for model, applications in reserved.items()}
@@ -360,15 +363,28 @@ def is_model_reserved_for(canonical_model_id: str, user_ctx: Mapping[str, Any] |
     return isinstance(application, str) and application.lower() in applications
 
 
+def _is_administrator(user_ctx: Mapping[str, Any] | None) -> bool:
+    """Whether the caller is signed in as an administrator.
+
+    With user authentication off, every anonymous caller's context says
+    ``role: admin`` and ``authenticated: False``: that is nobody in particular,
+    and a reservation still holds for them. A console session's context has no
+    ``authenticated`` at all.
+    """
+    if not user_ctx or user_ctx.get("authenticated") is False:
+        return False
+    return has_role(user_ctx.get("role") or "free", "admin")
+
+
 def is_model_reserved_from(canonical_model_id: str, user_ctx: Mapping[str, Any] | None) -> bool:
     """Return True if the model is reserved for applications the request does not come from.
 
     False for a model no entry names. For a reserved one, the request must come
-    from one of the model's applications (:func:`requesting_application`); any
-    other caller is refused.
+    from one of the model's applications (:func:`requesting_application`) or
+    from an administrator; any other caller is refused.
     """
     applications = reserved_models().get(canonical_model_id)
-    if applications is None:
+    if applications is None or _is_administrator(user_ctx):
         return False
     application = (user_ctx or {}).get(KEY_APPLICATION_KEY)
     return not isinstance(application, str) or application.lower() not in applications

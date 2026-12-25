@@ -21,7 +21,7 @@ _SMALL_LAYOUT = {"direct_models": ["glm-4.6", "qwen3.6-35b"], "e2e_models": []}
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
@@ -45,7 +45,6 @@ async def _preferences(database: str) -> dict[str, dict]:
 
 
 async def test_only_an_oversized_layout_goes_and_every_other_entry_stays(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
     await _users(
         scratch,
         huge={

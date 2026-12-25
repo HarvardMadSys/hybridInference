@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import tracemalloc
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -179,6 +180,35 @@ def test_an_ignored_large_field_is_not_stored(status: int) -> None:
     assert stored["metadata"] == {"user_id": "u1", "payload_truncated": True}
     assert row["request_payload"] == original_payload
     assert row["metadata"] == {"user_id": "u1"}
+
+
+@pytest.mark.parametrize(
+    "number",
+    [10**3999, -(10**3999), 1e300, 1e-300],
+    ids=["integer", "negative integer", "large float", "small float"],
+)
+def test_a_long_number_counts_the_characters_the_database_writes(number: float) -> None:
+    written = len(format(Decimal(repr(number)), "f"))
+    numbers = [number] * (2 * REJECTED_LOG_MAX_CHARS // written)
+
+    refused = bound_log_payload({**_row(404), "request_payload": {"seed": 7, "pad": numbers}})
+    body = refused["request_payload"]
+    kept = [item for item in body["pad"] if item != "…"]
+    assert body["seed"] == 7
+    assert set(kept) == {number}
+    assert len(kept) * written < 1.01 * REJECTED_LOG_MAX_CHARS
+    assert refused["metadata"]["payload_truncated"] is True
+
+    served = bound_log_payload(_served(pad=numbers, n=1))
+    assert list(served["request_payload"]) == ["model", "messages", "max_tokens", "n"]
+    assert served["metadata"]["payload_truncated"] is True
+
+
+def test_an_ordinary_number_counts_four_characters() -> None:
+    numbers = [0, 1, -1, 0.7, -9.9e-7, 1e15, 1_766_000_000_000, 2**63 - 1, 2**64 - 1, True, None]
+    # Two for the list, and a separator after each.
+    assert json_size_within(numbers, 1000) == 2 + 5 * len(numbers)
+    assert bounded_json(numbers, 2 + 10 * len(numbers)) == (numbers, False)
 
 
 def test_fields_outside_the_conversation_share_one_budget_smallest_first() -> None:

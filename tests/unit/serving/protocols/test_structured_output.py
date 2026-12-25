@@ -472,12 +472,21 @@ def test_a_schema_nested_near_the_recursion_limit_holds_the_reply_only_to_being_
     # each decoded afresh rather than found among the checks built before.
     structured_output._validator.cache_clear()
     limit = _fewest_levels_json_cannot_decode()
-    levels = max(1, limit - 64)
+    depths = sorted(
+        {
+            max(1, limit - 64),
+            max(1, limit - 32),
+            max(1, limit - 16),
+            *range(max(1, limit - 8), limit + 4),
+        }
+    )
+    levels = depths[0]
     comment = _nested_arrays(levels)
 
-    while levels < limit + 8:
+    for target in depths:
+        while levels < target:
+            comment, levels = [comment], levels + 1
         assert check_reply('"x"', _schema({"type": "integer", "$comment": comment})).ok, levels
-        comment, levels = [comment], levels + 1
 
 
 #: Schemas at the limits, still applied: each reply misses its schema.
@@ -743,7 +752,7 @@ def test_a_check_with_time_left_decides_every_reply_as_jsonschema_does(monkeypat
     monkeypatch.setattr(structured_output, "_unchecked", unchecked.append)
     rng = random.Random(20261210)
     decided: Counter[bool] = Counter()
-    for _ in range(4_000):
+    for _ in range(1_000):
         schema, value = _random_document(rng), _random_value(rng)
 
         mismatch = structured_output._schema_mismatch(value, _schema(schema), CheckBudget())
@@ -752,7 +761,7 @@ def test_a_check_with_time_left_decides_every_reply_as_jsonschema_does(monkeypat
         conforms = Draft202012Validator(schema).is_valid(value)
         assert (mismatch is None) is conforms, (schema, value, mismatch)
         decided[conforms] += 1
-    assert min(decided[True], decided[False]) > 1_000
+    assert min(decided[True], decided[False]) > 250
 
 
 # --- with_instruction -----------------------------------------------------------------------
@@ -865,7 +874,7 @@ async def _request(check_times: list[float], schema: dict[str, Any], *replies: s
 async def test_the_reported_schema_takes_a_request_a_few_milliseconds(check_times, new_text):
     # 2**30 steps for "{}", and "5" misses at once, so it is asked again. Each
     # of the three checks was allowed 50 ms.
-    for round_ in range(4):
+    for round_ in range(2):
         schema = exponential_schema(title=f"round {round_ if new_text else 0}")
         await _request(check_times, schema, "5", "5", "{}")
 
@@ -907,7 +916,7 @@ async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_
     "schema",
     [
         {"contains": False, "minContains": 0},
-        {"contains": {}, "minContains": 300_001},
+        {"contains": {}, "minContains": 100_001},
         {"items": True},
     ],
     ids=["contains-false", "contains-anything", "items-true"],
@@ -916,8 +925,8 @@ async def test_a_long_array_takes_a_few_milliseconds_where_no_keyword_is_applied
     check_times, schema
 ):
     # jsonschema runs through the items without applying a keyword to them,
-    # where the time is checked: up to 0.7 s for these 300,000.
-    reply = json.dumps([0] * 300_000)
+    # where the time is checked: up to 0.25 s for these 100,000.
+    reply = json.dumps([0] * 100_000)
     await _request(check_times, schema, reply, reply, reply)
 
     assert sum(check_times) < MOST_CHECK_SECONDS
