@@ -32,14 +32,12 @@ from serving.servers.deps import (
     user_audit_actor,
 )
 from serving.servers.routers.user_routes import _canonical_allowlist
-from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
     from pydantic import BaseModel
 
-logger = get_logger(__name__)
 router = APIRouter(prefix="/user/projects", tags=["User Dashboard"])
 
 _MAX_PROJECTS = 100

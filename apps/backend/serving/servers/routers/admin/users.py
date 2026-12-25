@@ -79,7 +79,6 @@ from serving.schemas_admin import (
     UserAskQuestionFraction,
     UserAutomationScore,
     UserCostHistoryPoint,
-    UserCostHistoryResponse,
     UserDetailResponse,
     UserFilterProvider,
     UserListItem,
@@ -795,35 +794,6 @@ async def admin_get_users_summary(
         top_spenders_today=_card(raw["top_spenders_today"]),
         anomalies=_card(raw["anomalies"]),
         near_quota=_card(raw["near_quota"]),
-    )
-
-
-@router.get("/users/{user_id}/cost-history", response_model=UserCostHistoryResponse)
-async def admin_get_user_cost_history(
-    user_id: str,
-    days: int = 7,
-    admin_id: str = Depends(verify_admin_access),
-    op_store=Depends(get_operational_store),
-) -> UserCostHistoryResponse:
-    """Daily cost history for a single user (1..90 days, default 7)."""
-    if not op_store:
-        raise HTTPException(500, "Database not configured")
-    if days < 1 or days > 90:
-        raise HTTPException(422, "days must be between 1 and 90")
-
-    raw = await op_store.get_user_cost_history(user_id, days=days)
-    return UserCostHistoryResponse(
-        user_id=user_id,
-        days=days,
-        points=[
-            UserCostHistoryPoint(
-                day=p["day"],
-                cost_usd=Decimal(str(p["cost_usd"])),
-                requests=p["requests"],
-                **primary_amounts(p),
-            )
-            for p in raw
-        ],
     )
 
 

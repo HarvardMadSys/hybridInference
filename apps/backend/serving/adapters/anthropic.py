@@ -34,7 +34,6 @@ from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
-from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
 if TYPE_CHECKING:
@@ -59,8 +58,6 @@ from .claude_format import (
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
 from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
-
-logger = get_logger(__name__)
 
 
 def _feed(parser: SSEParser, raw: bytes) -> list[SSEMessage]:

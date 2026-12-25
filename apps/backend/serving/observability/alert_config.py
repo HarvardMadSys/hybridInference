@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from typing import Any, Literal
 
@@ -10,8 +9,6 @@ from pydantic import BaseModel, Field
 
 from serving.config.app_config import config_value
 from serving.config.app_config_registry import static_entry
-
-log = logging.getLogger(__name__)
 
 _ENV_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
 

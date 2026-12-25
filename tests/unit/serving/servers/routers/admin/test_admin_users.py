@@ -1107,39 +1107,6 @@ async def test_hard_delete_keeps_claim_when_fence_exists_after_failure(admin_cli
 
 
 @pytest.mark.asyncio
-async def test_get_user_cost_history_route(admin_client):
-    """GET /admin/users/{id}/cost-history returns daily points."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_cost_history = AsyncMock(
-        return_value=[
-            {"day": "2025-06-14", "cost_usd": Decimal("1.50"), "requests": 3},
-            {"day": "2025-06-15", "cost_usd": Decimal("2.00"), "requests": 5},
-        ]
-    )
-
-    resp = await client.get("/admin/users/u1/cost-history?days=7", headers=AUTH)
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["user_id"] == "u1"
-    assert body["days"] == 7
-    assert len(body["points"]) == 2
-    assert body["points"][0]["day"] == "2025-06-14"
-    op_store.get_user_cost_history.assert_awaited_once_with("u1", days=7)
-
-
-@pytest.mark.asyncio
-async def test_get_user_cost_history_validates_days(admin_client):
-    """days outside 1..90 returns 422."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_cost_history = AsyncMock(return_value=[])
-    resp = await client.get("/admin/users/u1/cost-history?days=0", headers=AUTH)
-    assert resp.status_code == 422
-    resp = await client.get("/admin/users/u1/cost-history?days=91", headers=AUTH)
-    assert resp.status_code == 422
-
-
-@pytest.mark.asyncio
 async def test_get_bulk_cost_history_route(admin_client):
     """GET /admin/users/cost-history?user_ids=a,b returns one block per user."""
     client, op_store, _log_store, _log = admin_client
