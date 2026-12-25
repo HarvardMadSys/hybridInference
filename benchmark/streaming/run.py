@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -60,6 +61,39 @@ from benchmark.common.report import (
     build_streaming_trial_record,
     write_run_bundle,
 )
+
+
+class _QueueDepthPoller:
+    """Poll gateway ``/__bench__/progress`` during a streaming trial to observe steady-state queue depth."""
+
+    def __init__(self, gw_url: str, *, interval_sec: float = 1.0) -> None:
+        self._gw_url = gw_url
+        self._interval_sec = max(0.25, interval_sec)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0 = 0.0
+        self._samples: list[tuple[float, int]] = []
+
+    def start(self) -> None:
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval_sec):
+            try:
+                prog = harness._http_json(f"{self._gw_url}/__bench__/progress", timeout=2.0)
+                queued = (prog.get("logs") or {}).get("queued")
+                if isinstance(queued, int) and not isinstance(queued, bool):
+                    self._samples.append((time.monotonic() - self._t0, queued))
+            except OSError:
+                continue
+
+    def stop(self, *, win_start: float, win_end: float) -> list[int]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        return [q for elapsed, q in self._samples if win_start <= elapsed < win_end]
 
 
 def _wait_idle(
@@ -690,6 +724,8 @@ async def _snapshot_streaming_post_trial_async(
             dict(r)
             for r in await conn.fetch(
                 """SELECT request_id, user_id,
+                key_id AS col_key_id,
+                project_id AS col_project_id,
                 metadata->>'api_key_id' AS kid,
                 metadata->>'project_id' AS project_id,
                 coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
@@ -947,6 +983,8 @@ def run_from_spec(
                     )
                     poller = harness._RssPoller(gw_proc.pid, interval_sec=obs.sample_interval_sec)
                     poller.start()
+                    q_poller = _QueueDepthPoller(gw_url, interval_sec=1.0)
+                    q_poller.start()
                     ld = _run_load(
                         engine_bin,
                         gw_url,
@@ -963,6 +1001,9 @@ def run_from_spec(
                         **common,
                     )
                     rss = poller.stop(
+                        win_start=exp.ramp_sec, win_end=exp.ramp_sec + exp.duration_sec
+                    )
+                    queue_samples = q_poller.stop(
                         win_start=exp.ramp_sec, win_end=exp.ramp_sec + exp.duration_sec
                     )
                     tel = ld.pop("window_telemetry", None)
@@ -1015,6 +1056,8 @@ def run_from_spec(
                             request_probe=effective_probe,
                             network_drain_s=ld.get("actual_drain_sec"),
                             backend_drain_s=backend_drain_s,
+                            post_drain_telemetry=final_post_tel or post_tel,
+                            queue_depth_samples=queue_samples,
                         )
                     )
                     t_rows = [{"stage": "rss", **pt} for pt in poller.timeline()]

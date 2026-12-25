@@ -71,10 +71,25 @@ def load_stats(rows, mock, seconds, deadline, *, meta=None):
     """Summarize dispatch, completion, strict half-open window rates, and paired latencies."""
     sent = [r for r in rows if r["Sent"]]
     ok = [r for r in sent if r["Result"] == "ok"]
+    measured_us_raw = meta.get("measured_window_us") if isinstance(meta, dict) else None
+    has_exact_us = (
+        isinstance(measured_us_raw, int)
+        and not isinstance(measured_us_raw, bool)
+        and measured_us_raw > 0
+    )
     measured_sec_raw = meta.get("measured_window_sec") if isinstance(meta, dict) else None
-    has_window_evidence = isinstance(measured_sec_raw, (int, float)) and measured_sec_raw > 0
-    denom_sec = float(measured_sec_raw) if has_window_evidence else float(seconds)
-    window = round(denom_sec * 1_000_000)
+    has_window_evidence = has_exact_us or (
+        isinstance(measured_sec_raw, (int, float)) and measured_sec_raw > 0
+    )
+    if has_exact_us:
+        window = int(measured_us_raw)
+        denom_sec = window / 1_000_000.0
+    elif isinstance(measured_sec_raw, (int, float)) and measured_sec_raw > 0:
+        denom_sec = float(measured_sec_raw)
+        window = round(denom_sec * 1_000_000)
+    else:
+        denom_sec = float(seconds)
+        window = round(denom_sec * 1_000_000)
     timings = mock.get("timings_us") or {}
 
     events_list = mock.get("events") if isinstance(mock.get("events"), list) else None
@@ -139,13 +154,19 @@ def load_stats(rows, mock, seconds, deadline, *, meta=None):
             else:
                 added_e2e_samples.append(added_e2e_us)
 
+    sent_in_window = sum(0 <= r["Sent"] < window for r in sent)
+    completed_in_window = sum(0 <= r["End"] < window for r in ok)
+
     return {
         "scheduled_rps": len(rows) / denom_sec,
-        "sent_rps": sum(0 <= r["Sent"] < window for r in sent) / denom_sec,
-        "complete_rps": sum(0 <= r["End"] < window for r in ok) / denom_sec,
+        "sent_rps": sent_in_window / denom_sec,
+        "complete_rps": completed_in_window / denom_sec,
         "cohort_rps": len(ok) / denom_sec,
         "goodput": sum(r["End"] - r["Plan"] <= deadline * 1000 for r in ok) / denom_sec,
-        "measured_window_sec": round(denom_sec, 4) if has_window_evidence else None,
+        "sent_in_window": sent_in_window,
+        "completed_in_window": completed_in_window,
+        "measured_window_us": window if has_window_evidence else None,
+        "measured_window_sec": denom_sec if has_window_evidence else None,
         "has_window_time_evidence": has_window_evidence,
         "scheduled": len(rows),
         "sent": len(sent),
@@ -629,6 +650,8 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     if gw:
         logs = await db.fetch(
             """SELECT request_id, user_id,
+             key_id AS col_key_id,
+             project_id AS col_project_id,
              metadata->>'api_key_id' AS kid,
              metadata->>'project_id' AS project_id,
              coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,

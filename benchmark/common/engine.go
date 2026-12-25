@@ -271,13 +271,13 @@ type sseChunk struct {
 // forEachSSEFrame parses SSE lines from body, calling onFrame for each numbered content
 // frame. Returning false from onFrame stops reading early (used by disconnect checks).
 func forEachSSEFrame(body io.Reader, onFrame func(idx int) bool) (sawDone bool, readErr error) {
-	sawDone, _, _, _, readErr = forEachSSEFrameWithUsage(body, onFrame)
+	sawDone, _, _, _, _, readErr = forEachSSEFrameWithUsage(body, onFrame)
 	return sawDone, readErr
 }
 
 func forEachSSEFrameWithUsage(
 	body io.Reader, onFrame func(idx int) bool,
-) (sawDone, sawUsage bool, promptTokens, completionTokens int, readErr error) {
+) (sawDone, sawUsage, trailingAfterDone bool, promptTokens, completionTokens int, readErr error) {
 	reader := bufio.NewReaderSize(body, 8192)
 	pending := ""
 	consumePending := func() bool {
@@ -332,7 +332,11 @@ func forEachSSEFrameWithUsage(
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 && bytes.HasPrefix(line, []byte("data:")) {
 			raw := bytes.TrimSpace(line[5:])
-			if bytes.Equal(raw, []byte("[DONE]")) {
+			if sawDone {
+				if len(raw) > 0 {
+					trailingAfterDone = true
+				}
+			} else if bytes.Equal(raw, []byte("[DONE]")) {
 				sawDone = true
 			} else if bytes.Contains(raw, []byte("delta")) || bytes.Contains(raw, []byte("usage")) {
 				var ch sseChunk
@@ -345,7 +349,7 @@ func forEachSSEFrameWithUsage(
 					if len(ch.Choices) > 0 && ch.Choices[0].Delta.Content != "" {
 						pending += ch.Choices[0].Delta.Content
 						if !consumePending() {
-							return sawDone, sawUsage, promptTokens, completionTokens, nil
+							return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, nil
 						}
 					}
 				}
@@ -355,7 +359,7 @@ func forEachSSEFrameWithUsage(
 			if !errors.Is(err, io.EOF) {
 				readErr = err
 			}
-			return sawDone, sawUsage, promptTokens, completionTokens, readErr
+			return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, readErr
 		}
 	}
 }
@@ -988,13 +992,14 @@ type loadTimelinePoint struct {
 }
 
 type integrityReport struct {
-	MissingFrames        int64 `json:"missing_frames"`
-	DuplicateFrames      int64 `json:"duplicate_frames"`
-	OutOfOrderFrames     int64 `json:"out_of_order_frames"`
-	TruncatedStreams     int64 `json:"truncated_streams"`
-	StreamReadErrors     int64 `json:"stream_read_errors"`
-	MissingUsageStreams  int64 `json:"missing_usage_streams"`
-	UsageMismatchStreams int64 `json:"usage_mismatch_streams"`
+	MissingFrames            int64 `json:"missing_frames"`
+	DuplicateFrames          int64 `json:"duplicate_frames"`
+	OutOfOrderFrames         int64 `json:"out_of_order_frames"`
+	TruncatedStreams         int64 `json:"truncated_streams"`
+	StreamReadErrors         int64 `json:"stream_read_errors"`
+	MissingUsageStreams      int64 `json:"missing_usage_streams"`
+	UsageMismatchStreams     int64 `json:"usage_mismatch_streams"`
+	TrailingAfterDoneStreams int64 `json:"trailing_after_done_streams"`
 }
 
 type loadReport struct {
@@ -1002,6 +1007,8 @@ type loadReport struct {
 	TargetFramesPerSec        float64             `json:"target_frames_per_sec"`
 	DurationSec               float64             `json:"duration_sec"`
 	MeasuredWindowSec         float64             `json:"measured_window_sec"`
+	MeasuredWindowNs          int64               `json:"measured_window_ns"`
+	ActiveStreamNs            int64               `json:"active_stream_ns"`
 	RampSec                   float64             `json:"ramp_sec"`
 	DrainTimeoutSec           float64             `json:"drain_timeout_sec"`
 	ActualDrainSec            float64             `json:"actual_drain_sec"`
@@ -1169,6 +1176,7 @@ type loadState struct {
 	endpoint, model, padding   string
 	idPrefix                   string
 	concurrency, frames        int
+	expectedPromptTokens       int
 	intervalMs                 float64
 	tMeasureStart, tMeasureEnd time.Time
 	stopNewCtx, drainCtx       context.Context
@@ -1178,7 +1186,7 @@ type loadState struct {
 	started, completed, withFirst, httpErrs, netErrs, corrupt, drainTO, errCnt atomic.Int64
 	winStarted, winCompleted, winErrCnt                                        atomic.Int64
 	active, waiting, winFrames, miss, dup, ooo, trunc, readErrs                atomic.Int64
-	missingUsage, usageMismatch                                                atomic.Int64
+	missingUsage, usageMismatch, trailingAfterDone                             atomic.Int64
 	activeStreamNs                                                             atomic.Int64
 	maxStallUs                                                                 atomic.Int64
 
@@ -1318,7 +1326,7 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 	sawFirst, expectedNext, framesSeen := false, 0, 0
 	var sMiss, sDup, sOOO int64
 	var firstContentTime, prevTime time.Time
-	sawDone, sawUsage, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+	sawDone, sawUsage, trailingAfterDone, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
 		now := time.Now()
 		inWin := !now.Before(s.tMeasureStart) && now.Before(s.tMeasureEnd)
 		framesSeen++
@@ -1414,13 +1422,18 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		rec.Result = "corrupt"
 		rec.ErrorReason = reason
 		s.recordErr(&s.corrupt, reqInWin, "", reason)
+	case trailingAfterDone:
+		rec.Result = "corrupt"
+		rec.ErrorReason = "trailing_data_after_done"
+		s.trailingAfterDone.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "trailing_after_done", "trailing_data_after_done")
 	case s.requireUsage && !sawUsage:
 		rec.Result = "missing_usage"
 		rec.ErrorReason = "missing_usage"
 		s.missingUsage.Add(1)
 		s.recordErr(&s.corrupt, reqInWin, "missing_usage", "missing_usage")
-	case s.requireUsage && (promptTok <= 0 || compTok != s.frames):
-		reason := fmt.Sprintf("usage_mismatch:prompt=%d,completion=%d,expected_frames=%d", promptTok, compTok, s.frames)
+	case s.requireUsage && (promptTok <= 0 || (s.expectedPromptTokens > 0 && promptTok != s.expectedPromptTokens) || compTok != s.frames):
+		reason := fmt.Sprintf("usage_mismatch:prompt=%d,expected_prompt=%d,completion=%d,expected_frames=%d", promptTok, s.expectedPromptTokens, compTok, s.frames)
 		rec.Result = "usage_mismatch"
 		rec.ErrorReason = reason
 		s.usageMismatch.Add(1)
@@ -1446,6 +1459,7 @@ func runLoad(args []string) error {
 	recordsFile := fs.String("records-file", "", "optional path to write per-request outcome JSON")
 	mockEventsFile := fs.String("mock-events-file", "", "optional path to write mock attempt events JSON")
 	requireUsage := fs.Bool("require-usage", true, "require final SSE usage chunk matching delivered frames")
+	expectedPromptTokens := fs.Int("expected-prompt-tokens", 16, "expected prompt_tokens in SSE usage (0 disables exact prompt check)")
 	concurrency := fs.Int("concurrency", 1, "concurrent streaming workers")
 	frames := fs.Int("frames", 400, "numbered content frames per stream")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
@@ -1523,20 +1537,21 @@ func runLoad(args []string) error {
 	st := &loadState{
 		client: client, endpoint: strings.TrimRight(*targetURL, "/") + "/v1/chat/completions",
 		model: *model, padding: buildPromptPadding(*promptBytes),
-		idPrefix:       idPrefix,
-		concurrency:    *concurrency,
-		frames:         *frames,
-		intervalMs:     *intervalMs,
-		tMeasureStart:  tMeasureStart,
-		tMeasureEnd:    tMeasureEnd,
-		stopNewCtx:     stopNewCtx,
-		drainCtx:       drainCtx,
-		captureRecords: *recordsFile != "",
-		requireUsage:   *requireUsage,
-		statusCounts:   make(map[string]int64),
-		errorReasons:   make(map[string]int64),
-		pairer:         newTTFTPairer(),
-		records:        make([]streamRecord, 0, 256),
+		idPrefix:             idPrefix,
+		concurrency:          *concurrency,
+		frames:               *frames,
+		expectedPromptTokens: *expectedPromptTokens,
+		intervalMs:           *intervalMs,
+		tMeasureStart:        tMeasureStart,
+		tMeasureEnd:          tMeasureEnd,
+		stopNewCtx:           stopNewCtx,
+		drainCtx:             drainCtx,
+		captureRecords:       *recordsFile != "",
+		requireUsage:         *requireUsage,
+		statusCounts:         make(map[string]int64),
+		errorReasons:         make(map[string]int64),
+		pairer:               newTTFTPairer(),
+		records:              make([]streamRecord, 0, 256),
 	}
 
 	var windowTel json.RawMessage
@@ -1723,19 +1738,18 @@ func runLoad(args []string) error {
 		minAddedMs = &v
 	}
 
-	measuredWinSec := *durationSec
-	if durNs := actualMeasureDurNs.Load(); durNs > 0 {
-		measuredWinSec = round4(float64(durNs) / 1e9)
+	// Use one single monotonic half-open window [tMeasureStart, tMeasureEnd) consistently for
+	// window_frames, active_stream_ns, delivered_frames_per_sec, and exact_avg_active_streams.
+	windowNs := tMeasureEnd.Sub(tMeasureStart).Nanoseconds()
+	if windowNs <= 0 {
+		windowNs = actualMeasureDurNs.Load()
 	}
+	measuredWinSec := float64(windowNs) / 1e9
 	activeStreamNs := st.activeStreamNs.Load()
-	activeStreamSec := round4(float64(activeStreamNs) / 1e9)
-	windowDenomSec := measureDur.Seconds()
-	if windowDenomSec <= 0 {
-		windowDenomSec = measuredWinSec
-	}
+	activeStreamSec := float64(activeStreamNs) / 1e9
 	exactAvgActive := 0.0
-	if windowDenomSec > 0 {
-		exactAvgActive = round3(float64(activeStreamNs) / (windowDenomSec * 1e9))
+	if windowNs > 0 {
+		exactAvgActive = float64(activeStreamNs) / float64(windowNs)
 	}
 
 	invalid := make([]string, 0)
@@ -1780,8 +1794,8 @@ func runLoad(args []string) error {
 	if sampleCnt > 0 {
 		avgActive, avgWait = round3(float64(sumA)/float64(sampleCnt)), round3(float64(sumW)/float64(sampleCnt))
 	}
-	if measuredWinSec > 0 {
-		deliveredFPS = round3(float64(st.winFrames.Load()) / measuredWinSec)
+	if windowNs > 0 {
+		deliveredFPS = float64(st.winFrames.Load()) * 1e9 / float64(windowNs)
 	}
 	if *intervalMs > 0 {
 		targetFPS = round3(float64(*concurrency) * (1000.0 / *intervalMs))
@@ -1790,6 +1804,7 @@ func runLoad(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(loadReport{
 		Concurrency: *concurrency, TargetFramesPerSec: targetFPS,
 		DurationSec: *durationSec, MeasuredWindowSec: measuredWinSec,
+		MeasuredWindowNs: windowNs, ActiveStreamNs: activeStreamNs,
 		RampSec: *rampSec, DrainTimeoutSec: round3(effectiveDrain), ActualDrainSec: actualDrainSec,
 		RequestsStarted: started, StreamsCompleted: completed, StreamsWithFirstToken: st.withFirst.Load(),
 		HTTPErrors: st.httpErrs.Load(), NetErrors: st.netErrs.Load(), CorruptOrTruncatedStreams: st.corrupt.Load(),
@@ -1805,7 +1820,7 @@ func runLoad(args []string) error {
 		AddedTTFTInWindowOnly: true, NegativeAddedTTFTCount: negAdded, MinAddedTTFTMs: minAddedMs,
 		MultiAttemptCount: multiAttempt, UpstreamAttemptsTotal: upstreamTotal,
 		ITLMs: st.itlHist.Summary(), MaxStallMs: round3(float64(st.maxStallUs.Load()) / 1000.0),
-		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load(), st.missingUsage.Load(), st.usageMismatch.Load()},
+		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load(), st.missingUsage.Load(), st.usageMismatch.Load(), st.trailingAfterDone.Load()},
 		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
 		MockAfterDrain: mockAfter, Timeline: timelinePoints,
 		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
@@ -1869,7 +1884,9 @@ type requestsMeta struct {
 	WindowStartUnixUs   int64   `json:"window_start_unix_us"`
 	WindowEndUnixUs     int64   `json:"window_end_unix_us"`
 	ConfiguredWindowSec float64 `json:"configured_window_sec"`
+	MeasuredWindowUs    int64   `json:"measured_window_us"`
 	MeasuredWindowSec   float64 `json:"measured_window_sec"`
+	NetworkDrainUs      int64   `json:"network_drain_us"`
 	NetworkDrainSec     float64 `json:"network_drain_sec"`
 	PlannedCount        int     `json:"planned_count"`
 	SentInWindow        int     `json:"sent_in_window"`
@@ -1999,7 +2016,7 @@ func runRequests(args []string) error {
 				framesSeen := 0
 				var sMiss, sDup, sOOO int64
 				sawFirst := false
-				done, sawUsage, pTok, cTok, err := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+				done, sawUsage, trailingAfterDone, pTok, cTok, err := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
 					if !sawFirst {
 						sawFirst = true
 						a.FirstContent = time.Since(start).Microseconds()
@@ -2029,7 +2046,7 @@ func runRequests(args []string) error {
 					a.Result = "read"
 					return
 				}
-				if !done || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
+				if !done || trailingAfterDone || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
 					return
 				}
 				if *requireUsage && (!sawUsage || pTok != 16 || cTok != *frames) {
@@ -2091,8 +2108,10 @@ func runRequests(args []string) error {
 			WindowStartUnixUs:   start.UnixMicro(),
 			WindowEndUnixUs:     windowEnd.UnixMicro(),
 			ConfiguredWindowSec: float64(*seconds),
-			MeasuredWindowSec:   round4(measuredWinDur.Seconds()),
-			NetworkDrainSec:     round4(networkDrainDur.Seconds()),
+			MeasuredWindowUs:    winUs,
+			MeasuredWindowSec:   measuredWinDur.Seconds(),
+			NetworkDrainUs:      networkDrainDur.Microseconds(),
+			NetworkDrainSec:     networkDrainDur.Seconds(),
 			PlannedCount:        len(rows),
 			SentInWindow:        sentInWin,
 			CompletedInWindow:   compInWin,

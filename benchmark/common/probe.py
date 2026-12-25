@@ -86,22 +86,27 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
             user_id: str,
             api_key_id: int | None,
             amount_micro: int,
-            day: str,
+            day: str | None,
+            day_ambiguous: bool = False,
+            day_candidates: list[str] | None = None,
         ) -> None:
             nonlocal unattributed_charges
             ctx = context.get() or {}
             cid = ctx.get("client_request_id")
             if cid:
-                charges[cid].append(
-                    {
-                        "user_id": user_id,
-                        "api_key_id": api_key_id,
-                        "project_id": ctx.get(context.PROJECT_ID) or None,
-                        "day": day,
-                        "amount": amount_micro,
-                        "request_id": ctx.get("request_id") or None,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "user_id": user_id,
+                    "api_key_id": api_key_id,
+                    "project_id": ctx.get(context.PROJECT_ID) or None,
+                    "day": day,
+                    "amount": amount_micro,
+                    "request_id": ctx.get("request_id") or None,
+                }
+                if day_ambiguous:
+                    entry["day_ambiguous"] = True
+                    if day_candidates:
+                        entry["day_candidates"] = day_candidates
+                charges[cid].append(entry)
             else:
                 unattributed_charges += 1
 
@@ -111,16 +116,53 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
         def local_record(
             self: Any, user_id: str, cost_usd: Any, *, api_key_id: int | None = None
         ) -> Any:
-            day = spend_ledger.utc_day()
+            ctx = context.get() or {}
+            project_id = ctx.get(context.PROJECT_ID) or None
+            day_before = spend_ledger.utc_day()
+            pending = getattr(self, "_pending", None)
+            req_before_prev = (
+                pending[(user_id, api_key_id, day_before, project_id)].requests
+                if isinstance(pending, dict)
+                and (user_id, api_key_id, day_before, project_id) in pending
+                else 0
+            )
             result = orig_local_record(self, user_id, cost_usd, api_key_id=api_key_id)
+            day_after = spend_ledger.utc_day()
             if user_id and cost_usd > 0 and not isolation.breach(isolation.SPEND):
                 capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
                 counted = spend_ledger.counted_amount(capped)
+                resolved_day: str | None = day_before
+                ambiguous = False
+                if day_before != day_after:
+                    # Disambiguate midnight boundary from the real ledger's _pending bucket.
+                    req_after_prev = (
+                        pending[(user_id, api_key_id, day_before, project_id)].requests
+                        if isinstance(pending, dict)
+                        and (user_id, api_key_id, day_before, project_id) in pending
+                        else 0
+                    )
+                    req_after_next = (
+                        pending[(user_id, api_key_id, day_after, project_id)].requests
+                        if isinstance(pending, dict)
+                        and (user_id, api_key_id, day_after, project_id) in pending
+                        else 0
+                    )
+                    inc_prev = req_after_prev > req_before_prev
+                    inc_next = req_after_next > 0
+                    if inc_prev and not inc_next:
+                        resolved_day = day_before
+                    elif inc_next and not inc_prev:
+                        resolved_day = day_after
+                    else:
+                        resolved_day = None
+                        ambiguous = True
                 _record_charge_event(
                     user_id=user_id,
                     api_key_id=api_key_id,
                     amount_micro=round(float(counted) * 1e6),
-                    day=day,
+                    day=resolved_day,
+                    day_ambiguous=ambiguous,
+                    day_candidates=[day_before, day_after] if ambiguous else None,
                 )
             return result
 
@@ -132,16 +174,46 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
         def shared_record(
             self: Any, user_id: str, cost_usd: Any, *, api_key_id: int | None = None
         ) -> Any:
-            day = spend_ledger.utc_day()
+            ctx = context.get() or {}
+            reservation = ctx.get(context.SPEND_RESERVATION)
+            day_before = spend_ledger.utc_day()
+            res_before = (
+                {d: reqs for d, _c, reqs in reservation.charged_by_day()}
+                if reservation is not None and hasattr(reservation, "charged_by_day")
+                else None
+            )
+            inc_len_before = (
+                len(self._increments) if isinstance(getattr(self, "_increments", None), list) else 0
+            )
             result = orig_shared_record(self, user_id, cost_usd, api_key_id=api_key_id)
+            day_after = spend_ledger.utc_day()
             if user_id and cost_usd > 0 and not isolation.breach(isolation.SHARED_SPEND):
                 capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
                 counted = quantized_amount(capped)
+                resolved_day: str | None = day_before
+                ambiguous = False
+                if day_before != day_after:
+                    resolved_day = None
+                    if res_before is not None and hasattr(reservation, "charged_by_day"):
+                        res_after = {d: reqs for d, _c, reqs in reservation.charged_by_day()}
+                        changed = [d for d, r in res_after.items() if r > res_before.get(d, 0)]
+                        if len(changed) == 1:
+                            resolved_day = changed[0]
+                    if (
+                        resolved_day is None
+                        and isinstance(getattr(self, "_increments", None), list)
+                        and len(self._increments) > inc_len_before
+                    ):
+                        resolved_day = getattr(self._increments[-1], "day", None)
+                    if resolved_day is None:
+                        ambiguous = True
                 _record_charge_event(
                     user_id=user_id,
                     api_key_id=api_key_id,
                     amount_micro=round(float(counted) * 1e6),
-                    day=day,
+                    day=resolved_day,
+                    day_ambiguous=ambiguous,
+                    day_candidates=[day_before, day_after] if ambiguous else None,
                 )
             return result
 

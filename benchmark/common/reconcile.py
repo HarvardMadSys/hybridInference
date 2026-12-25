@@ -178,6 +178,7 @@ def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
             "api_key_id": entry.get("api_key_id"),
             "project_id": entry.get("project_id"),
             "day": entry.get("day"),
+            "day_ambiguous": bool(entry.get("day_ambiguous")),
             "amount": amt,
             "request_id": entry.get("request_id"),
         }
@@ -675,6 +676,7 @@ def reconcile_trial(
     all_charges_have_day = True
     missing_charge_attribution = False
     missing_charge_day = False
+    ambiguous_charge_day = False
 
     phase_counts: Counter[str] = Counter()
     commit_lags_us: list[int] = []
@@ -796,6 +798,16 @@ def reconcile_trial(
                         issues["invalid_prefix"] += 1
                     if not cancellation["usage"]:
                         issues["missing_usage"] += 1
+                    if chars > 0 and require_upstream_evidence and upstream is not None:
+                        if not has_upstream:
+                            issues["missing_upstream"] += 1
+                        elif is_full_upstream_events and not any(
+                            (_int_or_none(ev.get("frames_sent")) or 0) >= 1
+                            or (_int_or_none(ev.get("first_content_us")) or -1) >= 0
+                            or _int_or_none(ev.get("status")) == 200
+                            for ev in attempts
+                        ):
+                            issues["upstream_attempt_status"] += 1
                     usage = estimate_cancelled_usage(uid, contract, chars)
                 elif cancellation["usage"]:
                     usage = expected_usage
@@ -827,6 +839,16 @@ def reconcile_trial(
                     issues["invalid_prefix"] += 1
                 if not cancellation["usage"]:
                     issues["missing_usage"] += 1
+                if chars > 0 and require_upstream_evidence and upstream is not None:
+                    if not has_upstream:
+                        issues["missing_upstream"] += 1
+                    elif is_full_upstream_events and not any(
+                        (_int_or_none(ev.get("frames_sent")) or 0) >= 1
+                        or (_int_or_none(ev.get("first_content_us")) or -1) >= 0
+                        or _int_or_none(ev.get("status")) == 200
+                        for ev in attempts
+                    ):
+                        issues["upstream_attempt_status"] += 1
                 usage = estimate_cancelled_usage(uid, contract, chars)
             elif cancellation["usage"]:
                 usage = (contract.prompt_tokens, contract.completion_tokens)
@@ -845,9 +867,11 @@ def reconcile_trial(
 
         amount = contract.expected_micro_usd(*usage) if usage else 0
         server_completed_200 = bool(usage) and not estimated
+        persisted_billed = bool(usage) or bool(cancellation)
 
         # Verify terminal upstream attempt for ANY request the server completed 200 and billed
-        # (including client timeout / read interruption after server completion).
+        # (including client timeout / read interruption after server completion; estimated
+        # cancellations are verified above without treating them as successful 200/ok legs).
         if (
             not success
             and server_completed_200
@@ -877,7 +901,7 @@ def reconcile_trial(
                     issues["upstream_attempt_frames"] += 1
 
         if (
-            (success or server_completed_200)
+            (success or persisted_billed)
             and require_probe_evidence
             and request_probe == "detail"
             and has_req_id_map
@@ -889,10 +913,16 @@ def reconcile_trial(
 
         for log in matches:
             log_project = log.get("project_id")
+            col_key_mismatch = "col_key_id" in log and str(log.get("col_key_id")) != str(key)
+            col_proj_mismatch = (
+                "col_project_id" in log and bool(project) and log.get("col_project_id") != project
+            )
             if (
                 log.get("user_id") != owner
                 or str(log.get("kid")) != str(key)
+                or col_key_mismatch
                 or ("project_id" in log and bool(project) and log_project != project)
+                or col_proj_mismatch
             ):
                 issues["identity"] += 1
             if int(log.get("status_code") or 0) != status:
@@ -912,9 +942,11 @@ def reconcile_trial(
                     issues["usage_or_cost"] += 1
             elif int(log.get("amount") or 0) != 0:
                 issues["error_cost"] += 1
-            if success or server_completed_200:
-                if bool(log.get("has_content")) != contract.store_full_content:
-                    issues["content_mode"] += 1
+            if (success or server_completed_200) and (
+                bool(log.get("has_content")) != contract.store_full_content
+            ):
+                issues["content_mode"] += 1
+            if success or persisted_billed:
                 req_id = log.get("request_id")
                 if has_writes_map:
                     if req_id in writes_map:
@@ -970,7 +1002,9 @@ def reconcile_trial(
                                 issues["charge_attribution"] += 1
                             if bool(project) and parsed["project_id"] != project:
                                 issues["charge_attribution"] += 1
-                            if not _is_iso_day(parsed["day"]):
+                            if parsed.get("day_ambiguous"):
+                                ambiguous_charge_day = True
+                            elif not _is_iso_day(parsed["day"]):
                                 issues["charge_attribution"] += 1
                             if (
                                 parsed["request_id"]
@@ -1040,7 +1074,9 @@ def reconcile_trial(
 
     if missing_charge_attribution:
         missing_evidence.append("missing_charge_attribution")
-    if missing_charge_day:
+    if ambiguous_charge_day:
+        missing_evidence.append("ambiguous_charge_day_boundary")
+    elif missing_charge_day:
         missing_evidence.append("missing_charge_day")
 
     if persisted:

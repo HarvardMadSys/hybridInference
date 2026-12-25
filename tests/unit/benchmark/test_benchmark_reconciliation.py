@@ -897,6 +897,7 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
         "valid_run": True,
         "invalid_reasons": [],
         "avg_active_streams": 980.5,
+        "exact_avg_active_streams": 980.5,
         "peak_active_streams": 1000,
         "error_count": 0,
         "window_error_count": 0,
@@ -1050,6 +1051,11 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
             "outcomes": {"200/ok": 60000},
         },
         "gateway": _stream_telemetry(wall_sec=60.0),
+        "timeline": [
+            {"elapsed_ms": 10000, "logs": {"queued": 0}, "persisted": 10000},
+            {"elapsed_ms": 30000, "logs": {"queued": 2}, "persisted": 30000},
+            {"elapsed_ms": 55000, "logs": {"queued": 1}, "persisted": 55000},
+        ],
         "rss": {"avg_mb": 150.0, "peak_mb": 160.0, "end_mb": 155.0, "steady_sample_count": 120},
         "audit": {
             "accounted": True,
@@ -2962,6 +2968,7 @@ def test_strict_verdict_boundaries_raw_event_separation_and_warmup_drain(
         configured_window_s=3600.0,
         audit=clean_audit,
         request_probe="detail",
+        queue_depth_samples=[0, 2, 1, 0],
     )
     assert rec_1001["verdict"]["delivery_pass"] is True
     assert rec_1001["verdict"]["target_pass"] is True
@@ -3367,3 +3374,693 @@ def test_probe_install_records_full_ledger_charge_attribution(
     assert entry["request_id"] == "srv-probe-1"
     assert len(entry["day"]) == 10 and entry["day"][4] == "-" and entry["day"][7] == "-"
     assert asyncio.iscoroutinefunction(PostgresLogStore.log_request)
+
+
+@pytest.mark.unit
+def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for all 7 focused review items on 33cd8ac5e."""
+    from decimal import Decimal
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from benchmark.common import probe
+    from benchmark.common.reconcile import estimate_cancelled_usage
+    from benchmark.streaming.run import _evaluate_trial as legacy_stream_eval
+    from benchmark.throughput.run import load_stats
+    from serving import spend_ledger
+    from serving.servers import auth
+    from serving.servers.routers.completions_cost import CostTracker
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from serving.shared_spend import ledger as shared_spend_ledger
+    from serving.shared_spend.store import SharedSpendStore
+    from serving.storage.pools import DatabaseBusyError
+    from serving.storage.postgres_log import PostgresLogStore
+    from serving.storage.postgres_operational import PostgresOperationalStore
+    from serving.utils import context as req_ctx
+
+    # --- Item 1a: Short request exact microsecond precision (1,000 ok in 1,000,040 us = 999.96 RPS < 1000) ---
+    rows_1k = [
+        {
+            "ID": f"p-{i}",
+            "Account": 0,
+            "Plan": i * 1000,
+            "Dispatch": i * 1000 + 5,
+            "Sent": i * 1000 + 10,
+            "FirstContent": i * 1000 + 20,
+            "End": 1_000_020 if i == 999 else i * 1000 + 30,
+            "Finish": 1_000_020,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        }
+        for i in range(1000)
+    ]
+    mock_1k = {
+        "timings_us": {f"p-{i}": 5 for i in range(1000)},
+        "events": [
+            {
+                "bench_id": f"p-{i}",
+                "attempt_seq": 1,
+                "endpoint_alias": "primary",
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 5,
+                "end_us": 5,
+            }
+            for i in range(1000)
+        ],
+        "total_requests": 1000,
+        "dropped_events": 0,
+        "dropped_timings": 0,
+    }
+    ls_1k = load_stats(
+        rows_1k,
+        mock_1k,
+        1,
+        200,
+        meta={"measured_window_us": 1_000_040, "measured_window_sec": 1.00004},
+    )
+    # End=1,000,020 is inside [0, 1,000,040), and 1000 / 1.00004 = 999.9600... < 1000!
+    assert ls_1k["completed_in_window"] == 1000
+    assert ls_1k["measured_window_us"] == 1_000_040
+    assert ls_1k["complete_rps"] < 1000.0
+    tp_1k = build_throughput_trial_record(
+        trial_id="rps1000-r1",
+        repeat_index=1,
+        raw_report={
+            "target": 1000,
+            "seconds": 1,
+            "prefix": "run0",
+            "load": ls_1k,
+            "gateway": _stream_telemetry(wall_sec=1.00004),
+            "timeline": [
+                {"elapsed_ms": 200, "logs": {"queued": 0}},
+                {"elapsed_ms": 800, "logs": {"queued": 0}},
+            ],
+            "rss": {"avg_mb": 120.0, "peak_mb": 125.0, "end_mb": 122.0, "steady_sample_count": 4},
+            "audit": {
+                "accounted": True,
+                "issues": {},
+                "missing_evidence": [],
+                "rows": 1000,
+                "expected_logs": 1000,
+            },
+            "reservations": 0,
+            "accounted": True,
+            "complete": True,
+        },
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+    )
+    assert tp_1k["verdict"]["target_pass"] is False
+    assert any("target_complete_rps" in r for r in tp_1k["verdict"]["reasons"])
+
+    # --- Item 1b: Long streaming exact integral 999.9996 fails target_pass; missing exact integral NEVER falls back to 100ms sampling ---
+    zero_int = {
+        "missing_frames": 0,
+        "duplicate_frames": 0,
+        "out_of_order_frames": 0,
+        "truncated_streams": 0,
+        "stream_read_errors": 0,
+        "missing_usage_streams": 0,
+        "usage_mismatch_streams": 0,
+        "trailing_after_done_streams": 0,
+    }
+    clean_audit = {
+        "accounted": True,
+        "issues": {},
+        "missing_evidence": [],
+        "rows": 5000,
+        "expected_logs": 5000,
+        "reservations_after": 0,
+        "mock_active_after": 0,
+    }
+    base_stream = {
+        "concurrency": 1024,
+        "duration_sec": 3600.0,
+        "measured_window_sec": 3600.0,
+        "measured_window_ns": 3_600_000_000_000,
+        "active_stream_ns": 3_599_998_560_000_000,  # 999.9996 exact active streams (< 1000!)
+        "avg_active_streams": 1005.0,
+        "exact_avg_active_streams": 999.9996,
+        "window_frames": 144_720_000,  # 40,200 fps
+        "delivered_frames_per_sec": 40_200.0,
+        "target_frames_per_sec": 40_960.0,
+        "requests_started": 5000,
+        "streams_completed": 5000,
+        "window_requests_started": 5000,
+        "window_streams_completed": 5000,
+        "error_count": 0,
+        "window_error_count": 0,
+        "error_rate": 0.0,
+        "window_error_rate": 0.0,
+        "client_ttft_ms": {"count": 5000, "p50": 10.0, "p95": 15.0, "p99": 20.0, "max": 25.0},
+        "added_ttft_ms": {"count": 5000, "p50": 4.0, "p95": 8.0, "p99": 12.0, "max": 18.0},
+        "itl_ms": {"count": 10000, "p50": 25.0, "p95": 26.0, "p99": 27.0, "max": 30.0},
+        "integrity": zero_int,
+        "drain_timed_out": 0,
+        "valid_run": True,
+        "invalid_reasons": [],
+    }
+    rss_ok = {"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10}
+    rec_999 = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=base_stream,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0, 1],
+    )
+    assert rec_999["verdict"]["target_pass"] is False
+    assert any("target_avg_active" in r for r in rec_999["verdict"]["reasons"])
+
+    no_exact = {
+        k: v
+        for k, v in base_stream.items()
+        if k not in ("active_stream_ns", "exact_avg_active_streams")
+    }
+    rec_no_exact = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=no_exact,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0, 1],
+    )
+    assert rec_no_exact["verdict"]["target_pass"] is False
+    assert "missing_exact_active_stream_integral" in rec_no_exact["verdict"]["reasons"]
+
+    # --- Item 2: Zero drops/failures does NOT prove zero backlog ---
+    good_stream = {
+        **base_stream,
+        "active_stream_ns": 3_618_000_000_000_000,  # 1005.0 exact
+        "exact_avg_active_streams": 1005.0,
+    }
+    # 2a. Missing in-window queue depth samples -> FAILS target_pass.
+    rec_no_q = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[],
+    )
+    assert rec_no_q["verdict"]["target_pass"] is False
+    assert "missing_steady_queue_depth_evidence" in rec_no_q["verdict"]["reasons"]
+
+    # 2b. Rising queue depth during window even with dropped=0, failed=0, post-drain qsize=0 -> FAILS target_pass!
+    rec_rising = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry={
+            **_stream_telemetry(wall_sec=3600.0),
+            "log_queue": {"qsize": 48, "dropped_window": 0, "failed_window": 0},
+        },
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[4, 12, 24, 36, 48],
+    )
+    assert rec_rising["verdict"]["target_pass"] is False
+    assert any("steady_state_log_queue_backlog" in r for r in rec_rising["verdict"]["reasons"])
+
+    # --- Item 3: Estimated cancellation (499, estimated=True, chars=8, usage=True) requires upstream attempt, writes, and request_id_map ---
+    cancel_contract = UsageContract.standard_synthetic(frames=4, price_per_million="1")
+    est_p, est_c = estimate_cancelled_usage("c-1", cancel_contract, 8)
+    est_amt = cancel_contract.expected_micro_usd(est_p, est_c)
+    cancel_req = {"ID": "c-1", "Account": 0, "Status": 499, "Result": "read", "Finish": 500}
+    cancel_log = {
+        "request_id": "srv-c1",
+        "user_id": "alice",
+        "col_key_id": 8,
+        "col_project_id": "proj-a",
+        "kid": "8",
+        "project_id": "proj-a",
+        "client": "c-1",
+        "status_code": 499,
+        "amount": est_amt,
+        "prompt_tokens": est_p,
+        "completion_tokens": est_c,
+        "estimated": True,
+        "has_content": False,
+    }
+    cancel_after = {
+        ("user", "alice", "2026-12-25"): (1, est_amt),
+        ("key", "8", "2026-12-25"): (1, est_amt),
+        ("scope", "proj-a", "d:2026-12-25"): (1, est_amt),
+        ("scope", "proj-a", "m:2026-12"): (1, est_amt),
+    }
+    cancel_owners = [("alice", 8, "proj-a"), ("bob", 9, "proj-b")]
+    cancel_samples_missing = {
+        "detail_enabled": True,
+        "charges": {"c-1": [_rich_charge("alice", 8, "proj-a", est_amt, request_id="srv-c1")]},
+        "writes": {},
+        "request_id_map": {},
+        "busy": [],
+        "cancelled": {"c-1": {"status": 499, "estimated": True, "usage": True, "chars": 8}},
+    }
+    # 3a. Missing Mock events, missing writes, missing request_id_map -> MUST FAIL!
+    res_cancel_bad = reconcile_trial(
+        requests=[cancel_req],
+        logs=[cancel_log],
+        samples=cancel_samples_missing,
+        owners=cancel_owners,
+        before_counters={},
+        after_counters=cancel_after,
+        contract=cancel_contract,
+        upstream=[],
+        drain_state=_clean_drain_state(mock_total_requests=0),
+    )
+    assert res_cancel_bad["accounted"] is False
+    assert res_cancel_bad["issues"]["missing_upstream"] == 1
+    assert res_cancel_bad["issues"]["missing_write_ack"] == 1
+    assert res_cancel_bad["issues"]["missing_request_id_map"] == 1
+
+    # 3b. Real cancelled upstream attempt (outcome="cancelled", frames_sent=1, usage_reported=False) + writes + map -> PASSES!
+    res_cancel_ok = reconcile_trial(
+        requests=[cancel_req],
+        logs=[cancel_log],
+        samples={
+            **cancel_samples_missing,
+            "writes": {"srv-c1": 550},
+            "request_id_map": {"c-1": ["srv-c1"]},
+        },
+        owners=cancel_owners,
+        before_counters={},
+        after_counters=cancel_after,
+        contract=cancel_contract,
+        upstream=[
+            {
+                "bench_id": "c-1",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "cancelled",
+                "frames_sent": 1,
+                "first_content_us": 5000,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "usage_reported": False,
+            }
+        ],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert res_cancel_ok["accounted"] is True and not res_cancel_ok["issues"]
+
+    # --- Item 4: Swapping ONLY api_logs entity columns col_key_id or col_project_id fails ---
+    col_contract = UsageContract.standard_synthetic(frames=0, price_per_million="1")
+    two_reqs = [
+        {"ID": "col-a", "Account": 0, "Status": 200, "Result": "ok", "Finish": 100},
+        {"ID": "col-b", "Account": 1, "Status": 200, "Result": "ok", "Finish": 100},
+    ]
+    two_samples = {
+        "detail_enabled": True,
+        "charges": {
+            "col-a": [_rich_charge("alice", 8, "proj-a", 17, request_id="srv-a")],
+            "col-b": [_rich_charge("bob", 9, "proj-b", 17, request_id="srv-b")],
+        },
+        "writes": {"srv-a": 120, "srv-b": 120},
+        "request_id_map": {"col-a": ["srv-a"], "col-b": ["srv-b"]},
+    }
+    two_after = {
+        ("user", "alice", "2026-12-25"): (1, 17),
+        ("user", "bob", "2026-12-25"): (1, 17),
+        ("key", "8", "2026-12-25"): (1, 17),
+        ("key", "9", "2026-12-25"): (1, 17),
+        ("scope", "proj-a", "d:2026-12-25"): (1, 17),
+        ("scope", "proj-a", "m:2026-12"): (1, 17),
+        ("scope", "proj-b", "d:2026-12-25"): (1, 17),
+        ("scope", "proj-b", "m:2026-12"): (1, 17),
+    }
+    two_up = [
+        _ok_attempt("col-a", prompt_tokens=16, completion_tokens=1, frames_sent=0),
+        _ok_attempt("col-b", prompt_tokens=16, completion_tokens=1, frames_sent=0),
+    ]
+    base_col_logs = [
+        {
+            "request_id": "srv-a",
+            "user_id": "alice",
+            "col_key_id": 8,
+            "col_project_id": "proj-a",
+            "kid": "8",
+            "project_id": "proj-a",
+            "client": "col-a",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+        },
+        {
+            "request_id": "srv-b",
+            "user_id": "bob",
+            "col_key_id": 9,
+            "col_project_id": "proj-b",
+            "kid": "9",
+            "project_id": "proj-b",
+            "client": "col-b",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+        },
+    ]
+    # Swapped ONLY col_key_id while metadata kid/project_id stay right.
+    swap_col_key = reconcile_trial(
+        requests=two_reqs,
+        logs=[
+            {**base_col_logs[0], "col_key_id": 9},
+            {**base_col_logs[1], "col_key_id": 8},
+        ],
+        samples=two_samples,
+        owners=cancel_owners,
+        before_counters={},
+        after_counters=two_after,
+        contract=col_contract,
+        upstream=two_up,
+        drain_state=_clean_drain_state(mock_total_requests=2),
+    )
+    assert swap_col_key["accounted"] is False and swap_col_key["issues"]["identity"] == 2
+
+    # Swapped ONLY col_project_id while metadata kid/project_id stay right.
+    swap_col_proj = reconcile_trial(
+        requests=two_reqs,
+        logs=[
+            {**base_col_logs[0], "col_project_id": "proj-b"},
+            {**base_col_logs[1], "col_project_id": "proj-a"},
+        ],
+        samples=two_samples,
+        owners=cancel_owners,
+        before_counters={},
+        after_counters=two_after,
+        contract=col_contract,
+        upstream=two_up,
+        drain_state=_clean_drain_state(mock_total_requests=2),
+    )
+    assert swap_col_proj["accounted"] is False and swap_col_proj["issues"]["identity"] == 2
+
+    # --- Item 5: Early [DONE] followed by frame+usage AND wrong prompt_tokens (17/4 vs 16/4) fail Go engine ---
+    if shutil.which("go") is not None:
+        binary = compile_go_engine(tmp_path)
+        srv_mode = {"kind": "early_done"}
+
+        class _ProtoFaultHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                if (length := int(self.headers.get("Content-Length", "0"))) > 0:
+                    _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if srv_mode["kind"] == "early_done":
+                    chunks = [
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000000]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
+                        b"data: [DONE]\n\n",
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                        b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":4}}\n\n',
+                    ]
+                else:  # wrong_prompt
+                    chunks = [
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000000]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                        b'data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":4}}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
+                for c in chunks:
+                    self.wfile.write(c)
+                    self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProtoFaultHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            ld_early = json.loads(
+                subprocess.check_output(
+                    [
+                        str(binary),
+                        "load",
+                        "--url",
+                        base_url,
+                        "--model",
+                        "bench-upstream",
+                        "--concurrency",
+                        "1",
+                        "--frames",
+                        "4",
+                        "--frame-interval-ms",
+                        "2",
+                        "--ramp-sec",
+                        "0",
+                        "--duration-sec",
+                        "0.15",
+                        "--drain-timeout-sec",
+                        "2",
+                    ],
+                    text=True,
+                )
+            )
+            assert ld_early["streams_completed"] == 0
+            assert (
+                ld_early["integrity"]["truncated_streams"] >= 1
+                or ld_early["integrity"]["trailing_after_done_streams"] >= 1
+            )
+
+            rq_early = json.loads(
+                subprocess.check_output(
+                    [
+                        str(binary),
+                        "requests",
+                        "--url",
+                        base_url,
+                        "--model",
+                        "bench-upstream",
+                        "--prefix",
+                        "edone",
+                        "--rate",
+                        "2",
+                        "--seconds",
+                        "1",
+                        "--frames",
+                        "4",
+                        "--size",
+                        "128",
+                    ],
+                    text=True,
+                )
+            )
+            assert rq_early and all(r["Result"] == "invalid_body" for r in rq_early)
+
+            srv_mode["kind"] = "wrong_prompt"
+            ld_wrong_p = json.loads(
+                subprocess.check_output(
+                    [
+                        str(binary),
+                        "load",
+                        "--url",
+                        base_url,
+                        "--model",
+                        "bench-upstream",
+                        "--concurrency",
+                        "1",
+                        "--frames",
+                        "4",
+                        "--frame-interval-ms",
+                        "2",
+                        "--ramp-sec",
+                        "0",
+                        "--duration-sec",
+                        "0.15",
+                        "--drain-timeout-sec",
+                        "2",
+                    ],
+                    text=True,
+                )
+            )
+            assert ld_wrong_p["streams_completed"] == 0
+            assert ld_wrong_p["integrity"]["usage_mismatch_streams"] >= 1
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # --- Item 6: Midnight boundary crossing between probe pre-call and SpendLedger.record ---
+    originals = [
+        (auth, "_authenticate_by_api_key", auth._authenticate_by_api_key),
+        (auth, "_gate", auth._gate),
+        (spend_ledger.SpendCheck, "reserve", spend_ledger.SpendCheck.reserve),
+        (
+            PostgresOperationalStore,
+            "increment_user_costs",
+            PostgresOperationalStore.increment_user_costs,
+        ),
+        (SharedSpendStore, "settle", SharedSpendStore.settle),
+        (PostgresLogStore, "log_request", PostgresLogStore.log_request),
+        (PostgresLogStore, "log_requests", PostgresLogStore.log_requests),
+        (CostTracker, "charge", CostTracker.charge),
+        (spend_ledger.SpendLedger, "record", spend_ledger.SpendLedger.record),
+        (
+            shared_spend_ledger.SharedSpendLedger,
+            "record",
+            shared_spend_ledger.SharedSpendLedger.record,
+        ),
+        (CompletionsLogger, "schedule_log", CompletionsLogger.schedule_log),
+    ]
+    for obj, attr, orig in originals:
+        monkeypatch.setattr(obj, attr, orig)
+
+    app = FastAPI()
+    app.add_exception_handler(DatabaseBusyError, lambda _req, _exc: None)
+    probe.install(app, detail=True, skip_log=False)
+
+    class _DummyStore:
+        async def increment_user_costs(self, _items: Any) -> None:
+            return None
+
+    ledger = spend_ledger.SpendLedger(_DummyStore())
+    monkeypatch.setattr(ledger, "_start_write", lambda: None)
+    # Tick midnight between probe's day_before ("2026-12-31") and SpendLedger.record ("2027-01-01")!
+    day_seq = iter(["2026-12-31", "2027-01-01", "2027-01-01"])
+    monkeypatch.setattr(spend_ledger, "utc_day", lambda *_a, **_kw: next(day_seq))
+    with req_ctx.push(client_request_id="mid-1", request_id="srv-mid-1", project_id="proj-a"):
+        ledger.record("alice", Decimal("0.000017"), api_key_id=8)
+    samples_mid = TestClient(app).get("/__bench__/samples").json()
+    assert samples_mid["charges"]["mid-1"][0]["day"] == "2027-01-01"
+    assert not samples_mid["charges"]["mid-1"][0].get("day_ambiguous")
+
+    # Ambiguous midnight boundary (no _pending disambiguation) -> accounted=None with ambiguous_charge_day_boundary!
+    ambig_res = reconcile_trial(
+        requests=[{"ID": "am-1", "Account": 0, "Status": 200, "Result": "ok", "Finish": 100}],
+        logs=[
+            {
+                "request_id": "srv-am",
+                "user_id": "alice",
+                "col_key_id": 8,
+                "col_project_id": "proj-a",
+                "kid": "8",
+                "project_id": "proj-a",
+                "client": "am-1",
+                "status_code": 200,
+                "amount": 17,
+                "prompt_tokens": 16,
+                "completion_tokens": 1,
+                "estimated": False,
+                "has_content": False,
+                "spend_charged_days": None,
+                "logged_day": "2027-01-01",
+            }
+        ],
+        samples={
+            "detail_enabled": True,
+            "charges": {
+                "am-1": [
+                    {
+                        "user_id": "alice",
+                        "api_key_id": 8,
+                        "project_id": "proj-a",
+                        "day": None,
+                        "day_ambiguous": True,
+                        "amount": 17,
+                        "request_id": "srv-am",
+                    }
+                ]
+            },
+            "writes": {"srv-am": 150},
+            "request_id_map": {"am-1": ["srv-am"]},
+        },
+        owners=cancel_owners,
+        before_counters={},
+        after_counters={
+            ("user", "alice", "2027-01-01"): (1, 17),
+            ("key", "8", "2027-01-01"): (1, 17),
+            ("scope", "proj-a", "d:2027-01-01"): (1, 17),
+            ("scope", "proj-a", "m:2027-01"): (1, 17),
+        },
+        contract=col_contract,
+        upstream=[_ok_attempt("am-1", prompt_tokens=16, completion_tokens=1, frames_sent=0)],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert ambig_res["accounted"] is None
+    assert "ambiguous_charge_day_boundary" in ambig_res["missing_evidence"]
+
+    # --- Item 7: legacy_pass matches original streaming/run.py::_evaluate_trial exactly ---
+    # 7a. All multi-attempt with ttft_cnt=0: legacy _evaluate_trial fails -> unified legacy_pass MUST also be False!
+    all_multi_load = {
+        **good_stream,
+        "multi_attempt_count": 5000,
+        "added_ttft_ms": {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+    }
+    legacy_reasons, _ = legacy_stream_eval(
+        all_multi_load, _stream_telemetry(wall_sec=3600.0), 50.0, 0.001, 0.98, 0.98
+    )
+    assert len(legacy_reasons) > 0
+    rec_all_multi = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=all_multi_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 0, 0],
+    )
+    assert rec_all_multi["verdict"]["legacy_pass"] is False
+    assert rec_all_multi["verdict"]["target_pass"] is False
+
+    # 7b. Post-drain log failure (window clean, post_drain failed=1): legacy_pass stays True, strict accounted/target_pass FAIL!
+    legacy_win_reasons, _ = legacy_stream_eval(
+        good_stream, _stream_telemetry(wall_sec=3600.0), 50.0, 0.001, 0.98, 0.98
+    )
+    assert legacy_win_reasons == []
+    rec_post_fail = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        post_drain_telemetry={
+            "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 1},
+        },
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0],
+    )
+    assert rec_post_fail["verdict"]["legacy_pass"] is True
+    assert rec_post_fail["verdict"]["delivery_pass"] is True
+    assert rec_post_fail["verdict"]["accounted"] is False
+    assert rec_post_fail["verdict"]["target_pass"] is False
