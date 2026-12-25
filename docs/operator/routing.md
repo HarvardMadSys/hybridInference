@@ -150,7 +150,7 @@ health verdict degraded.
 |---|---|---|
 | `weight_override` | a `provider_weight_overrides` row for that (model, endpoint) | admin console → routing weights |
 | `provider_disabled` | a `disabled_providers` row for that provider label | admin console → providers |
-| `route_disabled` | a `provider_route_states` row that disables or removes the route | admin console → routing (enable or restore the route) |
+| `route_disabled` | a `provider_route_states` row that disables or removes the route | Enable a disabled route in Admin → Routing. For a removed catalog route, use the [provider-route-removals API](#api-endpoints). |
 | `routing_yaml` | the local/remote split `RoutingManager` applies once at boot, only without a database | the overlay's `ROUTING_POLICY` |
 | `configured_zero` | `weight: 0` in the model registry | the overlay's `MODEL_CATALOG` |
 
@@ -557,7 +557,7 @@ Example, distribution and pinned-image deployments manage this service separatel
 
 To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine.
 
-With Docker Compose, recreate existing backend containers during the upgrade
+With Docker Compose, recreate existing gateway containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
 manager from the repository root.
@@ -601,7 +601,7 @@ sudo systemctl enable --now hybrid_inference_nimbus_manager.service
    estimates in milliseconds, the fixed delay and the delay per input token.
    The example values are placeholders. Set a maximum cloud input length if
    needed, then save the routing policy. Workers pick up the change without
-   a backend restart.
+   a gateway restart.
 
 For a managed process, use a Hugging Face model ID in the profile's `name`.
 Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events

@@ -10,7 +10,7 @@ name: Release
 #
 # and this workflow tags that commit and publishes the release with generated
 # notes. The same push starts CI on main, whose green run builds and publishes
-# the release's backend and console images (sha-<full-sha>); that is the only
+# the release's gateway and console images (sha-<full-sha>); that is the only
 # place images are published. If it does not finish, dispatch CI on main. It used to push `main` itself and no longer does: the workflow token
 # cannot update a protected branch, and a credential that could would let
 # anyone able to start a workflow here move `main`.

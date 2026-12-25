@@ -13,7 +13,7 @@ These are the application defaults. The standalone Docker stack supplies its own
 | Variable | Default | Notes |
 |---|---|---|
 | `DB_ENABLED` | `true` | `false`, `0` or `no` disables the database entirely |
-| `DB_HOST` | `localhost` | Compose sets `postgres` inside the backend container |
+| `DB_HOST` | `localhost` | Compose sets `postgres` inside the gateway container |
 | `DB_PORT` | `5432` | Under Compose, the host side of the port mapping; the container always uses 5432 |
 | `DB_NAME` | `hybridinference` | Defaults to `hybridinference` in the standalone stack |
 | `DB_USER` | `postgres` | Supplied by the standalone stack |
@@ -24,7 +24,7 @@ privacy** (**Privacy**, or **Advanced** for `ERASURE_FENCE_*`):
 
 | Setting | Default | Notes |
 |---|---|---|
-| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a backend restart. See [Request logging and privacy](#request-logging-and-privacy) |
+| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a gateway restart. See [Request logging and privacy](#request-logging-and-privacy) |
 | `ERASURE_FENCE_SECRET` | *(empty)* | Key for the records that keep deleted accounts deleted; can never change once set. See [Secrets for deleting accounts](#secrets-for-deleting-accounts) |
 | `ERASURE_FENCE_PROTOCOL_READY` | `false` | Turns on permanent account deletion |
 
@@ -262,7 +262,7 @@ in it, from other accounts on the host:
 To restore, first run `make restore-check` on the dump: the command below
 deletes the whole database, with everything written since the backup, and
 creates it again from the dump. Then stop every client of the database: the
-backend with `docker stop hybridinference-backend`, pgAdmin and your own tools
+gateway with `docker stop hybridinference-gateway`, pgAdmin and your own tools
 (`make down` stops Postgres too).
 
 ```bash
@@ -276,7 +276,7 @@ again. If the error names a role this server lacks, create the role or add
 `--no-owner --no-privileges`.
 
 The database returns with the name and schema revision it had then. `make up`
-migrates it to the installed release and starts the backend again. To go back
+migrates it to the installed release and starts the gateway again. To go back
 to an older release, run `make rollback` instead, or `make build` in that
 release's checkout: `make up` would migrate the backup forward again.
 

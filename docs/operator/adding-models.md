@@ -18,7 +18,7 @@ and other metadata **Create model** doesn't offer.
 
 A catalog change applies after `make restart s=backend`. A route's context,
 output limit, image input, tool support and reasoning-effort map, edited in
-**Admin → Routing → Routes**, apply live in every backend process; the catalog
+**Admin → Routing → Routes**, apply live in every gateway process; the catalog
 only sets their defaults ([Routing tab](configuration.md#routing-tab)).
 Reference credentials, browser session cookies included, as `${NAME}` secret
 settings: the catalog refuses inline ones.
@@ -243,7 +243,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 
 ### Opening the model
 
-- After the restart, look in the backend log for `Registered N routes` and any
+- After the restart, look in the gateway log for `Registered N routes` and any
   warning about the model; the line appears even when a model is skipped. Read
   the model's `/v1/models` entry with an admin key. It shows the smallest
   context and output limit across routes, tools if any route has them, and
@@ -267,8 +267,12 @@ Delete the model's last route in **Admin → Routing**. The model leaves
 `MODEL_CATALOG`, stops serving at once, drops out of other processes at their
 next refresh and isn't registered at the next start. Admin asks you to confirm
 with a code, your password or a fresh single sign-on; `ADMIN_TOKEN` can't.
-Deleting a route while others remain only hides it, and **Restore** brings it
-back.
+
+When other routes remain, deleting a catalog route stops traffic to it and
+hides it from both the route list and **Add provider**. The gateway still
+reserves its IDs. The console cannot undo this deletion. For a temporary
+pause, use **Disable** and then **Enable**. Runtime-added routes are deleted
+permanently and can be added again.
 
 ## Verify it through the gateway
 
