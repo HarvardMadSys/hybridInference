@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -27,17 +27,12 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import (
     _admit_spend,
-    _make_model_view_lookup,
-    _request_model,
-    _slot_for_canonical,
-    _take_intake_slot,
-    _track_interactive_request,
+    admit_interactive_request,
     estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
-    get_current_user,
     get_embedding_adapters,
     get_log_store,
     get_model_concurrency_resolver,
@@ -81,7 +76,7 @@ from serving.servers.routers.responses import (
 )
 from serving.servers.streaming_response import close_body
 from serving.servers.surface_http import client_origin, timeout_probe
-from serving.spend_ledger import SPEND_CHECK_KEY
+from serving.spend_ledger import SPEND_CHECK_KEY, spend_check_of
 from serving.surfaces.context import (
     ExecutionContext,
     InteractiveAdmission,
@@ -91,7 +86,6 @@ from serving.surfaces.context import (
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
     TAG_QUOTA_MONTHLY_KEY,
-    tag_concurrency_cap,
 )
 
 if TYPE_CHECKING:
@@ -190,30 +184,12 @@ def _authenticated_caller(user: dict[str, Any]) -> dict[str, Any]:
     return {**user, "authenticated": True}
 
 
-async def _reserve_playground_spend(
-    request: Request,
+async def _prepare_playground_spend_check(
     user: dict[str, Any],
     role: str,
     op_store: Any,
-    router: Any,
-    embedding_adapters: dict[str, Any] | None,
-    model: str | None,
-) -> Reservation | None:
-    """Check the session user's account budget and reserve this request's estimate.
-
-    The playground runs on the console session, not an API key, so it cannot
-    reuse ``verify_api_key``'s gate. This is the ``X-On-Behalf-Of`` path: the
-    user's account quotas, with no key attributed, and the same 429 the API
-    surfaces return when over a limit. The check is then handed to the public
-    admission (:func:`serving.servers.concurrency._admit_spend`) with the
-    request's own model, so the reservation is its estimate rather than the flat
-    minimum. ``_playground_slot`` releases it once the response, stream
-    included, has been sent.
-
-    The check is :func:`~serving.servers.auth._gate`'s, in the ledger currency
-    like the estimate it reserves: a non-USD ledger compares the native limits
-    and counters, a USD one exactly what it always has.
-    """
+) -> Any | None:
+    """Populate ``user[SPEND_CHECK_KEY]`` from the console session user's account quotas."""
     if op_store is None:
         return None
     user_id = str(user["user_id"])
@@ -243,6 +219,35 @@ async def _reserve_playground_spend(
         spent_usd=None,
         read_at=read_at,
     )
+    return spend_check_of(user)
+
+
+async def _reserve_playground_spend(
+    request: Request,
+    user: dict[str, Any],
+    role: str,
+    op_store: Any,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model: str | None,
+) -> Reservation | None:
+    """Check the session user's account budget and reserve this request's estimate.
+
+    The playground runs on the console session, not an API key, so it cannot
+    reuse ``verify_api_key``'s gate. This is the ``X-On-Behalf-Of`` path: the
+    user's account quotas, with no key attributed, and the same 429 the API
+    surfaces return when over a limit. The check is then handed to the public
+    admission (:func:`serving.servers.concurrency._admit_spend`) with the
+    request's own model, so the reservation is its estimate rather than the flat
+    minimum. ``_playground_slot`` releases it once the response, stream
+    included, has been sent.
+
+    The check is :func:`~serving.servers.auth._gate`'s, in the ledger currency
+    like the estimate it reserves: a non-USD ledger compares the native limits
+    and counters, a USD one exactly what it always has.
+    """
+    if await _prepare_playground_spend_check(user, role, op_store) is None:
+        return None
     return await _admit_spend(
         request,
         user,
@@ -251,109 +256,6 @@ async def _reserve_playground_spend(
         embedding_adapters=embedding_adapters,
         operation="playground",
     )
-
-
-async def _playground_slot(
-    request: Request,
-    user: dict[str, Any] = Depends(get_current_user),
-    limiter: Any = Depends(get_user_concurrency_limiter),
-    op_store: Any = Depends(get_operational_store),
-    router_exec: Any = Depends(get_router),
-    concurrency_resolver: Any = Depends(get_model_concurrency_resolver),
-    embedding_adapters: dict[str, Any] | None = Depends(get_embedding_adapters),
-) -> AsyncGenerator[InteractiveAdmission, None]:
-    """Hold a slot, interactive load and spend reservation until the request ends.
-
-    The playground runs on the console session, not an API key, so the API
-    surfaces' admission (``servers.concurrency.enforce_user_concurrency``) never
-    reaches it. This buys the same things from the same source: the per-model
-    (or exempt) slot, the interactive-load count batch work yields to, and the
-    spend reservation against the session user's quotas. The intake budget
-    covers the body read only when the body is parsed first, i.e. when an
-    exemption resolver is configured; without one the slot is acquired first
-    and the body read afterwards, exactly as `enforce_user_concurrency` does.
-    FastAPI tears the dependency down once the response has been sent, the
-    whole stream included.
-    """
-    user_id = str(user["user_id"])
-    role = str(user.get("role") or "free")
-    is_admin = bool(user.get("is_admin", False))
-    # Mirrors ``enforce_user_concurrency``: parse first when there is no slot
-    # to take, or when the exemption resolver needs the model to choose one.
-    # The intake slot is held around that parse only; the acquire-first path
-    # reads the body under the normal slot instead.
-    parse_before_acquire = limiter is None or concurrency_resolver is not None
-    intake_key: str | None = None
-    model: str | None = None
-    canonical: str | None = None
-    app_services = getattr(getattr(request, "app", None), "state", None)
-    app_services = getattr(app_services, "services", None) if app_services is not None else None
-    view_lookup = _make_model_view_lookup(app_services, router_exec)
-    if parse_before_acquire:
-        if (
-            limiter is not None
-            and (router_exec is not None or view_lookup is not None)
-            and request.method == "POST"
-        ):
-            intake_key = await _take_intake_slot(request, user, limiter)
-        try:
-            model, canonical = await _request_model(
-                request,
-                router=router_exec,
-                embedding_adapters=embedding_adapters,
-                model_view_lookup=view_lookup,
-            )
-        except BaseException:
-            if limiter is not None and intake_key is not None:
-                limiter.release(intake_key)
-            raise
-    slot_key = user_id
-    if limiter is not None:
-        try:
-            slot_key, max_concurrent = await _slot_for_canonical(
-                user, model, canonical, concurrency_resolver
-            )
-            granted, limit, _role_label = await limiter.try_acquire(
-                slot_key,
-                role,
-                is_admin,
-                max_concurrent,
-                tag_cap=tag_concurrency_cap(user),
-            )
-        finally:
-            if intake_key is not None:
-                limiter.release(intake_key)
-        if not granted:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Too many concurrent requests (limit: {limit}).",
-                headers={"Retry-After": "1"},
-            )
-    reservation: Reservation | None = None
-    try:
-        if not parse_before_acquire:
-            model, canonical = await _request_model(
-                request,
-                router=router_exec,
-                embedding_adapters=embedding_adapters,
-                model_view_lookup=view_lookup,
-            )
-        reservation = await _reserve_playground_spend(
-            request,
-            user,
-            role,
-            op_store,
-            router_exec,
-            embedding_adapters,
-            model,
-        )
-        with _track_interactive_request(canonical) as tracker:
-            yield InteractiveAdmission(tracker)
-    finally:
-        if reservation is not None:
-            reservation.release()
-        if limiter is not None:
-            limiter.release(slot_key)
 
 
 _internal_role = require_role("internal")
@@ -379,6 +281,52 @@ async def _require_internal(
             op_store, current_user["user_id"]
         ),
     }
+
+
+async def _playground_slot(
+    request: Request,
+    user: dict[str, Any] = Depends(_require_internal),
+    limiter: Any = Depends(get_user_concurrency_limiter),
+    op_store: Any = Depends(get_operational_store),
+    router_exec: Any = Depends(get_router),
+    concurrency_resolver: Any = Depends(get_model_concurrency_resolver),
+    embedding_adapters: dict[str, Any] | None = Depends(get_embedding_adapters),
+) -> AsyncGenerator[InteractiveAdmission, None]:
+    """Hold a slot, interactive load and spend reservation until the request ends.
+
+    The playground runs on the console session, not an API key, so the API
+    surfaces' admission (``servers.concurrency.enforce_user_concurrency``) never
+    reaches it. This delegates to :func:`serving.servers.concurrency.admit_interactive_request`
+    using the exact same ``_require_internal`` caller identity (carrying account
+    and organization ``disabled_models``) that the route handlers execute with,
+    so Auto-tier spend reservation and execution agree on disabled candidates
+    while keeping role refusal ordering and shared convergence/cleanup semantics.
+    FastAPI tears the dependency down once the response has been sent, the
+    whole stream included.
+    """
+    role = str(user.get("role") or "free")
+
+    def _reject_playground_429(limit: int, _role_label: str, _scope: str | None) -> NoReturn:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many concurrent requests (limit: {limit}).",
+            headers={"Retry-After": "1"},
+        )
+
+    async with admit_interactive_request(
+        request,
+        user,
+        limiter=limiter,
+        router=router_exec,
+        concurrency_resolver=concurrency_resolver,
+        embedding_adapters=embedding_adapters,
+        operation="playground",
+        include_scoped_limits=False,
+        warn_if_unconfigured_limiter=False,
+        prepare_spend_check=lambda: _prepare_playground_spend_check(user, role, op_store),
+        reject_concurrency=_reject_playground_429,
+    ) as admission:
+        yield admission
 
 
 @router.get("/models")

@@ -1429,7 +1429,6 @@ def _mount_playground(gateway):
     app = gateway.app
     app.include_router(playground.router)
     app.dependency_overrides[playground._require_internal] = lambda: USER
-    app.dependency_overrides[playground.get_current_user] = lambda: USER
 
 
 @pytest.mark.asyncio
