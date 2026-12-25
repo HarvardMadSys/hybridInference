@@ -146,9 +146,9 @@ def breakdown_sql() -> str:
     NULL for the requests made without one), per status (:data:`BY_STATUS`)
     and for them all (:data:`OVERALL`), which ``grouping_set`` tells apart.
     Each counts the requests and how they ended, their tokens and cost, the
-    sums and counts of the OK ones' latencies and of the OK streams' times to
-    first token, the median and 95th percentile of each, and the median output
-    speed of the OK streams that decoded long enough to measure one.
+    median and 95th percentile of the OK ones' latencies and of the OK streams'
+    times to first token, and the median output speed of the OK streams that
+    decoded long enough to measure one.
 
     The row after the window, when the period has one, is read too and grouped
     apart from the window's: its groups are the ones ``beyond`` is true for.

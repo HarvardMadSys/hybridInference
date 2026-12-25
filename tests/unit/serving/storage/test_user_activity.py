@@ -117,6 +117,24 @@ def test_a_breakdown_of_nothing_has_no_figures(rows):
     }
 
 
+def test_breakdown_sql_and_rows_omit_unread_mean_fields():
+    sql = user_activity.breakdown_sql()
+    for column in ("latency_sum", "latency_count", "ttft_sum", "ttft_count"):
+        assert column not in sql
+
+    breakdown = user_activity.breakdown_of(
+        _with_overall(
+            _model_row("a", requests=2, ok=2, latency_percentiles=[100.0, 200.0]),
+            latency_percentiles=[100.0, 200.0],
+            ttft_percentiles=[30.0, 60.0],
+        )
+    )
+    assert "avg_latency_ms" not in breakdown
+    assert "avg_ttft_ms" not in breakdown
+    assert "avg_latency_ms" not in breakdown["models"][0]
+    assert "avg_ttft_ms" not in breakdown["models"][0]
+
+
 def test_a_breakdown_of_exactly_its_window_is_not_capped(monkeypatch):
     monkeypatch.setattr(user_activity, "BREAKDOWN_WINDOW", 10)
     rows = _with_overall(_model_row("a", requests=10, ok=10))
