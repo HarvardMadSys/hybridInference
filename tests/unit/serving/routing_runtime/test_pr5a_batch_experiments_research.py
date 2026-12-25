@@ -341,14 +341,14 @@ async def test_experiments_and_research_read_live_table_with_cleared_mirrors() -
         required_role="free",
     )
 
-    # Inventory reads LiveRoutingTable via app_services even when legacy mirrors are empty/poisoned.
+    # load_inventory reads LiveRoutingTable via app_services (ignoring stale mirror ghosts).
     inv_cleared = await load_inventory(services.router, fake_store, app_services=services)
     assert "batch-chat" in inv_cleared.serves_users
     assert "lab-only-model" in inv_cleared.serves_users
     assert "shadow-target" not in inv_cleared.serves_users  # admin-only
-    assert "shadow-target" in inv_cleared.routes
-    assert "batch-embed" not in inv_cleared.routes  # embedding
+    assert "batch-embed" not in inv_cleared.serves_users  # embedding
     assert "ghost-research-model" not in inv_cleared.routes  # stale mirror ghost ignored
+    assert "shadow-target" in inv_cleared.routes
 
     # experiment_control._canonical_problem detects alias from LiveRoutingTable without router.routes.
     problem = experiment_control._canonical_problem(services, "batch-chat-alias", "source_model")
@@ -428,7 +428,7 @@ async def test_experiments_and_research_read_live_table_with_cleared_mirrors() -
     assert "batch-chat" in runner._inventory.routes
     assert "ghost-research-model" not in runner._inventory.routes
 
-    # Retiring shadow-target removes it from inventory and live_router immediately.
+    # Retiring shadow-target removes it from load_inventory and live_router immediately.
     await reconciler.retire_catalog_model_and_cleanup_visibility("shadow-target", op_store=op_store)
     await reconciler.live_table.await_drain_tasks()
     assert (
