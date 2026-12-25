@@ -959,3 +959,132 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
             await bootstrap.shutdown(boot_services)
             get_settings.cache_clear()
     await rec.live_table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+async def test_readonly_snapshot_redacts_extra_query_and_copies_catalog_seeds() -> None:
+    """Read-only projections strip extra_query credentials and snapshot catalog_seeds defensively."""
+    services, _db, _store, _rec = make_default_world()
+    router = services.router
+    ep = make_catalog_endpoint("ep-secret", 9160, model_id="secret-q-model")
+    ep.config.api_key = "sk-secret"
+    ep.config.extra_headers = {"Authorization": "Bearer top-secret"}
+    ep.config.extra_query = {"key": "query-secret-token", "api-key": "another-secret"}
+    router.register_route("secret-q-model", [(ep, 1.0)], required_role="free")
+
+    inputs = capture_catalog_inputs(
+        router,
+        embedding_adapters=services.embedding_adapters,
+        model_router_registry=services.model_router_registry,
+    )
+    rec = RoutingReconciler(
+        services,
+        live_table=services.live_routing_table,
+        catalog_inputs=inputs,
+        seed=True,
+    )
+
+    snap = rec.readonly_snapshot()
+    ep_cfg = snap.models["secret-q-model"].endpoints[0].config
+    base_cfg = snap.catalog_baselines["secret-q-model"].routes[0].config
+    assert ep_cfg.api_key is None
+    assert ep_cfg.extra_headers == {}
+    assert ep_cfg.extra_query == {}
+    assert base_cfg.api_key is None
+    assert base_cfg.extra_headers == {}
+    assert base_cfg.extra_query == {}
+    # Mutating the source catalog_seeds mapping after snapshot creation does not affect snapshot.
+    assert ep.config.extra_query == {"key": "query-secret-token", "api-key": "another-secret"}
+
+    class _MutatingSeeds(dict):
+        def items(self):
+            snapshot = list(super().items())
+            self["late-added"] = snapshot[0][1]
+            return snapshot
+
+    mutating = _MutatingSeeds(rec._catalog_seeds)
+    snap2 = rec.live_table.readonly_snapshot(catalog_seeds=mutating)
+    assert "secret-q-model" in snap2.catalog_baselines
+    await rec.live_table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+async def test_restored_but_unresolved_route_does_not_stay_in_removed_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restoring a removed catalog route clears removed_routes even if it is absent from live_rids."""
+    from serving.routing_runtime import compiler as runtime_compiler
+
+    services, db, store, _rec = make_default_world()
+    router = services.router
+    ep_a = make_catalog_endpoint("ep-a", 9170, model_id=MODEL_ID)
+    ep_b = make_catalog_endpoint("ep-b", 9171, model_id=MODEL_ID)
+    router.register_route(MODEL_ID, [(ep_a, 1.0), (ep_b, 1.0)])
+
+    inputs = capture_catalog_inputs(
+        router,
+        embedding_adapters=services.embedding_adapters,
+        model_router_registry=services.model_router_registry,
+    )
+    rec = bind_versioned_reconciler(
+        services,
+        db,
+        adapter_factory=lambda _kind, cfg: ControlledAdapter(cfg),
+        catalog_inputs=inputs,
+        seed=True,
+    )
+
+    # Step 1: Mark ep-b removed -> ep-b recorded in removed_routes and legacy REMOVED_ENTRIES_ATTR.
+    db.route_states[(MODEL_ID, "ep-b")] = (False, True)
+    db.bump(MODEL_ID)
+    b_removed = await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
+    assert b_removed is not None
+    assert "ep-b" in b_removed.removed_routes
+    setattr(b_removed.route, REMOVED_ENTRIES_ATTR, {"ep-b": (ep_b, 1.0, "ep-b")})
+
+    # Step 2: Restore ep-b (removed=False) while simulating that ep-b fails to resolve into live_rids.
+    db.route_states[(MODEL_ID, "ep-b")] = (False, False)
+    orig_compile_seed = runtime_compiler._compile_catalog_entries
+
+    def _drop_ep_b_from_live(ctx: Any) -> None:
+        orig_compile_seed(ctx)
+        ctx.config_compiled.pop("ep-b", None)
+
+    monkeypatch.setattr(runtime_compiler, "_compile_catalog_entries", _drop_ep_b_from_live)
+    db.bump(MODEL_ID)
+    b_restored = await rec.reconcile_model(
+        MODEL_ID, op_store=store, strict=False, start_managed=False
+    )
+    assert b_restored is not None
+    assert "ep-b" not in {ep.spec.route_id for ep in b_restored.endpoints}
+    assert "ep-b" not in b_restored.removed_routes
+    legacy_removed = getattr(b_restored.route, REMOVED_ENTRIES_ATTR, None) or {}
+    assert "ep-b" not in legacy_removed
+    await rec.live_table.await_drain_tasks()
+
+
+def test_runtime_only_completion_model_preserves_completion_model_type() -> None:
+    """Capturing a runtime-only completion route tags model_type as completion, not chat."""
+    services, _db, _store, _rec = make_default_world()
+    router = services.router
+    comp_adapter = ControlledAdapter(
+        ModelConfig(
+            id="rt-comp-model",
+            name="rt-comp-model",
+            provider="vllm",
+            base_url="http://127.0.0.1:9180/v1",
+            model_type="completion",
+            route_metadata={"runtime_candidate": True},
+        )
+    )
+    router.register_route("rt-comp-model", [(comp_adapter, 1.0)], required_role="free")
+
+    inputs = capture_catalog_inputs(
+        router,
+        embedding_adapters=services.embedding_adapters,
+        model_router_registry=services.model_router_registry,
+    )
+    assert len(inputs) == 1
+    assert inputs[0].model_id == "rt-comp-model"
+    assert inputs[0].is_runtime_only is True
+    assert inputs[0].model_type == "completion"

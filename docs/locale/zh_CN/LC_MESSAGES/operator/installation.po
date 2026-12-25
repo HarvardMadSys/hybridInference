@@ -90,11 +90,11 @@ msgstr "请保留数据库及其凭证卷。之后可以添加 `.env` 文件来�
 
 #: ../operator/installation.md:35
 msgid ""
-"The backend listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` "
+"The gateway listens on `127.0.0.1:8080`, the console on `127.0.0.1:3001` "
 "and Postgres on `127.0.0.1:5432`; read the [Deployment "
 "Guide](deployment.md) before exposing any of them."
 msgstr ""
-"后端监听 `127.0.0.1:8080`，控制台监听 `127.0.0.1:3001`，Postgres 监听 "
+"网关监听 `127.0.0.1:8080`，控制台监听 `127.0.0.1:3001`，Postgres 监听 "
 "`127.0.0.1:5432`；对外开放其中任何一个之前，请先阅读[部署指南](deployment.md)。"
 
 #: ../operator/installation.md
@@ -107,16 +107,16 @@ msgstr "首次运行设置"
 
 #: ../operator/installation.md:46
 msgid ""
-"On first start against an empty database, the backend generates "
+"On first start against an empty database, the gateway generates "
 "`JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects "
 "API keys), stores them in the database, and logs a one-time setup code."
 msgstr ""
-"后端第一次连上空数据库启动时，会生成 `JWT_SECRET_KEY`（签发登录令牌）和 `API_KEY_SECRET`（保护 API "
+"网关第一次连上空数据库启动时，会生成 `JWT_SECRET_KEY`（签发登录令牌）和 `API_KEY_SECRET`（保护 API "
 "key），存入数据库，并在日志中打印一次性设置码。"
 
 #: ../operator/installation.md
-msgid "On a fresh standalone install, `make up` waits for the services to be ready and shows the code in your terminal until you create the first administrator. It omits the code in CI and when output is redirected. If you need the code during setup, check the backend logs."
-msgstr "全新独立部署时，`make up` 会等待服务就绪，并在终端显示设置码，直到首个管理员账号创建完成。在 CI 中或重定向输出时，命令不会显示设置码。初始化期间也可以从后端日志中查看设置码。"
+msgid "On a fresh standalone install, `make up` waits for the services to be ready and shows the code in your terminal until you create the first administrator. It omits the code in CI and when output is redirected. If you need the code during setup, check the gateway logs."
+msgstr "全新独立部署时，`make up` 会等待服务就绪，并在终端显示设置码，直到首个管理员账号创建完成。在 CI 中或重定向输出时，命令不会显示设置码。初始化期间也可以从网关日志中查看设置码。"
 
 #: ../operator/installation.md:54
 msgid "Open `http://localhost:3001`, which redirects to the setup page."
@@ -357,14 +357,14 @@ msgstr ""
 msgid ""
 "**Admin → Settings → Providers** lists the variables the catalog uses, "
 "marks the required ones and stores their values (**Add variable** for "
-"unlisted names); restart the backend after a change. Keys whose "
+"unlisted names); restart the gateway after a change. Keys whose "
 "description says so, such as `OPENROUTER_API_KEY`, also accept "
 "`OPENROUTER_API_KEY1` to `OPENROUTER_API_KEY20`, and every one with a "
 "value joins the provider's key pool. Keys added under **Keys** in **Admin"
 " → Routing → Providers** join the same pool without a restart."
 msgstr ""
 "**Admin → Settings → Providers** 列出模型目录用到的变量，标出必需的变量，并存储它们的值（未列出的名字用 "
-"**Add variable** 添加）；修改后要重启后端。说明中写明支持的 key（例如 `OPENROUTER_API_KEY`）还接受 "
+"**Add variable** 添加）；修改后要重启网关。说明中写明支持的 key（例如 `OPENROUTER_API_KEY`）还接受 "
 "`OPENROUTER_API_KEY1` 到 `OPENROUTER_API_KEY20`，每个有值的 key 都加入该 provider 的 "
 "key 池。在 **Admin → Routing → Providers** 的 **Keys** 下添加的 key 也加入同一个池，无需重启。"
 

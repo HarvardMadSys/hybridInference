@@ -28,12 +28,12 @@ since the version previewed. ``reset-epoch`` follows a whole-database restore.
 
 Run it where the backend runs, for example::
 
-    docker exec -it hybridinference-backend python -m serving.config.manage reset JWT_ALGORITHM
+    docker exec -it hybridinference-gateway python -m serving.config.manage reset JWT_ALGORITHM
 
 Pass a secret on standard input with ``--value-file -``, not as an argument,
 which the process list shows and shell history keeps::
 
-    read -rs VALUE; printf '%s' "$VALUE" | docker exec -i hybridinference-backend python -m serving.config.manage set API_KEY_SECRET --value-file -
+    read -rs VALUE; printf '%s' "$VALUE" | docker exec -i hybridinference-gateway python -m serving.config.manage set API_KEY_SECRET --value-file -
 
 On a terminal, with no pipe (``docker exec -it ...``), ``--value-file -`` asks
 for the value and does not show it as it is typed. An empty value is refused.

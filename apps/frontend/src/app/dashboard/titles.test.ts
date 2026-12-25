@@ -63,7 +63,6 @@ vi.mock('@/components/features/admin/ProvidersTab', () => ({ ProvidersTab: () =>
 vi.mock('@/app/dashboard/admin/SettingsTab', () => ({ SettingsTab: () => null }));
 vi.mock('@/app/dashboard/admin/settingsLayout', () => ({ settingsTabKey: () => 'overview' }));
 vi.mock('@/app/dashboard/admin/users', () => ({ default: () => null }));
-vi.mock('@/components/features/admin/UserPortraitsTab', () => ({ UserPortraitsTab: () => null }));
 vi.mock('@/components/features/organization/AuditLogView', () => ({ AuditLogView: () => null }));
 vi.mock('@/components/features/organization/MembersView', () => ({ MembersView: () => null }));
 vi.mock('@/components/features/organization/OverviewView', () => ({ OverviewView: () => null }));

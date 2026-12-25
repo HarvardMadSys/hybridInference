@@ -34,8 +34,9 @@ function sameLanguage(a: string, b: string): boolean {
  * - The catalog is the reader's language. A route the module renders in its
  *   own fixed language does not take it.
  *
- * Copy ships with the image that renders it — the module's in the module, the
- * console's in `src/lib/i18n/messages/` — never through `/site-config`, so the
+ * Interface translations ship with the image that renders them — the module's in the module, the
+ * console's in `src/lib/i18n/messages/`. Deployment legal terms are separate
+ * data, read from `/site-config` outside this translator. The
  * version lock can tell a running image is stale (see
  * `docs/operator/distribution-customization.md`).
  *

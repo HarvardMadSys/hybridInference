@@ -39,7 +39,7 @@ NON_ADMIN_PASSWORD = "LOCAL-ONLY-example-viewer-password-2026"
 EXPECTED_REFRESH_COOKIE = "hybridinference_example_refresh"
 EXPECTED_MODEL = "example-chat"
 EXPECTED_CONTENT = os.getenv("EXAMPLE_EXPECTED_CONTENT", "RUNNABLE_EXAMPLE_OK")
-DEFAULT_BACKEND_CONTAINER = "hybridinference-example-backend"
+DEFAULT_BACKEND_CONTAINER = "hybridinference-example-gateway"
 # The backend logs "... enter setup code ABCD-EFGH-JKLM" at every start until
 # setup is complete, whatever LOG_LEVEL says. Plain and JSON log lines both
 # carry it verbatim. The code is kept in the database, so it repeats across

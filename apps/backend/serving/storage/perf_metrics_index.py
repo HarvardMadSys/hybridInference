@@ -1,4 +1,4 @@
-"""Covering indexes for the admin views over ``api_logs``, built in the background.
+"""Indexes for the admin views over ``api_logs``, built in the background.
 
 **The performance distributions** (:data:`INDEX_NAME`).
 ``/admin/performance-metrics`` computes exact percentiles over the successful,
@@ -28,6 +28,11 @@ An index-only scan still visits the heap for pages the visibility map does not
 mark all-visible -- rows written since ``api_logs`` was last vacuumed -- so the
 schema also has autovacuum visit the table after far fewer inserts than its
 default (a storage parameter the schema migrations set).
+
+**Nimbus decisions** (:data:`NIMBUS_INDEX_NAME`). An alias can name a different
+model from the one that made the decision. Index the same expression as
+``get_nimbus_decisions`` so a window reads only that model's Nimbus rows,
+including older decisions without a canonical model in the metadata.
 
 The indexes are not built by the schema migrations, whose ``CREATE INDEX`` would
 hold a ``SHARE`` lock -- blocking every log write -- for the whole build. They
@@ -74,10 +79,19 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_INDEX_NAME}
 ON api_logs (timestamp DESC, batch_job_id)
 """
 
+NIMBUS_INDEX_NAME = "idx_api_logs_nimbus_model_time"
+
+_NIMBUS_CREATE_SQL = f"""
+CREATE INDEX CONCURRENTLY IF NOT EXISTS {NIMBUS_INDEX_NAME}
+ON api_logs ((COALESCE(metadata->'nimbus'->>'model_id', model_id)), timestamp DESC)
+WHERE metadata ? 'nimbus'
+"""
+
 #: Every index built here, as ``(name, statement)``, in the order they are built.
 INDEXES: tuple[tuple[str, str], ...] = (
     (INDEX_NAME, _CREATE_SQL),
     (SOURCE_INDEX_NAME, _SOURCE_CREATE_SQL),
+    (NIMBUS_INDEX_NAME, _NIMBUS_CREATE_SQL),
 )
 
 # Session-level advisory lock held for the whole build, so one process builds
