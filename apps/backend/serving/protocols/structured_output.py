@@ -25,6 +25,7 @@ tolerates the ones that do not:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import functools
 import json
@@ -39,9 +40,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from jsonschema import Draft202012Validator
-from jsonschema.exceptions import ValidationError
+from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import create as create_validator_class
 from referencing import Registry
+from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
 from serving.utils.logging import get_logger
@@ -867,6 +869,65 @@ def _validator(schema_text: str) -> Any | None:
         return None
 
 
+@functools.lru_cache(maxsize=128)
+def _checked_schema_refusal(text: str) -> str | None:
+    try:
+        schema = json.loads(text)
+        Draft202012Validator.check_schema(schema, format_checker=None)
+    except (SchemaError, RecursionError, ValueError):
+        return "invalid JSON Schema (draft 2020-12)"
+
+    # The meta-schema checks the shape of a $ref, not its destination. Use
+    # the same local root as _validator and visit schema positions only:
+    # a $ref in an example or const can be ordinary data.
+    schema.pop("$schema", None)
+    schema.pop("$id", None)
+    resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
+    pending = [schema]
+    targets = []
+    seen: set[int] = set()
+    while pending or targets:
+        # Walk all subschemas covered by check_schema before following refs.
+        # An unseen target (e.g. #/custom) needs its own meta-schema check.
+        from_ref = not pending
+        node = targets.pop() if from_ref else pending.pop()
+        if isinstance(node, bool) or id(node) in seen:
+            continue
+        if not isinstance(node, dict):
+            return "schema $ref must resolve to a local schema"
+        seen.add(id(node))
+        if from_ref:
+            try:
+                Draft202012Validator.check_schema(node, format_checker=None)
+            except (SchemaError, RecursionError, ValueError):
+                return "schema $ref must resolve to a valid JSON Schema (draft 2020-12)"
+        try:
+            if "$ref" in node:
+                targets.append(resolver.lookup(node["$ref"]).contents)
+            pending.extend(DRAFT202012.subresources_of(node))
+        except (Unresolvable, ValueError, TypeError, AttributeError):
+            return "schema $ref must resolve to a local schema"
+    return None
+
+
+async def schema_refusal(schema: dict[str, Any]) -> str | None:
+    """Explain why a Messages schema cannot be checked, before provider I/O.
+
+    Bound the work before running meta-schema validation off the event loop.
+    Chat keeps its existing best-effort policy for unchecked schemas.
+    """
+    root = {k: v for k, v in schema.items() if k not in ("$id", "$schema")}
+    if reason := _schema_past_limits(root):
+        return reason
+    try:
+        text = json.dumps(schema, allow_nan=False)
+    except (ValueError, RecursionError):
+        return "schema must be finite JSON"
+    if len(text) > MAX_CHECKED_SCHEMA_CHARS:
+        return f"schema exceeds {MAX_CHECKED_SCHEMA_CHARS} JSON characters"
+    return await asyncio.to_thread(_checked_schema_refusal, text)
+
+
 def _is_plain_json(content: str) -> bool:
     """Whether *content* is exactly one JSON value, whitespace aside."""
     try:
@@ -903,9 +964,14 @@ def with_instruction(
             continue
         content = message.get("content")
         if isinstance(content, str):
-            message["content"] = f"{content}\n\n{text}"
+            # A re-ask already carries the instruction when the adapter
+            # also needs to fall back to describing the schema in the prompt.
+            if not content.endswith(text):
+                message["content"] = f"{content}\n\n{text}"
         elif isinstance(content, list):
-            message["content"] = [*content, {"type": "text", "text": text}]
+            block = {"type": "text", "text": text}
+            if not content or content[-1] != block:
+                message["content"] = [*content, block]
         else:
             continue
         return updated

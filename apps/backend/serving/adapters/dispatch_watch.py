@@ -187,10 +187,19 @@ def report_queued() -> None:
 class _AttemptState:
     """What one attempt reported: when it was sent, and what its stream said of its answer."""
 
-    __slots__ = ("hidden", "hidden_cap", "sent_at", "usage", "usage_order", "withheld")
+    __slots__ = (
+        "cancelled_prompt",
+        "hidden",
+        "hidden_cap",
+        "sent_at",
+        "usage",
+        "usage_order",
+        "withheld",
+    )
 
     def __init__(self, sent_at: float | None) -> None:
         self.sent_at = sent_at
+        self.cancelled_prompt: dict[str, Any] | None = None
         self.hidden = False
         # The output cap the attempt was sent with, once it reasoned out of sight.
         self.hidden_cap = 0
@@ -226,13 +235,24 @@ class DispatchRecord:
     Args:
         clock: Seconds on a monotonic clock, for how long an attempt has been
             running when a cut-off stream is billed (:meth:`output_floor`).
+        capture_cancelled_prompt: Save the wire input for a cancelled Messages retry.
     """
 
-    __slots__ = ("_attempts", "_clock", "_ended", "_reports", "provider")
+    __slots__ = (
+        "_attempts",
+        "_clock",
+        "_ended",
+        "_reports",
+        "capture_cancelled_prompt",
+        "provider",
+    )
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, *, clock: Callable[[], float] = time.monotonic, capture_cancelled_prompt: bool = False
+    ) -> None:
         """Start unsent."""
         self._clock = clock
+        self.capture_cancelled_prompt = capture_cancelled_prompt
         self._attempts: dict[object, _AttemptState] = {}
         # Hedged legs that ended unrelayed; what they report later is ignored.
         self._ended: set[object] = set()
@@ -244,6 +264,24 @@ class DispatchRecord:
     def sent(self) -> bool:
         """Whether an attempt of the call has been sent and not given up its place since."""
         return any(state.sent_at is not None for state in self._attempts.values())
+
+    def take_cancelled_prompt(self) -> dict[str, Any] | None:
+        """Release the wire input so copied contexts cannot keep a prompt alive."""
+        prompt = None
+        for state in self._attempts.values():
+            if state.cancelled_prompt is not None:
+                prompt, state.cancelled_prompt = state.cancelled_prompt, None
+        return prompt
+
+    def on_cancelled_prompt(self, payload: dict[str, Any]) -> None:
+        """Keep only the fields needed for input accounting on a cancelled send."""
+        state = self._attempts.get(_attempt())
+        if self.capture_cancelled_prompt and state is not None and state.sent_at is not None:
+            state.cancelled_prompt = {
+                key: payload[key]
+                for key in ("messages", "tools", "response_format")
+                if key in payload
+            }
 
     @property
     def hidden_reasoning(self) -> bool:

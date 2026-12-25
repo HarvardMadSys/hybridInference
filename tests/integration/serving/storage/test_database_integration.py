@@ -536,6 +536,52 @@ async def test_postgres_log_store_routewise_bootstrap_rows_are_normalized(
 
 
 @pytest.mark.asyncio
+async def test_routewise_replays_the_returned_messages_attempt_without_changing_billed_usage(
+    log_store: PostgresLogStore,
+):
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=1)
+    for model, surface, summary, expected in (
+        (
+            "retry",
+            "anthropic_messages",
+            {"attempts": 2, "returned_usage": {"prompt_tokens": 100, "completion_tokens": 10}},
+            (100, 10),
+        ),
+        ("legacy", "anthropic_messages", {"attempts": 2}, (None, None)),
+        ("cancelled", "anthropic_messages", {"cancelled_retry": True}, (None, None)),
+        ("single", "anthropic_messages", {"attempts": 1}, (200, 20)),
+        ("chat", "chat", {"attempts": 2}, (200, 20)),
+    ):
+        await log_store.log_request(
+            request_id=f"rw-{model}",
+            model_id=model,
+            provider="example",
+            prompt=[],
+            response=None,
+            usage={"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220},
+            latency_ms=250,
+            status_code=200,
+            metadata={"surface": surface, "structured_output": summary, "endpoint_id": "endpoint"},
+        )
+        for with_metadata in (True, False):
+            for limit in (None, 1):
+                [row] = await log_store.get_routewise_bootstrap_rows(
+                    model_ids=[model],
+                    since=since,
+                    limit=limit,
+                    include_metadata=with_metadata,
+                )
+                assert (row["prompt_tokens"], row["completion_tokens"]) == expected
+                assert row["endpoint_id"] == ("endpoint" if with_metadata else None)
+        async with log_store.pool.acquire() as conn:
+            billed = await conn.fetchrow(
+                "SELECT prompt_tokens, completion_tokens FROM api_logs WHERE request_id=$1",
+                f"rw-{model}",
+            )
+        assert tuple(billed) == (200, 20)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("store_full_content", [False, True])
 async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_values(
     log_store: PostgresLogStore,

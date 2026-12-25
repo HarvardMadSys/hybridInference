@@ -53,7 +53,12 @@ from .base import (
     UsageInfo,
     key_pool_provider_label as _key_pool_provider_label,
 )
-from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
+from .dispatch_watch import (
+    DispatchRecord,
+    report_first_token,
+    report_hidden_reasoning,
+    report_withheld_output,
+)
 from .engine_admission import SESSION_HEADER, admission_session
 from .key_pool import (
     KeyPool,
@@ -1802,6 +1807,14 @@ class OpenAICompatAdapter(BaseAdapter):
         if isinstance(priority, int) and not isinstance(priority, bool):
             payload["priority"] = priority
 
+    def forwarded_response_format(
+        self, response_format: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Apply the same provider filter for admission and the outgoing body."""
+        return filter_response_format(
+            self._usage_profile, super().forwarded_response_format(response_format)
+        )
+
     def _apply_response_format(
         self, payload: dict[str, Any], params: dict[str, Any], *, stream: bool
     ) -> None:
@@ -1820,8 +1833,8 @@ class OpenAICompatAdapter(BaseAdapter):
         field ignores it.
         """
         wanted = requested_format(params)
-        filtered_rf = filter_response_format(self._usage_profile, params.get("response_format"))
-        if filtered_rf and self.config.supports_structured_output:
+        filtered_rf = self.forwarded_response_format(params.get("response_format"))
+        if filtered_rf:
             payload["response_format"] = filtered_rf
             if self.config.vllm_structured_outputs and wanted is not None:
                 if wanted.schema is not None:
@@ -1955,9 +1968,15 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Passed only when an adapter has some: the other kinds' call is unchanged.
         extra = self._request_headers(messages)
-        response = await self._post_with_pool(
-            url, payload, **({"request_headers": extra} if extra else {})
-        )
+        try:
+            response = await self._post_with_pool(
+                url, payload, **({"request_headers": extra} if extra else {})
+            )
+        except asyncio.CancelledError:
+            record = req_ctx.get().get(req_ctx.UPSTREAM_DISPATCH_RECORD)
+            if isinstance(record, DispatchRecord) and params.get("response_format"):
+                record.on_cancelled_prompt(payload)
+            raise
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -2050,8 +2069,15 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
             ) as stream,
         ):
-            async for chunk in stream:
-                yield chunk
+            try:
+                async for chunk in stream:
+                    yield chunk
+            except asyncio.CancelledError:
+                # Nimbus also buffers non-streaming replies from this path.
+                record = req_ctx.get().get(req_ctx.UPSTREAM_DISPATCH_RECORD)
+                if isinstance(record, DispatchRecord) and params.get("response_format"):
+                    record.on_cancelled_prompt(payload)
+                raise
 
     # -- Text completions (``/v1/completions``, serving.protocols.text_completions) --
 

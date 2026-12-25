@@ -1194,6 +1194,16 @@ class PostgresLogStore(LogStore):
             if include_metadata
             else "timestamp, model_id, prompt_tokens, completion_tokens"
         )
+        # Messages bills all generations in one row. Project only the final
+        # attempt's counts for replay. An empty object suppresses the cost
+        # sample for cancellations and older retries without per-reply usage,
+        # while leaving the row available for latency replay.
+        columns += """,
+            CASE WHEN metadata->>'surface' = 'anthropic_messages'
+                      AND (metadata->'structured_output'->'attempts' > '1'::jsonb
+                           OR metadata->'structured_output'->>'cancelled_retry' = 'true')
+                 THEN COALESCE(metadata->'structured_output'->'returned_usage', '{}'::jsonb)
+            END AS retry_usage"""
         async with self.pool.acquire() as conn:
             if limit is None:
                 rows = await conn.fetch(
@@ -1255,6 +1265,8 @@ class PostgresLogStore(LogStore):
                 endpoint_id = None
                 failed_attempts = None
                 attempt_ttft_ms = None
+            retry_usage = row.get("retry_usage")
+            counts = row if retry_usage is None else _metadata_dict(retry_usage)
             normalized.append(
                 {
                     "timestamp": row.get("timestamp"),
@@ -1266,8 +1278,8 @@ class PostgresLogStore(LogStore):
                     "latency_ms": row.get("latency_ms"),
                     "status_code": row.get("status_code"),
                     "error": row.get("error"),
-                    "prompt_tokens": row.get("prompt_tokens"),
-                    "completion_tokens": row.get("completion_tokens"),
+                    "prompt_tokens": counts.get("prompt_tokens"),
+                    "completion_tokens": counts.get("completion_tokens"),
                     "failed_attempts": tuple(
                         item for item in failed_attempts if isinstance(item, dict)
                     )

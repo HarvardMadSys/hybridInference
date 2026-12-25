@@ -625,8 +625,22 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
     return ""
 
 
+def messages_response_format(body: dict[str, Any]) -> dict[str, Any] | None:
+    """Map Messages' unnamed schema to the named Chat Completions envelope."""
+    config = body.get("output_config")
+    fmt = config.get("format") if isinstance(config, dict) else None
+    if not isinstance(fmt, dict) or fmt.get("type") != "json_schema":
+        return None
+    schema = fmt.get("schema")
+    if not isinstance(schema, dict):
+        return None
+    return {"type": "json_schema", "json_schema": {"name": "response", "schema": schema}}
+
+
 def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {}
+    if response_format := messages_response_format(body):
+        params["response_format"] = response_format
     # A null field is an unset one, as on the chat surface: passed on as None,
     # the adapter's clamps raise TypeError before any upstream call.
     if body.get("max_tokens") is not None:
@@ -1760,7 +1774,12 @@ async def stream_messages_from_chat(
     tools = oai_params.get("tools")
     try:
         input_estimate = estimate_prompt_tokens_bounded(
-            oai_messages, extra_texts=(json.dumps(tools, ensure_ascii=False),) if tools else ()
+            oai_messages,
+            extra_texts=tuple(
+                json.dumps(value, ensure_ascii=False)
+                for value in (tools, oai_params.get("response_format"))
+                if value
+            ),
         )
     except Exception:
         input_estimate = 0

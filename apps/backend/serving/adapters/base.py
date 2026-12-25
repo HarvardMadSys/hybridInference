@@ -5,7 +5,7 @@ import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, ParamSpec, TypeVar, cast
@@ -560,6 +560,12 @@ class BaseAdapter(ABC):
             )
             raise
 
+    def forwarded_response_format(
+        self, response_format: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Return the format the endpoint takes in addition to the prompt."""
+        return response_format if self.config.supports_structured_output else None
+
     async def messages(
         self,
         body: dict[str, Any],
@@ -567,18 +573,20 @@ class BaseAdapter(ABC):
         request_id: str,
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        send_chat: Callable[..., Awaitable[Any]] | None = None,
     ) -> dict[str, Any]:
         """Anthropic Messages API non-streaming. Returns Anthropic-format dict.
 
-        Default impl translates Anthropic -> OpenAI, calls self.chat_completion,
-        translates OpenAI -> Anthropic. ``extra_headers`` is accepted for interface
+        Translate to chat and back. A caller that owns dispatch supplies
+        ``send_chat`` to admit each attempt. ``extra_headers`` is accepted for interface
         compatibility but ignored by OpenAI-backed adapters.
         """
-        from serving.adapters.anthropic_translator import messages_from_chat
+        from serving.adapters.messages_chat import complete_messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
-        oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        return messages_from_chat(oai_resp, body, usage_sink)
+        return await complete_messages_from_chat(
+            send_chat or self.chat_completion, oai_messages, oai_params, body, usage_sink
+        )
 
     async def stream_messages(
         self,
