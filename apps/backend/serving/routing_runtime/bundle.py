@@ -8,6 +8,7 @@ import inspect
 import threading
 import weakref
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.routers import FixedRouter, ManagedRouter, RouteConfig
@@ -18,6 +19,7 @@ from serving.utils.logging import get_logger
 from .errors import RoutingConflictError
 from .fence import RoutingSecurityGate, stricter_role
 from .snapshot import freeze_value, thaw_value
+from .view import ReadOnlyRoutingSnapshot, RemovedRouteRecord, build_readonly_routing_snapshot
 
 if TYPE_CHECKING:
     import concurrent.futures
@@ -152,6 +154,7 @@ class PublishedModelBundle:
         embedding_adapter: Any | None = None,
         nimbus_params: Mapping[str, Any] | None = None,
         capability_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        removed_routes: Mapping[str, RemovedRouteRecord] | None = None,
         nimbus_local_pending: bool = False,
     ) -> None:
         """Initialize a published bundle with ref-counted draining state."""
@@ -169,6 +172,9 @@ class PublishedModelBundle:
         self.embedding_adapter = embedding_adapter
         self.nimbus_params = freeze_value(nimbus_params) if nimbus_params is not None else None
         self.capability_overrides = freeze_value(capability_overrides or {})
+        self.removed_routes: Mapping[str, RemovedRouteRecord] = MappingProxyType(
+            dict(removed_routes or {})
+        )
         self.nimbus_local_pending = bool(nimbus_local_pending)
 
         self._lock = threading.Lock()
@@ -313,6 +319,7 @@ class LiveRoutingTable:
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _generation_seq: int = field(default=0, init=False, repr=False)
     _model_generations: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _retired_models: set[str] = field(default_factory=set, init=False, repr=False)
     _retired_routers: weakref.WeakSet[Any] = field(
         default_factory=weakref.WeakSet, init=False, repr=False
     )
@@ -416,6 +423,30 @@ class LiveRoutingTable:
         """Return the monotonic publication/retirement generation for *canonical_model_id*."""
         with self._lock:
             return self._model_generations.get(canonical_model_id, 0)
+
+    @property
+    def has_published_history(self) -> bool:
+        """Return whether this table has ever seeded, published, or retired any model."""
+        with self._lock:
+            return self._generation_seq > 0
+
+    def is_model_retired(self, model_or_alias: str) -> bool:
+        """Return whether *model_or_alias* is retired in this table or its security gate."""
+        with self._lock:
+            if model_or_alias in self._retired_models:
+                return True
+            canonical = self._alias_to_canonical.get(model_or_alias)
+            if canonical is not None and canonical in self._retired_models:
+                return True
+        return self.security_gate.is_model_retired(model_or_alias)
+
+    def readonly_snapshot(
+        self,
+        *,
+        catalog_seeds: Mapping[str, Any] | None = None,
+    ) -> ReadOnlyRoutingSnapshot:
+        """Capture an immutable, adapter-free read-only snapshot of this table."""
+        return build_readonly_routing_snapshot(self, catalog_seeds=catalog_seeds)
 
     def _bump_model_generation_locked(self, canonical_model_id: str) -> int:
         self._generation_seq += 1
@@ -944,6 +975,7 @@ class LiveRoutingTable:
                     if previous_owner_to_stop is None:
                         previous_owner_to_stop = relinquished_owner
 
+            self._retired_models.discard(bundle.model_id)
             self._alias_to_canonical.pop(bundle.model_id, None)
             self._bundles[bundle.model_id] = bundle
             self._bump_model_generation_locked(bundle.model_id)
@@ -999,6 +1031,7 @@ class LiveRoutingTable:
         with self._lock:
             self._capture_running_loop_locked()
             previous = self._bundles.pop(canonical_model_id, None)
+            self._retired_models.add(canonical_model_id)
             self._bump_model_generation_locked(canonical_model_id)
             existing_state = self._routewise_states.get(canonical_model_id)
             if existing_state is not None:

@@ -59,7 +59,7 @@ from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.config.settings import has_role
 from serving.model_access import model_access_denial, route_canonical_model_id
-from serving.protocols.text_completions import completion_model
+from serving.protocols.text_completions import completion_model, is_completion_model
 from serving.reserved_models import is_model_reserved_for
 from serving.routing_runtime.checkout import (
     BoundRequestExecution,
@@ -74,6 +74,11 @@ if TYPE_CHECKING:
 
     from serving.adapters.base import ModelConfig
     from serving.protocols.reasoning import ReasoningIntent
+    from serving.routing_runtime.view import (
+        PublishedEndpointView,
+        PublishedModelView,
+        ReadOnlyRoutingSnapshot,
+    )
     from serving.utils.session_identity import SessionIdentity
 
 logger = get_logger(__name__)
@@ -89,6 +94,7 @@ __all__ = [
     "apply_to_chat_request",
     "auto_mode_for",
     "auto_mode_from_document",
+    "auto_mode_from_readonly_snapshot",
     "candidate_info",
     "hide_served_model",
     "openai_features",
@@ -126,8 +132,23 @@ def _registered_catalog(routes: Mapping[str, Any]) -> dict[str, CandidateInfo]:
     return {
         name: candidate_info([adapter.config for adapter, _ in route.adapters])
         for name, route in routes.items()
-        if route.adapters
+        if route.adapters and getattr(route, "published", True)
     }
+
+
+def _endpoint_configs(endpoints: Sequence[PublishedEndpointView]) -> list[Any]:
+    return [ep.config for ep in endpoints]
+
+
+def _registered_catalog_from_snapshot(
+    snapshot: ReadOnlyRoutingSnapshot,
+) -> dict[str, CandidateInfo]:
+    """Every published chat/completion name in *snapshot*, canonical or alias."""
+    catalog: dict[str, CandidateInfo] = {}
+    for name, view in snapshot.chat_entries():
+        if view.active_endpoints:
+            catalog[name] = candidate_info(_endpoint_configs(view.active_endpoints))
+    return catalog
 
 
 class AutoModelUnavailable(Exception):
@@ -533,8 +554,12 @@ async def auto_mode_for(model_id: Any, services: Any) -> AutoMode | None:
     return auto_mode
 
 
-def auto_mode_from_document(data: Any, routes: Mapping[str, Any]) -> AutoMode | None:
-    """Build auto mode from a parsed registry, or ``None`` to leave it off."""
+def _auto_mode_from_catalog(
+    data: Any,
+    catalog: Mapping[str, CandidateInfo],
+    *,
+    is_completion: Callable[[str], bool],
+) -> AutoMode | None:
     raw = data.get("auto") if isinstance(data, dict) else None
     if raw is None:
         return None
@@ -544,13 +569,12 @@ def auto_mode_from_document(data: Any, routes: Mapping[str, Any]) -> AutoMode | 
         for problem in exc.problems:
             logger.error(f"Auto mode is off: {problem}")
         return None
-    check = check_against_catalog(config, _registered_catalog(routes))
+    check = check_against_catalog(config, catalog)
     for warning in check.warnings:
         logger.warning(f"Auto mode: {warning}")
     for profile in config.profiles.values():
         for candidate in profile.candidates:
-            route = routes.get(candidate.model_id)
-            if route is not None and completion_model(route):
+            if is_completion(candidate.model_id):
                 # Skipped at every selection (AutoMode.reachable).
                 logger.warning(
                     f"Auto mode: auto.profiles.{profile.name}: {candidate}: a completion "
@@ -566,6 +590,43 @@ def auto_mode_from_document(data: Any, routes: Mapping[str, Any]) -> AutoMode | 
         f"Served while the runtime setting {AUTO_MODE_SETTING_KEY} is on."
     )
     return AutoMode(config)
+
+
+def auto_mode_from_document(data: Any, routes: Mapping[str, Any]) -> AutoMode | None:
+    """Build auto mode from a parsed registry, or ``None`` to leave it off."""
+
+    def _route_is_completion(model_id: str) -> bool:
+        route = routes.get(model_id)
+        return route is not None and completion_model(route)
+
+    return _auto_mode_from_catalog(
+        data,
+        _registered_catalog(routes),
+        is_completion=_route_is_completion,
+    )
+
+
+def auto_mode_from_readonly_snapshot(
+    data: Any,
+    snapshot: ReadOnlyRoutingSnapshot,
+) -> AutoMode | None:
+    """Build auto mode from a parsed registry and an immutable ``ReadOnlyRoutingSnapshot``."""
+
+    def _view_is_completion(model_id: str) -> bool:
+        view: PublishedModelView | None = snapshot.resolve_chat_or_completion(model_id)
+        if view is None:
+            return False
+        if view.model_type == "completion":
+            return True
+        return bool(view.active_endpoints) and is_completion_model(
+            ep.config for ep in view.active_endpoints
+        )
+
+    return _auto_mode_from_catalog(
+        data,
+        _registered_catalog_from_snapshot(snapshot),
+        is_completion=_view_is_completion,
+    )
 
 
 def session_key(
