@@ -44,7 +44,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import ValidationError
 
@@ -62,7 +61,6 @@ from serving.config.lab_machines import (
     decode_document,
     encode_document,
 )
-from serving.http import read_at_most
 from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     LabMachineBatchItem,
@@ -83,7 +81,14 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.provider_routes import _route_secrets
-from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.utils.admin_upstreams import (
+    AdminUpstreamAddressError,
+    AdminUpstreamConnectError,
+    AdminUpstreamTimeoutError,
+    HttpOrigin as _Origin,
+    http_origin as _origin,
+    request_admin_upstream,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -105,11 +110,6 @@ _PROXY_TIMEOUT_SECONDS = 10.0
 _MAX_STATUS_BYTES = 2 * 1024 * 1024
 #: Largest answer read from the preemptible switch, which is only acknowledged.
 _MAX_SYNC_BYTES = 64 * 1024
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-_SCHEMES = frozenset(_DEFAULT_PORTS)
-
-#: Scheme, host and port of an address, the scheme's default port filled in.
-_Origin = tuple[str, str, int]
 
 _MACHINE_ID = Path(
     ...,
@@ -141,32 +141,21 @@ async def _proxy_call(
             be reached in time.
     """
     try:
-        scheme = urlsplit(url).scheme.lower()
-    except ValueError:
-        scheme = ""
-    if scheme not in _SCHEMES:
-        raise ProxyUnavailable("The proxy's address is not an http or https address.")
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    try:
-        async with (
-            aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=_PROXY_TIMEOUT_SECONDS),
-                connector=aiohttp.TCPConnector(socket_factory=admin_upstream_socket),
-            ) as session,
-            # A redirect would carry the key to wherever it points.
-            session.request(
-                method, url, headers=headers, json=body, allow_redirects=False
-            ) as response,
-        ):
-            payload = await read_at_most(response, max_bytes)
-            return response.status, payload
-    except TimeoutError:
+        return await request_admin_upstream(
+            method,
+            url,
+            api_key=api_key,
+            json_body=body,
+            timeout_seconds=_PROXY_TIMEOUT_SECONDS,
+            max_bytes=max_bytes,
+        )
+    except AdminUpstreamAddressError:
+        raise ProxyUnavailable("The proxy's address is not an http or https address.") from None
+    except AdminUpstreamTimeoutError:
         raise ProxyUnavailable(
             f"The proxy did not answer within {_PROXY_TIMEOUT_SECONDS:.0f} s."
         ) from None
-    except aiohttp.ClientError as exc:
+    except AdminUpstreamConnectError as exc:
         raise ProxyUnavailable(f"The proxy could not be reached: {exc}") from None
 
 
@@ -286,21 +275,6 @@ def _lab_routes(services: Any) -> dict[str, list[_LabRoute]]:
                     )
                 )
     return dict(found)
-
-
-def _origin(url: str | None) -> _Origin | None:
-    """Scheme, host and port of an http(s) *url*; None for anything else."""
-    if not url:
-        return None
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return None
-    scheme = parts.scheme.lower()
-    if scheme not in _DEFAULT_PORTS or not parts.hostname:
-        return None
-    return scheme, parts.hostname.rstrip(".").lower(), port or _DEFAULT_PORTS[scheme]
 
 
 def _origin_text(origin: _Origin) -> str:
