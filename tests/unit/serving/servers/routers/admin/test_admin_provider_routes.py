@@ -11288,7 +11288,7 @@ async def test_off_mode_is_preserved_by_an_older_capability_editor(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["disable", "zero"])
+@pytest.mark.parametrize("operation", ["disable", "zero", "synced_zero"])
 async def test_strict_default_can_go_offline_and_recover(admin_client, operation, monkeypatch):
     from serving.config.weight_overrides import WeightOverrideResolver
     from serving.protocols.reasoning import ReasoningIntent
@@ -11321,12 +11321,31 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
 
     table = services.live_routing_table
     original = table.resolve(model)
+    # Reconciliation publishes the next bundle before it awaits retirement
+    # of the old router. Shared resolvers may still have the old version.
+    stopping = []
+    stop = original.router.stop
+
+    async def read_during_stop():
+        try:
+            stopping.append(
+                await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+            )
+        finally:
+            await stop()
+
+    monkeypatch.setattr(original.router, "stop", read_during_stop)
     read_configs = store.list_provider_route_configs_for_model.side_effect
 
     async def refresh_during_list(*args, **kwargs):
         store.list_provider_route_configs_for_model.side_effect = read_configs
-        response = await change(True)
-        assert response.status_code == 200, response.text
+        if operation == "synced_zero":
+            # A write from another worker does not update this worker's resolver.
+            await store.upsert_weight_override(model, FEATHERLESS, 0.0, "other")
+            await services.routing_reconciler.reconcile_model(model, op_store=store)
+        else:
+            response = await change(True)
+            assert response.status_code == 200, response.text
         return await read_configs(*args, **kwargs)
 
     monkeypatch.setattr(
@@ -11345,8 +11364,15 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     assert current.reasoning_policy.supported_efforts == ("low",)
     listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
     rows = {row["route_id"]: row for row in listing.json()["routes"]}
-    assert rows[FEATHERLESS]["disabled"] is (operation == "disable")
-    assert (rows[FEATHERLESS]["effective_weight"] == 0) is (operation == "zero")
+    [during_stop] = stopping
+    assert during_stop.status_code == 200, during_stop.text
+    transitioning = {row["route_id"]: row for row in during_stop.json()["routes"]}
+    for published in (transitioning, rows):
+        target = published[FEATHERLESS]
+        assert target["reasoning_included"] is False
+        assert target["model_reasoning_efforts_published"] == ["low"]
+        assert target["disabled"] is (operation == "disable")
+        assert (target["effective_weight"] == 0) is (operation != "disable")
     assert rows[FEATHERLESS]["reasoning_included"] is False
     assert rows[CHUTES]["reasoning_included"] is True
     for row in rows.values():
@@ -11486,3 +11512,26 @@ async def test_admin_reasoning_rows_hold_one_publication_during_refresh(
     coverage.reset_mock()
     check(await listing(), "max", "override")
     coverage.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_admin_injected_route_uses_its_own_state(admin_client, monkeypatch):
+    from dataclasses import replace
+
+    from serving.config.weight_overrides import WeightOverrideResolver
+
+    client, store, router, _, _ = admin_client
+    services = client.app.state.services
+    model = "minimax-fast"
+    published = services.live_routing_table.resolve(model)
+    # An explicitly supplied route can have the same model and endpoint IDs.
+    monkeypatch.setitem(router.routes, model, replace(published.route))
+    states = _RouteStateTable(client, store, router)
+    states.resolver.set_state(model, FEATHERLESS, RouteState(disabled=True))
+    services.weight_override_resolver = WeightOverrideResolver(store)
+    services.weight_override_resolver.set_override(model, FEATHERLESS, 3.0)
+    response = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    assert response.status_code == 200, response.text
+    row = next(row for row in response.json()["routes"] if row["route_id"] == FEATHERLESS)
+    assert row["disabled"] is True
+    assert row["effective_weight"] == 3.0

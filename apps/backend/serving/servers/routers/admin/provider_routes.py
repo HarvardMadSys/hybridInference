@@ -190,6 +190,7 @@ if TYPE_CHECKING:
 
     from routing.model_router_registry import ModelRouterRegistry
     from serving.model_effort_capabilities import ModelReasoning
+    from serving.routing_runtime.bundle import PublishedModelBundle
     from serving.routing_runtime.reasoning import CompiledReasoningPolicy
 
 router = APIRouter(prefix="/admin")
@@ -3577,12 +3578,27 @@ class _RoutePublication:
 
     @classmethod
     def capture(cls, services: AppServices, model_id: str, route: Any) -> _RoutePublication:
+        table = getattr(services, "live_routing_table", None)
+        bundle = table.resolve(model_id) if table is not None else None
+        if bundle is not None and bundle.route is route:
+            return cls.from_bundle(bundle)
+        # A separately injected route must not borrow another publication's state.
+        return cls._from_route(services, model_id, route)
+
+    @classmethod
+    def from_bundle(cls, bundle: PublishedModelBundle) -> _RoutePublication:
+        # Publication precedes retirement of the old router and synchronization
+        # of the shared resolvers. Only the bundle's own views match its policy.
+        return cls._from_route(bundle.route_table, bundle.model_id, bundle.route)
+
+    @classmethod
+    def _from_route(cls, source: Any, model_id: str, route: Any) -> _RoutePublication:
         reasoning = model_reasoning(route)
         live = _raw_route_entries(route)
         entries = (*live, *_removed_baseline_entries(route, live))
         # A disable keeps the configured weight. A zero weight need not be a
         # disable. Capture both resolvers before any per-row storage reads.
-        resolver = getattr(services, "weight_override_resolver", None)
+        resolver = getattr(source, "weight_override_resolver", None)
         snapshot = getattr(resolver, "get_snapshot_for_model", None)
         route_ids = (_route_id_for_entry(adapter, eid) for adapter, _, eid in entries)
         return cls(
@@ -3590,7 +3606,7 @@ class _RoutePublication:
             live_count=len(live),
             weights=snapshot(model_id) if snapshot is not None else {},
             disabled=frozenset(
-                rid for rid in route_ids if _route_state(services, model_id, rid).disabled
+                rid for rid in route_ids if _route_state(source, model_id, rid).disabled
             ),
             reasoning=reasoning,
             coverage=_reasoning_coverage(route, reasoning.policy) if reasoning.policy else None,
@@ -4646,7 +4662,7 @@ async def create_provider_route_model(
                 )
             )
             await audit_model_create()
-            return _RoutePublication.capture(services, model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(
             persist_and_reconcile_new_model()
@@ -4888,7 +4904,7 @@ async def create_provider_route_candidate(
                 candidate.route_id,
             )
             await audit_candidate_create()
-            return _RoutePublication.capture(services, canonical_model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5261,7 +5277,7 @@ async def update_provider_route_candidate(
             if capability_write is not None:
                 _require_served_effort_map(candidate.adapter, capability_write.capabilities)
             await audit_candidate_edit()
-            return _RoutePublication.capture(services, model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5496,7 +5512,7 @@ async def _change_route_capabilities(
             )
             _require_served_effort_map(adapter, capabilities)
             await cap_write.log(op_store, actor, adapter)
-            return _RoutePublication.capture(services, model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
         overrides = _rows_by_route_id(
@@ -5789,7 +5805,7 @@ async def update_provider_route(
             if capability_write is not None:
                 _require_served_effort_map(update.adapter, capability_write.capabilities)
             await audit_route_update()
-            return _RoutePublication.capture(services, model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5955,7 +5971,7 @@ async def delete_provider_route_override(
             )
             restored = _require_published_entry_for_route(bundle, route_id)
             await audit_override_delete(restored)
-            return restored, _RoutePublication.capture(services, model_id, bundle.route)
+            return restored, _RoutePublication.from_bundle(bundle)
 
         restored, publication = await _finish_router_transition_on_cancellation(
             persist_and_restore()
@@ -6528,7 +6544,7 @@ async def update_provider_route_state(
             )
             await audit_state()
             adapter, raw_weight, endpoint_id = _require_published_entry_for_route(bundle, route_id)
-            return _RoutePublication.capture(services, model_id, bundle.route)
+            return _RoutePublication.from_bundle(bundle)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
 
