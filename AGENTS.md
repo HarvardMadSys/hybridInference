@@ -272,7 +272,8 @@ gateway's side of its contracts (backend paths relative to
   account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
   requests of one application: a key it created, sent with its secret from
   `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` (`reserved_models.py`, a reason
-  of the shared access check in `model_access.py`). An application listed in
+  of the shared access check in `model_access.py`); administrators reach them
+  too. An application listed in
   `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS` may also have accounts made for
   its own users (`servers/routers/application_accounts.py`,
   `/v1/auth/application-accounts`, rules in `utils/application_accounts.py`):

@@ -149,6 +149,13 @@ msgstr ""
 
 #: ../operator/api-key-authorization.md:69
 msgid ""
+"Administrators are the exception: they reach every reserved model with "
+"any of their own keys, batches included, and in the console, without the "
+"application or its secret."
+msgstr "管理员是例外：他们用自己的任何 key（包括 batch）以及在控制台中都能用到所有被保留的模型，不需要通过该应用，也不需要它的密钥。"
+
+#: ../operator/api-key-authorization.md:72
+msgid ""
 "Every user of the application reaches a reserved model, whatever their "
 "role, so you can give an internal-only model to one application's users "
 "by reserving it and leaving its `required_role` alone; removing the "

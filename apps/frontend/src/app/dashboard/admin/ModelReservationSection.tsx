@@ -32,9 +32,9 @@ const same = (a: readonly string[], b: readonly string[]) =>
 /**
  * Which applications each model is reserved for. A reserved model is served
  * only to requests that carry a key the application created through API key
- * authorization and the application's secret; everyone else is told it does
- * not exist. Checkboxes change a draft; Save confirms and writes the changed
- * models.
+ * authorization and the application's secret, and to administrators; everyone
+ * else is told it does not exist. Checkboxes change a draft; Save confirms and
+ * writes the changed models.
  */
 export function ModelReservationSection({
   onToast,
@@ -58,7 +58,7 @@ export function ModelReservationSection({
     write: updateModelReservation,
     confirmTitle: () => 'Change these reservations?',
     warning:
-      "A reserved model answers only its applications' requests. Removing a reservation returns the model to its role: every account that role allows reaches it again.",
+      "A reserved model answers only its applications' requests and administrators. Removing a reservation returns the model to its role: every account that role allows reaches it again.",
     savedMessage: (ids) =>
       ids.length === 1
         ? `Updated the reservation of ${ids[0]}.`
@@ -77,7 +77,7 @@ export function ModelReservationSection({
   return (
     <AdminSection
       title={SECTION}
-      description="Reserve a model for applications that hold their users' API keys, such as an agent. Only a request with a key the application created and the application's secret reaches it; every other caller is told the model does not exist. Every user of the application reaches it whatever their role, so a model kept for internal accounts can be offered through the application alone; quotas, disabled models and allowlists still apply."
+      description="Reserve a model for applications that hold their users' API keys, such as an agent. Only a request with a key the application created and the application's secret, or an administrator, reaches it; every other caller is told the model does not exist. Every user of the application reaches it whatever their role, so a model kept for internal accounts can be offered through the application alone; quotas, disabled models and allowlists still apply."
     >
       {loadError}
 

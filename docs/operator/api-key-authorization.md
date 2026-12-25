@@ -66,6 +66,10 @@ alone isn't enough because users can read it, on the API keys page or wherever
 the application runs their code; copied elsewhere, it reaches only the
 account's unreserved models.
 
+Administrators are the exception: they reach every reserved model with any of
+their own keys, batches included, and in the console, without the application
+or its secret.
+
 Every user of the application reaches a reserved model, whatever their role,
 so you can give an internal-only model to one application's users by reserving
 it and leaving its `required_role` alone; removing the reservation returns it
