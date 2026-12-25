@@ -368,6 +368,12 @@ def _evaluate_streaming_verdict(
     reasons: list[str] = list(invalid_reasons)
     conc = int(load.get("concurrency", 0))
     avg_active = float(load.get("avg_active_streams", 0.0))
+    exact_active_raw = load.get("exact_avg_active_streams")
+    strict_active = (
+        float(exact_active_raw)
+        if isinstance(exact_active_raw, (int, float)) and exact_active_raw >= 0
+        else avg_active
+    )
     delivered_fps = float(load.get("delivered_frames_per_sec", 0.0))
     target_fps = float(load.get("target_frames_per_sec", 0.0))
     added_p99 = float((load.get("added_ttft_ms") or {}).get("p99", 0.0))
@@ -398,6 +404,8 @@ def _evaluate_streaming_verdict(
             "out_of_order_frames",
             "truncated_streams",
             "stream_read_errors",
+            "missing_usage_streams",
+            "usage_mismatch_streams",
         )
     )
     log_q = telemetry.get("log_queue") or {}
@@ -447,7 +455,7 @@ def _evaluate_streaming_verdict(
             valid
             and delivery_pass
             and accounted is True
-            and avg_active >= 1000.0
+            and strict_active >= 1000.0
             and delivered_fps >= 40000.0
             and added_p99 < 50.0
             and eff_err < 0.001
@@ -455,8 +463,8 @@ def _evaluate_streaming_verdict(
             and eff_dur >= 3600.0
         )
         if not strict_ok:
-            if avg_active < 1000.0:
-                reasons.append(f"target_avg_active={avg_active:.1f}<1000")
+            if strict_active < 1000.0:
+                reasons.append(f"target_avg_active={strict_active:.1f}<1000")
             if delivered_fps < 40000.0:
                 reasons.append(f"target_delivered_fps={delivered_fps:.1f}<40000")
             if eff_dur < 3600.0:
@@ -582,6 +590,8 @@ def build_streaming_trial_record(
         "streaming": {
             "concurrency": int(load.get("concurrency", 0)),
             "avg_active_streams": avg_active,
+            "exact_avg_active_streams": load.get("exact_avg_active_streams"),
+            "active_stream_seconds": load.get("active_stream_seconds"),
             "peak_active_streams": int(load.get("peak_active_streams", 0)),
             "delivered_frames_per_sec": float(load.get("delivered_frames_per_sec", 0.0)),
             "target_frames_per_sec": float(load.get("target_frames_per_sec", 0.0)),
@@ -665,19 +675,62 @@ def build_throughput_trial_record(
     ok = int(load.get("ok", 0))
     dropped = int(load.get("dropped", 0))
     added_n = int((load.get("added_ms") or {}).get("n", 0))
+    paired_ok = load.get("paired_ok_count")
+    unpaired_ok = load.get("unpaired_ok_count")
+    multi_attempt_excl = load.get("multi_attempt_excluded")
+    invalid_pairing = load.get("invalid_pairing_count")
+    neg_ttft_cnt = load.get("negative_added_ttft_count")
+    neg_e2e_cnt = load.get("negative_added_e2e_count")
+    mock_dropped_ev = load.get("mock_dropped_events")
+    mock_dropped_timings = load.get("mock_dropped_timings")
     valid = seconds > 0 and scheduled > 0
     reasons: list[str] = []
     if not valid:
         reasons.append("empty_or_zero_duration_trial")
-    if ok > 0 and added_n != ok:
+    if paired_ok is not None:
+        if isinstance(unpaired_ok, int) and unpaired_ok > 0:
+            valid = False
+            reasons.append(f"unpaired_ok_requests={unpaired_ok}")
+        if isinstance(invalid_pairing, int) and invalid_pairing > 0:
+            valid = False
+            reasons.append(f"invalid_upstream_pairing={invalid_pairing}")
+        expected_paired = ok - int(multi_attempt_excl or 0)
+        if ok > 0 and paired_ok != expected_paired:
+            valid = False
+            reasons.append(f"missing_paired_timings({paired_ok}/{expected_paired})")
+    elif ok > 0 and added_n != ok:
         valid = False
         reasons.append(f"missing_paired_timings({added_n}/{ok})")
+    if isinstance(neg_ttft_cnt, int) and neg_ttft_cnt > 0:
+        valid = False
+        reasons.append(f"negative_added_ttft={neg_ttft_cnt}")
+    if isinstance(neg_e2e_cnt, int) and neg_e2e_cnt > 0:
+        valid = False
+        reasons.append(f"negative_added_e2e={neg_e2e_cnt}")
+    if isinstance(mock_dropped_ev, int) and mock_dropped_ev > 0:
+        valid = False
+        reasons.append(f"mock_dropped_events={mock_dropped_ev}")
+    if isinstance(mock_dropped_timings, int) and mock_dropped_timings > 0:
+        valid = False
+        reasons.append(f"mock_dropped_timings={mock_dropped_timings}")
+    go_win_raw = load.get("measured_window_sec")
+    go_win_s = (
+        round(float(go_win_raw), 4)
+        if isinstance(go_win_raw, (int, float)) and go_win_raw > 0
+        else None
+    )
     drift = _window_drift_reason(
         seconds, tel_wall, label="telemetry", tolerance_pct=window_tolerance_pct
     )
     if drift is not None:
         valid = False
         reasons.append(drift)
+    go_drift = _window_drift_reason(
+        seconds, go_win_s, label="load", tolerance_pct=window_tolerance_pct
+    )
+    if go_drift is not None:
+        valid = False
+        reasons.append(go_drift)
 
     if request_probe == "no-log":
         accounted: bool | None = None
@@ -760,8 +813,23 @@ def build_throughput_trial_record(
             "cohort_rps": float(load.get("cohort_rps", 0.0)),
             "goodput": float(load.get("goodput", 0.0)),
             "peak_in_flight": int(load.get("peak", 0)),
+            "client_ttft_ms": dict(load.get("client_ttft_ms") or {}),
             "e2e_ms": dict(load.get("e2e_ms") or {}),
             "added_ms": dict(load.get("added_ms") or {}),
+            "added_ttft_ms": dict(load.get("added_ttft_ms") or {})
+            if isinstance(load.get("added_ttft_ms"), dict)
+            else None,
+            "added_e2e_ms": dict(load.get("added_e2e_ms") or {})
+            if isinstance(load.get("added_e2e_ms"), dict)
+            else None,
+            "paired_ok_count": paired_ok,
+            "unpaired_ok_count": unpaired_ok,
+            "multi_attempt_excluded": multi_attempt_excl,
+            "invalid_pairing_count": invalid_pairing,
+            "negative_added_ttft_count": neg_ttft_cnt,
+            "negative_added_e2e_count": neg_e2e_cnt,
+            "measured_window_sec": go_win_s,
+            "has_window_time_evidence": bool(load.get("has_window_time_evidence", False)),
             "scheduler_ms": dict(load.get("scheduler_ms") or {}),
             "outcomes": dict(load.get("outcomes") or {}),
         },

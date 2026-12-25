@@ -177,21 +177,6 @@ func extractBracketTag(raw, prefix []byte) string {
 	return ""
 }
 
-func parseFrameNumber(content string) (int, bool) {
-	start := strings.IndexByte(content, '[')
-	if start < 0 || start+8 > len(content) || content[start+7] != ']' {
-		return 0, false
-	}
-	n := 0
-	for i := start + 1; i < start+7; i++ {
-		if content[i] < '0' || content[i] > '9' {
-			return 0, false
-		}
-		n = n*10 + int(content[i]-'0')
-	}
-	return n, true
-}
-
 func doJSON(client *http.Client, method, url string, out any) error {
 	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
@@ -294,13 +279,62 @@ func forEachSSEFrameWithUsage(
 	body io.Reader, onFrame func(idx int) bool,
 ) (sawDone, sawUsage bool, promptTokens, completionTokens int, readErr error) {
 	reader := bufio.NewReaderSize(body, 8192)
+	pending := ""
+	consumePending := func() bool {
+		for len(pending) > 0 {
+			start := strings.IndexByte(pending, '[')
+			if start < 0 {
+				pending = ""
+				return true
+			}
+			if start > 0 {
+				pending = pending[start:]
+			}
+			if len(pending) < 8 {
+				// Keep potential split marker prefix ("[", "[0", ..., "[000000") across SSE chunks.
+				allDigits := true
+				for i := 1; i < len(pending); i++ {
+					if pending[i] < '0' || pending[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return true
+				}
+				pending = pending[1:]
+				continue
+			}
+			if pending[7] == ']' {
+				n := 0
+				valid := true
+				for i := 1; i < 7; i++ {
+					if pending[i] < '0' || pending[i] > '9' {
+						valid = false
+						break
+					}
+					n = n*10 + int(pending[i]-'0')
+				}
+				if valid {
+					pending = pending[8:]
+					if !onFrame(n) {
+						return false
+					}
+					continue
+				}
+			}
+			pending = pending[1:]
+		}
+		return true
+	}
+
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 && bytes.HasPrefix(line, []byte("data:")) {
 			raw := bytes.TrimSpace(line[5:])
 			if bytes.Equal(raw, []byte("[DONE]")) {
 				sawDone = true
-			} else if bytes.Contains(raw, []byte("[")) || bytes.Contains(raw, []byte("usage")) {
+			} else if bytes.Contains(raw, []byte("delta")) || bytes.Contains(raw, []byte("usage")) {
 				var ch sseChunk
 				if json.Unmarshal(raw, &ch) == nil {
 					if ch.Usage != nil {
@@ -308,8 +342,9 @@ func forEachSSEFrameWithUsage(
 						promptTokens = ch.Usage.PromptTokens
 						completionTokens = ch.Usage.CompletionTokens
 					}
-					if len(ch.Choices) > 0 {
-						if idx, ok := parseFrameNumber(ch.Choices[0].Delta.Content); ok && !onFrame(idx) {
+					if len(ch.Choices) > 0 && ch.Choices[0].Delta.Content != "" {
+						pending += ch.Choices[0].Delta.Content
+						if !consumePending() {
 							return sawDone, sawUsage, promptTokens, completionTokens, nil
 						}
 					}
@@ -543,11 +578,14 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		Stream:         req.Stream,
 		ReceivedUnixUs: tRecv.UnixMicro(),
 		FirstContentUs: -1,
+		EndUs:          -1,
 		Status:         http.StatusOK,
 		Outcome:        "cancelled",
 	}
 	defer func() {
-		ev.EndUs = time.Since(tRecv).Microseconds()
+		if ev.EndUs < 0 {
+			ev.EndUs = time.Since(tRecv).Microseconds()
+		}
 		m.recordAttempt(ev)
 	}()
 
@@ -591,6 +629,7 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		firstUs := time.Since(tRecv).Microseconds()
 		m.recordTiming(benchID, firstUs)
 		ev.FirstContentUs = firstUs
+		ev.EndUs = firstUs
 		ev.FramesSent = 1
 		ev.PromptTokens = 16
 		ev.CompletionTokens = 1
@@ -630,12 +669,14 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
 	buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n" +
 		prefix + `{"content":"[000000]"},"finish_reason":null}]}` + "\n\n")
+	// Capture tFirst immediately before flushing frame 0 so mock upstream TTFT is causally
+	// bounded above by the client's receipt timestamp even under loopback preemption.
+	tFirst := time.Now()
+	firstUs := tFirst.Sub(tRecv).Microseconds()
 	if !writeFlush() {
 		ev.Outcome = "cancelled"
 		return
 	}
-	tFirst := time.Now()
-	firstUs := tFirst.Sub(tRecv).Microseconds()
 	m.recordTiming(benchID, firstUs)
 	ev.FirstContentUs = firstUs
 	ev.FramesSent = 1
@@ -690,7 +731,9 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		ev.UsageReported = true
 	}
 	buf.WriteString("data: [DONE]\n\n")
+	endUs := time.Since(tRecv).Microseconds()
 	if writeFlush() {
+		ev.EndUs = endUs
 		ev.Outcome = "ok"
 		m.completed.Add(1)
 	}
@@ -945,11 +988,13 @@ type loadTimelinePoint struct {
 }
 
 type integrityReport struct {
-	MissingFrames    int64 `json:"missing_frames"`
-	DuplicateFrames  int64 `json:"duplicate_frames"`
-	OutOfOrderFrames int64 `json:"out_of_order_frames"`
-	TruncatedStreams int64 `json:"truncated_streams"`
-	StreamReadErrors int64 `json:"stream_read_errors"`
+	MissingFrames        int64 `json:"missing_frames"`
+	DuplicateFrames      int64 `json:"duplicate_frames"`
+	OutOfOrderFrames     int64 `json:"out_of_order_frames"`
+	TruncatedStreams     int64 `json:"truncated_streams"`
+	StreamReadErrors     int64 `json:"stream_read_errors"`
+	MissingUsageStreams  int64 `json:"missing_usage_streams"`
+	UsageMismatchStreams int64 `json:"usage_mismatch_streams"`
 }
 
 type loadReport struct {
@@ -978,6 +1023,8 @@ type loadReport struct {
 	ValidRun                  bool                `json:"valid_run"`
 	InvalidReasons            []string            `json:"invalid_reasons"`
 	AvgActiveStreams          float64             `json:"avg_active_streams"`
+	ExactAvgActiveStreams     float64             `json:"exact_avg_active_streams"`
+	ActiveStreamSeconds       float64             `json:"active_stream_seconds"`
 	PeakActiveStreams         int64               `json:"peak_active_streams"`
 	AvgWaitingTTFT            float64             `json:"avg_waiting_ttft"`
 	PeakWaitingTTFT           int64               `json:"peak_waiting_ttft"`
@@ -1126,10 +1173,13 @@ type loadState struct {
 	tMeasureStart, tMeasureEnd time.Time
 	stopNewCtx, drainCtx       context.Context
 	captureRecords             bool
+	requireUsage               bool
 
 	started, completed, withFirst, httpErrs, netErrs, corrupt, drainTO, errCnt atomic.Int64
 	winStarted, winCompleted, winErrCnt                                        atomic.Int64
 	active, waiting, winFrames, miss, dup, ooo, trunc, readErrs                atomic.Int64
+	missingUsage, usageMismatch                                                atomic.Int64
+	activeStreamNs                                                             atomic.Int64
 	maxStallUs                                                                 atomic.Int64
 
 	mapMu        sync.Mutex
@@ -1250,7 +1300,11 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		lowerReason := strings.ToLower(classified + " " + string(errBuf))
 		for _, val := range []string{"quota", "concurr", "budget", "database", "timeout", "rate limit", "unavailable", "service is busy"} {
 			if strings.Contains(lowerReason, val) {
-				rec.Result = val
+				if val == "timeout" {
+					rec.Result = "http_timeout"
+				} else {
+					rec.Result = val
+				}
 				break
 			}
 		}
@@ -1263,13 +1317,14 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 
 	sawFirst, expectedNext, framesSeen := false, 0, 0
 	var sMiss, sDup, sOOO int64
-	var prevTime time.Time
+	var firstContentTime, prevTime time.Time
 	sawDone, sawUsage, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
 		now := time.Now()
-		inWin := !now.Before(s.tMeasureStart) && !now.After(s.tMeasureEnd)
+		inWin := !now.Before(s.tMeasureStart) && now.Before(s.tMeasureEnd)
 		framesSeen++
 		if !sawFirst {
 			sawFirst = true
+			firstContentTime = now
 			s.waiting.Add(-1)
 			s.active.Add(1)
 			s.withFirst.Add(1)
@@ -1303,11 +1358,23 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		}
 		return true
 	})
+	streamEndTime := time.Now()
 	_ = resp.Body.Close()
 	if sawFirst {
 		s.active.Add(-1)
+		overlapStart := firstContentTime
+		if overlapStart.Before(s.tMeasureStart) {
+			overlapStart = s.tMeasureStart
+		}
+		overlapEnd := streamEndTime
+		if overlapEnd.After(s.tMeasureEnd) {
+			overlapEnd = s.tMeasureEnd
+		}
+		if overlapEnd.After(overlapStart) {
+			s.activeStreamNs.Add(overlapEnd.Sub(overlapStart).Nanoseconds())
+		}
 		if !prevTime.IsZero() && prevTime.Before(s.tMeasureEnd) {
-			endSilence := time.Now().Sub(prevTime).Microseconds()
+			endSilence := streamEndTime.Sub(prevTime).Microseconds()
 			if !sawDone || expectedNext != s.frames {
 				s.updateMaxStall(endSilence)
 			}
@@ -1347,6 +1414,17 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		rec.Result = "corrupt"
 		rec.ErrorReason = reason
 		s.recordErr(&s.corrupt, reqInWin, "", reason)
+	case s.requireUsage && !sawUsage:
+		rec.Result = "missing_usage"
+		rec.ErrorReason = "missing_usage"
+		s.missingUsage.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "missing_usage", "missing_usage")
+	case s.requireUsage && (promptTok <= 0 || compTok != s.frames):
+		reason := fmt.Sprintf("usage_mismatch:prompt=%d,completion=%d,expected_frames=%d", promptTok, compTok, s.frames)
+		rec.Result = "usage_mismatch"
+		rec.ErrorReason = reason
+		s.usageMismatch.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "usage_mismatch", reason)
 	default:
 		rec.Result = "ok"
 		s.completed.Add(1)
@@ -1367,6 +1445,7 @@ func runLoad(args []string) error {
 	prefix := fs.String("prefix", "", "optional unique ASCII prefix for bench_id")
 	recordsFile := fs.String("records-file", "", "optional path to write per-request outcome JSON")
 	mockEventsFile := fs.String("mock-events-file", "", "optional path to write mock attempt events JSON")
+	requireUsage := fs.Bool("require-usage", true, "require final SSE usage chunk matching delivered frames")
 	concurrency := fs.Int("concurrency", 1, "concurrent streaming workers")
 	frames := fs.Int("frames", 400, "numbered content frames per stream")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
@@ -1453,6 +1532,7 @@ func runLoad(args []string) error {
 		stopNewCtx:     stopNewCtx,
 		drainCtx:       drainCtx,
 		captureRecords: *recordsFile != "",
+		requireUsage:   *requireUsage,
 		statusCounts:   make(map[string]int64),
 		errorReasons:   make(map[string]int64),
 		pairer:         newTTFTPairer(),
@@ -1461,7 +1541,7 @@ func runLoad(args []string) error {
 
 	var windowTel json.RawMessage
 	var bgWG sync.WaitGroup
-	var actualMeasureEnd atomic.Int64
+	var actualMeasureDurNs atomic.Int64
 	if telBase != "" {
 		bgWG.Add(1)
 		go func() {
@@ -1471,7 +1551,7 @@ func runLoad(args []string) error {
 				telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
 			}
 			time.Sleep(time.Until(tMeasureEnd))
-			actualMeasureEnd.Store(time.Now().UnixNano())
+			actualMeasureDurNs.Store(time.Since(tMeasureStart).Nanoseconds())
 			telSnapErr = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &windowTel)
 		}()
 	}
@@ -1534,8 +1614,8 @@ func runLoad(args []string) error {
 				if now.Before(tMeasureStart) {
 					continue
 				}
-				if now.After(tMeasureEnd) {
-					actualMeasureEnd.CompareAndSwap(0, now.UnixNano())
+				if !now.Before(tMeasureEnd) {
+					actualMeasureDurNs.CompareAndSwap(0, now.Sub(tMeasureStart).Nanoseconds())
 					return
 				}
 				a, w := st.active.Load(), st.waiting.Load()
@@ -1644,8 +1724,18 @@ func runLoad(args []string) error {
 	}
 
 	measuredWinSec := *durationSec
-	if ns := actualMeasureEnd.Load(); ns > 0 {
-		measuredWinSec = round4(time.Unix(0, ns).Sub(tMeasureStart).Seconds())
+	if durNs := actualMeasureDurNs.Load(); durNs > 0 {
+		measuredWinSec = round4(float64(durNs) / 1e9)
+	}
+	activeStreamNs := st.activeStreamNs.Load()
+	activeStreamSec := round4(float64(activeStreamNs) / 1e9)
+	windowDenomSec := measureDur.Seconds()
+	if windowDenomSec <= 0 {
+		windowDenomSec = measuredWinSec
+	}
+	exactAvgActive := 0.0
+	if windowDenomSec > 0 {
+		exactAvgActive = round3(float64(activeStreamNs) / (windowDenomSec * 1e9))
 	}
 
 	invalid := make([]string, 0)
@@ -1708,13 +1798,14 @@ func runLoad(args []string) error {
 		WindowErrorCount: winErrCnt, WindowErrorRate: ratio(winErrCnt, winStarted),
 		StatusCounts: st.statusCounts, ErrorReasons: st.errorReasons,
 		ValidRun: len(invalid) == 0, InvalidReasons: invalid,
-		AvgActiveStreams: avgActive, PeakActiveStreams: peakActive, AvgWaitingTTFT: avgWait, PeakWaitingTTFT: peakWaiting,
+		AvgActiveStreams: avgActive, ExactAvgActiveStreams: exactAvgActive, ActiveStreamSeconds: activeStreamSec,
+		PeakActiveStreams: peakActive, AvgWaitingTTFT: avgWait, PeakWaitingTTFT: peakWaiting,
 		WindowFrames: st.winFrames.Load(), DeliveredFramesPerSec: deliveredFPS,
 		ClientTTFTMs: clientTTFT, AddedTTFTMs: addedTTFT, WarmupAddedTTFTMs: st.pairer.warmup.Summary(),
 		AddedTTFTInWindowOnly: true, NegativeAddedTTFTCount: negAdded, MinAddedTTFTMs: minAddedMs,
 		MultiAttemptCount: multiAttempt, UpstreamAttemptsTotal: upstreamTotal,
 		ITLMs: st.itlHist.Summary(), MaxStallMs: round3(float64(st.maxStallUs.Load()) / 1000.0),
-		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load()},
+		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load(), st.missingUsage.Load(), st.usageMismatch.Load()},
 		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
 		MockAfterDrain: mockAfter, Timeline: timelinePoints,
 		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
@@ -1762,14 +1853,28 @@ type arrival struct {
 	ID                        string
 	Account                   int
 	Plan, Dispatch, Sent, End int64 // microseconds relative to window start
+	FirstContent              int64 `json:"FirstContent,omitempty"` // microseconds relative to window start at first content frame (or JSON body complete)
 	Finish                    int64 // Unix microseconds for matching gateway persistence
 	Status                    int
 	Result                    string
 	Active                    int
 	FramesSeen                int  `json:"FramesSeen,omitempty"`
 	SawDone                   bool `json:"SawDone,omitempty"`
+	SawUsage                  bool `json:"SawUsage,omitempty"`
 	UsagePrompt               int  `json:"UsagePrompt,omitempty"`
 	UsageCompletion           int  `json:"UsageCompletion,omitempty"`
+}
+
+type requestsMeta struct {
+	WindowStartUnixUs   int64   `json:"window_start_unix_us"`
+	WindowEndUnixUs     int64   `json:"window_end_unix_us"`
+	ConfiguredWindowSec float64 `json:"configured_window_sec"`
+	MeasuredWindowSec   float64 `json:"measured_window_sec"`
+	NetworkDrainSec     float64 `json:"network_drain_sec"`
+	PlannedCount        int     `json:"planned_count"`
+	SentInWindow        int     `json:"sent_in_window"`
+	CompletedInWindow   int     `json:"completed_in_window"`
+	LateSentCount       int     `json:"late_sent_count"`
 }
 
 func runRequests(args []string) error {
@@ -1778,6 +1883,8 @@ func runRequests(args []string) error {
 	model := fs.String("model", "bench-chat", "model")
 	path := fs.String("keys", "", "synthetic keys")
 	prefix := fs.String("prefix", "bench", "trial ID")
+	metaFile := fs.String("meta-file", "", "optional path to write Go window and drain timing metadata JSON")
+	requireUsage := fs.Bool("require-usage", true, "require final usage matching expected prompt/completion tokens")
 	rate := fs.Int("rate", 100, "scheduled arrivals per second")
 	seconds := fs.Int("seconds", 60, "window")
 	maxActive := fs.Int("limit", 1024, "drop arrivals at this in-flight bound")
@@ -1865,17 +1972,22 @@ func runRequests(args []string) error {
 			}
 			defer resp.Body.Close()
 			a.Status = resp.StatusCode
-			data, err := io.ReadAll(resp.Body)
-			if err != nil {
-				a.Result = "read"
-				return
-			}
 			if a.Status != 200 {
+				data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_, _ = io.Copy(io.Discard, resp.Body)
+				if err != nil {
+					a.Result = "read"
+					return
+				}
 				a.Result = "http"
 				reason := strings.ToLower(classifyHTTPError(a.Status, data) + " " + string(data))
 				for _, val := range []string{"quota", "concurr", "budget", "database", "timeout", "rate limit", "unavailable", "service is busy"} {
 					if strings.Contains(reason, val) {
-						a.Result = val
+						if val == "timeout" {
+							a.Result = "http_timeout"
+						} else {
+							a.Result = val
+						}
 						break
 					}
 				}
@@ -1883,41 +1995,116 @@ func runRequests(args []string) error {
 			}
 			a.Result = "invalid_body"
 			if *frames > 0 {
-				n := 0
-				done, sawUsage, pTok, cTok, err := forEachSSEFrameWithUsage(bytes.NewReader(data), func(idx int) bool {
-					if idx != n {
-						return false
+				expectedNext := 0
+				framesSeen := 0
+				var sMiss, sDup, sOOO int64
+				sawFirst := false
+				done, sawUsage, pTok, cTok, err := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+					if !sawFirst {
+						sawFirst = true
+						a.FirstContent = time.Since(start).Microseconds()
 					}
-					n++
+					framesSeen++
+					switch {
+					case idx == expectedNext:
+						expectedNext++
+					case idx > expectedNext:
+						sMiss += int64(idx - expectedNext)
+						expectedNext = idx + 1
+					case idx == expectedNext-1:
+						sDup++
+					default:
+						sOOO++
+					}
 					return true
 				})
-				a.FramesSeen = n
+				a.FramesSeen = framesSeen
 				a.SawDone = done
+				a.SawUsage = sawUsage
 				if sawUsage {
 					a.UsagePrompt = pTok
 					a.UsageCompletion = cTok
 				}
-				if err != nil || !done || n != *frames {
+				if err != nil {
+					a.Result = "read"
+					return
+				}
+				if !done || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
+					return
+				}
+				if *requireUsage && (!sawUsage || pTok != 16 || cTok != *frames) {
 					return
 				}
 			} else {
+				data, err := io.ReadAll(resp.Body)
+				if err != nil {
+					a.Result = "read"
+					return
+				}
+				a.FirstContent = time.Since(start).Microseconds()
 				var reply struct {
-					Usage struct {
+					Usage *struct {
 						Prompt     int `json:"prompt_tokens"`
 						Completion int `json:"completion_tokens"`
 					} `json:"usage"`
 					Choices []struct{ Message struct{ Content string } }
 				}
-				if json.Unmarshal(data, &reply) != nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1 || len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
+				if json.Unmarshal(data, &reply) != nil {
 					return
 				}
-				a.UsagePrompt = reply.Usage.Prompt
-				a.UsageCompletion = reply.Usage.Completion
+				if reply.Usage != nil {
+					a.SawUsage = true
+					a.UsagePrompt = reply.Usage.Prompt
+					a.UsageCompletion = reply.Usage.Completion
+				}
+				if len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
+					return
+				}
+				if *requireUsage && (reply.Usage == nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1) {
+					return
+				}
 			}
 			a.Result = "ok"
 		}(a)
 	}
 	time.Sleep(time.Until(start.Add(time.Duration(*seconds) * time.Second)))
+	windowEnd := time.Now()
+	measuredWinDur := windowEnd.Sub(start)
 	wg.Wait()
+	networkDrainDur := time.Since(windowEnd)
+	if *metaFile != "" {
+		winUs := measuredWinDur.Microseconds()
+		sentInWin, compInWin, lateSent := 0, 0, 0
+		for i := range rows {
+			if rows[i].Sent > 0 {
+				if rows[i].Sent < winUs {
+					sentInWin++
+				} else {
+					lateSent++
+				}
+				if rows[i].Result == "ok" && rows[i].End < winUs {
+					compInWin++
+				}
+			}
+		}
+		meta := requestsMeta{
+			WindowStartUnixUs:   start.UnixMicro(),
+			WindowEndUnixUs:     windowEnd.UnixMicro(),
+			ConfiguredWindowSec: float64(*seconds),
+			MeasuredWindowSec:   round4(measuredWinDur.Seconds()),
+			NetworkDrainSec:     round4(networkDrainDur.Seconds()),
+			PlannedCount:        len(rows),
+			SentInWindow:        sentInWin,
+			CompletedInWindow:   compInWin,
+			LateSentCount:       lateSent,
+		}
+		rawMeta, err := json.Marshal(meta)
+		if err != nil {
+			return fmt.Errorf("marshal requests meta: %w", err)
+		}
+		if err := os.WriteFile(*metaFile, rawMeta, 0o600); err != nil {
+			return fmt.Errorf("write requests meta: %w", err)
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(rows)
 }

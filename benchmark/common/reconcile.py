@@ -19,6 +19,9 @@ _CLIENT_REQUEST_ID_RE = re.compile(r"[\x21-\x7e]{1,128}")
 _INTERRUPTED_RESULTS = frozenset(
     {"timeout", "read", "transport", "truncated", "corrupt", "drain_timeout", "stream_err"}
 )
+_INVALID_RESPONSE_RESULTS = frozenset(
+    {"invalid_body", "missing_usage", "usage_mismatch", "invalid_usage"}
+)
 _REQUIRED_LOG_QUEUE_FIELDS = (
     "qsize",
     "dropped_window",
@@ -41,6 +44,7 @@ class UsageContract:
     prompt_bytes: int = 1024
     frame_interval_ms: float = 0.0
     padding_style: Literal["throughput", "streaming"] = "throughput"
+    require_usage: bool = True
 
     @classmethod
     def standard_synthetic(
@@ -54,6 +58,7 @@ class UsageContract:
         padding_style: Literal["throughput", "streaming"] = "throughput",
         prompt_tokens: int = 16,
         completion_tokens: int | None = None,
+        require_usage: bool = True,
     ) -> UsageContract:
         """Build the standard synthetic fixture contract (16 prompt, max(1, frames) completion)."""
         price = Decimal(str(price_per_million))
@@ -68,6 +73,7 @@ class UsageContract:
             prompt_bytes=prompt_bytes,
             frame_interval_ms=frame_interval_ms,
             padding_style=padding_style,
+            require_usage=require_usage,
         )
 
     def expected_micro_usd(self, prompt_tokens: int, completion_tokens: int) -> int:
@@ -365,6 +371,10 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
     )
     saw_done = row.get("saw_done") if "saw_done" in row else row.get("SawDone")
     saw_usage = row.get("saw_usage") if "saw_usage" in row else row.get("SawUsage")
+    usage_prompt = row.get("usage_prompt") if "usage_prompt" in row else row.get("UsagePrompt")
+    usage_completion = (
+        row.get("usage_completion") if "usage_completion" in row else row.get("UsageCompletion")
+    )
     return {
         "bench_id": bench_id,
         "account": account,
@@ -376,6 +386,8 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "expected_frames": int(expected_frames) if isinstance(expected_frames, int) else None,
         "saw_done": bool(saw_done) if isinstance(saw_done, bool) else None,
         "saw_usage": bool(saw_usage) if isinstance(saw_usage, bool) else None,
+        "usage_prompt": _int_or_none(usage_prompt),
+        "usage_completion": _int_or_none(usage_completion),
     }
 
 
@@ -607,7 +619,10 @@ def reconcile_trial(
             continue
 
         success = result == "ok"
-        interrupted = result in _INTERRUPTED_RESULTS
+        # HTTP 4xx/5xx responses (e.g. 504 with "timeout" in body) already carry an observed
+        # server status and must never be reclassified as client transport interruptions.
+        interrupted = result in _INTERRUPTED_RESULTS and status in (0, 200)
+        invalid_response = result in _INVALID_RESPONSE_RESULTS
         usage: tuple[int, int] | None = None
         estimated = False
 
@@ -621,6 +636,14 @@ def reconcile_trial(
                 if req["saw_done"] is False:
                     issues["missing_stream_done"] += 1
             usage = (contract.prompt_tokens, contract.completion_tokens)
+            if contract.require_usage:
+                if req["saw_usage"] is False:
+                    issues["missing_stream_usage"] += 1
+                elif (req["usage_prompt"] is not None or req["usage_completion"] is not None) and (
+                    req["usage_prompt"],
+                    req["usage_completion"],
+                ) != usage:
+                    issues["client_usage_mismatch"] += 1
             if require_upstream_evidence and upstream is not None:
                 if not has_upstream:
                     issues["missing_upstream"] += 1
@@ -646,6 +669,51 @@ def reconcile_trial(
                         and _int_or_none(final_ev.get("frames_sent")) != contract.frames
                     ):
                         issues["upstream_attempt_frames"] += 1
+        elif invalid_response:
+            expected_usage = (contract.prompt_tokens, contract.completion_tokens)
+            if result == "missing_usage" or (
+                contract.require_usage and status == 200 and req["saw_usage"] is False
+            ):
+                issues["missing_stream_usage"] += 1
+            elif result in ("usage_mismatch", "invalid_usage") or (
+                contract.require_usage
+                and status == 200
+                and req["saw_usage"] is True
+                and (req["usage_prompt"], req["usage_completion"]) != expected_usage
+            ):
+                issues["client_usage_mismatch"] += 1
+            else:
+                issues["invalid_client_response"] += 1
+
+            if cancellation:
+                status = cancellation["status"]
+                estimated = bool(cancellation["estimated"])
+                if estimated:
+                    chars = int(cancellation["chars"])
+                    if chars > contract.frames * 8 or chars % 8:
+                        issues["invalid_prefix"] += 1
+                    if not cancellation["usage"]:
+                        issues["missing_usage"] += 1
+                    usage = estimate_cancelled_usage(uid, contract, chars)
+                elif cancellation["usage"]:
+                    usage = expected_usage
+                    if not has_upstream:
+                        issues["missing_upstream"] += 1
+                elif has_upstream:
+                    issues["missing_usage"] += 1
+            elif status == 200:
+                upstream_completed_ok = has_upstream and (
+                    not is_full_upstream_events
+                    or (
+                        _int_or_none(attempts[-1].get("status")) == 200
+                        and attempts[-1].get("outcome") == "ok"
+                    )
+                )
+                logged_200 = bool(matches) and int(matches[0].get("status_code") or 0) == 200
+                if upstream_completed_ok or logged_200 or observed_charges:
+                    usage = expected_usage
+                    if require_upstream_evidence and upstream is not None and not has_upstream:
+                        issues["missing_upstream"] += 1
         elif cancellation and (interrupted or status in (499, 504)):
             if not interrupted and status != cancellation["status"]:
                 issues["status"] += 1

@@ -1662,3 +1662,575 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     )
     assert tp_missing_tel["accounted"] is None
     assert "missing_upstream_http_acquired" in tp_missing_tel["audit"]["missing_evidence"]
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
+def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_timing(
+    tmp_path: Path,
+) -> None:
+    """Findings 4, 5, 8, 9 + SSE coalesced/split marker reassembly against live HTTP servers."""
+    from benchmark.throughput.run import load_stats
+
+    binary = compile_go_engine(tmp_path)
+
+    # 1. Finding 4 & 9: 4-frame x 25ms short streaming separates FirstContent TTFT from E2E & emits Go meta.
+    with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=25, frames=4) as mock_url:
+        meta_file = tmp_path / "short_stream_meta.json"
+        raw_out = subprocess.check_output(
+            [
+                str(binary),
+                "requests",
+                "--url",
+                mock_url,
+                "--model",
+                "bench-upstream",
+                "--prefix",
+                "ss4",
+                "--rate",
+                "4",
+                "--seconds",
+                "1",
+                "--frames",
+                "4",
+                "--size",
+                "128",
+                "--meta-file",
+                str(meta_file),
+            ],
+            text=True,
+        )
+        rows = json.loads(raw_out)
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        drained = _http_json(f"{mock_url}/__mock__/drain")
+        assert len(rows) == 4 and all(r["Result"] == "ok" for r in rows)
+        assert all(r["FramesSeen"] == 4 and r["SawDone"] and r["SawUsage"] for r in rows)
+        # FirstContent (~10ms) must precede End (~85ms) by at least ~50ms on 4x25ms streams.
+        assert all((r["End"] - r["FirstContent"]) >= 45_000 for r in rows)
+        assert meta["measured_window_sec"] > 0.5 and meta["network_drain_sec"] >= 0.0
+
+        stats = load_stats(rows, drained, 1, 500, meta=meta)
+        assert stats["has_window_time_evidence"] is True
+        assert stats["paired_ok_count"] == 4 and stats["unpaired_ok_count"] == 0
+        assert stats["added_ttft_ms"]["n"] == 4 and stats["added_ttft_ms"]["p99"] < 30.0
+        assert stats["added_e2e_ms"]["n"] == 4 and stats["added_e2e_ms"]["p99"] < 30.0
+        # Legacy added_ms (End - Sent - first_content_us) still reflects ~75ms stream duration.
+        assert stats["added_ms"]["p50"] >= 50.0
+
+    # 2. SSE reassembly (coalesced two markers + split marker across chunks), missing usage, wrong usage, HTTP 504 timeout.
+    mode = {"kind": "reassemble"}
+
+    class _CustomHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if (length := int(self.headers.get("Content-Length", "0"))) > 0:
+                _ = self.rfile.read(length)
+            kind = mode["kind"]
+            if kind == "http504":
+                body = json.dumps({"error": {"message": "upstream gateway timeout"}}).encode()
+                self.send_response(504)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if kind == "reassemble":
+                chunks = [
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000000][000001]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"002]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":4}}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            elif kind == "no_usage":
+                chunks = [
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000000]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            else:  # wrong_usage
+                chunks = [
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000000]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":99}}\n\n',
+                    b"data: [DONE]\n\n",
+                ]
+            for c in chunks:
+                self.wfile.write(c)
+                self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CustomHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 2a. Coalesced + split marker SSE reassembly succeeds on BOTH load and requests!
+        load_ok = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "load",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--concurrency",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--frame-interval-ms",
+                    "2",
+                    "--ramp-sec",
+                    "0",
+                    "--duration-sec",
+                    "0.25",
+                    "--drain-timeout-sec",
+                    "2",
+                ],
+                text=True,
+            )
+        )
+        assert load_ok["streams_completed"] >= 1
+        assert sum(load_ok["integrity"].values()) == 0
+        assert load_ok["active_stream_seconds"] > 0 and load_ok["exact_avg_active_streams"] > 0
+
+        req_ok = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "requests",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--prefix",
+                    "reasm",
+                    "--rate",
+                    "2",
+                    "--seconds",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--size",
+                    "128",
+                ],
+                text=True,
+            )
+        )
+        assert len(req_ok) == 2 and all(
+            r["Result"] == "ok" and r["FramesSeen"] == 4 and r["SawDone"] and r["SawUsage"]
+            for r in req_ok
+        )
+
+        # 2b. Complete frames + [DONE] with MISSING usage fails BOTH load and requests (Finding 5).
+        mode["kind"] = "no_usage"
+        load_no_usage = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "load",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--concurrency",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--frame-interval-ms",
+                    "2",
+                    "--ramp-sec",
+                    "0",
+                    "--duration-sec",
+                    "0.15",
+                    "--drain-timeout-sec",
+                    "2",
+                ],
+                text=True,
+            )
+        )
+        assert load_no_usage["streams_completed"] == 0
+        assert load_no_usage["integrity"]["missing_usage_streams"] >= 1
+
+        req_no_usage = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "requests",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--prefix",
+                    "nousg",
+                    "--rate",
+                    "2",
+                    "--seconds",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--size",
+                    "128",
+                ],
+                text=True,
+            )
+        )
+        assert all(
+            r["Result"] == "invalid_body"
+            and r["FramesSeen"] == 4
+            and r["SawDone"]
+            and not r.get("SawUsage")
+            for r in req_no_usage
+        )
+
+        # 2c. Complete frames + [DONE] with WRONG usage fails BOTH load and requests (Finding 5).
+        mode["kind"] = "wrong_usage"
+        load_wrong_usage = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "load",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--concurrency",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--frame-interval-ms",
+                    "2",
+                    "--ramp-sec",
+                    "0",
+                    "--duration-sec",
+                    "0.15",
+                    "--drain-timeout-sec",
+                    "2",
+                ],
+                text=True,
+            )
+        )
+        assert load_wrong_usage["streams_completed"] == 0
+        assert load_wrong_usage["integrity"]["usage_mismatch_streams"] >= 1
+
+        # 2d. HTTP 504 containing "timeout" stays Result="http_timeout" (NOT "timeout") (Finding 8).
+        mode["kind"] = "http504"
+        rec_504 = tmp_path / "rec504.json"
+        _ = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "load",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--concurrency",
+                    "1",
+                    "--frames",
+                    "4",
+                    "--frame-interval-ms",
+                    "2",
+                    "--ramp-sec",
+                    "0",
+                    "--duration-sec",
+                    "0.12",
+                    "--drain-timeout-sec",
+                    "2",
+                    "--records-file",
+                    str(rec_504),
+                ],
+                text=True,
+            )
+        )
+        load_504_recs = json.loads(rec_504.read_text(encoding="utf-8"))
+        assert load_504_recs and all(
+            r["status"] == 504 and r["result"] == "http_timeout" for r in load_504_recs
+        )
+
+        req_504 = json.loads(
+            subprocess.check_output(
+                [
+                    str(binary),
+                    "requests",
+                    "--url",
+                    base_url,
+                    "--model",
+                    "bench-upstream",
+                    "--prefix",
+                    "to504",
+                    "--rate",
+                    "2",
+                    "--seconds",
+                    "1",
+                    "--frames",
+                    "0",
+                    "--size",
+                    "128",
+                ],
+                text=True,
+            )
+        )
+        assert req_504 and all(
+            r["Status"] == 504 and r["Result"] == "http_timeout" for r in req_504
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.unit
+def test_reconcile_and_load_stats_negatives_for_findings_4_5_8_9() -> None:
+    """Unit regressions for multi-attempt/drop/neg pairing, invalid_body 200 billing, 504 unlogged, half-open [T0,T1)."""
+    from benchmark.throughput.run import load_stats
+
+    # Finding 4 & 9: half-open [T0, T1) excludes Sent==T1 and End==T1; multi-attempt, dropped, and negative timings handled strictly.
+    rows = [
+        {
+            "ID": "r-0",
+            "Account": 0,
+            "Plan": 0,
+            "Dispatch": 1,
+            "Sent": 100,
+            "FirstContent": 15_000,
+            "End": 90_000,
+            "Finish": 90_000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        },
+        {
+            "ID": "r-1",
+            "Account": 0,
+            "Plan": 100,
+            "Dispatch": 101,
+            "Sent": 200,
+            "FirstContent": 20_000,
+            "End": 100_000,
+            "Finish": 100_000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        },
+        {
+            "ID": "r-2",
+            "Account": 0,
+            "Plan": 200,
+            "Dispatch": 201,
+            "Sent": 300,
+            "FirstContent": 12_000,
+            "End": 80_000,
+            "Finish": 80_000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        },
+        {
+            "ID": "r-3",
+            "Account": 0,
+            "Plan": 300,
+            "Dispatch": 301,
+            "Sent": 1_000_000,
+            "FirstContent": 1_010_000,
+            "End": 1_020_000,
+            "Finish": 1_020_000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        },
+        {
+            "ID": "r-4",
+            "Account": 0,
+            "Plan": 400,
+            "Dispatch": 401,
+            "Sent": 500,
+            "FirstContent": 5_000,
+            "End": 1_000_000,
+            "Finish": 1_000_000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        },
+    ]
+    mock_payload = {
+        "timings_us": {"r-0": 10_000, "r-1": 10_000, "r-2": 20_000, "r-3": 5_000, "r-4": 2_000},
+        "dropped_events": 0,
+        "dropped_timings": 0,
+        "events": [
+            # r-0: normal single-leg
+            {
+                "bench_id": "r-0",
+                "attempt_seq": 1,
+                "endpoint_alias": "primary",
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 10_000,
+                "end_us": 85_000,
+            },
+            # r-1: dual-leg retry -> excluded from single-leg added latency!
+            {
+                "bench_id": "r-1",
+                "attempt_seq": 1,
+                "endpoint_alias": "primary",
+                "status": 503,
+                "outcome": "http_error",
+                "first_content_us": -1,
+                "end_us": 5_000,
+            },
+            {
+                "bench_id": "r-1",
+                "attempt_seq": 2,
+                "endpoint_alias": "fallback",
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 10_000,
+                "end_us": 85_000,
+            },
+            # r-2: negative added_ttft (client 11700 - mock 20000 = -8300)
+            {
+                "bench_id": "r-2",
+                "attempt_seq": 1,
+                "endpoint_alias": "primary",
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 20_000,
+                "end_us": 75_000,
+            },
+            # r-3: missing (dropped) event!
+            # r-4: normal single-leg, but End == T1 (1_000_000) -> NOT in complete_rps!
+            {
+                "bench_id": "r-4",
+                "attempt_seq": 1,
+                "endpoint_alias": "primary",
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 2_000,
+                "end_us": 990_000,
+            },
+        ],
+    }
+    stats = load_stats(rows, mock_payload, 1, 500, meta={"measured_window_sec": 1.0})
+    assert stats["late_writes"] == 1  # r-3 Sent == T1
+    assert stats["sent_rps"] == 4.0  # r-0, r-1, r-2, r-4
+    assert stats["complete_rps"] == 3.0  # r-0, r-1, r-2 (r-4 End == T1 excluded!)
+    assert stats["multi_attempt_excluded"] == 1
+    assert stats["unpaired_ok_count"] == 1
+    assert stats["paired_ok_count"] == 3
+    assert stats["negative_added_ttft_count"] == 1
+    assert stats["added_ttft_ms"]["n"] == 2  # r-0 and r-4 only (negative r-2 excluded!)
+
+    # Finding 5: short stream invalid_body on 200 when gateway completed & billed is NOT assumed free.
+    contract = UsageContract.standard_synthetic(frames=4, price_per_million="1")
+    owners = [("alice", 8, "p")]
+    invalid_req = {
+        "ID": "inv-1",
+        "Account": 0,
+        "Status": 200,
+        "Result": "invalid_body",
+        "FramesSeen": 4,
+        "SawDone": True,
+        "SawUsage": False,
+        "Finish": 200,
+    }
+    attempt_200 = _ok_attempt("inv-1", prompt_tokens=16, completion_tokens=4, frames_sent=4)
+    # 5a. Gateway completed 200 & billed, client saw missing usage -> expected_micro_usd=20 (not 0) AND missing_stream_usage fails!
+    res_billed = reconcile_trial(
+        requests=[invalid_req],
+        logs=[
+            {
+                "request_id": "srv-inv",
+                "user_id": "alice",
+                "kid": "8",
+                "client": "inv-1",
+                "status_code": 200,
+                "amount": 20,
+                "prompt_tokens": 16,
+                "completion_tokens": 4,
+                "estimated": False,
+                "has_content": False,
+            }
+        ],
+        samples={
+            "detail_enabled": True,
+            "charges": {"inv-1": [[8, 20]]},
+            "writes": {"srv-inv": 250},
+            "request_id_map": {"inv-1": ["srv-inv"]},
+            "busy": [],
+            "cancelled": {},
+        },
+        owners=owners,
+        before_counters={},
+        after_counters={
+            ("user", "alice"): (1, 20),
+            ("key", "8"): (1, 20),
+            ("scope", "pd:"): (1, 20),
+            ("scope", "pm:"): (1, 20),
+        },
+        contract=contract,
+        upstream=[attempt_200],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_billed["expected_micro_usd"] == 20
+    assert res_billed["accounted"] is False
+    assert res_billed["issues"]["missing_stream_usage"] == 1
+    assert res_billed["issues"].get("charge", 0) == 0
+
+    # 5b. Gateway completed 200 upstream, dropped usage, AND lost log/charge -> catches BOTH missing log/charge AND missing_stream_usage!
+    res_lost = reconcile_trial(
+        requests=[invalid_req],
+        logs=[],
+        samples={
+            "detail_enabled": True,
+            "charges": {},
+            "writes": {},
+            "request_id_map": {},
+            "busy": [],
+            "cancelled": {},
+        },
+        owners=owners,
+        before_counters={},
+        after_counters={},
+        contract=contract,
+        upstream=[attempt_200],
+        drain_state=_clean_drain_state(),
+    )
+    assert res_lost["expected_micro_usd"] == 20
+    assert res_lost["accounted"] is False
+    assert res_lost["issues"]["missing"] == 1
+    assert res_lost["issues"]["charge"] == 1
+    assert res_lost["issues"]["missing_stream_usage"] == 1
+
+    # Finding 8: HTTP 504 with no upstream event and no log -> MUST fail with unlogged_5xx (even if result=="timeout" or "http_timeout")!
+    for res_label in ("http_timeout", "timeout"):
+        res_504 = reconcile_trial(
+            requests=[
+                {"ID": "to-504", "Account": 0, "Status": 504, "Result": res_label, "Finish": 300}
+            ],
+            logs=[],
+            samples={
+                "detail_enabled": True,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+                "busy": [],
+                "cancelled": {},
+            },
+            owners=owners,
+            before_counters={},
+            after_counters={},
+            contract=UsageContract.standard_synthetic(frames=0, price_per_million="1"),
+            upstream=[],
+            drain_state=_clean_drain_state(),
+        )
+        assert res_504["accounted"] is False, res_label
+        assert res_504["issues"]["unlogged_5xx"] == 1, res_label
