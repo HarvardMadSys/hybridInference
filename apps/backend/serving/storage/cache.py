@@ -610,6 +610,7 @@ class CachedOperationalStore(OperationalStore):
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Delegate, then invalidate auth caches."""
         row = await self._store.create_project(
@@ -623,6 +624,7 @@ class CachedOperationalStore(OperationalStore):
             max_concurrent_requests=max_concurrent_requests,
             budget_daily_amount=budget_daily_amount,
             budget_monthly_amount=budget_monthly_amount,
+            max_active_projects=max_active_projects,
         )
         await self.invalidate_user_auth_caches(user_id)
         return row

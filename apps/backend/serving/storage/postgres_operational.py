@@ -41,6 +41,7 @@ from serving.exceptions import (
     KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
+    ProjectLimitReachedError,
     ProjectNotFoundError,
     SelfDeleteRefused,
 )
@@ -3091,12 +3092,16 @@ class PostgresOperationalStore(
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Create a project owned by the account.
 
         The budgets are written in the ledger's columns
         (:func:`_ledger_budget_changes`): the native ``budget_*_amount``, when
         given, on a non-USD ledger.
+
+        Raises:
+            ProjectLimitReachedError: The account already holds ``max_active_projects``.
         """
         budgets = _ledger_budget_changes(
             {
@@ -3110,7 +3115,17 @@ class PostgresOperationalStore(
         placeholders = ", ".join(
             f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=7)
         )
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Counted under the account lock, so that creates arriving together
+            # each see the projects of the ones before them.
+            await _lock_account_keys(conn, user_id)
+            if max_active_projects is not None:
+                active = await conn.fetchval(
+                    "SELECT COUNT(*) FROM projects WHERE user_id = $1 AND status = 'active'",
+                    user_id,
+                )
+                if active >= max_active_projects:
+                    raise ProjectLimitReachedError(max_active_projects)
             row = await conn.fetchrow(
                 "INSERT INTO projects "
                 f"(id, user_id, name, allowed_models, max_concurrent_requests, description, "
