@@ -3236,7 +3236,6 @@ async def test_resource_candidate_add_racing_fixed_patch_cannot_publish_invalid_
         row for row in persisted_candidates if row["model_id"] == mid
     ]
     op_store.list_all_provider_route_candidates.side_effect = lambda: list(persisted_candidates)
-    registry = client.app.state.services.model_router_registry
     orig_validate = ModelRouterRegistry.validate_router_strategy
 
     def signal_fixed_validation(self, model_id: str, strategy: str, **kwargs) -> None:
