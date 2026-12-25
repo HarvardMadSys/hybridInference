@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	maxTimingsStored = 2_000_000 // safety cap; periodic 5s draining keeps active size tiny
+	maxTimingsStored = 2_000_000 // per-trial safety cap; reset between trials via /__mock__/reset or /__mock__/drain
 	histB0End        = 1000      // [0, 100) ms @ 0.1 ms
 	histB1End        = 1900      // [100, 1000) ms @ 1 ms
 	histBuckets      = 13800     // [1000, 120000] ms @ 10 ms (~110 KiB fixed RAM)
@@ -941,9 +941,15 @@ func (p *ttftPairer) MergeMock(timings map[string]int64, dropped int64) {
 	p.mu.Unlock()
 }
 
+// MergeEvents incorporates a batch of non-destructive mock attempt events.
+// dropped is the mock's cumulative dropped-event counter, so record its high-water mark
+// instead of adding it on every poll tick.
 func (p *ttftPairer) MergeEvents(events []mockAttemptEvent, dropped int64) {
-	if dropped > 0 {
-		p.droppedEvents.Add(dropped)
+	for dropped > 0 {
+		cur := p.droppedEvents.Load()
+		if dropped <= cur || p.droppedEvents.CompareAndSwap(cur, dropped) {
+			break
+		}
 	}
 	if len(events) == 0 {
 		return

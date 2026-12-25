@@ -778,6 +778,27 @@ def _finish_streaming_trial_audit(
         if mock_events_path.is_file()
         else None
     )
+    if isinstance(mock_events, list):
+        seen_seqs = {
+            int(ev["seq"])
+            for ev in mock_events
+            if isinstance(ev, dict)
+            and isinstance(ev.get("seq"), int)
+            and not isinstance(ev.get("seq"), bool)
+        }
+        last_seq = max(seen_seqs, default=0)
+        ev_resp = harness._http_json(f"{mock_url}/__mock__/events?after={last_seq}", timeout=10.0)
+        if isinstance(ev_resp, dict) and isinstance(ev_resp.get("events"), list):
+            for ev in ev_resp["events"]:
+                seq = ev.get("seq") if isinstance(ev, dict) else None
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    if seq in seen_seqs:
+                        continue
+                    seen_seqs.add(seq)
+                mock_events.append(ev)
+            dropped_after = ev_resp.get("dropped_events")
+            if isinstance(dropped_after, int) and not isinstance(dropped_after, bool):
+                mock_dropped_events = max(mock_dropped_events or 0, dropped_after)
     drain_state = build_drain_state(
         window_telemetry=window_tel,
         post_drain_telemetry=post_tel,

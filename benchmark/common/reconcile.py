@@ -637,6 +637,7 @@ def reconcile_trial(
         invalid_upstream,
         is_full_upstream_events,
     ) = _normalize_upstream(upstream)
+    upstream_keys = set(upstream_by_id.keys())
     if require_upstream_evidence and upstream is not None and not is_full_upstream_events:
         missing_evidence.append("missing_full_upstream_attempt_events")
     if invalid_upstream > 0:
@@ -1210,8 +1211,7 @@ def reconcile_trial(
         "phase_counts": dict(phase_counts),
         "upstream_attempts": upstream_attempts,
         "upstream_unique_requests": len(
-            {r["bench_id"] for r in norm_requests if r["result"] != "dropped"}
-            & set(_normalize_upstream(upstream)[0].keys())
+            {r["bench_id"] for r in norm_requests if r["result"] != "dropped"} & upstream_keys
         )
         if upstream is not None
         else 0,

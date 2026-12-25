@@ -4276,3 +4276,405 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
         finally:
             m_proc.terminate()
             m_proc.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_events_hwm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PR #2543 review fixes:
+    1. _finish_streaming_trial_audit fetches trailing post-drain mock events after mock_active==0.
+    2. probe.install avoids double-calling side-effecting isolation.breach / capped_cost and
+       snapshots adjacent day _pending counts across UTC midnight.
+    3. Go load pollMockOnce treats mock dropped_events as a cumulative high-water mark (not summed).
+    """
+    from unittest.mock import MagicMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from benchmark.common import probe
+    from benchmark.streaming import run as streaming_run
+    from serving import spend_ledger
+    from serving.experiments import isolation
+    from serving.servers import auth
+    from serving.servers.routers.completions_cost import CostTracker
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from serving.shared_spend import ledger as shared_spend_ledger
+    from serving.shared_spend.store import SharedSpendStore
+    from serving.storage.pools import DatabaseBusyError
+    from serving.storage.postgres_log import PostgresLogStore
+    from serving.storage.postgres_operational import PostgresOperationalStore
+    from serving.utils import context as req_ctx
+
+    # 1. Streaming post-drain mock events catch-up: records file has 2 requests, pre-drain
+    # mock_events_path only captured seq=1, while seq=2 finished during backend drain.
+    owners = [("u0", 10, "p0")]
+    contract = UsageContract.standard_synthetic(frames=2, price_per_million="1")
+    req1 = {
+        "id": "trail-1",
+        "account": 0,
+        "phase": "window",
+        "status": 200,
+        "result": "ok",
+        "finish_unix_us": 1_000_000,
+        "frames_seen": 2,
+        "expected_frames": 2,
+        "saw_done": True,
+        "saw_usage": True,
+        "usage_prompt": 16,
+        "usage_completion": 2,
+    }
+    req2 = {**req1, "id": "trail-2"}
+    ev1 = {
+        "seq": 1,
+        "bench_id": "trail-1",
+        "endpoint_alias": "primary",
+        "attempt_seq": 1,
+        "status": 200,
+        "outcome": "ok",
+        "first_content_us": 1000,
+        "end_us": 2000,
+        "frames_sent": 2,
+        "prompt_tokens": 16,
+        "completion_tokens": 2,
+        "usage_reported": True,
+    }
+    ev2 = {**ev1, "seq": 2, "bench_id": "trail-2"}
+    log1 = {
+        "request_id": "srv-1",
+        "user_id": "u0",
+        "kid": "10",
+        "col_key_id": 10,
+        "project_id": "p0",
+        "col_project_id": "p0",
+        "client": "trail-1",
+        "status_code": 200,
+        "amount": 18,
+        "prompt_tokens": 16,
+        "completion_tokens": 2,
+        "estimated": False,
+        "has_content": False,
+    }
+    log2 = {**log1, "request_id": "srv-2", "client": "trail-2"}
+    after_2 = {
+        ("user", "u0", "2026-12-25"): (2, 36),
+        ("key", "10", "2026-12-25"): (2, 36),
+        ("scope", "p0", "d:2026-12-25"): (2, 36),
+        ("scope", "p0", "m:2026-12"): (2, 36),
+    }
+    samples_2 = {
+        "detail_enabled": True,
+        "skip_log": False,
+        "charges": {
+            "trail-1": [
+                {
+                    "user_id": "u0",
+                    "api_key_id": 10,
+                    "project_id": "p0",
+                    "day": "2026-12-25",
+                    "amount": 18,
+                    "request_id": "srv-1",
+                }
+            ],
+            "trail-2": [
+                {
+                    "user_id": "u0",
+                    "api_key_id": 10,
+                    "project_id": "p0",
+                    "day": "2026-12-25",
+                    "amount": 18,
+                    "request_id": "srv-2",
+                }
+            ],
+        },
+        "writes": {"srv-1": 2_000_000, "srv-2": 2_000_000},
+        "request_id_map": {"trail-1": ["srv-1"], "trail-2": ["srv-2"]},
+        "unattributed_charges": 0,
+        "busy": [],
+        "cancelled": {},
+    }
+    records_file = tmp_path / "trail_records.json"
+    events_file = tmp_path / "trail_events.json"
+    records_file.write_text(json.dumps([req1, req2]), encoding="utf-8")
+    events_file.write_text(json.dumps([ev1]), encoding="utf-8")
+
+    good_post_tel = {
+        "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+        "upstream_http": {"acquired": 0},
+        "db_pools": {"request_pool": {"in_use": 0}},
+    }
+    good_win_tel = {"log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0}}
+    good_progress = {
+        "reserved": 0,
+        "logs": {"finished": True},
+        "ledgers": [{"confirmed": True, "finished": True}],
+    }
+    fetched_urls: list[str] = []
+
+    def _fake_http(url: str, **_kw: Any) -> dict[str, Any]:
+        fetched_urls.append(url)
+        if "/__bench__/samples" in url:
+            return samples_2
+        if "/__mock__/events?after=1" in url:
+            # Return duplicate seq=1 plus trailing seq=2 to verify dedup + append.
+            return {"events": [ev1, ev2], "next_cursor": 2, "dropped_events": 0}
+        raise AssertionError(f"unexpected url: {url}")
+
+    async def _fake_post_snap(
+        _db: Any, _last_id: int
+    ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
+        return after_2, [log1, log2], 0
+
+    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+    monkeypatch.setattr(
+        streaming_run,
+        "_wait_backend_drain",
+        lambda _gw, _mock: (
+            good_progress,
+            {"active_streams": 0, "total_requests": 2},
+            good_post_tel,
+            0.05,
+            False,
+        ),
+    )
+    monkeypatch.setattr(streaming_run.harness, "_http_json", _fake_http)
+
+    audit_ok, _, _ = streaming_run._finish_streaming_trial_audit(
+        db_handle=MagicMock(),
+        gw_url="http://127.0.0.1:9999",
+        mock_url="http://127.0.0.1:9998",
+        last_log_id=0,
+        before_counters={},
+        owners=owners,
+        records_path=records_file,
+        mock_events_path=events_file,
+        contract=contract,
+        request_probe="detail",
+        window_tel=good_win_tel,
+    )
+    assert audit_ok["accounted"] is True
+    assert audit_ok["upstream_attempts"] == 2
+    assert audit_ok["upstream_unique_requests"] == 2
+    assert any("/__mock__/events?after=1" in u for u in fetched_urls)
+
+    # 2. probe.install shadow isolation does not double-count breaches, does not double-call
+    # capped_cost, and disambiguates UTC midnight even when next-day _pending already exists.
+    originals = [
+        (auth, "_authenticate_by_api_key", auth._authenticate_by_api_key),
+        (auth, "_gate", auth._gate),
+        (spend_ledger.SpendCheck, "reserve", spend_ledger.SpendCheck.reserve),
+        (
+            PostgresOperationalStore,
+            "increment_user_costs",
+            PostgresOperationalStore.increment_user_costs,
+        ),
+        (SharedSpendStore, "settle", SharedSpendStore.settle),
+        (PostgresLogStore, "log_request", PostgresLogStore.log_request),
+        (PostgresLogStore, "log_requests", PostgresLogStore.log_requests),
+        (CostTracker, "charge", CostTracker.charge),
+        (spend_ledger.SpendLedger, "record", spend_ledger.SpendLedger.record),
+        (
+            shared_spend_ledger.SharedSpendLedger,
+            "record",
+            shared_spend_ledger.SharedSpendLedger.record,
+        ),
+        (CompletionsLogger, "schedule_log", CompletionsLogger.schedule_log),
+    ]
+    for obj, attr, orig in originals:
+        monkeypatch.setattr(obj, attr, orig)
+
+    app = FastAPI()
+    app.add_exception_handler(DatabaseBusyError, lambda _req, _exc: None)
+    probe.install(app, detail=True, skip_log=False)
+
+    class _DummyStore:
+        async def increment_user_costs(self, _items: Any) -> None:
+            return None
+
+    ledger = spend_ledger.SpendLedger(_DummyStore())
+    monkeypatch.setattr(ledger, "_start_write", lambda: None)
+
+    exp_id = "exp-pr2543-shadow-test"
+    before_breaches = isolation.breaches(exp_id).get(isolation.SPEND, 0)
+    with req_ctx.push(
+        client_request_id="shadow-cid-1",
+        request_id="srv-shadow-1",
+        project_id="proj-s",
+        **{req_ctx.SHADOW_RUN: exp_id},
+    ):
+        ledger.record("alice", Decimal("0.000017"), api_key_id=42)
+    after_breaches = isolation.breaches(exp_id).get(isolation.SPEND, 0)
+    assert after_breaches - before_breaches == 1
+
+    # Verify capped_cost is called once (by SpendLedger.record), not twice.
+    cap_calls = 0
+    orig_cap = spend_ledger.capped_cost
+
+    def _counting_cap(*a: Any, **kw: Any) -> Any:
+        nonlocal cap_calls
+        cap_calls += 1
+        return orig_cap(*a, **kw)
+
+    monkeypatch.setattr(spend_ledger, "capped_cost", _counting_cap)
+    # Pre-seed next-day pending bucket so naive `req_after_next > 0` would misclassify as ambiguous.
+    ledger._pending[("alice", 42, "2026-12-26", "proj-mid")] = spend_ledger._Amount(
+        cost=Decimal("0.000010"),
+        counted=Decimal("0.000010"),
+        requests=1,
+        project_id="proj-mid",
+    )
+    days = iter(["2026-12-25", "2026-12-25", "2026-12-26"])
+    monkeypatch.setattr(spend_ledger, "utc_day", lambda: next(days))
+    with req_ctx.push(
+        client_request_id="mid-cid-1",
+        request_id="srv-mid-1",
+        project_id="proj-mid",
+    ):
+        ledger.record("alice", Decimal("0.000017"), api_key_id=42)
+    assert cap_calls == 1
+
+    client = TestClient(app)
+    snap = client.get("/__bench__/samples").json()
+    assert "shadow-cid-1" not in snap["charges"]
+    mid_entry = snap["charges"]["mid-cid-1"][0]
+    assert mid_entry["day"] == "2026-12-25"
+    assert not mid_entry.get("day_ambiguous")
+
+    # 3. Go runLoad pollMockOnce treats dropped_events as a cumulative high-water mark.
+    if shutil.which("go"):
+        binary = compile_go_engine(tmp_path)
+        events_polls = 0
+        lock = threading.Lock()
+        recorded: list[dict[str, Any]] = []
+
+        class _StubHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/__mock__/reset":
+                    payload = json.dumps({"ok": True}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == "/v1/chat/completions":
+                    cid = self.headers.get("X-Request-ID", "")
+                    with lock:
+                        seq = len(recorded) + 1
+                        recorded.append(
+                            {
+                                "seq": seq,
+                                "bench_id": cid,
+                                "endpoint_alias": "primary",
+                                "attempt_seq": 1,
+                                "status": 200,
+                                "outcome": "ok",
+                                "first_content_us": 100,
+                                "end_us": 200,
+                                "frames_sent": 1,
+                                "prompt_tokens": 16,
+                                "completion_tokens": 1,
+                                "usage_reported": True,
+                            }
+                        )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    chunks = (
+                        'data: {"choices":[{"delta":{"content":"[000000]"},"finish_reason":null}]}\n\n'
+                        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":1}}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                    self.wfile.write(chunks.encode())
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                nonlocal events_polls
+                if self.path.startswith("/__mock__/events"):
+                    after = 0
+                    if "after=" in self.path:
+                        after = int(self.path.split("after=")[1].split("&")[0])
+                    with lock:
+                        events_polls += 1
+                        evs = [e for e in recorded if e["seq"] > after]
+                        nxt = recorded[-1]["seq"] if recorded else 0
+                    body = json.dumps(
+                        {
+                            "events": evs,
+                            "next_cursor": nxt,
+                            "dropped_events": 3,
+                            "active_streams": 0,
+                            "total_requests": nxt,
+                            "completed_streams": nxt,
+                            "client_disconnects": 0,
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/__mock__/stats":
+                    with lock:
+                        n = len(recorded)
+                    body = json.dumps(
+                        {
+                            "active_streams": 0,
+                            "total_requests": n,
+                            "completed_streams": n,
+                            "client_disconnects": 0,
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "load",
+                    "--url",
+                    base,
+                    "--mock-url",
+                    base,
+                    "--concurrency",
+                    "1",
+                    "--frames",
+                    "1",
+                    "--frame-interval-ms",
+                    "200",
+                    "--ramp-sec",
+                    "0",
+                    "--duration-sec",
+                    "2.5",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            report = json.loads(proc.stdout)
+            assert events_polls >= 2
+            assert report["mock_dropped_events"] == 3
+            assert report["valid_run"] is False
+            assert "mock_dropped_events=3" in report["invalid_reasons"]
+        finally:
+            srv.shutdown()
+            srv.server_close()

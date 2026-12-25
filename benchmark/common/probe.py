@@ -8,6 +8,7 @@ evidence, and client-to-server request ID mappings without recording payloads or
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import date, timedelta
 from functools import wraps
 from time import perf_counter_ns, time_ns
 from typing import Any
@@ -111,6 +112,25 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
                 unattributed_charges += 1
 
         orig_local_record = spend_ledger.SpendLedger.record
+        adjacent_day_cache: tuple[str, str, str] | None = None
+
+        def _adjacent_utc_days(day_str: str) -> tuple[str, str]:
+            nonlocal adjacent_day_cache
+            if adjacent_day_cache is not None and adjacent_day_cache[0] == day_str:
+                return adjacent_day_cache[1], adjacent_day_cache[2]
+            parsed = date.fromisoformat(day_str)
+            prev_day = (parsed - timedelta(days=1)).isoformat()
+            next_day = (parsed + timedelta(days=1)).isoformat()
+            adjacent_day_cache = (day_str, prev_day, next_day)
+            return prev_day, next_day
+
+        def _pending_requests(
+            pending: Any, user_id: str, api_key_id: int | None, day_str: str, project_id: Any
+        ) -> int:
+            if not isinstance(pending, dict):
+                return 0
+            bucket = pending.get((user_id, api_key_id, day_str, project_id))
+            return int(bucket.requests) if bucket is not None else 0
 
         @wraps(orig_local_record)
         def local_record(
@@ -119,36 +139,34 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
             ctx = context.get() or {}
             project_id = ctx.get(context.PROJECT_ID) or None
             day_before = spend_ledger.utc_day()
+            prev_day, next_day = _adjacent_utc_days(day_before)
             pending = getattr(self, "_pending", None)
-            req_before_prev = (
-                pending[(user_id, api_key_id, day_before, project_id)].requests
-                if isinstance(pending, dict)
-                and (user_id, api_key_id, day_before, project_id) in pending
-                else 0
+            req_before_prev = _pending_requests(
+                pending, user_id, api_key_id, day_before, project_id
             )
+            req_before_adj = {
+                prev_day: _pending_requests(pending, user_id, api_key_id, prev_day, project_id),
+                next_day: _pending_requests(pending, user_id, api_key_id, next_day, project_id),
+            }
             result = orig_local_record(self, user_id, cost_usd, api_key_id=api_key_id)
             day_after = spend_ledger.utc_day()
-            if user_id and cost_usd > 0 and not isolation.breach(isolation.SPEND):
-                capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
+            if user_id and cost_usd > 0 and isolation.shadow_run() is None:
+                ceiling = spend_ledger.max_request_cost()
+                capped = ceiling if cost_usd > ceiling else cost_usd
                 counted = spend_ledger.counted_amount(capped)
                 resolved_day: str | None = day_before
                 ambiguous = False
                 if day_before != day_after:
                     # Disambiguate midnight boundary from the real ledger's _pending bucket.
-                    req_after_prev = (
-                        pending[(user_id, api_key_id, day_before, project_id)].requests
-                        if isinstance(pending, dict)
-                        and (user_id, api_key_id, day_before, project_id) in pending
-                        else 0
+                    req_after_prev = _pending_requests(
+                        pending, user_id, api_key_id, day_before, project_id
                     )
-                    req_after_next = (
-                        pending[(user_id, api_key_id, day_after, project_id)].requests
-                        if isinstance(pending, dict)
-                        and (user_id, api_key_id, day_after, project_id) in pending
-                        else 0
+                    req_after_next = _pending_requests(
+                        pending, user_id, api_key_id, day_after, project_id
                     )
+                    req_before_next = req_before_adj.get(day_after, 0)
                     inc_prev = req_after_prev > req_before_prev
-                    inc_next = req_after_next > 0
+                    inc_next = req_after_next > req_before_next
                     if inc_prev and not inc_next:
                         resolved_day = day_before
                     elif inc_next and not inc_prev:
@@ -187,8 +205,9 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
             )
             result = orig_shared_record(self, user_id, cost_usd, api_key_id=api_key_id)
             day_after = spend_ledger.utc_day()
-            if user_id and cost_usd > 0 and not isolation.breach(isolation.SHARED_SPEND):
-                capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
+            if user_id and cost_usd > 0 and isolation.shadow_run() is None:
+                ceiling = spend_ledger.max_request_cost()
+                capped = ceiling if cost_usd > ceiling else cost_usd
                 counted = quantized_amount(capped)
                 resolved_day: str | None = day_before
                 ambiguous = False
