@@ -64,9 +64,10 @@ logged across machines you own and rent. The import root is `apps/backend`
                     │  OpenAI-compatible service                │
                     └──────────────────────────────────────────┘
 
-  Alongside every layer, both under apps/backend/serving/:
-    storage/        Postgres operational store + request log (api_logs)
-    observability/  structured logs, alert rules, Slack or WeCom alerts
+  Alongside every layer, under apps/backend/serving/:
+    routing_runtime/  LiveRoutingTable, PublishedModelBundle leases, shutdown drain
+    storage/          Postgres operational store + request log (api_logs)
+    observability/    structured logs, alert rules, Slack or WeCom alerts
 ```
 
 Public traffic reaches the gateway through a proxy, a CDN and the console's
