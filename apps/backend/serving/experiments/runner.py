@@ -614,6 +614,7 @@ class ExperimentRunner:
         task = asyncio.get_running_loop().create_task(
             self._run(job), name=f"experiment:{experiment.experiment_id}", context=context
         )
+        dispatch.bind_task(task)
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1

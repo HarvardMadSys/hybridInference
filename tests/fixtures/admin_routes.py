@@ -826,6 +826,7 @@ async def admin_client(monkeypatch):
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
+    route_executor._test_live_table = app.state.services.live_routing_table  # type: ignore[attr-defined]
     app.include_router(admin_router.router)
 
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
@@ -873,10 +874,8 @@ async def admin_client(monkeypatch):
             yield client, op_store, route_executor, initial_routewise, verify_mock
     finally:
         services = app.state.services
-        for managed in list(services.managed_routers):
-            stop_fn = getattr(managed, "stop", None)
-            if callable(stop_fn):
-                await stop_fn()
-        for bundle in list(services.live_routing_table.all_bundles().values()):
-            services.live_routing_table.retire(bundle.model_id, services=services)
+        services.live_routing_table.retire_idle_routers_for_shutdown(
+            extra_routers=services.managed_routers,
+        )
+        await services.live_routing_table.await_drain_tasks()
         dynamic_keys.reset()

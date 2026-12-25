@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
@@ -208,7 +210,21 @@ class RouteWiseSettingsResolver:
     ) -> dict[str, ResolvedRouteWiseSetting]:
         """Return all effective settings for one canonical model."""
         canonical_model_id = self.canonical_model_id(model_id)
-        configured_params = self._registry.get_configured_routewise_params(canonical_model_id)
+        if self._registry.has_model(canonical_model_id):
+            configured_params = self._registry.get_configured_routewise_params(canonical_model_id)
+        else:
+            configured_params = {}
+            bundle = (
+                self._live_table.resolve(canonical_model_id)
+                if self._live_table is not None
+                else None
+            )
+            if (
+                bundle is not None
+                and isinstance(bundle.nimbus_params, Mapping)
+                and isinstance(bundle.nimbus_params.get("routewise"), Mapping)
+            ):
+                configured_params = dict(bundle.nimbus_params["routewise"])
         await self._refresh_global_defaults(force=False)
         with self._lock:
             overrides = dict(self._snapshots.get(canonical_model_id, {}))
@@ -268,7 +284,11 @@ class RouteWiseSettingsResolver:
         """Remove one local snapshot value after its database delete succeeds."""
         if key not in ROUTEWISE_SETTING_FIELDS:
             raise KeyError(f"unknown RouteWise setting: {key}")
-        canonical_model_id = self._registry.canonical_model_id(model_id)
+        canonical_model_id = (
+            self._live_table.canonical_model_id(model_id)
+            if self._live_table is not None
+            else self._registry.canonical_model_id(model_id)
+        )
         with self._lock:
             model_snapshot = dict(self._snapshots.get(canonical_model_id, {}))
             model_snapshot.pop(key, None)
@@ -280,7 +300,11 @@ class RouteWiseSettingsResolver:
 
     def clear_model(self, model_id: str) -> None:
         """Remove all local state for a deleted model and fence in-flight loads."""
-        canonical_model_id = self._registry.canonical_model_id(model_id)
+        canonical_model_id = (
+            self._live_table.canonical_model_id(model_id)
+            if self._live_table is not None
+            else self._registry.canonical_model_id(model_id)
+        )
         with self._lock:
             self._snapshots.pop(canonical_model_id, None)
             self._snapshot_generation += 1

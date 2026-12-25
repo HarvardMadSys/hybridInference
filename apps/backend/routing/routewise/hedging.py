@@ -268,28 +268,87 @@ class HedgedAdapter(BaseAdapter):
             return
 
         bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+        cleaned_up = False
+        started = False
+        next_cancelled = False
+
+        def _cancel_primary_next_once() -> None:
+            nonlocal next_cancelled
+            if not next_cancelled:
+                next_cancelled = True
+                _cancel_task(primary_next_task)
+
+        def _release_primary_once() -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
+            try:
+                release()
+            finally:
+                if bundle_lease is not None:
+                    bundle_lease.release()
+
+        async def _run_primary_cleanup_body() -> None:
+            try:
+                with req_ctx.push_bundle_lease(bundle_lease):
+                    _cancel_primary_next_once()
+                    await _safe_await_task(primary_next_task)
+                    if primary_next_task is not None and not primary_next_task.done():
+                        _cancel_task(primary_next_task)
+                    await _safe_aclose(primary_gen)
+            finally:
+                _release_primary_once()
 
         async def _close_then_release() -> None:
-            try:
-                _cancel_task(primary_next_task)
-                await _safe_await_task(primary_next_task)
-                await _safe_aclose(primary_gen)
-            finally:
-                try:
-                    release()
-                finally:
-                    if bundle_lease is not None:
-                        bundle_lease.release()
+            nonlocal started
+            started = True
+            await _run_primary_cleanup_body()
 
         try:
             task = asyncio.create_task(_close_then_release())
         except BaseException:
-            if bundle_lease is not None:
-                bundle_lease.release()
+            _release_primary_once()
             raise
+        if bundle_lease is not None:
+            bind_task = getattr(bundle_lease, "bind_task", None)
+            if callable(bind_task):
+                bind_task(task, replace=True)
         detached_tasks.track(task, name="hedge_cleanup")
         self._stream_primary_cleanup_task = task
-        task.add_done_callback(_consume_task_result)
+
+        def _on_primary_cleanup_done(done_task: asyncio.Task[Any]) -> None:
+            _consume_task_result(done_task)
+            if started or cleaned_up:
+                return
+            # Cancelled before its first coroutine step while the parent stream
+            # already delegated generator ownership here: spawn one fallback
+            # cleanup task so capacity and bundle lease stay held while
+            # primary_next_task / primary_gen actually close.
+            _cancel_primary_next_once()
+            try:
+                loop = done_task.get_loop()
+                if loop.is_closed():
+                    raise RuntimeError("Event loop is closed")
+                fallback = loop.create_task(_run_primary_cleanup_body())
+            except BaseException:
+                _release_primary_once()
+                return
+            if bundle_lease is not None:
+                bind_task = getattr(bundle_lease, "bind_task", None)
+                if callable(bind_task):
+                    bind_task(fallback, replace=True)
+            detached_tasks.track(fallback, name="hedge_cleanup")
+            self._stream_primary_cleanup_task = fallback
+
+            def _on_primary_fallback_done(fb_task: asyncio.Task[Any]) -> None:
+                if not cleaned_up:
+                    _release_primary_once()
+                _consume_task_result(fb_task)
+
+            fallback.add_done_callback(_on_primary_fallback_done)
+
+        task.add_done_callback(_on_primary_cleanup_done)
 
     def _finish_backup(
         self,
@@ -305,6 +364,7 @@ class HedgedAdapter(BaseAdapter):
         close_generator: bool = False,
         captured_dispatch: CheckpointBackupDispatch[BaseAdapter] | None = None,
         captured_generator: AsyncGenerator[str, None] | None = None,
+        cancel_next: bool = True,
     ) -> None:
         """Release a stream backup's capacity once its generator/task stops."""
         dispatch = captured_dispatch or self._stream_backup_dispatch
@@ -320,8 +380,11 @@ class HedgedAdapter(BaseAdapter):
         # actually stopped.
         gen_to_close = captured_generator or self._stream_backup_gen
         try:
-            _cancel_task(next_task)
+            if cancel_next:
+                _cancel_task(next_task)
             await _safe_await_task(next_task)
+            if next_task is not None and not next_task.done():
+                _cancel_task(next_task)
             if close_generator and gen_to_close is not None:
                 await _safe_aclose(gen_to_close)
         finally:
@@ -345,28 +408,92 @@ class HedgedAdapter(BaseAdapter):
         captured_dispatch = self._stream_backup_dispatch
         captured_generator = self._stream_backup_gen
         bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+        cleaned_up = False
+        started = False
+        next_cancelled = False
 
-        async def _drain_backup_then_release_lease() -> None:
+        def _cancel_backup_next_once() -> None:
+            nonlocal next_cancelled
+            if not next_cancelled:
+                next_cancelled = True
+                _cancel_task(next_task)
+
+        def _release_backup_once() -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
             try:
-                await self._finish_stream_backup(
-                    next_task=next_task,
-                    close_generator=close_generator,
-                    captured_dispatch=captured_dispatch,
-                    captured_generator=captured_generator,
-                )
+                if not self._stream_backup_released:
+                    self._stream_backup_released = True
+                    self._finish_backup(captured_dispatch)
             finally:
                 if bundle_lease is not None:
                     bundle_lease.release()
 
+        async def _run_backup_cleanup_body() -> None:
+            try:
+                with req_ctx.push_bundle_lease(bundle_lease):
+                    _cancel_backup_next_once()
+                    await self._finish_stream_backup(
+                        next_task=next_task,
+                        close_generator=close_generator,
+                        captured_dispatch=captured_dispatch,
+                        captured_generator=captured_generator,
+                        cancel_next=False,
+                    )
+            finally:
+                _release_backup_once()
+
+        async def _drain_backup_then_release_lease() -> None:
+            nonlocal started
+            started = True
+            await _run_backup_cleanup_body()
+
         try:
             task = asyncio.create_task(_drain_backup_then_release_lease())
         except BaseException:
-            if bundle_lease is not None:
-                bundle_lease.release()
+            _release_backup_once()
             raise
+        if bundle_lease is not None:
+            bind_task = getattr(bundle_lease, "bind_task", None)
+            if callable(bind_task):
+                bind_task(task, replace=True)
         detached_tasks.track(task, name="hedge_cleanup")
         self._stream_backup_cleanup_task = task
-        task.add_done_callback(_consume_task_result)
+
+        def _on_backup_cleanup_done(done_task: asyncio.Task[Any]) -> None:
+            _consume_task_result(done_task)
+            if started or cleaned_up:
+                return
+            # Cancelled before its first coroutine step while the parent stream
+            # delegated backup generator ownership here: spawn one fallback
+            # cleanup task so capacity and bundle lease stay held while
+            # next_task / captured_generator actually close.
+            _cancel_backup_next_once()
+            try:
+                loop = done_task.get_loop()
+                if loop.is_closed():
+                    raise RuntimeError("Event loop is closed")
+                fallback = loop.create_task(_run_backup_cleanup_body())
+            except BaseException:
+                _release_backup_once()
+                return
+            if bundle_lease is not None:
+                bind_task = getattr(bundle_lease, "bind_task", None)
+                if callable(bind_task):
+                    bind_task(fallback, replace=True)
+            detached_tasks.track(fallback, name="hedge_cleanup")
+            self._stream_backup_cleanup_task = fallback
+
+            def _on_backup_fallback_done(fb_task: asyncio.Task[Any]) -> None:
+                if not cleaned_up:
+                    _release_backup_once()
+                _consume_task_result(fb_task)
+
+            fallback.add_done_callback(_on_backup_fallback_done)
+
+        task.add_done_callback(_on_backup_cleanup_done)
 
     # ---------------------------------------------------------------
     # Non-streaming race

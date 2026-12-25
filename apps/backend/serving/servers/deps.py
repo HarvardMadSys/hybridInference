@@ -199,6 +199,12 @@ class AppServices:
             )
         if isinstance(self.router, FixedRouter):
             self.router.dispatch_gate = self.live_routing_table.security_gate
+        if (
+            self.routewise_settings_resolver is not None
+            and getattr(self.routewise_settings_resolver, "_live_table", None) is None
+            and hasattr(self.routewise_settings_resolver, "attach_live_table")
+        ):
+            self.routewise_settings_resolver.attach_live_table(self.live_routing_table)
 
     @property
     def security_gate(self) -> RoutingSecurityGate:
@@ -228,6 +234,10 @@ async def get_embedding_adapters(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     """Dependency to obtain the embedding adapters dict."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    if resolve_active_live_routing_table(services, getattr(services, "router", None)) is not None:
+        return {}
     return services.embedding_adapters or {}
 
 

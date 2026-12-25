@@ -532,6 +532,10 @@ async def _apply_cached_routewise_model_settings(
     seen_models: set[str] = set()
     first_error: Exception | None = None
     if live_routing_table is not None:
+        if getattr(resolver, "_live_table", None) is None and hasattr(
+            resolver, "attach_live_table"
+        ):
+            resolver.attach_live_table(live_routing_table)
         for bundle in live_routing_table.all_bundles().values():
             canonical_model_id = bundle.model_id
             if (
@@ -1204,6 +1208,10 @@ async def initialize() -> AppServices:
         health_registry=endpoint_health_registry,
         dispatch_gate=security_gate,
     )
+    boot_staging_router = FixedRouter(
+        health_registry=endpoint_health_registry,
+        dispatch_gate=security_gate,
+    )
 
     settings = get_settings()
     db_pools = _init_db_pools()
@@ -1451,16 +1459,18 @@ async def initialize() -> AppServices:
         app_config.attach(AppConfigStore(pool))
     _start_live_config(pool)
 
-    # Models into router. Which providers hold Keys-tab keys is read first: a
-    # catalog route whose key setting an administrator cleared serves on them,
-    # and one that would get none is not registered at all.
-    embedding_adapters, model_infos = await _init_router_and_models(
-        router,
+    # Models into temporary boot staging router so services.router stays free of
+    # legacy mirror entries while LiveRoutingTable owns published state. Which
+    # providers hold Keys-tab keys is read first: a catalog route whose key
+    # setting an administrator cleared serves on them, and one that would get
+    # none is not registered at all.
+    boot_embedding_adapters, model_infos = await _init_router_and_models(
+        boot_staging_router,
         shared_db_key_providers=await _shared_db_key_providers(pool),
     )
 
     # Routing manager (optional)
-    routing_manager = _apply_routing_manager(router)
+    routing_manager = _apply_routing_manager(boot_staging_router)
 
     # Per-model router registry — config-driven from the model catalog.
     # Each model's `router:` field selects a strategy from the registry in
@@ -1513,7 +1523,7 @@ async def initialize() -> AppServices:
         default_router_name=default_router_name,
         alias_to_model=alias_to_model,
         router_dependencies=router_dependencies,
-        shared_router=router,
+        shared_router=boot_staging_router,
     )
     model_router_transition_locks: dict[str, asyncio.Lock] = {}
 
@@ -1544,13 +1554,15 @@ async def initialize() -> AppServices:
             # Embeddings dispatch outside the chat route table. Remove both
             # the adapter and its gate, respecting aliases owned by a sibling.
             for name in (info.model_id, *info.aliases):
-                if (chat := router.routes.get(name)) and chat.canonical_model_id == info.model_id:
-                    router.routes.pop(name)
                 if (
-                    gate := router.embedding_routes.get(name)
+                    chat := boot_staging_router.routes.get(name)
+                ) and chat.canonical_model_id == info.model_id:
+                    boot_staging_router.routes.pop(name)
+                if (
+                    gate := boot_staging_router.embedding_routes.get(name)
                 ) and gate.canonical_model_id == info.model_id:
-                    router.embedding_routes.pop(name)
-                    embedding_adapters.pop(name, None)
+                    boot_staging_router.embedding_routes.pop(name)
+                    boot_embedding_adapters.pop(name, None)
             models_config.pop(info.model_id, None)
             for alias in info.aliases:
                 if alias_to_model.get(alias) == info.model_id:
@@ -1798,6 +1810,7 @@ async def initialize() -> AppServices:
             # Loaded before any route is restored, so a disabled or removed
             # route is never selectable, not even while boot is still running.
             route_state_resolver = await _attach_route_states(router, operational_store)
+            boot_staging_router.route_state_resolver = route_state_resolver
         except Exception as exc:
             logger.warning(f"Failed to attach route state resolver at boot: {exc}")
 
@@ -1871,6 +1884,7 @@ async def initialize() -> AppServices:
         try:
             weight_override_resolver = WeightOverrideResolver(operational_store)
             router.weight_override_resolver = weight_override_resolver
+            boot_staging_router.weight_override_resolver = weight_override_resolver
             try:
                 await weight_override_resolver.load_all()
             except Exception:
@@ -1895,6 +1909,7 @@ async def initialize() -> AppServices:
         try:
             disabled_provider_resolver = DisabledProviderResolver(operational_store)
             router.disabled_provider_resolver = disabled_provider_resolver
+            boot_staging_router.disabled_provider_resolver = disabled_provider_resolver
             try:
                 await disabled_provider_resolver.load_all()
             except Exception:
@@ -1928,8 +1943,9 @@ async def initialize() -> AppServices:
         # model routed by RouteWise or by the hybrid composition ignores one
         # stored before it was.
         router.offload_policy_resolver = AppliedOffloadPolicies(
-            offload_route_resolver, model_router_registry, router
+            offload_route_resolver, model_router_registry, boot_staging_router
         )
+        boot_staging_router.offload_policy_resolver = router.offload_policy_resolver
         logger.info("Offload route resolver initialized")
 
         # Experiments (serving/config/experiments.py). Attached even when the
@@ -1966,6 +1982,7 @@ async def initialize() -> AppServices:
         batch_route_resolver = await _attach_batch_routes(
             router, operational_store, lab_machine_resolver
         )
+        boot_staging_router.batch_route_resolver = batch_route_resolver
         batch_route_refresh_task = _spawn_background_task(
             _refresh_batch_route_snapshots(batch_route_resolver)
         )
@@ -2025,7 +2042,7 @@ async def initialize() -> AppServices:
 
     services = AppServices(
         router=router,
-        embedding_adapters=embedding_adapters or None,
+        embedding_adapters={},
         db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
@@ -2067,8 +2084,8 @@ async def initialize() -> AppServices:
     from serving.routing_runtime.seeding import capture_catalog_inputs
 
     catalog_inputs = capture_catalog_inputs(
-        router,
-        embedding_adapters=embedding_adapters,
+        boot_staging_router,
+        embedding_adapters=boot_embedding_adapters,
         model_router_registry=model_router_registry,
         model_infos=model_infos,
     )
@@ -2146,9 +2163,9 @@ async def initialize() -> AppServices:
         else None
     )
     source_models = (
-        configured_source_models(router, embedding_adapters, routing_snapshot=boot_snapshot)
+        configured_source_models(router, {}, routing_snapshot=boot_snapshot)
         if boot_snapshot is not None
-        else configured_source_models(router, embedding_adapters)
+        else configured_source_models(boot_staging_router, boot_embedding_adapters)
     )
     bind_pricing_snapshot_provider(None)
     if source_models:
@@ -2163,8 +2180,31 @@ async def initialize() -> AppServices:
 
     # Start managed router lifecycle hooks only after the rest of bootstrap has
     # succeeded, so a later startup failure cannot leave background tasks
-    # running without a matching shutdown.
-    for managed_router in list(managed_routers):
+    # running without a matching shutdown. Collect active published managed
+    # routers alongside any unbundled startup routers, skipping any retired
+    # instances replaced during cold-start reconciliation.
+    startup_managed: list[ManagedRouter] = []
+    seen_managed_ids: set[int] = set()
+    for bundle in live_routing_table.all_bundles().values():
+        if bundle.model_type == "embedding" or live_routing_table.is_model_retired(bundle.model_id):
+            continue
+        bundle_router = bundle.router
+        if (
+            isinstance(bundle_router, ManagedRouter)
+            and id(bundle_router) not in seen_managed_ids
+            and not live_routing_table.is_router_retired(bundle_router)
+        ):
+            seen_managed_ids.add(id(bundle_router))
+            startup_managed.append(bundle_router)
+    for extra_router in managed_routers:
+        if id(extra_router) not in seen_managed_ids and not live_routing_table.is_router_retired(
+            extra_router
+        ):
+            seen_managed_ids.add(id(extra_router))
+            startup_managed.append(extra_router)
+    services.managed_routers = startup_managed
+
+    for managed_router in list(startup_managed):
         try:
             await managed_router.start()
         except EnvelopeNotCalibratedError:
@@ -2176,6 +2216,21 @@ async def initialize() -> AppServices:
                     "Failed to resolve runtime override for uncalibrated router",
                     exc_info=True,
                 )
+            if override is None:
+                from routing.model_router_registry import RouterRuntimeOverride
+
+                for published_bundle in live_routing_table.all_bundles().values():
+                    if published_bundle.router is managed_router:
+                        configured_strategy = model_router_registry.get_configured_router_name(
+                            published_bundle.model_id
+                        )
+                        if published_bundle.strategy != configured_strategy:
+                            override = RouterRuntimeOverride(
+                                canonical_model_id=published_bundle.model_id,
+                                strategy=published_bundle.strategy,
+                                configured_strategy=configured_strategy,
+                            )
+                            break
             if override is not None:
                 logger.error(
                     "Runtime RouteWise override failed envelope calibration for "
@@ -2441,20 +2496,117 @@ async def shutdown(services: AppServices) -> None:
     except Exception as exc:
         logger.error(f"Email scheduler shutdown failed: {exc}")
 
-    # CompletionsLogger — drain queued request-log rows while the log store
-    # can still write them (issue #133: billing rows must survive shutdown).
+    # Routing manager health monitor (Phase 1: before draining requests / closing stores)
+    if services.routing_manager:
+        try:
+            await services.routing_manager.shutdown()
+        except Exception as exc:
+            logger.error(f"Routing manager shutdown failed: {exc}")
+
+    # Phase 1: pause active router background maintenance loops (probe / quota)
+    # without stopping routers prematurely, then wait for in-flight bundle leases
+    # and derived child tasks to drain while stores are still open. If the drain
+    # budget expires with leases still held, abort remaining in-flight tasks and
+    # streams within a bounded grace window so their finally blocks record final
+    # request logs and spend before Phase 2 stops loggers and ledgers.
+    live_table = getattr(services, "live_routing_table", None)
+    if live_table is not None:
+        try:
+            await live_table.pause_active_maintenance(extra_routers=services.managed_routers)
+        except Exception as exc:
+            logger.error(f"Routing runtime maintenance pause failed: {exc}")
+        drained = True
+        try:
+            drained = await live_table.await_inflight_leases(timeout=_LIVE_CONFIG_STOP_SECONDS)
+        except Exception as exc:
+            logger.error(f"Routing runtime lease drain failed: {exc}")
+        if not drained:
+            # Bounded post-drain shutdown budgets:
+            # 1. abort_timeout: cooperative owner cancel + initial upstream close grace.
+            # 2. late_close_timeout: keep CompletionsLogger and SpendLedger open while
+            #    cancelled SSE streams finish a delayed upstream aclose() (bounded by
+            #    streaming_response.CLOSE_TIMEOUT_SECONDS) before running
+            #    StreamSession._finalize_cancelled().
+            # 3. finalize_timeout: after interrupting any still-hung aclose() or
+            #    derived cleanup task, let synchronous logging/billing and lease release
+            #    settle without ever hanging shutdown indefinitely.
+            # Boundary: in-loop shutdown guarantees finalization up to these budgets;
+            # an external OS SIGKILL / supervisor hard-kill bypasses Python finalizers
+            # and relies on shared-spend reservation reconciliation for unsettled holds.
+            from serving.servers import streaming_response
+
+            abort_timeout = min(float(_LIVE_CONFIG_STOP_SECONDS), 5.0)
+            late_close_cap = max(
+                0.0, float(streaming_response.CLOSE_TIMEOUT_SECONDS) - abort_timeout
+            )
+            late_close_timeout = min(
+                late_close_cap, max(float(_LIVE_CONFIG_STOP_SECONDS) * 8.0, 0.25)
+            )
+            finalize_timeout = min(1.0, max(abort_timeout, 0.1))
+            try:
+                aborted = await live_table.abort_inflight_for_shutdown(
+                    timeout=abort_timeout,
+                    late_close_timeout=late_close_timeout,
+                    finalize_timeout=finalize_timeout,
+                )
+                if not aborted:
+                    logger.warning(
+                        "Proceeding with logger/ledger teardown after bounded shutdown abort "
+                        "window; remaining leases: %s",
+                        live_table.inflight_bundle_leases(),
+                    )
+            except Exception as exc:
+                logger.error(f"Routing runtime in-flight abort failed: {exc}")
+
+    # Phase 2: drain queued request-log rows and cost counters while stores can
+    # still write them (issue #133: billing rows must survive shutdown).
     if services.completions_logger is not None:
         try:
             await services.completions_logger.stop()
         except Exception as exc:
             logger.error(f"Completions logger shutdown failed: {exc}")
 
-    # Cost counters — write the costs the spend ledger still holds while the
-    # operational store can take them; what cannot be written is logged.
     try:
         await spend_ledger.flush_all(timeout=_COST_COUNTER_FLUSH_SECONDS)
     except Exception as exc:
         logger.error(f"Cost counter flush failed: {exc}")
+
+    # Phase 2 (continued): release catalog seed strong references, retire idle
+    # bundles, stop idle routers (deduplicating published and startup-unbundled
+    # routers), and await all router stop and exclusive adapter close tasks
+    # BEFORE closing stores and DB pools.
+    reconciler = getattr(services, "routing_reconciler", None)
+    if reconciler is not None:
+        release_seeds = getattr(reconciler, "release_catalog_seeds_for_shutdown", None)
+        if callable(release_seeds):
+            with contextlib.suppress(Exception):
+                release_seeds()
+    shared_router = getattr(services, "router", None)
+    if shared_router is not None:
+        routes_map = getattr(shared_router, "routes", None)
+        if type(routes_map) is dict:
+            routes_map.clear()
+        emb_routes_map = getattr(shared_router, "embedding_routes", None)
+        if type(emb_routes_map) is dict:
+            emb_routes_map.clear()
+    emb_adapters_map = getattr(services, "embedding_adapters", None)
+    if type(emb_adapters_map) is dict:
+        emb_adapters_map.clear()
+    if live_table is not None:
+        try:
+            live_table.retire_idle_routers_for_shutdown(extra_routers=services.managed_routers)
+        except Exception as exc:
+            logger.error(f"Routing runtime router retirement failed: {exc}")
+        try:
+            await live_table.await_drain_tasks()
+        except Exception as exc:
+            logger.error(f"Routing runtime drain tasks shutdown failed: {exc}")
+    else:
+        for managed_router in services.managed_routers:
+            try:
+                await managed_router.stop()
+            except Exception as exc:
+                logger.error(f"Managed router shutdown failed: {exc}")
 
     # Log store
     if services.log_store:
@@ -2476,28 +2628,6 @@ async def shutdown(services: AppServices) -> None:
             await services.db_pools.cleanup()
         except Exception as exc:
             logger.error(f"DB cleanup failed: {exc}")
-
-    # Routing manager health monitor
-    if services.routing_manager:
-        try:
-            await services.routing_manager.shutdown()
-        except Exception as exc:
-            logger.error(f"Routing manager shutdown failed: {exc}")
-
-    # Managed routers (cancels router-owned background tasks)
-    for managed_router in services.managed_routers:
-        try:
-            await managed_router.stop()
-        except Exception as exc:
-            logger.error(f"Managed router shutdown failed: {exc}")
-
-    # Await any in-flight router stop / exclusive adapter close drain tasks
-    live_table = getattr(services, "live_routing_table", None)
-    if live_table is not None:
-        try:
-            await live_table.await_drain_tasks()
-        except Exception as exc:
-            logger.error(f"Routing runtime drain tasks shutdown failed: {exc}")
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the

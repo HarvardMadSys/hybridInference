@@ -29,10 +29,14 @@ The operator guide's features live here:
 ## Router types and execution boundaries
 
 At startup, `apps/backend/serving/servers/bootstrap.py` registers the catalog
-into one shared `FixedRouter`, applies the optional `RoutingManager`, and
-builds a `ModelRouterRegistry`, with every model's router, over the same route
-table. A model with a bad strategy name or `router_params:` is skipped then and
-logged; the others serve. The
+and optional `RoutingManager` weights as immutable startup seed inputs, then
+compiles and publishes each model's `PublishedModelBundle` into
+`LiveRoutingTable` (`apps/backend/serving/routing_runtime/`), the sole runtime
+routing source of truth. Each bundle carries its own router (built via
+`ModelRouterRegistry`), pin router, and `FixedRouter` `route_table`; live
+requests and read-only lookups never execute from a shared mutable table. A
+model with a bad strategy name or `router_params:` is skipped then and logged;
+the others serve. The
 [composable routing design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)
 has the current design.
 
@@ -47,13 +51,13 @@ has the current design.
 - `HybridRouter` selects nothing. It hands each attempt to a pool, a
   `TreeBackend` with a scoped router (possibly RouteWise).
 - `NimbusRouter` ([Nimbus admission](../operator/routing.md#nimbus-admission))
-  uses the shared `FixedRouter` for local admission routes. When
-  `router_params.routewise` is absent or `null`, `FixedCloudBackend` uses
-  that same router for weighted `on_demand` cloud routes without creating a
-  RouteWise instance. Any settings object, including `{}`, selects
-  `RouteWiseCloudBackend`. Nimbus then manages a `RouteWiseRouter` scoped to
-  the model's cloud routes for `quota` and `concurrency` accounting, hedging,
-  probes and per-model RouteWise settings.
+  uses the bundle's `FixedRouter` (and its own `route_table`) for local
+  admission routes. When `router_params.routewise` is absent or `null`,
+  `FixedCloudBackend` uses that same `FixedRouter` for weighted `on_demand`
+  cloud routes without creating a RouteWise instance. Any settings object,
+  including `{}`, selects `RouteWiseCloudBackend`. Nimbus then manages a
+  `RouteWiseRouter` scoped to the model's cloud routes for `quota` and
+  `concurrency` accounting, hedging, probes and per-model RouteWise settings.
 
 ### Live Nimbus routes
 
@@ -111,8 +115,9 @@ router_params:
   hybrid_composition: true
 ```
 
-Otherwise the model keeps the shared `FixedRouter`, as pinned requests
-(`X-Route-Pin`, the admin playground) always do. "Local" means what it means
+Otherwise the model's bundle uses a plain `FixedRouter` over its own
+`route_table`, as its `pin_router` always does for pinned requests
+(`X-Route-Pin`, the admin playground). "Local" means what it means
 for outbound admission: the route's resolved `deployment_type` (`self_hosted`
 or `provider_api`), unless a composition root passes `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.

@@ -518,8 +518,10 @@ async def world(monkeypatch):
     services = AppServices(router=router, model_router_registry=registry)
     services.operational_store = Store(db)
     yield SimpleNamespace(db=db, services=services, registry=registry, router=router)
-    for managed in list(services.managed_routers):
-        await managed.stop()
+    services.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=services.managed_routers,
+    )
+    await services.live_routing_table.await_drain_tasks()
     dynamic_keys.reset()
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)
@@ -550,7 +552,31 @@ async def _boot(world) -> RoutingSynchronizer:
     return sync
 
 
+def _live_bundle(world, model_id: str):
+    return world.services.live_routing_table.resolve(model_id)
+
+
+def _live_router(world, model_id: str):
+    bundle = _live_bundle(world, model_id)
+    return bundle.router if bundle is not None else None
+
+
+def _live_strategy(world, model_id: str) -> str | None:
+    bundle = _live_bundle(world, model_id)
+    return bundle.strategy if bundle is not None else None
+
+
+def _has_live_model(world, model_id: str) -> bool:
+    return _live_bundle(world, model_id) is not None
+
+
 def _adapters(world, model_id: str) -> list:
+    table = world.services.live_routing_table
+    bundle = table.resolve(model_id)
+    if bundle is not None and bundle.route is not None:
+        return [adapter for adapter, _weight, _endpoint_id in bundle.route.raw_adapters]
+    if table.has_published_history or table.is_model_retired(model_id):
+        raise KeyError(model_id)
     return [
         adapter for adapter, _weight, _endpoint_id in world.router.routes[model_id].raw_adapters
     ]
@@ -575,13 +601,13 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     db.bump("rw-config")
 
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
-    config_router = world.registry.get_router("rw-config")
+    runtime_router = _live_router(world, "rt-model")
+    config_router = _live_router(world, "rw-config")
     assert isinstance(runtime_router, RouteWiseRouter)
     assert isinstance(config_router, RouteWiseRouter)
     # Checking what boot restored against the store keeps the warm routers.
     assert sync.state == "applied"
-    assert world.registry.get_router("rt-model") is runtime_router
+    assert _live_router(world, "rt-model") is runtime_router
     booted = _adapters(world, "rt-model")
 
     # Another process edits one route: only that route is rebuilt.
@@ -603,8 +629,8 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     await sync.refresh()
 
     assert sync.state == "applied"
-    edited_runtime_router = world.registry.get_router("rt-model")
-    edited_config_router = world.registry.get_router("rw-config")
+    edited_runtime_router = _live_router(world, "rt-model")
+    edited_config_router = _live_router(world, "rw-config")
     assert edited_runtime_router.runtime_state is runtime_router.runtime_state
     assert edited_config_router.runtime_state is config_router.runtime_state
     edited = _adapters(world, "rt-model")
@@ -617,8 +643,8 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     # The process that made the edits reads its own counters back: nothing moves.
     db.bump("rt-model", "rw-config")
     await sync.refresh()
-    assert world.registry.get_router("rt-model") is edited_runtime_router
-    assert world.registry.get_router("rw-config") is edited_config_router
+    assert _live_router(world, "rt-model") is edited_runtime_router
+    assert _live_router(world, "rw-config") is edited_config_router
     assert _adapters(world, "rt-model") == edited
 
 
@@ -711,7 +737,7 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     db.put_runtime_model("rt-model")
     db.put_candidate("rt-model", 8001)
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
+    runtime_router = _live_router(world, "rt-model")
     serving = _adapters(world, "rt-model")
 
     # The route moves to a host that does not resolve yet; another model changes too.
@@ -724,9 +750,9 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", unresolved)
     await sync.refresh()
 
-    assert "rt-model" in world.router.routes
+    assert _has_live_model(world, "rt-model")
     assert _adapters(world, "rt-model") == serving
-    assert world.registry.get_router("rt-model") is runtime_router
+    assert _live_router(world, "rt-model") is runtime_router
     assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
     assert sync.state == "failed" and sync.failed == {"rt-model"}
 
@@ -742,7 +768,7 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     await sync.refresh()
     assert sync.state == "applied" and sync.failed == set()
     assert _urls(world, "rt-model") == ["http://upstream.example:8001/v1"]
-    assert world.registry.get_router("rt-model").runtime_state is runtime_router.runtime_state
+    assert _live_router(world, "rt-model").runtime_state is runtime_router.runtime_state
 
 
 async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_it_builds(
@@ -807,7 +833,7 @@ async def test_what_start_left_out_is_retried_for_models_with_no_revision_counte
     sync = await _boot(world)
 
     assert _adapters(world, "cfg-model") == baseline
-    assert "rt-model" not in world.router.routes
+    assert not _has_live_model(world, "rt-model")
     assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
 
     # A minute on, the name resolves, and the refresh looks it up again.
@@ -936,7 +962,7 @@ async def test_an_override_change_never_publishes_the_upstream_it_replaced(world
 
 async def test_a_router_that_does_not_start_is_not_reported_applied(world, monkeypatch):
     sync = await _boot(world)
-    fixed = world.registry.get_router("cfg-model")
+    fixed = _live_router(world, "cfg-model")
 
     async def uncalibrated(self):
         raise EnvelopeNotCalibratedError("envelope not calibrated")
@@ -947,8 +973,8 @@ async def test_a_router_that_does_not_start_is_not_reported_applied(world, monke
     await sync.refresh()
 
     assert sync.state == "failed" and sync.failed == {"cfg-model"}
-    assert world.registry.get_router_name("cfg-model") == "fixed"
-    assert world.registry.get_router("cfg-model") is fixed
+    assert _live_strategy(world, "cfg-model") == "fixed"
+    assert _live_router(world, "cfg-model") is fixed
 
 
 async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(world):
@@ -978,8 +1004,8 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     db.bump("rw-config")
     baseline = _adapters(world, "cfg-model")
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
-    override_router = world.registry.get_router("rw-config")
+    runtime_router = _live_router(world, "rt-model")
+    override_router = _live_router(world, "rw-config")
     assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
 
     # Another process deletes the runtime model, resets the route override and
@@ -995,11 +1021,11 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "rt-model" not in world.router.routes
+    assert not _has_live_model(world, "rt-model")
     assert not runtime_router._lifecycle_started
     assert _adapters(world, "cfg-model") == baseline
-    assert world.registry.get_router_name("rw-config") == "fixed"
-    assert world.registry.get_router("rw-config") is world.router
+    assert _live_strategy(world, "rw-config") == "fixed"
+    assert isinstance(_live_router(world, "rw-config"), FixedRouter)
     assert not override_router._lifecycle_started
 
 
@@ -1068,7 +1094,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     # Not known: the Keys tab no longer lists it, and it can be added again
     # under its name. A built-in provider stays.
     assert GPU_BOX not in dynamic_keys.get_known_providers()
@@ -1165,7 +1191,7 @@ async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applie
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     if meanwhile == "added again":
         assert provider_registry.get_provider_definition(GPU_BOX) is not None
         assert GPU_BOX in dynamic_keys.get_known_providers()
@@ -1218,7 +1244,7 @@ async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
         await sync.refresh()
 
     assert "chutes-db-key-1234567890" not in _keys(chutes)
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     assert GPU_BOX in dynamic_keys.get_known_providers()
     assert sync.state == "failed"
     assert sync.failed == {PROVIDERS}

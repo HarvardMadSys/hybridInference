@@ -381,10 +381,13 @@ class TestBootstrapInitialization:
         ):
             services = await bootstrap.initialize()
 
-            # Check that routes were registered
-            assert len(services.router.routes) > 0
-            assert "test-model-1" in services.router.routes
-            assert "test-alias-1" in services.router.routes
+            # Cold-start routes live solely in LiveRoutingTable; legacy mirrors stay empty.
+            assert services.router.routes == {}
+            assert services.router.embedding_routes == {}
+            assert services.embedding_adapters == {}
+            bundle = services.live_routing_table.resolve("test-model-1")
+            assert bundle is not None
+            assert services.live_routing_table.resolve("test-alias-1") is bundle
 
     @pytest.mark.asyncio
     async def test_initialize_aliases_share_routewise_router_instance(
@@ -469,8 +472,12 @@ models:
         with patch.object(bootstrap, "_init_db_pools", return_value=None):
             services = await bootstrap.initialize()
             try:
-                assert set(services.embedding_adapters) == {"good", "good-alias"}
-                assert set(services.router.embedding_routes) == {"good", "good-alias"}
+                assert services.embedding_adapters == {}
+                assert services.router.embedding_routes == {}
+                snap = services.routing_reconciler.readonly_snapshot()
+                assert set(dict(snap.embedding_entries())) == {"good", "good-alias"}
+                assert services.live_routing_table.resolve("bad") is None
+                assert services.live_routing_table.resolve("bad-alias") is None
                 for name in ("bad", "bad-alias"):
                     assert not services.model_router_registry.has_model(name)
                 entry = next(
@@ -1243,7 +1250,10 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     assert resolver.ready is True
     assert services.routing_sync.late_route_removals is None
 
-    assert [entry[2] for entry in services.router.routes["m"].raw_adapters] == ["m:first-api"]
+    assert services.router.routes == {}
+    live_bundle = services.live_routing_table.resolve("m")
+    assert live_bundle is not None
+    assert [entry[2] for entry in live_bundle.route.raw_adapters] == ["m:first-api"]
     assert [
         ep.endpoint_id
         for ep in services.routing_reconciler.readonly_snapshot().models["m"].endpoints

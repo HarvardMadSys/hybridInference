@@ -12,6 +12,7 @@ from serving.admin.provider_quotas import gather_all
 from serving.audit import AuditActor, AuditTarget
 from serving.config.provider_labels import built_in_display_name_overrides, provider_display_names
 from serving.exceptions import not_model_queued_log_sql
+from serving.routing_runtime.view import ReadOnlyRoutingSnapshot, resolve_readonly_routing_snapshot
 from serving.schemas_admin import (
     AdminProviderQuotasResponse,
     ListRoutableProvidersResponse,
@@ -110,23 +111,31 @@ async def _disabled_provider_set(op_store) -> set[str]:
 
 def _enumerate_routable_providers(
     router_obj,
+    *,
+    snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> dict[str, tuple[set[str], set[str]]]:
-    """Map each provider label to its (canonical model ids, endpoint ids).
-
-    Iterates the live routing table. Alias model ids share a RouteConfig with
-    their canonical model, so counting by ``canonical_model_id`` avoids double
-    counting aliases.
-    """
+    """Count canonical models and distinct endpoints, including disabled providers."""
     by_provider: dict[str, tuple[set[str], set[str]]] = {}
+
+    def record(provider: str, canonical: str, endpoint_id: str) -> None:
+        if _is_reportable_performance_provider(provider):
+            models, endpoints = by_provider.setdefault(provider, (set(), set()))
+            models.add(canonical)
+            endpoints.add(endpoint_id)
+
+    if snapshot is not None:
+        for model in snapshot.models.values():
+            if model.model_type == "embedding":
+                continue
+            for endpoint in model.active_endpoints:
+                record(endpoint.provider, model.model_id, endpoint.endpoint_id)
+        return by_provider
+
+    # A standalone router can be injected without a published runtime.
     for model_id, route in getattr(router_obj, "routes", {}).items():
         canonical = getattr(route, "canonical_model_id", None) or model_id
         for adapter, _weight in route.adapters:
-            provider = adapter.config.provider
-            if not _is_reportable_performance_provider(provider):
-                continue
-            models, endpoints = by_provider.setdefault(provider, (set(), set()))
-            models.add(canonical)
-            endpoints.add(endpoint_id_for_adapter(adapter))
+            record(adapter.config.provider, canonical, endpoint_id_for_adapter(adapter))
     return by_provider
 
 
@@ -178,13 +187,14 @@ async def admin_list_routable_providers(
 ) -> ListRoutableProvidersResponse:
     """List every provider in the live routing table with its disabled state."""
     disabled = await _disabled_provider_set(op_store)
-    by_provider = _enumerate_routable_providers(services.router)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    by_provider = _enumerate_routable_providers(services.router, snapshot=snapshot)
     # Include disabled providers even if they've since been removed from the
     # routing table, so an admin can always find and re-enable them.
     for provider in disabled:
         by_provider.setdefault(provider, (set(), set()))
 
-    display_names = await provider_display_names(services)
+    display_names = await provider_display_names(services, snapshot=snapshot)
     providers = [
         RoutableProvider(
             provider=provider,
@@ -214,7 +224,8 @@ async def admin_set_provider_disabled(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    by_provider = _enumerate_routable_providers(services.router)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    by_provider = _enumerate_routable_providers(services.router, snapshot=snapshot)
     disabled = await _disabled_provider_set(op_store)
     # Guard against typos: only accept a provider that is routable now or is
     # already recorded as disabled (so it can be re-enabled).

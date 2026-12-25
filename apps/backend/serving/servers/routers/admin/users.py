@@ -33,6 +33,7 @@ from serving.model_access import (
     get_disabled_models_from_preferences,
     normalize_disabled_models,
 )
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.schemas_admin import (
     ApproveUserRequest,
     ApproveUserResponse,
@@ -510,8 +511,9 @@ async def list_user_filter_providers(
     if not op_store:
         raise HTTPException(500, "Database not configured")
     logged = set(await op_store.list_user_activity_providers(days=30))
-    routable = set(_enumerate_routable_providers(services.router))
-    display_names = await provider_display_names(services)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    routable = set(_enumerate_routable_providers(services.router, snapshot=snapshot))
+    display_names = await provider_display_names(services, snapshot=snapshot)
     return ListUserFilterProvidersResponse(
         providers=[
             UserFilterProvider(
@@ -1749,8 +1751,6 @@ async def update_user(
         updated.extend(key_fields)
 
     if "disabled_models" in payload_dict:
-        from serving.routing_runtime.view import resolve_readonly_routing_snapshot
-
         app_services = getattr(getattr(request, "app", None), "state", None)
         app_services = getattr(app_services, "services", None) if app_services is not None else None
         snapshot = resolve_readonly_routing_snapshot(app_services, router_exec)

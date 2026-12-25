@@ -848,6 +848,12 @@ class EngineDispatch:
         self._bundle_lease = lease
         self._sync_router_from_lease(lease)
 
+    def bind_task(self, task: Any) -> None:
+        """Transfer target bundle lease task ownership to the spawned shadow task."""
+        bind = getattr(self._bundle_lease, "bind_task", None)
+        if callable(bind):
+            bind(task, replace=True)
+
     def release(self) -> None:
         """Idempotently release the target bundle lease held by this shadow dispatch."""
         lease = self._bundle_lease
@@ -1196,6 +1202,12 @@ class MessagesTarget:
         leased_bundle = getattr(lease, "bundle", None)
         if leased_bundle is not None:
             self._leased_bundle = leased_bundle
+
+    def bind_task(self, task: Any) -> None:
+        """Transfer target bundle lease task ownership to the spawned shadow task."""
+        bind = getattr(self._bundle_lease, "bind_task", None)
+        if callable(bind):
+            bind(task, replace=True)
 
     def release(self) -> None:
         """Idempotently release the target bundle lease held by this shadow target."""

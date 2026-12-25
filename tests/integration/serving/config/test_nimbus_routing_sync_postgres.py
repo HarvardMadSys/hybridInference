@@ -108,7 +108,7 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     await services.routing_sync.refresh()
     if expect_applied:
         assert services.routing_sync.state == "applied"
-    assert MODEL in router.routes
+    assert services.live_routing_table.resolve(MODEL) is not None
     return services
 
 
@@ -121,6 +121,40 @@ _PRESERVED_TABLES = frozenset(
         "spend_accounting",
     }
 )
+
+
+def _live_bundle(worker: AppServices, model_id: str = MODEL):
+    return worker.live_routing_table.resolve(model_id)
+
+
+def _live_strategy(worker: AppServices, model_id: str = MODEL) -> str | None:
+    bundle = _live_bundle(worker, model_id)
+    return bundle.strategy if bundle is not None else None
+
+
+def _live_router(worker: AppServices, model_id: str = MODEL):
+    bundle = _live_bundle(worker, model_id)
+    return bundle.router if bundle is not None else None
+
+
+def _live_route(worker: AppServices, model_id: str = MODEL):
+    bundle = _live_bundle(worker, model_id)
+    assert bundle is not None and bundle.route is not None
+    return bundle.route
+
+
+def _live_eligible(worker: AppServices, model_id: str = MODEL, **kwargs):
+    bundle = _live_bundle(worker, model_id)
+    if bundle is None or bundle.route_table is None:
+        return []
+    return bundle.route_table.eligible_adapters(model_id, **kwargs)
+
+
+async def _stop_worker(worker: AppServices) -> None:
+    worker.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=worker.managed_routers,
+    )
+    await worker.live_routing_table.await_drain_tasks()
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -182,8 +216,7 @@ async def workers(_nimbus_database, monkeypatch, tmp_path):
         yield processes, store, pool
     finally:
         for worker in processes:
-            for owner in list(worker.managed_routers):
-                await owner.stop()
+            await _stop_worker(worker)
         dynamic_keys.reset()
         provider_registry.unregister_provider_definition(PROVIDER)
         get_settings.cache_clear()
@@ -265,8 +298,8 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         await nimbus_routes.bump(pool, {MODEL})
         await writer.routing_sync.refresh()
         await reader.routing_sync.refresh()
-        assert writer.model_router_registry.get_router_name(MODEL) == "routewise"
-        assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+        assert _live_strategy(writer) == "routewise"
+        assert _live_strategy(reader) == "routewise"
         canary_route = f"{MODEL}:canary-9002"
         await store.upsert_provider_route_candidate(
             MODEL,
@@ -288,9 +321,9 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         await store.set_setting(f"model_router_strategy:{MODEL}", "fixed", "str", None)
         await nimbus_routes.bump(pool, {MODEL})
         await reader.routing_sync.refresh()
-        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        assert _live_strategy(reader) == "fixed"
         # writer has NOT refreshed yet and still holds RouteWise in memory.
-        assert writer.model_router_registry.get_router_name(MODEL) == "routewise"
+        assert _live_strategy(writer) == "routewise"
         lagging_attempt = await client.put(
             "/admin/nimbus/model",
             params={"model_id": MODEL},
@@ -311,8 +344,8 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         await reader.routing_sync.refresh()
 
         await save()
-        assert writer.model_router_registry.get_router_name(MODEL) == "nimbus"
-        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        assert _live_strategy(writer) == "nimbus"
+        assert _live_strategy(reader) == "fixed"
         # Verify the complete view an older process sees during boot and live restore.
         assert (await store.get_setting(f"model_router_strategy:{MODEL}"))["value"] == "fixed"
         assert (await store.get_setting(f"model_required_role:{MODEL}"))["value"] == "admin"
@@ -323,20 +356,20 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         processes.append(await _worker(pool, store))
         await reader.routing_sync.refresh()
         for worker in processes:
-            assert worker.model_router_registry.get_router_name(MODEL) == "nimbus"
-            cloud, local = [a for a, _ in worker.router.routes[MODEL].adapters]
+            assert _live_strategy(worker) == "nimbus"
+            cloud, local = [a for a, _ in _live_route(worker).adapters]
             assert cloud.config.base_url == CLOUD
             assert local.config.base_url == ENGINE and local.config.admission == "nimbus"
             assert local.config.admission_lease_socket.endswith("/lease.sock")
         body["engines"] = (await nimbus_routes.load(store))[MODEL]["engines"]
-        owner = reader.model_router_registry.get_router(MODEL)
+        owner = _live_router(reader)
         revision = reader.routing_sync.applied[MODEL]
         body["cloud_max_input_tokens"] = 512
         await save()
         await reader.routing_sync.refresh()
         assert reader.routing_sync.applied[MODEL] > revision
-        assert reader.model_router_registry.get_router(MODEL) is not owner
-        assert reader.model_router_registry.get_router(MODEL).params.cloud_max_input_tokens == 512
+        assert _live_router(reader) is not owner
+        assert _live_router(reader).params.cloud_max_input_tokens == 512
         key = await store.add_provider_key(
             provider="sglang", api_key="nimbus-local-fixture-key", label=None, created_by=None
         )
@@ -344,17 +377,17 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         body["remote_strategy"] = "routewise"
         await save()
         await reader.routing_sync.refresh()
-        assert reader.model_router_registry.nimbus_uses_routewise(MODEL)
+        assert _live_router(reader).uses_cloud_routewise
         assert (await store.get_setting(f"model_router_strategy:{MODEL}"))["value"] == "routewise"
-        assert reader.router.routes[MODEL].adapters[1][0]._key_pool.snapshot_keys() == [
+        assert _live_route(reader).adapters[1][0]._key_pool.snapshot_keys() == [
             "nimbus-local-fixture-key"
         ]
         body["strategy"] = "fixed"
         await save()
         await reader.routing_sync.refresh()
         for worker in (writer, reader):
-            assert worker.model_router_registry.get_router_name(MODEL) == "fixed"
-            assert [a.config.base_url for a, _ in worker.router.routes[MODEL].adapters] == [CLOUD]
+            assert _live_strategy(worker) == "fixed"
+            assert [a.config.base_url for a, _ in _live_route(worker).adapters] == [CLOUD]
         assert (await nimbus_routes.load(store))[MODEL]["engines"] == body["engines"]
         saves = [
             json.loads(row["details"])
@@ -399,7 +432,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
     for w in (worker_a, worker_b):
         await w.routing_sync.refresh()
 
-    rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+    rw_a = routewise_router_for(_live_router(worker_a))
     assert rw_a is not None
     both_eps = frozenset({primary_ep, peer_route})
     assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == both_eps
@@ -431,7 +464,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
         )
         assert failed_save.status_code == 422
         assert await worker_a.routing_sync.refresh()
-        rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+        rw_a = routewise_router_for(_live_router(worker_a))
         assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({primary_ep})
 
         # 1b. Restore peer_route=1.0, then zero primary_ep on Worker B and run a SUCCEEDING
@@ -455,7 +488,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
         )
         assert ok_save.status_code == 200, ok_save.text
         assert await worker_a.routing_sync.refresh()
-        rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+        rw_a = routewise_router_for(_live_router(worker_a))
         assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({peer_route})
         await store.delete_weight_override(MODEL, primary_ep)
         assert await worker_a.routing_sync.refresh()
@@ -551,7 +584,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
             },
         )
         assert exit_fixed.status_code == 200, exit_fixed.text
-        assert worker_c.model_router_registry.get_router_name(MODEL) == "fixed"
+        assert _live_strategy(worker_c) == "fixed"
 
         # Equalize cloud weights, re-enter Nimbus while DNS works, then break DNS again
         # and verify Nimbus -> RouteWise succeeds (200) on a fresh uncached worker_d.
@@ -594,7 +627,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
             },
         )
         assert exit_rw.status_code == 200, exit_rw.text
-        assert worker_d.model_router_registry.get_router_name(MODEL) == "routewise"
+        assert _live_strategy(worker_d) == "routewise"
 
 
 @pytest.fixture
@@ -690,12 +723,12 @@ async def _add_canary(store, weight=1 / 99, api_key_id=None, model_id=MODEL):
 
 
 async def _assert_cloud_cap(worker, monkeypatch, *, blocked=False):
-    owner = worker.model_router_registry.get_router(MODEL)
+    owner = _live_router(worker)
     if not blocked:
         assert owner.params.cloud_max_input_tokens == 1
     completion = AsyncMock()
     with monkeypatch.context() as patch:
-        for adapter, _ in worker.router.routes[MODEL].adapters:
+        for adapter, _ in _live_route(worker).adapters:
             patch.setattr(adapter, "chat_completion", completion)
         reason = "Nimbus policy" if blocked else "cloud_max_input_tokens"
         with pytest.raises(AllCircuitsOpenError, match=reason):
@@ -721,17 +754,17 @@ async def test_disabled_sglang_keeps_committed_cloud_policy(workers, monkeypatch
             reader = await _worker(pool, store)
             processes.append(reader)
         assert await reader.routing_sync.refresh()
-        owner = reader.model_router_registry.get_router(MODEL)
+        owner = _live_router(reader)
         assert owner.uses_cloud_routewise == (remote == "routewise")
         plan = owner.surface_plan(MODEL, 1)
         # The declared local endpoint stays in the topology. The shared router
         # must exclude it from dispatch for as long as SGLang is disabled.
         assert plan.cloud and plan.local
-        assert not reader.router.eligible_adapters(MODEL, endpoint_scope=plan.local)
+        assert not _live_eligible(reader, endpoint_scope=plan.local)
         await _assert_cloud_cap(reader, monkeypatch)
         assert (await client.patch(path, json={"disabled": False})).status_code == 200
         assert await reader.routing_sync.refresh()
-        assert reader.router.eligible_adapters(MODEL, endpoint_scope=plan.local)
+        assert _live_eligible(reader, endpoint_scope=plan.local)
 
 
 @pytest.mark.parametrize("sync", [True, False])
@@ -769,7 +802,7 @@ async def test_failed_nimbus_build_blocks_stale_cloud_dispatch_until_retry(
         if previous == "routewise":
             assert (await _switch_to_routewise(client, previous)).status_code == 200
             assert await reader.routing_sync.refresh()
-        assert reader.model_router_registry.get_router_name(MODEL) == previous
+        assert _live_strategy(reader) == previous
         assert (await _save(client, cap=1)).status_code == 200
     with monkeypatch.context() as patch:
         patch.setattr(
@@ -779,11 +812,11 @@ async def test_failed_nimbus_build_blocks_stale_cloud_dispatch_until_retry(
         )
         assert not await reader.routing_sync.refresh()
         assert MODEL in reader.routing_sync.failed
-        assert not reader.router.eligible_adapters(MODEL)
+        assert not _live_eligible(reader)
         await _assert_cloud_cap(reader, monkeypatch, blocked=True)
     assert await reader.routing_sync.refresh()
     await _assert_cloud_cap(reader, monkeypatch)
-    assert reader.router.eligible_adapters(MODEL)
+    assert _live_eligible(reader)
 
 
 @pytest.mark.parametrize("disable_first", [True, False])
@@ -833,7 +866,7 @@ async def test_cannot_disable_and_zero_last_nimbus_cloud_routes(
 
     for worker in processes:
         assert await worker.routing_sync.refresh()
-        owner = worker.model_router_registry.get_router(MODEL)
+        owner = _live_router(worker)
         expected = f"{MODEL}:local-9001" if disable_first else CANARY
         assert set(owner.surface_plan(MODEL, 1).cloud) == {expected}
 
@@ -847,7 +880,7 @@ async def _switch_to_routewise(client, target):
 
 
 def _assert_only_primary(worker):
-    rw = routewise_router_for(worker.model_router_registry.get_router(MODEL))
+    rw = routewise_router_for(_live_router(worker))
     primary = f"{MODEL}:local-9001"
     assert rw is not None
     assert rw.feasible_endpoints(MODEL, frozenset({primary, CANARY}), prompt_tokens=16) == {primary}
@@ -862,12 +895,12 @@ async def test_exit_with_dead_engine_before_worker_installs_model(workers, missi
         missing_hosts.add("gpu.example")
         await _add_canary(store)
         assert (await _save(a, strategy="routewise")).status_code == 422
-        assert MODEL not in reader.router.routes
+        assert _live_bundle(reader) is None
         await store.delete_provider_route_candidate(MODEL, CANARY)
         res = await _save(a, strategy=target)
         assert res.status_code == 200, res.text
-        assert reader.model_router_registry.get_router_name(MODEL) == target
-        assert [a.config.base_url for a, _ in reader.router.routes[MODEL].adapters] == [CLOUD]
+        assert _live_strategy(reader) == target
+        assert [a.config.base_url for a, _ in _live_route(reader).adapters] == [CLOUD]
 
 
 @pytest.mark.parametrize("target", ["nimbus", "routewise", "concurrent-nimbus"])
@@ -899,7 +932,7 @@ async def test_offload_cannot_overwrite_a_strategy_switch(
         else:
             # The ordinary strategy key stays Fixed while Nimbus owns the model.
             assert (await _save(b, cap=1)).status_code == 200
-        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        assert _live_strategy(reader) == "fixed"
         res = await a.put(
             f"/admin/routing/offload-routes/{MODEL}", json={"route_id": CANARY, "wait_seconds": 1}
         )
@@ -908,7 +941,7 @@ async def test_offload_cannot_overwrite_a_strategy_switch(
     assert reader.offload_route_resolver.get_offload_policy(MODEL) is None
     assert await reader.routing_sync.refresh()
     if target == "routewise":
-        assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+        assert _live_strategy(reader) == "routewise"
     else:
         for worker in (reader, writer):
             await _assert_cloud_cap(worker, monkeypatch)
@@ -929,7 +962,7 @@ async def test_offload_checks_committed_routes_and_allows_inactive_nimbus(
         assert (await a.delete(path)).status_code == 200
         assert await store.delete_provider_route_candidate(MODEL, CANARY)
         # The disconnected worker still lists the deleted route.
-        assert len(reader.router.routes[MODEL].adapters) == 2
+        assert len(_live_route(reader).adapters) == 2
         assert (await a.put(path, json=policy)).status_code == 400
         monkeypatch.setattr(app_config, "attached_store", lambda: None)
         assert (await a.put(path, json=policy)).status_code == 503
@@ -994,10 +1027,10 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
     # REPEATABLE READ snapshot transaction, so neither an overlapping periodic poll nor an
     # unrelated local write on another model stalls applying the committed strategy switch.
     assert applied
-    assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert _live_strategy(observer) == "routewise"
     assert resolver.get_offload_policy(MODEL) is None
     assert await observer.routing_sync.refresh()
-    assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert _live_strategy(observer) == "routewise"
     assert resolver.get_offload_policy(MODEL) is None
 
 
@@ -1013,7 +1046,7 @@ async def test_strategy_refresh_observes_cleared_offload(workers, missing_hosts)
         assert (await _switch_to_routewise(client, "routewise")).status_code == 200
     assert reader.offload_route_resolver.get_offload_policy(MODEL) is not None
     assert await reader.routing_sync.refresh()
-    assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert _live_strategy(reader) == "routewise"
 
 
 async def test_failed_publish_does_not_undo_a_newer_strategy_write(workers, monkeypatch):
@@ -1029,7 +1062,7 @@ async def test_failed_publish_does_not_undo_a_newer_strategy_write(workers, monk
         assert (await _switch_to_routewise(client, "routewise")).status_code == 503
     assert (await store.get_setting(key))["updated_by"] == "another-admin"
     assert await reader.routing_sync.refresh()
-    assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert _live_strategy(reader) == "routewise"
 
 
 async def test_strategy_patch_drops_deleted_canary_from_live_router(workers, missing_hosts):
@@ -1037,7 +1070,7 @@ async def test_strategy_patch_drops_deleted_canary_from_live_router(workers, mis
     await _add_canary(store, weight=1.0)
     assert await reader.routing_sync.refresh()
     assert await writer.operational_store.delete_provider_route_candidate(MODEL, CANARY)
-    assert len(reader.router.routes[MODEL].adapters) == 2
+    assert len(_live_route(reader).adapters) == 2
     async with _client(reader, provider_routes.router) as client:
         res = await _switch_to_routewise(client, "routewise")
         assert res.status_code == 200, res.text
@@ -1144,10 +1177,10 @@ async def test_routewise_switch_guards_runtime_edits(
         assert res.status_code == expected, res.text
         if edit == "other-model":
             assert await store.list_weight_overrides_for_model("other")
-            assert reader.model_router_registry.get_router_name(MODEL) == target
+            assert _live_strategy(reader) == target
             return
         assert await _snapshot(b) == before
-        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        assert _live_strategy(reader) == "fixed"
         if edit == "stale-weight":
             assert "weight" in res.text
         if edit == "provider":
@@ -1184,7 +1217,7 @@ async def test_partial_cloud_pool_cannot_authorize_routewise(
         assert MODEL not in reader.routing_sync.unresolved
         assert await _snapshot(a) == before
         await writer.routing_sync.refresh()
-        assert routewise_router_for(writer.model_router_registry.get_router(MODEL)) is None
+        assert routewise_router_for(_live_router(writer)) is None
         missing_hosts.clear()
         assert (await _save(a, strategy=target, remote="routewise")).status_code == 422
 
@@ -1207,14 +1240,13 @@ async def test_pending_local_dns_keeps_nimbus_policy_until_recovery(
     missing_hosts.add("new-gpu.example")
     assert not await reader.routing_sync.refresh(model_id=MODEL)
     assert MODEL in reader.routing_sync.unresolved
-    registry = reader.model_router_registry
-    assert registry.get_router_name(MODEL) == "nimbus"
-    owner = registry.get_router(MODEL)
+    assert _live_strategy(reader) == "nimbus"
+    owner = _live_router(reader)
     assert not owner.route_problems()
     assert owner.uses_cloud_routewise == (remote == "routewise")
     plan = owner.surface_plan(MODEL, 16)
     assert not plan.local and plan.cloud
-    cloud = reader.router.routes[MODEL].adapters[0][0]
+    cloud = _live_route(reader).adapters[0][0]
     completion = AsyncMock(return_value=cloud.format_response(content="cloud", model=MODEL))
     monkeypatch.setattr(cloud, "chat_completion", completion)
     with pytest.raises(AllCircuitsOpenError, match="cloud_max_input_tokens"):
@@ -1223,11 +1255,11 @@ async def test_pending_local_dns_keeps_nimbus_policy_until_recovery(
 
     missing_hosts.clear()
     assert await reader.routing_sync.refresh(model_id=MODEL)
-    recovered = registry.get_router(MODEL)
+    recovered = _live_router(reader)
     assert type(recovered) is type(owner)
     assert recovered.uses_cloud_routewise == (remote == "routewise")
     assert recovered.surface_plan(MODEL, 16).local
-    assert not reader.router.routes[MODEL].nimbus_local_pending
+    assert not _live_route(reader).nimbus_local_pending
 
 
 async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, missing_hosts):
@@ -1307,7 +1339,7 @@ async def test_a_stored_route_that_cannot_be_built_does_not_lock_its_model(worke
     dynamic_keys.reset()
     worker = await _worker(pool, store, expect_applied=False)
     worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
-    assert [entry[2] for entry in worker.router.routes[MODEL].raw_adapters] == [primary]
+    assert [entry[2] for entry in _live_route(worker).raw_adapters] == [primary]
     state_path = f"/admin/routing/provider-route-states/{MODEL}/{primary}"
     weight_path = f"/admin/routing/weights/{MODEL}/{primary}"
 
@@ -1331,8 +1363,7 @@ async def test_a_stored_route_that_cannot_be_built_does_not_lock_its_model(worke
         assert (await client.delete(candidate_path)).status_code == 400
         assert await store.list_weight_overrides_for_model(MODEL) == []
         assert (await _switch_to_routewise(client, "routewise")).status_code == 200
-    for owner in list(worker.managed_routers):
-        await owner.stop()
+    await _stop_worker(worker)
 
 
 async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, monkeypatch):
@@ -1478,7 +1509,7 @@ async def test_two_workers_cannot_delete_a_models_last_routes(
     assert len(rows) == (1 if other == "delete" else 2)
     for worker in processes:
         assert await worker.routing_sync.refresh()
-        eligible = worker.router.eligible_adapters(MODEL)
+        eligible = _live_eligible(worker)
         assert [adapter.config.endpoint_id for adapter, _ in eligible] == [CANARY]
 
 
@@ -1500,7 +1531,7 @@ async def test_a_model_is_not_removed_with_a_route_another_worker_joined(
         path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
         refused = await client.delete(path)
     assert refused.status_code == 409, refused.text
-    assert MODEL in reader.router.routes
+    assert _live_bundle(reader) is not None
     assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
 
 

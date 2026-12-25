@@ -51,6 +51,7 @@ from serving.servers.routers.routing_info import (
     merge_adapter_routing,
 )
 from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
+from serving.servers.streaming_response import await_cancelled_reader
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
@@ -769,8 +770,7 @@ class StreamSession:
             finally:
                 keepalive_timer.close()
                 reader_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await reader_task
+                await await_cancelled_reader(reader_task, adapter_chunks)
 
             # An upstream that finished without one client-visible chunk still
             # answers with the role chunk, as it always has.

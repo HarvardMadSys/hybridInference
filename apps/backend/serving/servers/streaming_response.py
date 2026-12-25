@@ -27,6 +27,7 @@ of the send timeout, and would keep such a slot as long.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import time
 from typing import TYPE_CHECKING, Any
@@ -274,3 +275,104 @@ async def close_body(body: Any, *, quiet: bool = False) -> bool:
         extra={"event": "stream_body_close_timeout"},
     )
     return False
+
+
+async def await_cancelled_reader(reader_task: asyncio.Task[Any], source: Any = None) -> None:
+    """Wait for a cancelled ``pump_stream`` reader to finish closing its upstream.
+
+    Both ``await_while_connected`` (before the first byte) and Starlette's
+    ``StreamingResponse`` task group (after response commit) cancel an AnyIO
+    ``CancelScope`` on ``http.disconnect``, and graceful shutdown or external
+    callers may also deliver a direct ``Task.cancel()`` while reader teardown is
+    already in flight. Shielding this wait up to :data:`CLOSE_TIMEOUT_SECONDS`
+    prevents outer cancel scopes or overlapping task cancellations from
+    abandoning or re-cancelling *reader_task* mid-cleanup before upstream
+    ``finally`` / ``aclose()`` finishes, while still cutting short wedged
+    readers at :data:`CLOSE_TIMEOUT_SECONDS` or on explicit Stage-3 shutdown
+    force-close and re-propagating any direct cancellation afterward.
+    """
+    if reader_task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+        return
+
+    force_ev: asyncio.Event | None = None
+    force_ev_fn = getattr(source, "shutdown_force_close_event", None)
+    if callable(force_ev_fn):
+        candidate = force_ev_fn()
+        if isinstance(candidate, asyncio.Event):
+            force_ev = candidate
+
+    if force_ev is not None and force_ev.is_set():
+        reader_task.cancel()
+        return
+
+    enter_fn = getattr(source, "enter_reader_close", None)
+    exit_fn = getattr(source, "exit_reader_close", None)
+    if callable(enter_fn):
+        enter_fn()
+
+    deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
+    caught_cancel: asyncio.CancelledError | None = None
+    timed_out = False
+    force_waiter: asyncio.Task[Any] | None = None
+    try:
+        if force_ev is not None:
+            force_waiter = asyncio.create_task(force_ev.wait())
+        while not reader_task.done():
+            if force_ev is not None and force_ev.is_set():
+                reader_task.cancel()
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                break
+            try:
+                with anyio.move_on_after(remaining, shield=True) as scope:
+                    if force_waiter is None:
+                        done, _ = await asyncio.wait({reader_task})
+                        if reader_task in done:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await reader_task
+                    else:
+                        done, _ = await asyncio.wait(
+                            {reader_task, force_waiter},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if reader_task in done:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await reader_task
+                        elif force_ev is not None and force_ev.is_set():
+                            reader_task.cancel()
+                            break
+                if scope.cancel_called and not reader_task.done():
+                    timed_out = True
+                    break
+            except asyncio.CancelledError as exc:
+                if force_ev is not None and force_ev.is_set():
+                    reader_task.cancel()
+                    break
+                if caught_cancel is None:
+                    caught_cancel = exc
+                continue
+    finally:
+        if force_waiter is not None and not force_waiter.done():
+            force_waiter.cancel()
+            while not force_waiter.done():
+                with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
+                    await force_waiter
+        if callable(exit_fn):
+            exit_fn()
+
+    if timed_out and not reader_task.done():
+        reader_task.cancel()
+        global _ABANDONED_CLOSES
+        _ABANDONED_CLOSES += 1
+        logger.error(
+            "Closing a streaming reader task took over %.0fs; left unfinished",
+            CLOSE_TIMEOUT_SECONDS,
+            extra={"event": "stream_reader_close_timeout"},
+        )
+
+    if caught_cancel is not None:
+        raise caught_cancel

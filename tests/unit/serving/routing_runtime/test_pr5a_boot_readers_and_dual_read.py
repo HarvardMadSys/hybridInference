@@ -22,7 +22,6 @@ from serving.config.documents import encode
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.model_access import ModelAccessDenial, model_access_denial
 from serving.pricing_sources.sync import configured_source_models
-from serving.routing_runtime.bundle import REMOVED_ENTRIES_ATTR
 from serving.routing_runtime.checkout import checkout_embedding_model, checkout_model
 from serving.routing_runtime.compiler import _existing_adapters_by_route_and_fp
 from serving.routing_runtime.reconciler import RoutingReconciler
@@ -395,7 +394,8 @@ async def test_deleted_runtime_model_cannot_be_resurrected_from_legacy_router() 
     bundle = await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
     assert bundle is not None
     assert bundle.origin == "runtime"
-    stale_route = services.router.routes[MODEL_ID]
+    stale_route = bundle.route
+    assert MODEL_ID not in services.router.routes
     assert_same_version_dual_read_consistency(services)
 
     # Delete runtime candidate in DB -> retire.
@@ -514,10 +514,9 @@ async def test_removed_routes_metadata_persists_without_mirror_attr_and_dual_rea
     assert "ep-b" in snap_v2.models[MODEL_ID].removed_routes
     assert "ep-a" in snap_v2.models[MODEL_ID].capability_overrides
 
-    # Strip legacy REMOVED_ENTRIES_ATTR before republishing to prove compiler reads
-    # explicit bundle.removed_routes rather than the mirror attribute.
-    if hasattr(b2.route, REMOVED_ENTRIES_ATTR):
-        delattr(b2.route, REMOVED_ENTRIES_ATTR)
+    # Verify no private mirror route attribute is attached; compiler relies strictly
+    # on explicit bundle.removed_routes.
+    assert not hasattr(b2.route, "_provider_route_removed_entries")
 
     # Version 3: Add runtime candidate & switch strategy fixed -> routewise while ep-b stays removed.
     seed_cloud_candidate(db, model_id=MODEL_ID, route_id="rt-extra", port=9155)
@@ -557,8 +556,9 @@ async def test_removed_routes_metadata_persists_without_mirror_attr_and_dual_rea
 
     snap_v4 = assert_same_version_dual_read_consistency(services)
 
-    # Consumer dual-read parity: AutoMode and PricingSyncService produce identical results
-    # whether fed ReadOnlyRoutingSnapshot or legacy services.router.routes / embedding_adapters.
+    # Consumer parity: AutoMode and PricingSyncService produce identical results
+    # whether fed ReadOnlyRoutingSnapshot or a standalone reference route map
+    # built from the exact same published bundles.
     auto_doc = {
         "auto": {
             "default_profile": "balanced",
@@ -572,9 +572,16 @@ async def test_removed_routes_metadata_persists_without_mirror_attr_and_dual_rea
             },
         }
     }
-    assert _registered_catalog_from_snapshot(snap_v4) == _registered_catalog(router.routes)
+    ref_routes: dict[str, Any] = {}
+    for published_bundle in rec.live_table.all_bundles().values():
+        if published_bundle.model_type == "embedding":
+            continue
+        ref_routes[published_bundle.model_id] = published_bundle.route
+        for alias in published_bundle.aliases:
+            ref_routes[alias] = published_bundle.route
+    assert _registered_catalog_from_snapshot(snap_v4) == _registered_catalog(ref_routes)
     am_snapshot = auto_mode_from_readonly_snapshot(auto_doc, snap_v4)
-    am_legacy = auto_mode_from_document(auto_doc, router.routes)
+    am_legacy = auto_mode_from_document(auto_doc, ref_routes)
     assert am_snapshot is not None and am_legacy is not None
     assert am_snapshot.config.default_profile == am_legacy.config.default_profile
     assert am_snapshot.config.virtual_model_ids == am_legacy.config.virtual_model_ids
@@ -586,9 +593,10 @@ async def test_removed_routes_metadata_persists_without_mirror_attr_and_dual_rea
         for name, profile in am_legacy.config.profiles.items()
     }
 
+    ref_router = SimpleNamespace(routes=ref_routes, embedding_routes={})
     assert configured_source_models(
         None, None, routing_snapshot=snap_v4
-    ) == configured_source_models(router, services.embedding_adapters)
+    ) == configured_source_models(ref_router, {})
 
     # Version 5: Disable provider chutes -> eligible_endpoints becomes empty in both views.
     db.disabled_providers.add("chutes")

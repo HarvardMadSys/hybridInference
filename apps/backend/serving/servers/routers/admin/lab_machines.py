@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -81,7 +82,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.routers.admin.provider_routes import BASELINE_ENTRIES_ATTR, _route_secrets
+from serving.servers.routers.admin.provider_routes import _route_secrets
 from serving.utils.admin_upstreams import admin_upstream_socket
 from serving.utils.logging import get_logger
 
@@ -308,16 +309,16 @@ def _origin_text(origin: _Origin) -> str:
 
 
 def _catalog_adapters(route: Any) -> list[Any]:
-    """The adapters the catalog gave *route*, whatever the Routing tab has made of them since.
-
-    The Routing tab saves a catalog model's routes (``BASELINE_ENTRIES_ATTR``)
-    before it first changes the model, and no later edit, restore, reconcile or
-    saved edit reapplied at start changes that copy; until the first change the
-    live routes are the catalog's. A model created on the Routing tab has none.
-    """
-    catalog = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    entries = getattr(route, "adapters", None) if catalog is None else catalog
-    return [entry[0] for entry in entries or ()]
+    """The catalog-origin adapters on *route* when no explicit ``CatalogModelSeed`` is present."""
+    entries = getattr(route, "adapters", None) or ()
+    return [
+        entry[0]
+        for entry in entries
+        if not (
+            isinstance(getattr(entry[0].config, "route_metadata", None), Mapping)
+            and entry[0].config.route_metadata.get("runtime_candidate") is True
+        )
+    ]
 
 
 def _key_origins(

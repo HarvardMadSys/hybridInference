@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from llm_nimbus.manager.contract import managed_id
 
 from routing.dependencies import RouterBuildDependencies
-from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
 from routing.routers import FixedRouter, RouteConfig
 from routing.strategies import validate_router_config
 from serving.adapters import provider_registry
@@ -28,9 +27,6 @@ from serving.utils.logging import get_logger
 
 from . import specs as runtime_specs
 from .bundle import (
-    BASELINE_ENTRIES_ATTR,
-    CAPABILITY_OVERRIDES_ATTR,
-    REMOVED_ENTRIES_ATTR,
     LiveRoutingTable,
     PublishedModelBundle,
     close_exclusive_adapter,
@@ -330,6 +326,7 @@ def _existing_adapters_by_route_and_fp(
     live_table: LiveRoutingTable,
     canonical_id: str,
 ) -> tuple[dict[str, tuple[Any, float, str]], dict[str, Any]]:
+    _ = services
     live_by_route: dict[str, tuple[Any, float, str]] = {}
     by_fp: dict[str, Any] = {}
     current_bundle = live_table.resolve(canonical_id)
@@ -342,30 +339,6 @@ def _existing_adapters_by_route_and_fp(
             )
             if ep.fingerprint:
                 by_fp[ep.fingerprint] = ep.adapter
-    else:
-        if (
-            live_table.is_model_retired(canonical_id)
-            or live_table.model_generation(canonical_id) > 0
-        ):
-            return live_by_route, by_fp
-        shared_router = getattr(services, "router", None)
-        route = (
-            shared_router.routes.get(canonical_id)
-            if isinstance(shared_router, FixedRouter)
-            else None
-        )
-        if route is not None:
-            for adapter, w, ep_id in route.raw_adapters or [
-                (a, wt, endpoint_id_for_adapter(a)) for a, wt in route.adapters
-            ]:
-                if getattr(adapter, "_routing_runtime_closed", False) is True:
-                    continue
-                rid = route_id_for_adapter(adapter) or ep_id
-                live_by_route[rid] = (adapter, float(w), ep_id)
-                meta = getattr(adapter.config, "route_metadata", None) or {}
-                fp = meta.get("adapter_fingerprint")
-                if isinstance(fp, str) and fp:
-                    by_fp[fp] = adapter
     return live_by_route, by_fp
 
 
@@ -1272,7 +1245,6 @@ def _assemble_bundle_route(
 
     route_cfg.nimbus_local_pending = nimbus_local_pending
     route_cfg._catalog_or_runtime_baseline_role = ctx.required_role
-    setattr(route_cfg, CAPABILITY_OVERRIDES_ATTR, ctx.cap_overrides)
     live_rids = {ep.spec.route_id for ep in ordered_endpoints}
     catalog_seed_rids = {s.route_id for s in ctx.seed.routes} if ctx.seed is not None else set()
     prior_bundle = ctx.live_table.resolve(ctx.model_id)
@@ -1313,25 +1285,6 @@ def _assemble_bundle_route(
                     r_seed.endpoint_id,
                     origin="catalog",
                 )
-    if prior_bundle is not None:
-        prior_removed = getattr(prior_bundle.route, REMOVED_ENTRIES_ATTR, None)
-        if isinstance(prior_removed, dict) and prior_removed:
-            kept_removed = {rid: ent for rid, ent in prior_removed.items() if rid not in live_rids}
-            if kept_removed:
-                setattr(route_cfg, REMOVED_ENTRIES_ATTR, kept_removed)
-                for rid, ent in kept_removed.items():
-                    if rid not in removed_routes and isinstance(ent, tuple) and len(ent) == 3:
-                        removed_routes[rid] = _removed_record_from_entry(
-                            rid, ent[0], float(ent[1]), str(ent[2]), origin="catalog"
-                        )
-    if ctx.seed is not None:
-        setattr(
-            route_cfg,
-            BASELINE_ENTRIES_ATTR,
-            [(s.adapter, s.yaml_weight, s.endpoint_id) for s in ctx.seed.routes],
-        )
-    else:
-        setattr(route_cfg, BASELINE_ENTRIES_ATTR, [])
     return bundle_table, route_cfg, embedding_adapter, raw_triples, removed_routes
 
 
@@ -1361,17 +1314,19 @@ def _build_strategy_router_offline(
     )
 
     if ctx.effective_strategy == "fixed":
-        raw_cfg = (
-            registry._configs.get(ctx.model_id, {})
-            if registry is not None and isinstance(getattr(registry, "_configs", None), dict)
-            else {}
-        )
-        configured_name = (
-            registry.get_configured_router_name(ctx.model_id)
-            if registry is not None
-            and callable(getattr(registry, "get_configured_router_name", None))
-            else "fixed"
-        )
+        configs = getattr(registry, "_configs", None) if registry is not None else None
+        raw_cfg = configs.get(ctx.model_id, {}) if isinstance(configs, Mapping) else {}
+        if isinstance(configs, Mapping) and registry is not None:
+            configured_name = str(
+                (raw_cfg.get("router") if isinstance(raw_cfg, Mapping) else None)
+                or getattr(registry, "_default", "fixed")
+            )
+        elif registry is not None and callable(
+            getattr(registry, "get_configured_router_name", None)
+        ):
+            configured_name = registry.get_configured_router_name(ctx.model_id)
+        else:
+            configured_name = "fixed"
         fixed_params = (
             dict(raw_cfg.get("router_params") or {}) if configured_name == "fixed" else {}
         )
@@ -1606,17 +1561,38 @@ async def compile_candidate_bundle_with_creds(
     configured_rw_params: dict[str, Any] = {}
     if registry is not None and model_type != "embedding":
         with contextlib.suppress(KeyError, ValueError, TypeError):
-            get_cat_rw = getattr(registry, "get_catalog_routewise_params", None)
-            if callable(get_cat_rw):
-                raw_rw = get_cat_rw(model_id)
-                if isinstance(raw_rw, Mapping):
-                    configured_rw_params = dict(raw_rw)
+            reg_configs = getattr(registry, "_configs", None)
+            if isinstance(reg_configs, Mapping):
+                raw_model_cfg = reg_configs.get(model_id, {})
+                cfg_router = str(
+                    (raw_model_cfg.get("router") if isinstance(raw_model_cfg, Mapping) else None)
+                    or getattr(registry, "_default", "fixed")
+                )
+                raw_params = (
+                    raw_model_cfg.get("router_params")
+                    if isinstance(raw_model_cfg, Mapping)
+                    else None
+                )
+                if cfg_router == "routewise" and isinstance(raw_params, Mapping):
+                    configured_rw_params = dict(raw_params)
+                elif (
+                    cfg_router == "nimbus"
+                    and isinstance(raw_params, Mapping)
+                    and isinstance(raw_params.get("routewise"), Mapping)
+                ):
+                    configured_rw_params = dict(raw_params["routewise"])
             else:
-                get_cfg_rw = getattr(registry, "get_configured_routewise_params", None)
-                if callable(get_cfg_rw):
-                    raw_rw = get_cfg_rw(model_id)
+                get_cat_rw = getattr(registry, "get_catalog_routewise_params", None)
+                if callable(get_cat_rw):
+                    raw_rw = get_cat_rw(model_id)
                     if isinstance(raw_rw, Mapping):
                         configured_rw_params = dict(raw_rw)
+                else:
+                    get_cfg_rw = getattr(registry, "get_configured_routewise_params", None)
+                    if callable(get_cfg_rw):
+                        raw_rw = get_cfg_rw(model_id)
+                        if isinstance(raw_rw, Mapping):
+                            configured_rw_params = dict(raw_rw)
 
     router_nimbus_params: dict[str, Any] | None = None
     registry_nimbus_params: dict[str, Any] | None = None
@@ -1641,8 +1617,34 @@ async def compile_candidate_bundle_with_creds(
                 "routewise": dict(configured_rw_params) if remote_routewise else None,
             }
         elif registry is not None:
-            get_cat_np = getattr(registry, "get_catalog_nimbus_params", None)
-            catalog_np = (get_cat_np(model_id) if callable(get_cat_np) else None) or {}
+            reg_configs = getattr(registry, "_configs", None)
+            if isinstance(reg_configs, Mapping):
+                raw_model_cfg = reg_configs.get(model_id, {})
+                cfg_router = str(
+                    (raw_model_cfg.get("router") if isinstance(raw_model_cfg, Mapping) else None)
+                    or getattr(registry, "_default", "fixed")
+                )
+                if cfg_router == "nimbus":
+                    raw_params = (
+                        dict(raw_model_cfg.get("router_params") or {})
+                        if isinstance(raw_model_cfg, Mapping)
+                        else {}
+                    )
+                    validated_np = validate_router_config(
+                        "nimbus",
+                        raw_params,
+                        dependencies=getattr(registry, "_dependencies", None),
+                    )
+                    catalog_np = (
+                        validated_np.model_dump()
+                        if hasattr(validated_np, "model_dump")
+                        else (dict(validated_np) if isinstance(validated_np, Mapping) else {})
+                    )
+                else:
+                    catalog_np = {}
+            else:
+                get_cat_np = getattr(registry, "get_catalog_nimbus_params", None)
+                catalog_np = (get_cat_np(model_id) if callable(get_cat_np) else None) or {}
             if isinstance(catalog_np, Mapping):
                 remote_routewise = catalog_np.get("routewise") is not None
                 if remote_routewise:

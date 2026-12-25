@@ -424,16 +424,14 @@ async def _execute_embeddings_bound(
     _schedule_log = schedule_log
     _finalize_cancelled = finalize_cancelled
     user_ctx = ctx.user_ctx
-    embedding_adapters = services.embedding_adapters
     model_visibility_resolver = services.visibility
     op_store = services.op_store
     model = request.model
 
-    bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
     security_gate = execution.security_gate
 
-    if bound_bundle is None and model not in embedding_adapters:
+    if execution.embedding_adapter is None:
         _schedule_log(
             provider="router",
             status_code=404,

@@ -1315,7 +1315,13 @@ async def test_strict_catalog_uses_published_contract_on_every_surface(playgroun
     assert pg["partial-fallback"]["default_effort"] is None
     assert "default_effort" not in pg["mapped"]
     assert not pg["overlap"]["providers"]
-    efforts, defaults = agent_model_reasoning(gw.router, ["overlap", "mapped"])
+    from serving.routing_runtime.view import resolve_readonly_routing_snapshot
+
+    efforts, defaults = agent_model_reasoning(
+        gw.router,
+        ["overlap", "mapped"],
+        routing_snapshot=resolve_readonly_routing_snapshot(gw.app.state.services, gw.router),
+    )
     assert efforts == {"overlap": levels, "mapped": ["low", "high", "max"]}
     assert defaults == {"overlap": "high"}
 

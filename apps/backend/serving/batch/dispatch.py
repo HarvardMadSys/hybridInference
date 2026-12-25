@@ -498,18 +498,25 @@ async def _chat_services(services: Any, app: Any) -> Any:
 async def _run_embeddings(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
+    from serving.routing_runtime.view import resolve_active_live_routing_table
     from serving.servers.routers.embeddings import EmbeddingServices, execute_embeddings
 
     try:
         payload = EmbeddingRequest.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(400, "The request is not a valid embeddings request.") from exc
+    app_services = getattr(getattr(app, "state", None), "services", None) or services
+    embedding_adapters = (
+        {}
+        if resolve_active_live_routing_table(app_services, services.router) is not None
+        else (getattr(services, "embedding_adapters", None) or {})
+    )
     return await execute_embeddings(
         payload,
         body,
         ctx,
         EmbeddingServices(
-            embedding_adapters=getattr(services, "embedding_adapters", None) or {},
+            embedding_adapters=embedding_adapters,
             # The access gate recorded on the router (refusing a model without
             # one) and its runtime overrides apply as on /v1/embeddings.
             router=services.router,
@@ -518,7 +525,7 @@ async def _run_embeddings(
             completions_logger=await get_completions_logger(services),
             op_store=getattr(services, "operational_store", None),
             runtime_settings=None,
-            app_services=getattr(getattr(app, "state", None), "services", None) or services,
+            app_services=app_services,
         ),
     )
 

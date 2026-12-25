@@ -702,6 +702,7 @@ class RouteWiseRouter:
         self._lifecycle_lock = asyncio.Lock()
         self._probe_task_reconcile_lock = asyncio.Lock()
         self._lifecycle_started = False
+        self._maintenance_paused = False
         self._operational_store: Any | None = None
         self._last_probe_results: list[RouteWiseProbeResult] = []
         self._probe_holder_id = f"{os.getpid()}:{uuid.uuid4().hex}"
@@ -1027,6 +1028,7 @@ class RouteWiseRouter:
         """
         if (
             not self._lifecycle_started
+            or self._maintenance_paused
             or not self._is_active_runtime_owner()
             or not self._quota_sources()
         ):
@@ -1066,6 +1068,7 @@ class RouteWiseRouter:
             self._validate_envelope_calibration()
             already_started = self._lifecycle_started
             self._lifecycle_started = True
+            self._maintenance_paused = False
             try:
                 if self._is_active_runtime_owner():
                     self._ensure_quota_refresh_task()
@@ -1111,12 +1114,30 @@ class RouteWiseRouter:
             if task is not None:
                 task.cancel()
                 await _await_cancelled_child(task)
-            if desired[0] and self._lifecycle_started:
+            if desired[0] and self._lifecycle_started and not self._maintenance_paused:
                 self._probe_task = asyncio.create_task(
                     self._routewise_probe_loop(),
                     name="RouteWiseRouter.active_probe",
                 )
                 self._probe_task_config = desired
+
+    async def pause_maintenance(self) -> None:
+        """Pause periodic probe and quota tasks without stopping or retiring this router."""
+        async with self._lifecycle_lock:
+            self._maintenance_paused = True
+            quota_refresh_task = self._quota_refresh_task
+            self._quota_refresh_task = None
+            if quota_refresh_task is not None:
+                quota_refresh_task.cancel()
+                await _await_cancelled_child(quota_refresh_task)
+
+            async with self._probe_task_reconcile_lock:
+                probe_task = self._probe_task
+                self._probe_task = None
+                self._probe_task_config = None
+                if probe_task is not None:
+                    probe_task.cancel()
+                    await _await_cancelled_child(probe_task)
 
     async def stop(self) -> None:
         """Stop periodic maintenance tasks."""

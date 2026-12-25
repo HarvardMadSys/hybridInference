@@ -169,7 +169,7 @@ from serving.servers.routers.routing_refusal import (
 )
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser, WholeEvents
-from serving.servers.streaming_response import close_body
+from serving.servers.streaming_response import await_cancelled_reader, close_body
 from serving.servers.surface_http import (
     ClientDisconnectedError,
     await_while_connected,
@@ -2955,9 +2955,52 @@ class MessagesStream:
         """Attach the handed-off stream lease owner to this stream."""
         self._stream_lease = owner
 
+    def bind_current_task(self) -> None:
+        """Record the task iterating this stream on its handed-off bundle lease."""
+        owner = getattr(self, "_stream_lease", None)
+        if owner is not None:
+            bind = getattr(owner, "bind_current_task", None)
+            if callable(bind):
+                bind()
+
+    def wrap_upstream(self, upstream: Any) -> Any:
+        """Wrap *upstream* with the handed-off bundle lease when active."""
+        owner = getattr(self, "_stream_lease", None)
+        if owner is not None:
+            wrap = getattr(owner, "wrap_stream", None)
+            if callable(wrap):
+                return wrap(upstream)
+        return upstream
+
+    def shutdown_force_close_event(self) -> asyncio.Event | None:
+        """Return the handed-off lease's Stage-3 shutdown force-close event, if active."""
+        owner = getattr(self, "_stream_lease", None)
+        if owner is not None:
+            fn = getattr(owner, "shutdown_force_close_event", None)
+            if callable(fn):
+                ev = fn()
+                return ev if isinstance(ev, asyncio.Event) else None
+        return None
+
+    def enter_reader_close(self) -> None:
+        """Notify the handed-off stream lease that cancelled reader teardown is active."""
+        owner = getattr(self, "_stream_lease", None)
+        if owner is not None:
+            fn = getattr(owner, "enter_reader_close", None)
+            if callable(fn):
+                fn()
+
+    def exit_reader_close(self) -> None:
+        """Notify the handed-off stream lease that cancelled reader teardown finished."""
+        owner = getattr(self, "_stream_lease", None)
+        if owner is not None:
+            fn = getattr(owner, "exit_reader_close", None)
+            if callable(fn):
+                fn()
+
     def release_stream_lease(self) -> None:
         """Idempotently release the handed-off stream lease owner."""
-        owner = self._stream_lease
+        owner = getattr(self, "_stream_lease", None)
         self._stream_lease = None
         if owner is not None:
             owner.release()
@@ -4227,6 +4270,8 @@ async def _execute_messages_bound(
         async def _gen():
             nonlocal gen_started
             gen_started = True
+            if messages_stream is not None:
+                messages_stream.bind_current_task()
             try:
                 async with contextlib.aclosing(_run_messages_stream_gen()) as inner_frames:
                     async for frame in inner_frames:
@@ -4301,6 +4346,8 @@ async def _execute_messages_bound(
                     usage_sink=request_usage,
                     extra_headers=forwarded_headers,
                 )
+                if dispatcher is None and messages_stream is not None:
+                    upstream = messages_stream.wrap_upstream(upstream)
                 # Consume the upstream via a queue + background reader so idle
                 # gaps can be filled with keepalive heartbeats without cancelling
                 # the upstream read (see _KEEPALIVE_INTERVAL / _MAX_STREAM_IDLE).
@@ -4573,8 +4620,10 @@ async def _execute_messages_bound(
                 finally:
                     keepalive_timer.close()
                     reader_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await reader_task
+                    await await_cancelled_reader(
+                        reader_task,
+                        messages_stream if messages_stream is not None else upstream,
+                    )
             except aiohttp.ClientResponseError as exc:
                 stream_failed = True
                 stream_exception = exc

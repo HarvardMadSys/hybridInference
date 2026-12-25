@@ -206,15 +206,13 @@ BASE_URL_DNS_TIMEOUT_SEC = 5.0
 # How long a rebuild waits before it looks up again a host it could not
 # resolve (_resolve_base_url_host).
 UNRESOLVED_HOST_RETRY_SEC = 60.0
-BASELINE_ENTRIES_ATTR = "_provider_route_baseline_entries"
-# Route attribute holding its model's admin capability overrides by route id, as
-# last read from the store. It lives on the route so every path that installs
-# an adapter (_set_route_entries) applies them without reading the store.
-CAPABILITY_OVERRIDES_ATTR = "_provider_route_capability_overrides"
-# Route attribute holding, by route id, the entry each deleted config route was
-# serving when it was deleted. Its endpoint id is where the route's saved edit
-# puts it back, so it stays reserved along with the route's models.yaml ids.
-REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
+OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
+OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
+# Adapter attribute holding the stored override row a config route's adapter
+# was built from (see _override_row_key). The adapter does not say which key
+# row it uses, so this is how a reconcile tells that it already serves the row.
+OVERRIDE_ROW_ATTR = "_provider_route_override_row"
+DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 _T = TypeVar("_T")
 
@@ -417,6 +415,21 @@ def _configured_strategy_for_model(services: AppServices, model_id: str) -> str:
     registry = services.model_router_registry
     if registry is None:
         return "fixed"
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        canonical = bundle.model_id if bundle is not None else model_id
+        configs = getattr(registry, "_configs", None)
+        if isinstance(configs, Mapping):
+            alias_map = getattr(registry, "_alias_to_model", None)
+            if isinstance(alias_map, Mapping):
+                canonical = alias_map.get(canonical, canonical)
+            cfg = configs.get(canonical, configs.get(model_id, {}))
+            if isinstance(cfg, Mapping):
+                default_name = getattr(registry, "_default", None) or "fixed"
+                configured = cfg.get("router") or default_name
+                if isinstance(configured, str) and configured:
+                    return configured
     getter = getattr(registry, "get_configured_router_name", None)
     if callable(getter):
         configured = getter(model_id)
@@ -446,7 +459,7 @@ def committed_model_strategy(
     else:
         routes = getattr(getattr(services, "router", None), "routes", None)
         route = routes.get(model_id) if isinstance(routes, dict) else None
-        is_runtime = route is None or _is_runtime_created_route(route)
+        is_runtime = route is None or _is_runtime_created_route(services, model_id, route)
     configured = (
         _configured_strategy_for_model(services, model_id)
         if getattr(services, "router", None) is not None
@@ -722,16 +735,23 @@ def _route_id_for_entry(adapter, endpoint_id: str) -> str:
     return str(route_id or endpoint_id)
 
 
-def _baseline_route_entries(route) -> list[tuple[object, float, str]]:
-    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    if baseline is None:
-        baseline = list(_raw_route_entries(route))
-        setattr(route, BASELINE_ENTRIES_ATTR, baseline)
-    return list(baseline)
+def _baseline_route_entries(services, model_id: str, route) -> list[tuple[object, float, str]]:
+    reconciler = getattr(services, "routing_reconciler", None)
+    seed = (getattr(reconciler, "catalog_seeds", None) or {}).get(model_id)
+    if seed is not None:
+        return [(rs.adapter, float(rs.yaml_weight), rs.endpoint_id) for rs in seed.routes]
+    if _is_runtime_created_route(services, model_id, route):
+        return []
+    if resolve_active_live_routing_table(services, getattr(services, "router", None)) is not None:
+        return []
+    return list(_raw_route_entries(route))
 
 
 def _removed_baseline_entries(
-    route, entries: list[tuple[object, float, str]] | None = None
+    services,
+    model_id: str,
+    route,
+    entries: list[tuple[object, float, str]] | None = None,
 ) -> list[tuple[object, float, str]]:
     """Return the config routes an admin removed from this deployment.
 
@@ -739,7 +759,7 @@ def _removed_baseline_entries(
     resets replace it in place), so a baseline route missing from it is one.
     ``entries`` stands in for the live table, for a table about to be published.
     """
-    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None) or []
+    baseline = _baseline_route_entries(services, model_id, route)
     live_ids = {
         _route_id_for_entry(adapter, endpoint_id)
         for adapter, _weight, endpoint_id in (
@@ -750,7 +770,10 @@ def _removed_baseline_entries(
 
 
 def _identity_entries(
-    route, entries: list[tuple[object, float, str]] | None = None
+    services,
+    model_id: str,
+    route,
+    entries: list[tuple[object, float, str]] | None = None,
 ) -> list[tuple[object, float, str]]:
     """Return the routes whose ids a new or edited route must not take.
 
@@ -760,14 +783,17 @@ def _identity_entries(
     ``entries`` stands in for the live table, for a table about to be published.
     """
     entries = _raw_route_entries(route) if entries is None else list(entries)
-    removed = _removed_baseline_entries(route, entries)
-    removed_ids = {
-        _route_id_for_entry(adapter, endpoint_id) for adapter, _w, endpoint_id in removed
+    removed = _removed_baseline_entries(services, model_id, route, entries)
+    removed_by_id = {
+        _route_id_for_entry(adapter, endpoint_id): adapter for adapter, _w, endpoint_id in removed
     }
-    served = getattr(route, REMOVED_ENTRIES_ATTR, None) or {}
-    return (
-        entries + removed + [entry for route_id, entry in served.items() if route_id in removed_ids]
-    )
+    served_removed: list[tuple[object, float, str]] = []
+    bundle = _live_bundle_for(services, model_id)
+    if bundle is not None:
+        for rid, rec in bundle.removed_routes.items():
+            if rid in removed_by_id and rec.endpoint_id:
+                served_removed.append((removed_by_id[rid], float(rec.weight), rec.endpoint_id))
+    return entries + removed + served_removed
 
 
 def _endpoint_holder(
@@ -1165,7 +1191,7 @@ def _openrouter_provider_options(services) -> list[OpenRouterProviderOption]:
     from serving.servers.routers.admin.provider_definitions import _route_adapters
 
     pins: dict[str, str] = {}
-    routes = getattr(getattr(services, "router", None), "routes", None) or {}
+    routes = _live_chat_routes(services)
     for route in routes.values():
         for adapter in _route_adapters(route):
             pin = _pinned_openrouter_provider(adapter)
@@ -1336,7 +1362,7 @@ async def _check_route_delete(
         for adapter, _weight, endpoint_id in _raw_route_entries(route)
     )
     view, strategy, snapshot = await _committed_view(services, op_store, model_id)
-    stored = view.router.routes[model_id]
+    stored = _validate_canonical_route(view, model_id)
     if not only_route:
         _ensure_not_last_usable_route(view, model_id, stored, route_id, "delete", strategy=strategy)
     others = {
@@ -1634,17 +1660,26 @@ def _is_runtime_candidate(adapter) -> bool:
     return isinstance(route_metadata, dict) and route_metadata.get("runtime_candidate") is True
 
 
-def _is_runtime_created_route(route) -> bool:
-    return getattr(route, BASELINE_ENTRIES_ATTR, None) == []
+def _is_runtime_created_route(services, model_id: str, route=None) -> bool:
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        reconciler = getattr(services, "routing_reconciler", None)
+        catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
+        if model_id in catalog_seeds:
+            return False
+        bundle = _live_bundle_for(services, model_id)
+        if bundle is not None:
+            return bundle.origin == "runtime"
+    if route is not None:
+        entries = _raw_route_entries(route)
+        if entries:
+            return all(_is_runtime_candidate(a) for a, _, _ in entries)
+    return False
 
 
-def _is_config_model(route) -> bool:
-    """Whether *route* was registered from the model catalog, not created at runtime.
-
-    A runtime model stores an empty baseline. A catalog model has either no
-    baseline yet or the entries the catalog gave it.
-    """
-    return not _is_runtime_created_route(route)
+def _is_config_model(services, model_id: str, route=None) -> bool:
+    """Whether *model_id* was registered from the model catalog, not created at runtime."""
+    return not _is_runtime_created_route(services, model_id, route)
 
 
 def _concurrency_limit_for_adapter(adapter) -> int | None:
@@ -1846,11 +1881,11 @@ async def _refuse_reserved_engine(base_url: str) -> None:
         raise HTTPException(409, "This engine requires a Nimbus lease")
 
 
-def _refuse_lease_bypass(route, base_url: str) -> None:
+def _refuse_lease_bypass(services, model_id: str, route, base_url: str) -> None:
     """Do not let an Admin route reach the model's leased engine without a lease."""
     for adapter, _, _ in [
         *_raw_route_entries(route),
-        *(getattr(route, BASELINE_ENTRIES_ATTR, None) or []),
+        *_baseline_route_entries(services, model_id, route),
     ]:
         if adapter.config.admission == "nimbus" and engine_address(
             adapter.config.base_url
@@ -2210,7 +2245,7 @@ async def _prepare_route_candidate(
         restoring=restoring,
         rebuilt=rebuilt,
     )
-    _refuse_lease_bypass(route, cleaned_base_url)
+    _refuse_lease_bypass(services, model_id, route, cleaned_base_url)
     if not restoring:
         await _refuse_reserved_engine(cleaned_base_url)
     candidate_route_id, candidate_endpoint_id = _runtime_route_ids_for_target(
@@ -2221,7 +2256,9 @@ async def _prepare_route_candidate(
         endpoint_id=endpoint_id,
     )
     _ensure_route_id_available(
-        _identity_entries(route) if identity_entries is None else identity_entries,
+        _identity_entries(services, model_id, route)
+        if identity_entries is None
+        else identity_entries,
         candidate_route_id,
         candidate_endpoint_id,
         replacing_route_id=replacing_route_id,
@@ -2254,7 +2291,9 @@ async def _prepare_route_candidate(
         deployment_type_inferred=deployment_type_inferred,
         capabilities=capabilities,
         openrouter_endpoint_pricing=or_ep_pricing,
-        template_config=(getattr(route, BASELINE_ENTRIES_ATTR, None) or entries)[0][0].config,
+        template_config=(_baseline_route_entries(services, model_id, route) or entries)[0][
+            0
+        ].config,
         restoring=restoring,
         allow_drop_unmappable_effort=allow_drop_unmappable_effort,
     )
@@ -2345,11 +2384,9 @@ async def _prepare_model_route_candidate(
     )
 
 
-def _catalog_adapter(route, route_id: str) -> Any | None:
+def _catalog_adapter(services, model_id: str, route, route_id: str) -> Any | None:
     """The adapter the catalog gives route *route_id*, or None when it lists no such route."""
-    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    if baseline is None:
-        baseline = _raw_route_entries(route)
+    baseline = _baseline_route_entries(services, model_id, route)
     return next(
         (
             adapter
@@ -2361,10 +2398,16 @@ def _catalog_adapter(route, route_id: str) -> Any | None:
 
 
 def _effort_catalog_adapter(
-    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
+    services,
+    model_id: str,
+    route,
+    route_id: str,
+    target: ProviderTarget,
+    base_url: str,
+    provider_model_id: str,
 ):
     """The original adapter if the edit points at its catalog upstream."""
-    catalog_adapter = _catalog_adapter(route, route_id)
+    catalog_adapter = _catalog_adapter(services, model_id, route, route_id)
     if catalog_adapter is None or _is_runtime_candidate(catalog_adapter):
         return None
     config = catalog_adapter.config
@@ -2415,8 +2458,7 @@ def _catalog_route_destination(services, model_id: str, route_id: str) -> tuple[
         route = routes.get(model_id) if isinstance(routes, dict) else None
         if route is None:
             return None
-        baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
-        baseline_iter = _raw_route_entries(route) if baseline is None else baseline
+        baseline_iter = _raw_route_entries(route)
     for adapter, _weight, endpoint_id in baseline_iter:
         if _route_id_for_entry(adapter, endpoint_id) == route_id and not _is_runtime_candidate(
             adapter
@@ -2544,13 +2586,13 @@ async def _prepare_route_update(
     same_url = effective_url is not None and effective_url == _canonical_base_url(
         current_adapter.config.base_url
     )
-    catalog_base_adapter = _catalog_adapter(route, route_id) or current_adapter
+    catalog_base_adapter = _catalog_adapter(services, model_id, route, route_id) or current_adapter
     catalog_config = catalog_base_adapter.config
     catalog_adapter = _effort_catalog_adapter(
-        route, route_id, target, cleaned_base_url, provider_model_id
+        services, model_id, route, route_id, target, cleaned_base_url, provider_model_id
     )
     if getattr(current_adapter.config, "admission", None) != "nimbus":
-        _refuse_lease_bypass(route, cleaned_base_url)
+        _refuse_lease_bypass(services, model_id, route, cleaned_base_url)
         if not restoring:
             await _refuse_reserved_engine(cleaned_base_url)
     elif catalog_adapter is None or deployment_type_override not in (None, "self_hosted"):
@@ -2873,7 +2915,7 @@ async def _prepare_route_candidate_edit(
         "deployment_type_inferred": deployment_type_inferred,
         "validate_url": False,
     }
-    if _is_runtime_created_route(route) and index == 0:
+    if _is_runtime_created_route(services, model_id, route) and index == 0:
         # The route a runtime model was created from is rebuilt from its own
         # row at boot (declared pricing, no template), so an edit does the same.
         try:
@@ -2892,7 +2934,7 @@ async def _prepare_route_candidate_edit(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         candidate.route = route
         _ensure_route_id_available(
-            _identity_entries(route),
+            _identity_entries(services, model_id, route),
             candidate.route_id,
             candidate.endpoint_id,
             replacing_route_id=route_id,
@@ -3441,7 +3483,7 @@ async def _prepare_update_context_from_payload(
         # route may need for its restore. Boot skips a saved edit only while a
         # live route holds its endpoint, and keeps the row.
         _ensure_route_id_available(
-            _identity_entries(route),
+            _identity_entries(services, model_id, route),
             route_id,
             update.endpoint_id,
             replacing_route_id=route_id,
@@ -3609,14 +3651,18 @@ def _quota_state_for_row(services: AppServices, model_id: str, adapter) -> dict[
     quota_pool_id = getattr(adapter.config, "quota_pool", None)
     if not quota_pool_id:
         return {}
-    registry = services.model_router_registry
-    if registry is None:
-        return {}
-    try:
-        router_obj = registry.get_router(model_id)
-    except Exception:
-        logger.debug("provider route quota state unavailable", exc_info=True)
-        return {}
+    bundle = _live_bundle_for(services, model_id)
+    if bundle is not None and bundle.model_type != "embedding":
+        router_obj = bundle.router
+    else:
+        registry = services.model_router_registry
+        if registry is None:
+            return {}
+        try:
+            router_obj = registry.get_router(model_id)
+        except Exception:
+            logger.debug("provider route quota state unavailable", exc_info=True)
+            return {}
     routewise_router = routewise_router_for(router_obj)
     if routewise_router is None:
         return {}
@@ -3692,15 +3738,26 @@ class _RoutePublication:
     def capture(cls, services: AppServices, model_id: str, route: Any) -> _RoutePublication:
         bundle = _live_bundle_for(services, model_id)
         if bundle is not None and bundle.route is route:
-            return cls.from_bundle(bundle)
+            return cls.from_bundle(bundle, services=services)
         # A separately injected route must not borrow another publication's state.
-        return cls._from_route(services, model_id, route)
+        return cls._from_route(services, model_id, route, services=services)
 
     @classmethod
-    def from_bundle(cls, bundle: PublishedModelBundle) -> _RoutePublication:
+    def from_bundle(
+        cls,
+        bundle: PublishedModelBundle,
+        *,
+        services: AppServices | None = None,
+    ) -> _RoutePublication:
         # Publication precedes retirement of the old router and synchronization
         # of the shared resolvers. Only the bundle's own views match its policy.
-        return cls._from_route(bundle.route_table, bundle.model_id, bundle.route, bundle=bundle)
+        return cls._from_route(
+            bundle.route_table,
+            bundle.model_id,
+            bundle.route,
+            bundle=bundle,
+            services=services,
+        )
 
     @classmethod
     def _from_route(
@@ -3710,6 +3767,7 @@ class _RoutePublication:
         route: Any,
         *,
         bundle: PublishedModelBundle | None = None,
+        services: AppServices | None = None,
     ) -> _RoutePublication:
         if bundle is not None and getattr(bundle, "reasoning_policy", None) is not None:
             policy = bundle.reasoning_policy
@@ -3719,7 +3777,7 @@ class _RoutePublication:
         raw_overrides = (
             bundle.capability_overrides
             if bundle is not None
-            else (getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {})
+            else (getattr(route, "_provider_route_capability_overrides", None) or {})
         )
         overrides = {str(k): dict(_thaw_value(v)) for k, v in raw_overrides.items()}
         if bundle is not None:
@@ -3747,7 +3805,7 @@ class _RoutePublication:
                 )
             )
         live = _raw_route_entries(route)
-        entries = (*live, *_removed_baseline_entries(route, live))
+        entries = (*live, *_removed_baseline_entries(services, model_id, route, live))
         # A disable keeps the configured weight. A zero weight need not be a
         # disable. Capture both resolvers before any per-row storage reads.
         resolver = getattr(source, "weight_override_resolver", None)
@@ -4198,7 +4256,7 @@ async def preview_reasoning_effort_preset(
     if payload.model_route_path:
         _model_id, route_id, route = _split_model_route_path(services, payload.model_route_path)
         catalog_adapter = _effort_catalog_adapter(
-            route, route_id, target, base_url, provider_model_id
+            services, _model_id, route, route_id, target, base_url, provider_model_id
         )
         if catalog_adapter is not None and has_legacy_effort_declaration(catalog_adapter.config):
             return RouteLegacyEffortItem(
@@ -4492,7 +4550,7 @@ async def update_provider_route_strategy(
             validate_calibration=True,
         )
 
-        is_config_model = _is_config_model(route)
+        is_config_model = _is_config_model(services, model_id, route)
 
         async def write_strategy(bound, tx, _conn) -> None:
             await _ensure_model_exists_in_tx(
@@ -4535,7 +4593,7 @@ async def update_provider_route_strategy(
                     model_id,
                     _validate_canonical_route(services, model_id),
                 )
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(
             persist_and_reconcile_strategy()
@@ -4820,7 +4878,7 @@ async def create_provider_route_model(
                 )
             )
             await audit_model_create()
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(
             persist_and_reconcile_new_model()
@@ -4918,7 +4976,7 @@ async def create_provider_route_candidate(
             nimbus_routewise=_nimbus_uses_routewise(services, canonical_model_id),
         )
         _ensure_route_id_available(
-            _identity_entries(current_route),
+            _identity_entries(services, canonical_model_id, current_route),
             candidate.route_id,
             candidate.endpoint_id,
         )
@@ -4940,7 +4998,9 @@ async def create_provider_route_candidate(
                 detail=f"Persisted provider route candidate already exists: {candidate.route_id}",
             )
         candidate_pricing = (
-            candidate.adapter.config.pricing if _is_runtime_created_route(candidate.route) else None
+            candidate.adapter.config.pricing
+            if _is_runtime_created_route(services, canonical_model_id, candidate.route)
+            else None
         )
         proposed_candidate_row = _proposed_candidate_row(
             model_id=canonical_model_id,
@@ -4990,7 +5050,7 @@ async def create_provider_route_candidate(
                 refresh_error=refresh_error,
             )
 
-        is_config_model = _is_config_model(candidate.route)
+        is_config_model = _is_config_model(services, canonical_model_id, candidate.route)
 
         async def persist_and_install() -> _RoutePublication:
             async def write_candidate(bound, tx, _conn) -> None:
@@ -5062,7 +5122,7 @@ async def create_provider_route_candidate(
                 candidate.route_id,
             )
             await audit_candidate_create()
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5272,7 +5332,7 @@ async def update_provider_route_candidate(
             # Checked when the edit was built; another route may have taken
             # the endpoint while it was verified.
             _ensure_route_id_available(
-                _identity_entries(current_route),
+                _identity_entries(services, model_id, current_route),
                 candidate.route_id,
                 candidate.endpoint_id,
                 replacing_route_id=route_id,
@@ -5298,8 +5358,13 @@ async def update_provider_route_candidate(
                     "or edit the route there."
                 ),
             )
-        pricing = candidate.adapter.config.pricing if _is_runtime_created_route(route) else None
+        pricing = (
+            candidate.adapter.config.pricing
+            if _is_runtime_created_route(services, model_id, route)
+            else None
+        )
         capability_write = _route_capability_write(
+            services,
             payload,
             model_id=model_id,
             route_id=route_id,
@@ -5435,7 +5500,7 @@ async def update_provider_route_candidate(
             if capability_write is not None:
                 _require_served_effort_map(candidate.adapter, capability_write.capabilities)
             await audit_candidate_edit()
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5539,6 +5604,7 @@ class RouteCapabilityWrite:
 
 
 def _route_capability_write(
+    services,
     payload: RouteCapabilityEdit,
     *,
     model_id: str,
@@ -5556,7 +5622,7 @@ def _route_capability_write(
     if not payload.reset_capabilities and payload.capabilities is None:
         return None
     # Its override is kept, and applies again when the route is restored.
-    _refuse_removed_route(route, route_id)
+    _refuse_removed_route(services, model_id, route, route_id)
     capabilities = (
         None
         if payload.capabilities is None
@@ -5593,7 +5659,7 @@ async def _change_route_capabilities(
     async with model_router_transition_lock(services, model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
         # Its override is kept, and applies again when the route is restored.
-        _refuse_removed_route(route, route_id)
+        _refuse_removed_route(services, model_id, route, route_id)
         entries = _raw_route_entries(route)
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         base_snap = await _read_write_snapshot(services, op_store, model_id)
@@ -5642,7 +5708,7 @@ async def _change_route_capabilities(
                 old_capabilities=old_capabilities,
             )
 
-            is_config_model = _is_config_model(route)
+            is_config_model = _is_config_model(services, model_id, route)
 
             async def write_caps(bound, tx, _conn) -> None:
                 await _ensure_model_exists_in_tx(
@@ -5670,7 +5736,7 @@ async def _change_route_capabilities(
             )
             _require_served_effort_map(adapter, capabilities)
             await cap_write.log(op_store, actor, adapter)
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
         overrides = _rows_by_route_id(
@@ -5796,7 +5862,7 @@ async def update_provider_route(
             # Checked when the edit was prepared; a route added, edited or
             # restored while it was verified may hold the endpoint now.
             _ensure_route_id_available(
-                _identity_entries(current_route),
+                _identity_entries(services, model_id, current_route),
                 route_id,
                 update.endpoint_id,
                 replacing_route_id=route_id,
@@ -5833,6 +5899,7 @@ async def update_provider_route(
                 else False
             )
         capability_write = _route_capability_write(
+            services,
             payload,
             model_id=model_id,
             route_id=route_id,
@@ -5924,7 +5991,7 @@ async def update_provider_route(
         async def persist_and_install() -> _RoutePublication:
             instance_id = managed_id(update.adapter.config.admission_lease_socket)
 
-            is_config_model = _is_config_model(current_route)
+            is_config_model = _is_config_model(services, model_id, current_route)
 
             async def write_override(bound, tx, _conn) -> None:
                 await _ensure_model_exists_in_tx(
@@ -5963,7 +6030,7 @@ async def update_provider_route(
             if capability_write is not None:
                 _require_served_effort_map(update.adapter, capability_write.capabilities)
             await audit_route_update()
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -6060,7 +6127,7 @@ async def delete_provider_route_override(
                 status_code=400,
                 detail="Runtime-added provider routes must be deleted as candidates",
             )
-        baseline_entries = _baseline_route_entries(route)
+        baseline_entries = _baseline_route_entries(services, model_id, route)
         baseline_entry = baseline_entries[_route_index_for_id(baseline_entries, route_id)]
         baseline_adapter = baseline_entry[0]
         _validate_route_for_strategy(
@@ -6129,7 +6196,7 @@ async def delete_provider_route_override(
             )
             restored = _require_published_entry_for_route(bundle, route_id)
             await audit_override_delete(restored)
-            return restored, _RoutePublication.from_bundle(bundle)
+            return restored, _RoutePublication.from_bundle(bundle, services=services)
 
         restored, publication = await _finish_router_transition_on_cancellation(
             persist_and_restore()
@@ -6313,7 +6380,7 @@ async def delete_provider_route_candidate(
         # edits from other workers before mutating local state.
         snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         deleting_model = len(current_entries) == 1
-        if deleting_model and _is_config_model(route):
+        if deleting_model and _is_config_model(services, model_id, route):
             # The last live route of a catalog model is this runtime route: the
             # catalog entry is what a restart would serve, so it has to go too.
             await _finish_router_transition_on_cancellation(
@@ -6579,10 +6646,10 @@ async def _store_route_state(
         )
 
 
-def _refuse_removed_route(route, route_id: str) -> None:
+def _refuse_removed_route(services, model_id: str, route, route_id: str) -> None:
     if any(
         _route_id_for_entry(adapter, endpoint_id) == route_id
-        for adapter, _weight, endpoint_id in _removed_baseline_entries(route)
+        for adapter, _weight, endpoint_id in _removed_baseline_entries(services, model_id, route)
     ):
         raise HTTPException(
             status_code=409,
@@ -6610,7 +6677,7 @@ async def update_provider_route_state(
     model_id, route_id, route = _split_model_route_path(services, model_route_path)
     async with model_router_transition_lock(services, model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
-        _refuse_removed_route(route, route_id)
+        _refuse_removed_route(services, model_id, route, route_id)
         entries = _raw_route_entries(route)
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         previous = resolver.get(model_id, route_id)
@@ -6623,7 +6690,7 @@ async def update_provider_route_state(
             # Another worker may already have zeroed the only other cloud route.
             # Keep the target's original CAS as well as fencing the whole pool.
             view, strategy, base_snap = await _committed_view(services, op_store, model_id)
-            stored = view.router.routes[model_id]
+            stored = _validate_canonical_route(view, model_id)
             _route_index_for_id(_raw_route_entries(stored), route_id)
             _ensure_not_last_usable_route(
                 view, model_id, stored, route_id, "disable", strategy=strategy
@@ -6702,7 +6769,7 @@ async def update_provider_route_state(
             )
             await audit_state()
             adapter, raw_weight, endpoint_id = _require_published_entry_for_route(bundle, route_id)
-            return _RoutePublication.from_bundle(bundle)
+            return _RoutePublication.from_bundle(bundle, services=services)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
 
@@ -6760,7 +6827,7 @@ async def update_provider_route_batch(
     model_id, route_id, route = _split_model_route_path(services, model_route_path)
     async with model_router_transition_lock(services, model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
-        _refuse_removed_route(route, route_id)
+        _refuse_removed_route(services, model_id, route, route_id)
         entries = _raw_route_entries(route)
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         publication = _RoutePublication.capture(services, model_id, route)
@@ -7076,7 +7143,8 @@ async def retire_models_removed_from_catalog(services) -> None:
     if present is None:
         return
     reconciler = services.routing_reconciler
-    reconciler.seed_from_services()
+    if not reconciler._initial_seed_completed and not reconciler.live_table.has_published_history:
+        reconciler.seed_from_services()
     catalog_ids = set(reconciler.catalog_seeds) | {
         mid for mid, b in reconciler.live_table.all_bundles().items() if b.origin == "catalog"
     }
@@ -7092,14 +7160,7 @@ async def retire_models_removed_from_catalog(services) -> None:
             if latest is None or model_id in latest:
                 continue
             prior_bundle = reconciler.live_table.resolve(model_id)
-            route_for_cleanup = (
-                prior_bundle.route
-                if prior_bundle is not None
-                else (
-                    getattr(services.router, "routes", {}).get(model_id)
-                    or getattr(services.router, "embedding_routes", {}).get(model_id)
-                )
-            )
+            route_for_cleanup = prior_bundle.route if prior_bundle is not None else None
             await reconciler.retire_catalog_model_and_cleanup_visibility(model_id)
             if route_for_cleanup is not None:
                 _drop_model_aliases(services, model_id, route_for_cleanup)
@@ -7141,7 +7202,7 @@ async def remove_config_provider_route(
     model_id, route_id, route = _split_model_route_path(services, model_route_path)
     async with model_router_transition_lock(services, model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
-        _refuse_removed_route(route, route_id)
+        _refuse_removed_route(services, model_id, route, route_id)
         entries = _raw_route_entries(route)
         adapter, _raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         if _is_runtime_candidate(adapter):
@@ -7173,8 +7234,8 @@ async def remove_config_provider_route(
                 ),
             )
         previous = resolver.get(model_id, route_id)
-        # The baseline must hold the route before it leaves the live table.
-        _baseline_route_entries(route)
+        # Ensure catalog seeds are populated before removal.
+        _baseline_route_entries(services, model_id, route)
 
         removed_state = RouteState(disabled=previous.disabled, removed=True)
         proposed_states = {**snapshot.route_states, (model_id, route_id): removed_state}
@@ -7214,12 +7275,6 @@ async def remove_config_provider_route(
                 model_id,
                 audit_on_refresh_failure=audit_remove,
             )
-            live_route = _live_chat_route(services, model_id, route)
-            served = getattr(live_route, REMOVED_ENTRIES_ATTR, None)
-            if served is None:
-                served = {}
-                setattr(live_route, REMOVED_ENTRIES_ATTR, served)
-            served[route_id] = (adapter, float(_raw_weight), endpoint_id)
             await audit_remove()
 
         await _finish_router_transition_on_cancellation(persist_and_remove())
@@ -7344,7 +7399,7 @@ async def restore_config_provider_route(
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
         removed = {
             _route_id_for_entry(entry[0], entry[2]): entry
-            for entry in _removed_baseline_entries(route)
+            for entry in _removed_baseline_entries(services, model_id, route)
         }
         baseline_entry = removed.get(route_id)
         if baseline_entry is None:
@@ -7430,8 +7485,6 @@ async def restore_config_provider_route(
                 model_id,
                 audit_on_refresh_failure=audit_restore,
             )
-            live_route = _live_chat_route(services, model_id, route)
-            (getattr(live_route, REMOVED_ENTRIES_ATTR, None) or {}).pop(route_id, None)
             await audit_restore()
 
         await _finish_router_transition_on_cancellation(persist_and_restore())
@@ -7480,7 +7533,16 @@ def nimbus_model_defaults(services, model_id: str) -> dict:
     if bundle is not None and bundle.model_type != "embedding":
         params = dict(bundle.nimbus_params) if isinstance(bundle.nimbus_params, Mapping) else {}
         if not params:
-            params = registry.get_nimbus_params(model_id) or {}
+            reconciler = getattr(services, "routing_reconciler", None)
+            catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
+            seed = catalog_seeds.get(bundle.model_id)
+            if seed is not None and isinstance(seed.nimbus_params, Mapping):
+                params = dict(seed.nimbus_params)
+            elif (
+                resolve_active_live_routing_table(services, getattr(services, "router", None))
+                is None
+            ):
+                params = registry.get_nimbus_params(model_id) or {}
         strategy = bundle.strategy
     else:
         params = registry.get_nimbus_params(model_id) or {}
@@ -7529,7 +7591,7 @@ async def _strategy_view(
     if bundle is not None:
         runtime = bundle.origin == "runtime"
     else:
-        runtime = route is None or _is_runtime_created_route(route)
+        runtime = route is None or _is_runtime_created_route(services, model_id, route)
     strategy = snapshot.settings.get(_model_strategy_setting_key(model_id))
     if runtime and (
         strategy not in MODEL_ROUTER_STRATEGIES
@@ -7607,7 +7669,7 @@ async def validate_nimbus_model(
                 seed_entries = (
                     [(rs.adapter, float(rs.yaml_weight), rs.endpoint_id) for rs in seed.routes]
                     if seed is not None
-                    else (getattr(other_route, BASELINE_ENTRIES_ATTR, None) or [])
+                    else []
                 )
                 for adapter, _, _ in [
                     *_raw_route_entries(other_route),
@@ -7628,7 +7690,8 @@ async def validate_nimbus_model(
                                 detail="A live route already targets this engine without its Nimbus lease",
                             )
         registry = _require_model_router_registry(validation_services)
-        registry.get_router(model_id)
+        if validation_services.live_routing_table is None:
+            registry.get_router(model_id)
         cloud_entries = [row for row in _raw_route_entries(route) if not _nimbus_engine(row[0])]
         if model["engines"] and any(a.config.admission == "nimbus" for a, _, _ in cloud_entries):
             raise HTTPException(
@@ -7647,7 +7710,7 @@ async def validate_nimbus_model(
         # validated end-to-end by preflight_proposed_snapshot below).
         previous_by_id = {engine["route_id"]: engine for engine in previous_engines}
         live_route_for_reuse = live_routes.get(model_id, route)
-        taken_ids = _identity_entries(live_route_for_reuse, cloud_entries)
+        taken_ids = _identity_entries(services, model_id, live_route_for_reuse, cloud_entries)
         for engine in model["engines"]:
             enabled = model["active"] and not engine["disabled"] and engine["weight"] > 0
             if enabled:
