@@ -1,0 +1,28 @@
+{
+  "variable": {
+    "COMPOSE_PROJECT_NAME": { "default": null }
+  },
+  "group": {
+    "default": { "targets": ["backend", "frontend"] }
+  },
+  "target": {
+    "backend": {
+      "context": ".",
+      "dockerfile": "deploy/docker/Dockerfile.backend",
+      "tags": ["${COMPOSE_PROJECT_NAME}-backend"],
+      "cache-from": ["type=gha,scope=backend", "type=gha,scope=tutorial-e2e-backend"],
+      "cache-to": ["type=gha,mode=min,scope=tutorial-e2e-backend"]
+    },
+    "frontend": {
+      "context": ".",
+      "dockerfile": "deploy/docker/Dockerfile.frontend",
+      "tags": ["${COMPOSE_PROJECT_NAME}-frontend"],
+      "args": {
+        "NEXT_PUBLIC_API_BASE": "",
+        "BACKEND_INTERNAL_URL": "http://backend:8080"
+      },
+      "cache-from": ["type=gha,scope=frontend", "type=gha,scope=tutorial-e2e-frontend"],
+      "cache-to": ["type=gha,mode=min,scope=tutorial-e2e-frontend"]
+    }
+  }
+}
