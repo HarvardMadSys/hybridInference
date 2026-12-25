@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from serving.model_access import model_access_denial, model_view_access_denial
+from serving.model_access import is_model_listed_for, is_model_view_listed_for
 from serving.model_effort_capabilities import model_reasoning
 from serving.protocols.text_completions import is_completion_model
 from serving.routing_runtime.view import resolve_readonly_routing_snapshot
@@ -33,42 +33,13 @@ if TYPE_CHECKING:
 _AGENT_MODEL_TYPE = "chat"
 
 
-async def _route_allows(
-    route: Any,
-    canonical: str,
-    *,
-    visibility_resolver: Any | None,
-    user_ctx: dict[str, Any] | None,
-) -> bool:
-    """The inference-path check, minus the 404 wrapping.
-
-    No grant scope: the context here is the owner's, from which a grant is
-    about to be minted.
-    """
-    denial = await model_access_denial(
-        route,
-        canonical,
-        user_ctx,
-        visibility_resolver=visibility_resolver,
-        grant_scope=False,
+def _is_agent_chat_model(configs: Sequence[Any], *, model_type: str | None = None) -> bool:
+    """Return whether *configs* represent a chat model that an agent can invoke."""
+    return (
+        (model_type is None or model_type == _AGENT_MODEL_TYPE)
+        and getattr(configs[0], "model_type", _AGENT_MODEL_TYPE) == _AGENT_MODEL_TYPE
+        and not is_completion_model(configs)
     )
-    return denial is None
-
-
-async def _view_allows(
-    view: Any,
-    *,
-    visibility_resolver: Any | None,
-    user_ctx: dict[str, Any] | None,
-) -> bool:
-    """Evaluate the owner access predicate against an immutable ``PublishedModelView``."""
-    denial = await model_view_access_denial(
-        view,
-        user_ctx,
-        visibility_resolver=visibility_resolver,
-        grant_scope=False,
-    )
-    return denial is None
 
 
 async def agent_visible_models(
@@ -98,16 +69,10 @@ async def agent_visible_models(
             if not configs:
                 continue
             canonical = configs[0].id
-            if canonical in seen:
+            if canonical in seen or not _is_agent_chat_model(configs, model_type=view.model_type):
                 continue
-            if (
-                view.model_type != _AGENT_MODEL_TYPE
-                or getattr(configs[0], "model_type", _AGENT_MODEL_TYPE) != _AGENT_MODEL_TYPE
-                or is_completion_model(configs)
-            ):
-                continue
-            if not await _view_allows(
-                view, visibility_resolver=visibility_resolver, user_ctx=user_ctx
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=visibility_resolver
             ):
                 continue
             seen.add(canonical)
@@ -119,12 +84,10 @@ async def agent_visible_models(
         if not configs:
             continue
         canonical = configs[0].id
-        if canonical in seen:
+        if canonical in seen or not _is_agent_chat_model(configs):
             continue
-        if getattr(configs[0], "model_type", _AGENT_MODEL_TYPE) != _AGENT_MODEL_TYPE:
-            continue
-        if not await _route_allows(
-            route, canonical, visibility_resolver=visibility_resolver, user_ctx=user_ctx
+        if not await is_model_listed_for(
+            route, canonical, user_ctx, visibility_resolver=visibility_resolver
         ):
             continue
         seen.add(canonical)

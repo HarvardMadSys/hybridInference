@@ -48,7 +48,7 @@ from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.auto_mode import AutoMode, auto_mode_enabled, candidate_info
 from serving.config.runtime_settings import get_runtime_settings
-from serving.model_access import model_access_denial, model_view_access_denial
+from serving.model_access import is_model_listed_for, is_model_view_listed_for
 from serving.model_effort_capabilities import (
     anthropic_capabilities,
     model_reasoning,
@@ -112,40 +112,95 @@ def _is_anthropic_client(request: Request) -> bool:
     return ua.startswith(("anthropic-", "claude-cli", "claude-sdk"))
 
 
-async def _listed_for(
-    route: Any,
+def _anthropic_model_entry(primary_cfg: Any, reasoning_target: Any) -> dict[str, Any]:
+    """Build one Anthropic ``/v1/models`` list entry."""
+    canonical_id = primary_cfg.id
+    entry: dict[str, Any] = {
+        "type": "model",
+        "id": canonical_id,
+        "display_name": primary_cfg.name or canonical_id,
+        "created_at": _CREATED_AT_ISO,
+    }
+    capabilities = anthropic_capabilities(model_reasoning(reasoning_target).levels)
+    if capabilities is not None:
+        entry["capabilities"] = capabilities
+    return entry
+
+
+def _chat_model_item(
     model_id: str,
-    user_ctx: dict[str, Any] | None,
-    model_visibility_resolver: Any | None,
-) -> bool:
-    """Return whether a model listing shows ``route`` to ``user_ctx``.
-
-    The inference surfaces' own access check, except that a listing does not
-    apply an inference grant's model list.
-    """
-    denial = await model_access_denial(
-        route,
-        model_id,
-        user_ctx,
-        visibility_resolver=model_visibility_resolver,
-        grant_scope=False,
+    primary_cfg: Any,
+    configs: list[Any],
+    reasoning_target: Any,
+    *,
+    is_completion: bool,
+) -> ModelItem:
+    """Build one OpenAI/OpenRouter ``ModelItem`` for a chat or text-completion model."""
+    # Conservative limits and sampling-parameter intersection across all routes.
+    context_length = min(cfg.context_length for cfg in configs)
+    max_output_length = min(cfg.max_output_length for cfg in configs)
+    supported_params_sets = [set(cfg.supported_params) for cfg in configs]
+    supported_sampling_parameters = (
+        sorted(set.intersection(*supported_params_sets)) if supported_params_sets else []
     )
-    return denial is None
 
+    supported_features: list[str] = []
+    if is_completion:
+        # No chat template: the model answers /v1/completions only, and chat
+        # features do not apply. Counterpart of the embedding marker below.
+        supported_features.append("completions")
+    else:
+        if any(cfg.supports_tools for cfg in configs):
+            supported_features.append("tools")
+        if any(cfg.supports_structured_output for cfg in configs):
+            supported_features.append("json_mode")
+            supported_features.append("structured_outputs")
 
-async def _listed_for_view(
-    view: Any,
-    user_ctx: dict[str, Any] | None,
-    model_visibility_resolver: Any | None,
-) -> bool:
-    """Return whether a model listing shows immutable ``view`` to ``user_ctx``."""
-    denial = await model_view_access_denial(
-        view,
-        user_ctx,
-        visibility_resolver=model_visibility_resolver,
-        grant_scope=False,
+    canonical_id = primary_cfg.id
+    model_entry = ModelItem(
+        id=canonical_id,
+        name=primary_cfg.name,
+        created=CREATED_TS,
+        owned_by=primary_cfg.provider,
+        input_modalities=primary_cfg.input_modalities,
+        output_modalities=primary_cfg.output_modalities,
+        quantization=primary_cfg.quantization,
+        context_length=context_length,
+        max_output_length=max_output_length,
+        pricing=_catalog_pricing(primary_cfg, usd=True),
+        prices=_catalog_pricing(primary_cfg),
+        supported_sampling_parameters=supported_sampling_parameters,
+        supported_features=supported_features,
+        # Any route marking the model on-demand makes the whole model
+        # on-demand: a probe that hits the lazy route still pins its GPU.
+        on_demand=any(cfg.on_demand for cfg in configs),
+        reasoning=model_reasoning(reasoning_target).openai(),
     )
-    return denial is None
+    if model_id != canonical_id:
+        model_entry.openrouter = {"slug": model_id}
+    return model_entry
+
+
+def _embedding_model_item(cfg: Any) -> ModelItem:
+    """Build one OpenAI/OpenRouter ``ModelItem`` for an embedding model."""
+    return ModelItem(
+        id=cfg.id,
+        name=cfg.name,
+        created=CREATED_TS,
+        owned_by=cfg.provider,
+        input_modalities=cfg.input_modalities,
+        output_modalities=cfg.output_modalities,
+        quantization=cfg.quantization,
+        context_length=cfg.context_length,
+        max_output_length=cfg.max_output_length,
+        pricing=_catalog_pricing(cfg, usd=True),
+        prices=_catalog_pricing(cfg),
+        # The catalog lists embedding models beside chat models with the same
+        # modality defaults; this is the one signal a client has that the model
+        # answers /v1/embeddings, not chat.
+        supported_features=["embeddings"],
+        on_demand=cfg.on_demand,
+    )
 
 
 async def _auto_models_for(
@@ -262,46 +317,30 @@ async def _format_anthropic_model_list(
             # A completion model takes no Messages request.
             if not configs or view.model_type == "completion" or is_completion_model(configs):
                 continue
-            if not await _listed_for_view(view, user_ctx, model_visibility_resolver):
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
                 continue
             primary = configs[0]
-            canonical_id = primary.id
-            if canonical_id in emitted:
+            if primary.id in emitted:
                 continue
-            emitted.add(canonical_id)
-            entry: dict[str, Any] = {
-                "type": "model",
-                "id": canonical_id,
-                "display_name": primary.name or canonical_id,
-                "created_at": _CREATED_AT_ISO,
-            }
-            capabilities = anthropic_capabilities(model_reasoning(view).levels)
-            if capabilities is not None:
-                entry["capabilities"] = capabilities
-            data.append(entry)
+            emitted.add(primary.id)
+            data.append(_anthropic_model_entry(primary, view))
     else:
         for model_id, route in tuple(router_exec.routes.items()):
             configs = [adapter.config for adapter, _ in route.adapters]
             # A completion model takes no Messages request.
             if not configs or is_completion_model(configs):
                 continue
-            if not await _listed_for(route, model_id, user_ctx, model_visibility_resolver):
+            if not await is_model_listed_for(
+                route, model_id, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
                 continue
             primary = configs[0]
-            canonical_id = primary.id
-            if canonical_id in emitted:
+            if primary.id in emitted:
                 continue
-            emitted.add(canonical_id)
-            entry = {
-                "type": "model",
-                "id": canonical_id,
-                "display_name": primary.name or canonical_id,
-                "created_at": _CREATED_AT_ISO,
-            }
-            capabilities = anthropic_capabilities(model_reasoning(route).levels)
-            if capabilities is not None:
-                entry["capabilities"] = capabilities
-            data.append(entry)
+            emitted.add(primary.id)
+            data.append(_anthropic_model_entry(primary, route))
     for model_id, tier, _configs in await _auto_models_for(
         auto_mode,
         router_exec,
@@ -420,126 +459,53 @@ async def _build_model_list_async(
             configs = [ep.config for ep in view.active_endpoints]
             if not configs:
                 continue
-            if not await _listed_for_view(view, user_ctx, model_visibility_resolver):
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
                 continue
-
-            context_length = min(cfg.context_length for cfg in configs)
-            max_output_length = min(cfg.max_output_length for cfg in configs)
-
-            supported_params_sets = [set(cfg.supported_params) for cfg in configs]
-            if supported_params_sets:
-                supported_sampling_parameters = sorted(set.intersection(*supported_params_sets))
-            else:
-                supported_sampling_parameters = []
-
-            supported_features: list[str] = []
-            if view.model_type == "completion" or is_completion_model(configs):
-                supported_features.append("completions")
-            else:
-                if any(cfg.supports_tools for cfg in configs):
-                    supported_features.append("tools")
-                if any(cfg.supports_structured_output for cfg in configs):
-                    supported_features.append("json_mode")
-                    supported_features.append("structured_outputs")
-
             primary_cfg = next(
                 (ep.config for ep in view.active_endpoints if not ep.is_lab_route),
                 configs[0],
             )
-            canonical_id = primary_cfg.id
-            if canonical_id in emitted_ids:
+            if primary_cfg.id in emitted_ids:
                 continue
-            emitted_ids.add(canonical_id)
-
-            model_entry = ModelItem(
-                id=canonical_id,
-                name=primary_cfg.name,
-                created=CREATED_TS,
-                owned_by=primary_cfg.provider,
-                input_modalities=primary_cfg.input_modalities,
-                output_modalities=primary_cfg.output_modalities,
-                quantization=primary_cfg.quantization,
-                context_length=context_length,
-                max_output_length=max_output_length,
-                pricing=_catalog_pricing(primary_cfg, usd=True),
-                prices=_catalog_pricing(primary_cfg),
-                supported_sampling_parameters=supported_sampling_parameters,
-                supported_features=supported_features,
-                on_demand=any(cfg.on_demand for cfg in configs),
-                reasoning=model_reasoning(view).openai(),
+            emitted_ids.add(primary_cfg.id)
+            models.append(
+                _chat_model_item(
+                    model_id,
+                    primary_cfg,
+                    configs,
+                    view,
+                    is_completion=view.model_type == "completion" or is_completion_model(configs),
+                )
             )
-            if model_id != canonical_id:
-                model_entry.openrouter = {"slug": model_id}
-            models.append(model_entry)
     else:
         for model_id, route in tuple(router_exec.routes.items()):
             configs = [adapter.config for adapter, _ in route.adapters]
             if not configs:
                 continue
-            if not await _listed_for(route, model_id, user_ctx, model_visibility_resolver):
+            if not await is_model_listed_for(
+                route, model_id, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
                 continue
-
-            # Conservative limits across all adapters for this model
-            context_length = min(cfg.context_length for cfg in configs)
-            max_output_length = min(cfg.max_output_length for cfg in configs)
-
-            # Intersection of supported sampling params across adapters
-            supported_params_sets = [set(cfg.supported_params) for cfg in configs]
-            if supported_params_sets:
-                supported_sampling_parameters = sorted(set.intersection(*supported_params_sets))
-            else:
-                supported_sampling_parameters = []
-
-            # Supported features per OpenRouter provider doc
-            supported_features = []
-            if is_completion_model(configs):
-                # No chat template: the model answers /v1/completions only, and
-                # the chat features do not apply. The counterpart of the embedding
-                # models' marker below.
-                supported_features.append("completions")
-            else:
-                if any(cfg.supports_tools for cfg in configs):
-                    supported_features.append("tools")
-                if any(cfg.supports_structured_output for cfg in configs):
-                    supported_features.append("json_mode")
-                    supported_features.append("structured_outputs")
-
-            # Use the first config for display name/provider/pricing as canonical:
-            # the first one interactive requests can reach. A lab route serves
-            # batch work only, so it describes the model only when it has nothing else.
+            # Use the first config interactive requests can reach as canonical;
+            # a lab route serves batch work only.
             primary_cfg = next(
                 (adapter.config for adapter, _ in route.adapters if not is_lab_route(adapter)),
                 configs[0],
             )
-            canonical_id = primary_cfg.id
-            if canonical_id in emitted_ids:
-                # Skip aliases; only emit one entry per canonical model id
+            if primary_cfg.id in emitted_ids:
                 continue
-            emitted_ids.add(canonical_id)
-
-            model_entry = ModelItem(
-                id=canonical_id,
-                name=primary_cfg.name,
-                created=CREATED_TS,
-                owned_by=primary_cfg.provider,
-                input_modalities=primary_cfg.input_modalities,
-                output_modalities=primary_cfg.output_modalities,
-                quantization=primary_cfg.quantization,
-                context_length=context_length,
-                max_output_length=max_output_length,
-                pricing=_catalog_pricing(primary_cfg, usd=True),
-                prices=_catalog_pricing(primary_cfg),
-                supported_sampling_parameters=supported_sampling_parameters,
-                supported_features=supported_features,
-                # Any adapter marking the model on-demand makes the whole model
-                # on-demand: a probe that hits the lazy route still pins its GPU.
-                on_demand=any(cfg.on_demand for cfg in configs),
-                reasoning=model_reasoning(route).openai(),
+            emitted_ids.add(primary_cfg.id)
+            models.append(
+                _chat_model_item(
+                    model_id,
+                    primary_cfg,
+                    configs,
+                    route,
+                    is_completion=is_completion_model(configs),
+                )
             )
-            # Optional OpenRouter-specific metadata
-            if model_id != canonical_id:
-                model_entry.openrouter = {"slug": model_id}
-            models.append(model_entry)
 
     for auto_id, tier, configs in await _auto_models_for(
         auto_mode,
@@ -563,26 +529,12 @@ async def _build_model_list_async(
             canonical_id = cfg.id
             if canonical_id in emb_seen or canonical_id in emitted_ids:
                 continue
-            if not await _listed_for_view(view, user_ctx, model_visibility_resolver):
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
                 continue
             emb_seen.add(canonical_id)
-            models.append(
-                ModelItem(
-                    id=canonical_id,
-                    name=cfg.name,
-                    created=CREATED_TS,
-                    owned_by=cfg.provider,
-                    input_modalities=cfg.input_modalities,
-                    output_modalities=cfg.output_modalities,
-                    quantization=cfg.quantization,
-                    context_length=cfg.context_length,
-                    max_output_length=cfg.max_output_length,
-                    pricing=_catalog_pricing(cfg, usd=True),
-                    prices=_catalog_pricing(cfg),
-                    supported_features=["embeddings"],
-                    on_demand=cfg.on_demand,
-                )
-            )
+            models.append(_embedding_model_item(cfg))
     else:
         for _model_id, adapter in embedding_adapters.items():
             cfg = getattr(adapter, "config", None)
@@ -592,31 +544,12 @@ async def _build_model_list_async(
             if canonical_id in emb_seen or canonical_id in emitted_ids:
                 continue
             embedding_route = getattr(router_exec, "embedding_routes", {}).get(_model_id)
-            if embedding_route is None or not await _listed_for(
-                embedding_route, _model_id, user_ctx, model_visibility_resolver
+            if embedding_route is None or not await is_model_listed_for(
+                embedding_route, _model_id, user_ctx, visibility_resolver=model_visibility_resolver
             ):
                 continue
             emb_seen.add(canonical_id)
-            models.append(
-                ModelItem(
-                    id=canonical_id,
-                    name=cfg.name,
-                    created=CREATED_TS,
-                    owned_by=cfg.provider,
-                    input_modalities=cfg.input_modalities,
-                    output_modalities=cfg.output_modalities,
-                    quantization=cfg.quantization,
-                    context_length=cfg.context_length,
-                    max_output_length=cfg.max_output_length,
-                    pricing=_catalog_pricing(cfg, usd=True),
-                    prices=_catalog_pricing(cfg),
-                    # The catalog lists embedding models beside chat models with
-                    # the same modality defaults; this is the one signal a client
-                    # has that the model answers /v1/embeddings, not chat.
-                    supported_features=["embeddings"],
-                    on_demand=cfg.on_demand,
-                )
-            )
+            models.append(_embedding_model_item(cfg))
 
     return ModelList(data=models)
 
