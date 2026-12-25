@@ -99,7 +99,7 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
                         "project_id": ctx.get(context.PROJECT_ID) or None,
                         "day": day,
                         "amount": amount_micro,
-                        "request_id": ctx.get(context.REQUEST_ID) or None,
+                        "request_id": ctx.get("request_id") or None,
                     }
                 )
             else:

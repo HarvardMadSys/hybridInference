@@ -3284,3 +3284,86 @@ def test_strict_verdict_boundaries_raw_event_separation_and_warmup_drain(
     assert drain_fail_res["accounted"] is False and drain_fail_res["complete"] is False
     assert "events" not in drain_fail_res["load"]["mock"]
     assert drain_fail_res["evidence"]["mock_events_file"] == "run_fail_mock_events.json"
+
+
+@pytest.mark.unit
+def test_probe_install_records_full_ledger_charge_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real probe.install hooks SpendLedger.record and captures user/key/project/day/amount/request_id."""
+    import asyncio
+    from decimal import Decimal
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from benchmark.common import probe
+    from serving import spend_ledger
+    from serving.servers import auth
+    from serving.servers.routers.completions_cost import CostTracker
+    from serving.servers.routers.completions_logging import CompletionsLogger
+    from serving.shared_spend import ledger as shared_spend_ledger
+    from serving.shared_spend.store import SharedSpendStore
+    from serving.storage.pools import DatabaseBusyError
+    from serving.storage.postgres_log import PostgresLogStore
+    from serving.storage.postgres_operational import PostgresOperationalStore
+    from serving.utils import context as req_ctx
+
+    # Save & restore patched methods so test isolation stays spotless.
+    originals = [
+        (auth, "_authenticate_by_api_key", auth._authenticate_by_api_key),
+        (auth, "_gate", auth._gate),
+        (spend_ledger.SpendCheck, "reserve", spend_ledger.SpendCheck.reserve),
+        (
+            PostgresOperationalStore,
+            "increment_user_costs",
+            PostgresOperationalStore.increment_user_costs,
+        ),
+        (SharedSpendStore, "settle", SharedSpendStore.settle),
+        (PostgresLogStore, "log_request", PostgresLogStore.log_request),
+        (PostgresLogStore, "log_requests", PostgresLogStore.log_requests),
+        (CostTracker, "charge", CostTracker.charge),
+        (spend_ledger.SpendLedger, "record", spend_ledger.SpendLedger.record),
+        (
+            shared_spend_ledger.SharedSpendLedger,
+            "record",
+            shared_spend_ledger.SharedSpendLedger.record,
+        ),
+        (CompletionsLogger, "schedule_log", CompletionsLogger.schedule_log),
+    ]
+    for obj, attr, orig in originals:
+        monkeypatch.setattr(obj, attr, orig)
+
+    app = FastAPI()
+    app.add_exception_handler(DatabaseBusyError, lambda _req, _exc: None)
+    probe.install(app, detail=True, skip_log=False)
+
+    class _DummyStore:
+        async def increment_user_costs(self, _items: Any) -> None:
+            return None
+
+    ledger = spend_ledger.SpendLedger(_DummyStore())
+    monkeypatch.setattr(ledger, "_start_write", lambda: None)
+
+    with req_ctx.push(
+        client_request_id="probe-cid-1",
+        request_id="srv-probe-1",
+        project_id="proj-live",
+    ):
+        ledger.record("alice", Decimal("0.000017"), api_key_id=42)
+
+    client = TestClient(app)
+    resp = client.get("/__bench__/samples")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["unattributed_charges"] == 0
+    rec_list = body["charges"]["probe-cid-1"]
+    assert len(rec_list) == 1
+    entry = rec_list[0]
+    assert entry["user_id"] == "alice"
+    assert entry["api_key_id"] == 42
+    assert entry["project_id"] == "proj-live"
+    assert entry["amount"] == 17
+    assert entry["request_id"] == "srv-probe-1"
+    assert len(entry["day"]) == 10 and entry["day"][4] == "-" and entry["day"][7] == "-"
+    assert asyncio.iscoroutinefunction(PostgresLogStore.log_request)
