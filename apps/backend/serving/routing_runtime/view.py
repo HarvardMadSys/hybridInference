@@ -692,7 +692,8 @@ def resolve_active_live_routing_table(
             return None
     reconciler = getattr(app_services, "routing_reconciler", None)
     is_active = (
-        bool(getattr(reconciler, "_initial_seed_completed", False))
+        bool(getattr(live_table, "initial_seed_completed", False))
+        or bool(getattr(reconciler, "_initial_seed_completed", False))
         or live_table.has_published_history
         or live_table.has_any_bundle()
     )
@@ -806,7 +807,11 @@ def log_published_route_weight_divergence(
     live_table: LiveRoutingTable | None = None,
 ) -> None:
     """Log weight-divergence warnings across all published chat models."""
-    if live_table is not None and (live_table.has_published_history or live_table.has_any_bundle()):
+    if live_table is not None and (
+        bool(getattr(live_table, "initial_seed_completed", False))
+        or live_table.has_published_history
+        or live_table.has_any_bundle()
+    ):
         for bundle in live_table.all_bundles().values():
             if bundle.model_type == "embedding" or live_table.is_model_retired(bundle.model_id):
                 continue

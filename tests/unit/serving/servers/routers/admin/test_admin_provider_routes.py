@@ -387,7 +387,6 @@ async def test_nimbus_fixed_remote_rejects_resource_candidates(admin_client, rou
     owner = _live_router(services, model_id)
     try:
         assert owner.cloud_routewise_router is None
-        assert _live_router(services, model_id) is owner
         assert await owner.start() is False
         listed = (
             await client.get(f"/admin/routing/provider-routes/{model_id}", headers=AUTH)
@@ -405,6 +404,8 @@ async def test_nimbus_fixed_remote_rejects_resource_candidates(admin_client, rou
             f"{route_type} routes on a nimbus model require RouteWise on its remote pool "
             "(router_params.routewise)"
         )
+        assert _live_router(services, model_id) is owner
+        assert not services.live_routing_table.is_router_retired(owner)
         verify.assert_not_awaited()
         op_store.upsert_provider_route_candidate.assert_not_awaited()
     finally:
@@ -567,11 +568,11 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
     engine.config.admission_json_formats = True
     _resync_catalog_seeds(services)
     await services.routing_reconciler.reconcile_model(model_id, op_store=op_store)
-    owner = _live_router(services, model_id)
-    inner = owner.cloud_routewise_router
+    initial_owner = _live_router(services, model_id)
+    initial_inner = initial_owner.cloud_routewise_router
     try:
-        assert _live_router(services, model_id) is owner
-        assert inner._operational_store is op_store
+        assert initial_inner is not None
+        assert initial_inner._operational_store is op_store
         route_url = f"/admin/routing/provider-routes/{model_id}"
         before = (await client.get(route_url, headers=AUTH)).json()
         assert before["strategy"] == "nimbus"
@@ -599,8 +600,12 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         assert added_config.admission_json_formats is False
         assert added_config.admission_lease_socket is None
         assert row["route_type"] == route_type
-        owner = _live_router(services, model_id)
-        inner = owner.cloud_routewise_router
+        published_owner = _live_router(services, model_id)
+        assert published_owner is not initial_owner
+        assert services.live_routing_table.is_router_retired(initial_owner)
+        inner = published_owner.cloud_routewise_router
+        assert inner is not None
+        assert inner._operational_store is op_store
         assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
         if route_type == "quota":
             assert next(iter(inner.quota_pools.values())).consume()

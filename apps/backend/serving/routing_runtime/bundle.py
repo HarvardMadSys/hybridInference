@@ -125,7 +125,6 @@ class _BundleLease:
         """Associate an active stream wrapper with this lease for graceful shutdown abort."""
         if not self._released:
             self._streams.add(stream_wrapper)
-            self.bind_current_task()
 
     def shutdown_force_close_event(self) -> asyncio.Event:
         """Return an event signaled only when Stage-3 shutdown force-interrupts wedged closes."""
@@ -571,6 +570,7 @@ class LiveRoutingTable:
     _retiring_bundles: set[PublishedModelBundle] = field(default_factory=set)
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _generation_seq: int = field(default=0, init=False, repr=False)
+    _initial_seed_completed: bool = field(default=False, init=False, repr=False)
     _model_generations: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _retired_models: set[str] = field(default_factory=set, init=False, repr=False)
     _retired_routers: weakref.WeakSet[Any] = field(
@@ -1067,6 +1067,17 @@ class LiveRoutingTable:
         """Return the monotonic publication/retirement generation for *canonical_model_id*."""
         with self._lock:
             return self._model_generations.get(canonical_model_id, 0)
+
+    @property
+    def initial_seed_completed(self) -> bool:
+        """Return whether initial catalog seeding has completed on this table."""
+        with self._lock:
+            return self._initial_seed_completed
+
+    def mark_initial_seed_completed(self) -> None:
+        """Record that initial catalog seeding has completed, even if zero bundles were published."""
+        with self._lock:
+            self._initial_seed_completed = True
 
     @property
     def has_published_history(self) -> bool:

@@ -174,6 +174,15 @@ def _collect_routewise_routers(
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
+def _is_live_routing_table_active(live_routing_table: Any | None) -> bool:
+    """Return whether *live_routing_table* has completed seeding or holds publication state."""
+    return live_routing_table is not None and (
+        bool(getattr(live_routing_table, "initial_seed_completed", False))
+        or live_routing_table.has_published_history
+        or live_routing_table.has_any_bundle()
+    )
+
+
 def _collect_routewise_from_published(
     live_routing_table: Any,
     model_router_registry: ModelRouterRegistry,
@@ -181,6 +190,7 @@ def _collect_routewise_from_published(
     managed_routers: list[ManagedRouter],
 ) -> tuple[list[RouteWiseRouter], dict[int, set[str]], dict[int, dict[str, str]]]:
     """Collect active RouteWise routers after cold-start reconciliation without resurrecting retired models."""
+    live_table_active = _is_live_routing_table_active(live_routing_table)
     published_bundles = live_routing_table.all_bundles()
     routewise_routers: list[RouteWiseRouter] = []
     routewise_ids: set[int] = set()
@@ -193,21 +203,28 @@ def _collect_routewise_from_published(
     for bundle in published_bundles.values():
         aliases_by_model[bundle.model_id] = list(bundle.aliases)
 
-    # Drop any router belonging to a model retired or left unpublished (staged)
-    # during cold-start reconciliation so uncalibrated staged routers are never started.
-    inactive_bundle_routers = {
-        id(bundle.router)
-        for bundle in published_bundles.values()
-        if bundle.model_type == "embedding"
-        or live_routing_table.is_model_retired(bundle.model_id)
-        or not getattr(bundle.route, "published", True)
-    }
-    managed_routers[:] = [
-        r
-        for r in managed_routers
-        if not live_routing_table.is_router_retired(r) and id(r) not in inactive_bundle_routers
-    ]
-    managed_ids = {id(existing) for existing in managed_routers}
+    if live_table_active:
+        # Once seeding has completed, managed_routers is derived solely from active
+        # published bundles so unserved zero-weight catalog models, staged routes,
+        # and unbundled registry-only instances are never replayed or started.
+        managed_routers.clear()
+        managed_ids: set[int] = set()
+    else:
+        # Unseeded static-injection fallback: keep non-retired pre-collected routers
+        # while dropping any belonging to embedding, retired, or staged bundles.
+        inactive_bundle_routers = {
+            id(bundle.router)
+            for bundle in published_bundles.values()
+            if bundle.model_type == "embedding"
+            or live_routing_table.is_model_retired(bundle.model_id)
+            or not getattr(bundle.route, "published", True)
+        }
+        managed_routers[:] = [
+            r
+            for r in managed_routers
+            if not live_routing_table.is_router_retired(r) and id(r) not in inactive_bundle_routers
+        ]
+        managed_ids = {id(existing) for existing in managed_routers}
 
     for bundle in published_bundles.values():
         if (
@@ -217,18 +234,23 @@ def _collect_routewise_from_published(
         ):
             continue
         owner = bundle.router
-        routewise_router = routewise_router_for(owner)
-        if bundle.strategy not in ("routewise", "nimbus") and routewise_router is None:
+        if live_routing_table.is_router_retired(owner):
             continue
-        if not isinstance(owner, ManagedRouter) or (
-            routewise_router is None
-            and (bundle.strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False))
+        routewise_router = routewise_router_for(owner)
+        if (bundle.strategy in ("routewise", "nimbus") or routewise_router is not None) and (
+            not isinstance(owner, ManagedRouter)
+            or (
+                routewise_router is None
+                and (
+                    bundle.strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False)
+                )
+            )
         ):
             raise _RouteWiseRouterTypeError(
                 f"{bundle.strategy} strategy returned {type(owner).__name__} "
                 f"for model {bundle.model_id!r}"
             )
-        if id(owner) not in managed_ids:
+        if isinstance(owner, ManagedRouter) and id(owner) not in managed_ids:
             managed_routers.append(owner)
             managed_ids.add(id(owner))
         if routewise_router is None:
@@ -246,63 +268,64 @@ def _collect_routewise_from_published(
             routewise_routers.append(routewise_router)
             routewise_ids.add(rw_id)
 
-    # Fallback ONLY for unseeded models (e.g. unit tests mocking out reconcile_all
-    # or _init_router_and_models); never query registry for a retired model.
-    unseeded_infos = [
-        info
-        for info in model_infos
-        if info.model_id not in published_bundles
-        and not live_routing_table.is_model_retired(info.model_id)
-        and live_routing_table.model_generation(info.model_id) == 0
-    ]
-    if unseeded_infos:
-        (
-            extra_routers,
-            extra_model_ids,
-            extra_donors,
-        ) = _collect_routewise_routers(model_router_registry, unseeded_infos, managed_routers)
-        for rw in extra_routers:
-            if id(rw) not in routewise_ids:
-                routewise_routers.append(rw)
-                routewise_ids.add(id(rw))
-        for rw_id, mids in extra_model_ids.items():
-            model_ids_by_router.setdefault(rw_id, set()).update(mids)
-        for rw_id, overrides in extra_donors.items():
-            donor_overrides_by_router.setdefault(rw_id, {}).update(overrides)
+    if not live_table_active:
+        # Fallback ONLY for unseeded static injection (before initial seeding);
+        # never collect registry-only models once live_routing_table is active.
+        unseeded_infos = [
+            info
+            for info in model_infos
+            if info.model_id not in published_bundles
+            and not live_routing_table.is_model_retired(info.model_id)
+            and live_routing_table.model_generation(info.model_id) == 0
+        ]
+        if unseeded_infos:
+            (
+                extra_routers,
+                extra_model_ids,
+                extra_donors,
+            ) = _collect_routewise_routers(model_router_registry, unseeded_infos, managed_routers)
+            for rw in extra_routers:
+                if id(rw) not in routewise_ids:
+                    routewise_routers.append(rw)
+                    routewise_ids.add(id(rw))
+            for rw_id, mids in extra_model_ids.items():
+                model_ids_by_router.setdefault(rw_id, set()).update(mids)
+            for rw_id, overrides in extra_donors.items():
+                donor_overrides_by_router.setdefault(rw_id, {}).update(overrides)
 
-    configured_ids = set(model_router_registry.configured_model_ids())
-    unseeded_runtime_ids: set[str] = set()
-    for candidate_mid in set(model_router_registry.registered_models()) - configured_ids:
-        if (
-            candidate_mid in published_bundles
-            or live_routing_table.is_model_retired(candidate_mid)
-            or live_routing_table.model_generation(candidate_mid) > 0
-        ):
-            continue
-        strat_name = model_router_registry.get_router_name(candidate_mid)
-        if strat_name == "routewise":
-            unseeded_runtime_ids.add(candidate_mid)
-            continue
-        cand_owner = model_router_registry.get_router(candidate_mid)
-        if routewise_router_for(cand_owner) is not None or (
-            getattr(cand_owner, "uses_cloud_routewise", False) is True
-        ):
-            unseeded_runtime_ids.add(candidate_mid)
-    if unseeded_runtime_ids:
-        (
-            runtime_routewise_routers,
-            runtime_routewise_model_ids_by_router,
-        ) = _collect_routewise_runtime_routers(
-            model_router_registry,
-            unseeded_runtime_ids,
-            managed_routers,
-        )
-        for router_obj in runtime_routewise_routers:
-            if id(router_obj) not in routewise_ids:
-                routewise_routers.append(router_obj)
-                routewise_ids.add(id(router_obj))
-        for router_id, model_ids in runtime_routewise_model_ids_by_router.items():
-            model_ids_by_router.setdefault(router_id, set()).update(model_ids)
+        configured_ids = set(model_router_registry.configured_model_ids())
+        unseeded_runtime_ids: set[str] = set()
+        for candidate_mid in set(model_router_registry.registered_models()) - configured_ids:
+            if (
+                candidate_mid in published_bundles
+                or live_routing_table.is_model_retired(candidate_mid)
+                or live_routing_table.model_generation(candidate_mid) > 0
+            ):
+                continue
+            strat_name = model_router_registry.get_router_name(candidate_mid)
+            if strat_name == "routewise":
+                unseeded_runtime_ids.add(candidate_mid)
+                continue
+            cand_owner = model_router_registry.get_router(candidate_mid)
+            if routewise_router_for(cand_owner) is not None or (
+                getattr(cand_owner, "uses_cloud_routewise", False) is True
+            ):
+                unseeded_runtime_ids.add(candidate_mid)
+        if unseeded_runtime_ids:
+            (
+                runtime_routewise_routers,
+                runtime_routewise_model_ids_by_router,
+            ) = _collect_routewise_runtime_routers(
+                model_router_registry,
+                unseeded_runtime_ids,
+                managed_routers,
+            )
+            for router_obj in runtime_routewise_routers:
+                if id(router_obj) not in routewise_ids:
+                    routewise_routers.append(router_obj)
+                    routewise_ids.add(id(router_obj))
+            for router_id, model_ids in runtime_routewise_model_ids_by_router.items():
+                model_ids_by_router.setdefault(router_id, set()).update(model_ids)
 
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
@@ -552,8 +575,10 @@ async def _apply_cached_routewise_model_settings(
             canonical_model_id = bundle.model_id
             if (
                 canonical_model_id in seen_models
+                or bundle.model_type == "embedding"
                 or live_routing_table.is_model_retired(canonical_model_id)
                 or not getattr(bundle.route, "published", True)
+                or live_routing_table.is_router_retired(bundle.router)
             ):
                 continue
             seen_models.add(canonical_model_id)
@@ -577,39 +602,43 @@ async def _apply_cached_routewise_model_settings(
                     exc_info=True,
                 )
 
-    model_ids = [*registry.configured_model_ids(), *registry.registered_models()]
-    for model_id in model_ids:
-        canonical_model_id = registry.canonical_model_id(model_id)
-        if canonical_model_id in seen_models:
-            continue
-        if live_routing_table is not None and (
-            live_routing_table.is_model_retired(canonical_model_id)
-            or live_routing_table.model_generation(canonical_model_id) > 0
-        ):
-            continue
-        seen_models.add(canonical_model_id)
-        try:
-            async with transition_locks.setdefault(canonical_model_id, asyncio.Lock()):
-                router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-                if router_obj is None:
-                    continue
-                await apply_routewise_settings_to_router(
-                    resolver,
-                    registry,
+    live_table_active = _is_live_routing_table_active(live_routing_table)
+    if not live_table_active:
+        model_ids = [*registry.configured_model_ids(), *registry.registered_models()]
+        for model_id in model_ids:
+            canonical_model_id = registry.canonical_model_id(model_id)
+            if canonical_model_id in seen_models:
+                continue
+            if live_routing_table is not None and (
+                live_routing_table.is_model_retired(canonical_model_id)
+                or live_routing_table.model_generation(canonical_model_id) > 0
+            ):
+                continue
+            seen_models.add(canonical_model_id)
+            try:
+                async with transition_locks.setdefault(canonical_model_id, asyncio.Lock()):
+                    router_obj = routewise_router_for(
+                        registry.get_cached_router(canonical_model_id)
+                    )
+                    if router_obj is None:
+                        continue
+                    await apply_routewise_settings_to_router(
+                        resolver,
+                        registry,
+                        canonical_model_id,
+                        router_obj,
+                    )
+            except Exception as exc:
+                # One unhealthy router must not prevent other models from
+                # converging. Re-raise after the batch so the caller still knows
+                # that not every router has its settings.
+                if first_error is None:
+                    first_error = exc
+                logger.warning(
+                    "Failed to apply per-model RouteWise settings model=%s",
                     canonical_model_id,
-                    router_obj,
+                    exc_info=True,
                 )
-        except Exception as exc:
-            # One unhealthy router must not prevent other models from
-            # converging. Re-raise after the batch so the caller still knows
-            # that not every router has its settings.
-            if first_error is None:
-                first_error = exc
-            logger.warning(
-                "Failed to apply per-model RouteWise settings model=%s",
-                canonical_model_id,
-                exc_info=True,
-            )
     if first_error is not None:
         raise first_error
 
@@ -1009,7 +1038,7 @@ def _load_auto_mode(
             if live_routing_table is not None
             else getattr(routing_reconciler, "live_table", None)
         )
-        if table is not None and (table.all_bundles() or table.has_published_history):
+        if _is_live_routing_table_active(table):
             snapshot = (
                 routing_reconciler.readonly_snapshot()
                 if routing_reconciler is not None
@@ -2171,7 +2200,7 @@ async def initialize() -> AppServices:
     pricing_sync = None
     boot_snapshot = (
         services.routing_reconciler.readonly_snapshot()
-        if (live_routing_table.all_bundles() or live_routing_table.has_published_history)
+        if _is_live_routing_table_active(live_routing_table)
         else None
     )
     source_models = (
@@ -2198,7 +2227,11 @@ async def initialize() -> AppServices:
     startup_managed: list[ManagedRouter] = []
     seen_managed_ids: set[int] = set()
     for bundle in live_routing_table.all_bundles().values():
-        if bundle.model_type == "embedding" or live_routing_table.is_model_retired(bundle.model_id):
+        if (
+            bundle.model_type == "embedding"
+            or live_routing_table.is_model_retired(bundle.model_id)
+            or not getattr(bundle.route, "published", True)
+        ):
             continue
         bundle_router = bundle.router
         if (
@@ -2208,12 +2241,13 @@ async def initialize() -> AppServices:
         ):
             seen_managed_ids.add(id(bundle_router))
             startup_managed.append(bundle_router)
-    for extra_router in managed_routers:
-        if id(extra_router) not in seen_managed_ids and not live_routing_table.is_router_retired(
-            extra_router
-        ):
-            seen_managed_ids.add(id(extra_router))
-            startup_managed.append(extra_router)
+    if not _is_live_routing_table_active(live_routing_table):
+        for extra_router in managed_routers:
+            if id(
+                extra_router
+            ) not in seen_managed_ids and not live_routing_table.is_router_retired(extra_router):
+                seen_managed_ids.add(id(extra_router))
+                startup_managed.append(extra_router)
     services.managed_routers = startup_managed
 
     for managed_router in list(startup_managed):
@@ -2582,6 +2616,23 @@ async def shutdown(services: AppServices) -> None:
         await spend_ledger.flush_all(timeout=_COST_COUNTER_FLUSH_SECONDS)
     except Exception as exc:
         logger.error(f"Cost counter flush failed: {exc}")
+
+    # Drain detached DB persistence tasks (interrupted /v1/responses saves and
+    # rejection logs) before closing stores and database pools.
+    from serving.observability import detached_tasks
+
+    try:
+        drained_detached = await detached_tasks.drain(
+            names=("responses_save", "rejection_log"),
+            timeout=_COST_COUNTER_FLUSH_SECONDS,
+        )
+        if not drained_detached:
+            logger.warning(
+                "Proceeding with pool teardown after bounded detached-task drain; remaining: %s",
+                detached_tasks.pending(),
+            )
+    except Exception as exc:
+        logger.error(f"Detached persistence tasks drain failed: {exc}")
 
     # Phase 2 (continued): release catalog seed strong references, retire idle
     # bundles, stop idle routers (deduplicating published and startup-unbundled

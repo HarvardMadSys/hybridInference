@@ -916,11 +916,12 @@ class ChatStream:
             finally:
                 self._release_stream_lease()
 
-    async def _session_stream(self) -> AsyncIterator[StreamChunk]:
-        stream_lease = getattr(self, "_stream_lease", None)
-        bind_task = getattr(stream_lease, "bind_current_task", None)
-        if callable(bind_task):
-            bind_task()
+    async def _session_stream(self, *, bind_task: bool = True) -> AsyncIterator[StreamChunk]:
+        if bind_task:
+            stream_lease = getattr(self, "_stream_lease", None)
+            bind_current = getattr(stream_lease, "bind_current_task", None)
+            if callable(bind_current):
+                bind_current()
         try:
             async with contextlib.aclosing(self.session.stream(self.adapter_chunks)) as stream:
                 async for item in stream:
@@ -928,9 +929,9 @@ class ChatStream:
         finally:
             self._release_stream_lease()
 
-    def session_stream(self) -> AsyncIterator[StreamChunk]:
+    def session_stream(self, *, bind_task: bool = True) -> AsyncIterator[StreamChunk]:
         """The session's structured items from the start, for a forced (buffered) stream."""
-        return self._session_stream()
+        return self._session_stream(bind_task=bind_task)
 
     async def close_if_unstarted(self) -> None:
         """Close a stream read ahead whose response body never started; else nothing.
@@ -998,7 +999,7 @@ async def _render_chat_stream(
 ) -> Response:
     if stream.buffered:
         keepalive_gen = _streaming_response_with_keepalive(
-            stream.session_stream(),
+            stream.session_stream(bind_task=False),
             request_id=stream.request_id,
             model=stream.model,
             request_headers=stream.request_headers,

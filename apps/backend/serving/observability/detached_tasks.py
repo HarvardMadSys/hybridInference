@@ -18,7 +18,7 @@ from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Collection, Coroutine
 
 _PENDING: dict[asyncio.Task[Any], str] = {}
 
@@ -44,6 +44,47 @@ def _forget(task: asyncio.Task[Any]) -> None:
 def pending() -> dict[str, int]:
     """How many registered tasks are still running, by name."""
     return dict(Counter(name for task, name in _PENDING.items() if not task.done()))
+
+
+async def drain(
+    *,
+    names: Collection[str] | None = None,
+    timeout: float = 5.0,
+) -> bool:
+    """Wait up to *timeout* seconds for matching detached tasks on the current loop to finish.
+
+    Cancels any matching tasks still pending when the budget expires so downstream pool
+    teardown never hangs indefinitely. Returns ``True`` if all matching tasks finished cleanly.
+    """
+    loop = asyncio.get_running_loop()
+    allowed = frozenset(names) if names is not None else None
+    deadline = loop.time() + max(0.0, float(timeout))
+
+    def _matching() -> list[asyncio.Task[Any]]:
+        return [
+            task
+            for task, task_name in list(_PENDING.items())
+            if not task.done()
+            and task.get_loop() is loop
+            and (allowed is None or task_name in allowed)
+        ]
+
+    while True:
+        tasks = _matching()
+        if not tasks:
+            return True
+        remaining = deadline - loop.time()
+        if remaining <= 0.0:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks, timeout=0.1)
+            return False
+        _, still_pending = await asyncio.wait(tasks, timeout=remaining)
+        if still_pending:
+            for task in still_pending:
+                task.cancel()
+            await asyncio.wait(still_pending, timeout=0.1)
+            return False
 
 
 def rejection_log(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:

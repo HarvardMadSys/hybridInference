@@ -199,12 +199,20 @@ class AppServices:
             )
         if isinstance(self.router, FixedRouter):
             self.router.dispatch_gate = self.live_routing_table.security_gate
-        if (
-            self.routewise_settings_resolver is not None
-            and getattr(self.routewise_settings_resolver, "_live_table", None) is None
-            and hasattr(self.routewise_settings_resolver, "attach_live_table")
+        if self.routewise_settings_resolver is not None and hasattr(
+            self.routewise_settings_resolver, "attach_live_table"
         ):
-            self.routewise_settings_resolver.attach_live_table(self.live_routing_table)
+            existing_table = getattr(self.routewise_settings_resolver, "_live_table", None)
+            if existing_table is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    self.live_routing_table,
+                    app_services=self,
+                )
+            elif getattr(self.routewise_settings_resolver, "_app_services", None) is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    existing_table,
+                    app_services=self,
+                )
 
     @property
     def security_gate(self) -> RoutingSecurityGate:

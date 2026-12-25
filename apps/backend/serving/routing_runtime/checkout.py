@@ -75,8 +75,8 @@ class _BoundLeaseScope:
         self._lease = lease
 
     def push_context(self) -> AbstractContextManager[None]:
-        """Push the bound lease into ``req_ctx`` for synchronous or awaited dispatch."""
-        return req_ctx.push_bundle_lease(self._lease)
+        """Push the bound lease into ``req_ctx`` without binding helper tasks as lease owners."""
+        return req_ctx.push_bundle_lease(self._lease, bind_task=False)
 
     def wrap_stream(self, stream: Any) -> Any:
         """Wrap *stream* so each step executes with the bound lease in ``req_ctx``."""

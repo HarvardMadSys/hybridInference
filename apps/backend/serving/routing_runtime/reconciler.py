@@ -129,7 +129,9 @@ class RoutingReconciler:
                         self._explicit_alias_to_catalog[alias] = item.model_id
         self._retired_catalog_models: set[str] = set()
         self._retired_catalog_aliases: set[str] = set()
-        self._initial_seed_completed: bool = False
+        self._initial_seed_completed: bool = bool(
+            getattr(self.live_table, "initial_seed_completed", False)
+        )
         self._bound_db_keys_lock = threading.Lock()
         self._bound_db_keys_cache: tuple[str, int, frozenset[str]] | None = None
         if seed:
@@ -200,6 +202,7 @@ class RoutingReconciler:
     def seed_from_services(self) -> None:
         """Capture initial boot catalog routes and publish boot bundles into ``LiveRoutingTable``."""
         self._initial_seed_completed = True
+        self.live_table.mark_initial_seed_completed()
         if self._explicit_catalog_inputs is not None:
             shared_router = getattr(self.services, "router", None)
             emb_map = getattr(self.services, "embedding_adapters", None)
@@ -268,7 +271,11 @@ class RoutingReconciler:
                 extra_reserved_canonicals=reserved_canonicals,
             )
             return
-        if not self._initial_seed_completed and not self.live_table.has_published_history:
+        if (
+            not self._initial_seed_completed
+            and not bool(getattr(self.live_table, "initial_seed_completed", False))
+            and not self.live_table.has_published_history
+        ):
             self.seed_from_services()
 
     def _resolve_alias_owner(self, model_id: str) -> str:
