@@ -30,6 +30,9 @@ describe('useFormatter', () => {
       expect(fmt.dateTime(sample, { timeZone: 'UTC' })).toBe(
         sample.toLocaleString(intlLocale, { timeZone: 'UTC' }),
       );
+      expect(fmt.dateTime(sample, { year: undefined, timeZone: 'UTC' })).toBe(
+        sample.toLocaleString(intlLocale, { year: undefined, timeZone: 'UTC' }),
+      );
       expect(fmt.dateTime(sample, { month: 'short', day: 'numeric', timeZone: 'UTC' })).toBe(
         sample.toLocaleString(intlLocale, { month: 'short', day: 'numeric', timeZone: 'UTC' }),
       );
@@ -37,6 +40,13 @@ describe('useFormatter', () => {
       expect(fmt.date(sample, { timeZone: 'UTC' })).toBe(
         sample.toLocaleDateString(intlLocale, { timeZone: 'UTC' }),
       );
+      expect(fmt.date(sample, { year: undefined, timeZone: 'UTC' })).toBe(
+        sample.toLocaleDateString(intlLocale, { year: undefined, timeZone: 'UTC' }),
+      );
+      expect(fmt.date(sample, { hour: 'numeric', timeZone: 'UTC' })).toBe(
+        sample.toLocaleDateString(intlLocale, { hour: 'numeric', timeZone: 'UTC' }),
+      );
+      expect(() => fmt.date(sample, { timeStyle: 'short' })).toThrow(TypeError);
       expect(fmt.date(sample, { year: 'numeric', month: 'short', timeZone: 'UTC' })).toBe(
         sample.toLocaleDateString(intlLocale, { year: 'numeric', month: 'short', timeZone: 'UTC' }),
       );

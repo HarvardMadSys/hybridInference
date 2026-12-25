@@ -84,13 +84,46 @@ describe('cached Intl formatters', () => {
     const buildDisplay = vi.spyOn(Intl, 'DisplayNames').mockImplementation(constructDisplay);
 
     try {
+      const expectedCompact = new NumberFormat('en-US', {
+        notation: 'compact',
+        maximumFractionDigits: 1,
+      });
+      const expectedWhole = new NumberFormat('en-US');
+      const expectedDay = new Date('2026-10-17T00:00:00Z').toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      });
+      const expectedDate = new Date('2026-10-17T08:00:00Z').toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      });
+      const expectedCountry = new DisplayNames(['en'], { type: 'region', fallback: 'none' }).of(
+        'US',
+      );
+      const expectedFrench = new DisplayNames(['en'], { type: 'language', fallback: 'none' }).of(
+        'fr',
+      );
+      const expectedFrenchNative = new DisplayNames(['fr'], {
+        type: 'language',
+        fallback: 'none',
+      }).of('fr');
+
       for (let i = 0; i < 30; i++) {
-        fmtCompact(25_000 + i, 'en-US');
-        fmtWhole(500 + i, 'en-US');
-        fmtDay('2026-10-17', 'en-US');
-        fmtDate('2026-10-17T08:00:00Z', 'en-US');
-        countryName('USA', 'US', 'en');
-        languageName('fr', 'en');
+        expect(fmtCompact(25_000 + i, 'en-US')).toBe(expectedCompact.format(25_000 + i));
+        expect(fmtCompact(-25_000 - i, 'en-US')).toBe(expectedCompact.format(-25_000 - i));
+        expect(fmtCompact(500 + i, 'en-US')).toBe(expectedWhole.format(500 + i));
+        expect(fmtCompact(-500 - i, 'en-US')).toBe(expectedWhole.format(-500 - i));
+        expect(fmtWhole(500 + i, 'en-US')).toBe(expectedWhole.format(500 + i));
+        expect(fmtDay('2026-10-17', 'en-US')).toBe(expectedDay);
+        expect(fmtDate('2026-10-17T08:00:00Z', 'en-US')).toBe(expectedDate);
+        expect(countryName('USA', 'US', 'en')).toBe(expectedCountry);
+        expect(languageName('fr', 'en')).toEqual({
+          name: expectedFrench,
+          native: expectedFrenchNative,
+        });
       }
       expect(fmtDay('not-a-date', 'en-US')).toBe('Invalid Date');
       expect(fmtDate('not-a-date', 'en-US')).toBe('Invalid Date');
@@ -102,6 +135,87 @@ describe('cached Intl formatters', () => {
     } finally {
       buildNumber.mockRestore();
       buildDate.mockRestore();
+      buildDisplay.mockRestore();
+    }
+  });
+
+  it.each<[string, string]>([
+    ['en-US', 'en'],
+    ['zh-CN', 'zh'],
+  ])(
+    'matches native Intl output for %s across compact, whole, dates, and names',
+    (locale, shortLocale) => {
+      const expectedCompact = new Intl.NumberFormat(locale, {
+        notation: 'compact',
+        maximumFractionDigits: 1,
+      });
+      const expectedWhole = new Intl.NumberFormat(locale);
+      expect(fmtCompact(9_999.4, locale)).toBe(expectedWhole.format(9_999));
+      expect(fmtCompact(-9_999.4, locale)).toBe(expectedWhole.format(-9_999));
+      expect(fmtCompact(25_400, locale)).toBe(expectedCompact.format(25_400));
+      expect(fmtCompact(-25_400, locale)).toBe(expectedCompact.format(-25_400));
+      expect(fmtWhole(12_345, locale)).toBe(expectedWhole.format(12_345));
+      expect(fmtWhole(-12_345, locale)).toBe(expectedWhole.format(-12_345));
+      expect(fmtDay('2026-10-17', locale)).toBe(
+        new Date('2026-10-17T00:00:00Z').toLocaleDateString(locale, {
+          month: 'short',
+          day: 'numeric',
+          timeZone: 'UTC',
+        }),
+      );
+      expect(fmtDate('2026-10-17T08:00:00Z', locale)).toBe(
+        new Date('2026-10-17T08:00:00Z').toLocaleDateString(locale, {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+          timeZone: 'UTC',
+        }),
+      );
+      const regionNames = new Intl.DisplayNames([shortLocale], {
+        type: 'region',
+        fallback: 'none',
+      });
+      const langNames = new Intl.DisplayNames([shortLocale], {
+        type: 'language',
+        fallback: 'none',
+      });
+      const frenchNative = new Intl.DisplayNames(['fr'], {
+        type: 'language',
+        fallback: 'none',
+      }).of('fr');
+      expect(countryName('USA', 'US', shortLocale)).toBe(regionNames.of('US'));
+      expect(countryName('ZZZ', null, shortLocale)).toBe('ZZZ');
+      expect(languageName('fr', shortLocale)).toEqual({
+        name: langNames.of('fr'),
+        native: frenchNative,
+      });
+      expect(languageName('en', 'en')).toEqual({
+        name: new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' }).of('en'),
+        native: null,
+      });
+    },
+  );
+
+  it('caches null for invalid DisplayNames locales and isolates invalid codes', () => {
+    const DisplayNames = Intl.DisplayNames;
+    function constructDisplay(locales: Intl.LocalesArgument, options: Intl.DisplayNamesOptions) {
+      return new DisplayNames(locales, options);
+    }
+    const buildDisplay = vi.spyOn(Intl, 'DisplayNames').mockImplementation(constructDisplay);
+
+    try {
+      for (let i = 0; i < 5; i++) {
+        expect(countryName('USA', 'US', 'invalid_locale_tag!')).toBe('USA');
+      }
+      // Invalid locale failed once and was cached as null.
+      expect(buildDisplay).toHaveBeenCalledTimes(1);
+
+      const expectedDe = new DisplayNames(['de'], { type: 'region', fallback: 'none' }).of('US');
+      expect(countryName('BAD', '!!!', 'de')).toBe('BAD');
+      expect(countryName('USA', 'US', 'de')).toBe(expectedDe);
+      // One more constructor call for 'de'; the invalid code error did not poison it.
+      expect(buildDisplay).toHaveBeenCalledTimes(2);
+    } finally {
       buildDisplay.mockRestore();
     }
   });

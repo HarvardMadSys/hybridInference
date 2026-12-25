@@ -21,6 +21,13 @@ const DEFAULT_DATE_TIME_OPTIONS: Readonly<Intl.DateTimeFormatOptions> = {
   second: 'numeric',
 };
 
+/** Default date fields matching `Date.prototype.toLocaleDateString(locale)` when date fields are omitted. */
+const DEFAULT_DATE_OPTIONS: Readonly<Intl.DateTimeFormatOptions> = {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+};
+
 const DATE_TIME_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
   'weekday',
   'year',
@@ -35,12 +42,24 @@ const DATE_TIME_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
   'timeStyle',
 ];
 
+const DATE_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
+  'weekday',
+  'year',
+  'month',
+  'day',
+  'dateStyle',
+  'timeStyle',
+];
+
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 const numberFormatters = new Map<string, Intl.NumberFormat>();
 
-function hasExplicitDateTimeFields(options?: Intl.DateTimeFormatOptions): boolean {
+function hasAnyDefinedKey(
+  options: Intl.DateTimeFormatOptions | undefined,
+  keys: ReadonlyArray<keyof Intl.DateTimeFormatOptions>,
+): boolean {
   if (!options) return false;
-  return DATE_TIME_OPTION_KEYS.some((key) => options[key] !== undefined);
+  return keys.some((key) => options[key] !== undefined);
 }
 
 function getDateFormatter(
@@ -48,10 +67,19 @@ function getDateFormatter(
   locale: string,
   options?: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
-  const effective =
-    mode === 'dateTime' && !hasExplicitDateTimeFields(options)
-      ? { ...DEFAULT_DATE_TIME_OPTIONS, ...options }
-      : options;
+  let effective = options;
+  if (mode === 'dateTime') {
+    if (!hasAnyDefinedKey(options, DATE_TIME_OPTION_KEYS)) {
+      effective = { ...options, ...DEFAULT_DATE_TIME_OPTIONS };
+    }
+  } else {
+    if (options?.timeStyle !== undefined) {
+      throw new TypeError("Invalid option 'timeStyle' for date-only formatting");
+    }
+    if (!hasAnyDefinedKey(options, DATE_OPTION_KEYS)) {
+      effective = { ...options, ...DEFAULT_DATE_OPTIONS };
+    }
+  }
   const key = `${mode} ${locale} ${effective ? JSON.stringify(effective) : ''}`;
   let formatter = dateFormatters.get(key);
   if (!formatter) {

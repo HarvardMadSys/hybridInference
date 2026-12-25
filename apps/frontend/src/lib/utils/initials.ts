@@ -4,8 +4,9 @@ let cachedSegmenter: Intl.Segmenter | undefined;
 function getSegmenter(): Intl.Segmenter | undefined {
   if (typeof Intl.Segmenter !== 'function') return undefined;
   if (cachedSegmenterCtor !== Intl.Segmenter || !cachedSegmenter) {
+    const segmenter = new Intl.Segmenter();
     cachedSegmenterCtor = Intl.Segmenter;
-    cachedSegmenter = new Intl.Segmenter();
+    cachedSegmenter = segmenter;
   }
   return cachedSegmenter;
 }
