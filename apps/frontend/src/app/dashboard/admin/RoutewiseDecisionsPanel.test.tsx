@@ -49,15 +49,12 @@ const emptyDecisions: RoutewiseDecisionsResponse = {
   range: '24h',
   bucket_seconds: 3600,
   total_requests: 0,
-  unattributed_requests: 0,
-  lp_status_counts: {},
   selection_share: [],
   hedge_summary: {
     hedged: 0,
     hedge_rate: 0,
     backup_won: 0,
     backup_win_rate: 0,
-    median_hedge_delay_ms: null,
   },
   buckets: [],
 };
@@ -67,8 +64,6 @@ const decisions: RoutewiseDecisionsResponse = {
   range: '24h',
   bucket_seconds: 3600,
   total_requests: 20,
-  unattributed_requests: 2,
-  lp_status_counts: { optimal: 20 },
   selection_share: [
     { endpoint: 'minimax-fast:openrouter[wandb]-api', provider_type: 'on_demand', count: 10 },
     {
@@ -83,7 +78,6 @@ const decisions: RoutewiseDecisionsResponse = {
     hedge_rate: 0.2,
     backup_won: 2,
     backup_win_rate: 0.5,
-    median_hedge_delay_ms: 975,
   },
   buckets: [
     {

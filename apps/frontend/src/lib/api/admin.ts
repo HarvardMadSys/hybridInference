@@ -4110,14 +4110,12 @@ export interface RoutewiseDecisionBucket {
 }
 
 // Window-level hedge KPIs. hedge_rate is over all requests; backup_win_rate is
-// over hedged requests. median_hedge_delay_ms is null when no hedged rows carry
-// a delay sample.
+// over hedged requests.
 export interface RoutewiseHedgeSummary {
   hedged: number;
   hedge_rate: number;
   backup_won: number;
   backup_win_rate: number;
-  median_hedge_delay_ms: number | null;
 }
 
 export interface RoutewiseDecisionsResponse {
@@ -4125,8 +4123,6 @@ export interface RoutewiseDecisionsResponse {
   range: RoutewiseDecisionsRange;
   bucket_seconds: number;
   total_requests: number;
-  unattributed_requests: number;
-  lp_status_counts: Record<string, number>;
   selection_share: RoutewiseSelectionShareItem[];
   hedge_summary: RoutewiseHedgeSummary;
   buckets: RoutewiseDecisionBucket[];

@@ -46,7 +46,6 @@ def op_store():
     store.update_project = AsyncMock(return_value=dict(_ROW))
     store.archive_project = AsyncMock(return_value=2)
     store.get_project_spend = AsyncMock(return_value=(1.5, 10.0))
-    store.count_project_keys = AsyncMock(return_value=3)
     store.get_account_budgets = AsyncMock(return_value=(100.0, 500.0))
     return store
 

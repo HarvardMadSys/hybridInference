@@ -486,7 +486,6 @@ function project(overrides: Partial<Project> = {}): Project {
     max_concurrent_requests: null,
     spent_today_usd: 0,
     spent_month_usd: 0,
-    key_count: 0,
     created_at: '2026-11-01T00:00:00Z',
     ...overrides,
   };
@@ -519,7 +518,7 @@ describe('ApiKeyManager and projects', () => {
   });
 
   it('groups keys under their projects once there is more than one', () => {
-    mockProjects([project({ key_count: 1 }), CI]);
+    mockProjects([project(), CI]);
     mockKeys([
       makeItem({ key_prefix: 'hyi-aaaaaaaa', name: 'laptop', project_id: 'proj_default' }),
       makeItem({ key_prefix: 'hyi-bbbbbbbb', name: 'runner', project_id: 'proj_ci' }),

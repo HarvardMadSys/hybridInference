@@ -1445,10 +1445,6 @@ class OperationalStore(ABC):
         """:meth:`get_project_spend` in the native ledger amount."""
 
     @abstractmethod
-    async def count_project_keys(self, project_id: str) -> int:
-        """Return how many active keys the project holds."""
-
-    @abstractmethod
     async def get_account_budgets(self, user_id: str) -> tuple[float, float | None]:
         """Return ``(daily, monthly)`` ceilings for the account, monthly None when unset.
 

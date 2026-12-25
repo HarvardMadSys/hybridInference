@@ -614,7 +614,6 @@ export interface Project {
   max_concurrent_requests?: number | null;
   spent_today_usd: number;
   spent_month_usd: number;
-  key_count: number;
   created_at: string;
   /** The ledger currency of the native amounts below, on a non-USD ledger. */
   currency?: 'USD' | 'CNY';

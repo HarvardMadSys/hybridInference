@@ -2327,15 +2327,12 @@ class RoutewiseHedgeSummary(BaseModel):
     ``hedge_rate`` is that count over ``total_requests`` (0.0 when there are no
     requests). ``backup_won`` counts hedged rows the backup leg won and
     ``backup_win_rate`` is that count over ``hedged`` (0.0 when nothing hedged).
-    ``median_hedge_delay_ms`` is the median hedge delay across hedged rows with a
-    non-null delay, or ``None`` when there are no such samples.
     """
 
     hedged: int
     hedge_rate: float
     backup_won: int
     backup_win_rate: float
-    median_hedge_delay_ms: float | None = None
 
 
 class NimbusDecisionBucket(BaseModel):
@@ -2390,8 +2387,6 @@ class RoutewiseDecisionsResponse(BaseModel):
     range: str
     bucket_seconds: int
     total_requests: int
-    unattributed_requests: int
-    lp_status_counts: dict[str, int]
     selection_share: list[RoutewiseSelectionShareItem]
     hedge_summary: RoutewiseHedgeSummary
     buckets: list[RoutewiseDecisionBucket]

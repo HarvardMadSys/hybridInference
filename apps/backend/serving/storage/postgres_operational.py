@@ -3278,15 +3278,6 @@ class PostgresOperationalStore(
             row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
         return dict(row) if row is not None else None
 
-    async def count_project_keys(self, project_id: str) -> int:
-        """Count active keys attached to a project."""
-        async with self._pool.acquire() as conn:
-            count = await conn.fetchval(
-                "SELECT COUNT(*) FROM api_keys WHERE project_id = $1 AND status <> 'revoked'",
-                project_id,
-            )
-        return int(count or 0)
-
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """Read the project's current UTC daily and monthly spend."""
         async with self._pool.acquire() as conn:

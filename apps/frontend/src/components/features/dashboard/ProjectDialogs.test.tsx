@@ -35,7 +35,6 @@ const CI: Project = {
   max_concurrent_requests: 2,
   spent_today_usd: 1.25,
   spent_month_usd: 3,
-  key_count: 1,
   created_at: '2026-11-01T00:00:00Z',
 };
 

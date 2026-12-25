@@ -58,7 +58,7 @@ def _is_duplicate_name(exc: Exception) -> bool:
 
 
 async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectResponse:
-    """A project row as the console API shows it, with its spend and live key count."""
+    """A project row as the console API shows it, with its spend."""
     today, month = await op_store.get_project_spend(row["id"])
     native: dict[str, Any] = {}
     if get_accounting_policy().native:
@@ -82,7 +82,6 @@ async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectRespons
         max_concurrent_requests=row.get("max_concurrent_requests"),
         spent_today_usd=today,
         spent_month_usd=month,
-        key_count=await op_store.count_project_keys(row["id"]),
         created_at=row["created_at"],
         **native,
     )
