@@ -564,20 +564,19 @@ async def _admit_spend(
         raise HTTPException(
             status_code=401, detail="This account is no longer available."
         ) from None
-    if (
+    # SpendCheck.reserve owns replacement. Only update the request's billing context here.
+    if reservation is not None and getattr(reservation, "charge", None) is not None:
+        req_ctx.update({req_ctx.SPEND_RESERVATION: reservation})
+    elif (
         existing_reservation is not None
         and reservation is not None
         and reservation is not existing_reservation
     ):
-        if getattr(reservation, "charge", None) is None:
-            current_ctx = req_ctx.get()
-            if current_ctx.get(req_ctx.SPEND_RESERVATION) is existing_reservation:
-                updated_ctx = dict(current_ctx)
-                updated_ctx.pop(req_ctx.SPEND_RESERVATION, None)
-                req_ctx.set(updated_ctx)
-        existing_reservation.release()
-    if reservation is not None and getattr(reservation, "charge", None) is not None:
-        req_ctx.update({req_ctx.SPEND_RESERVATION: reservation})
+        current_ctx = req_ctx.get()
+        if current_ctx.get(req_ctx.SPEND_RESERVATION) is existing_reservation:
+            updated_ctx = dict(current_ctx)
+            updated_ctx.pop(req_ctx.SPEND_RESERVATION, None)
+            req_ctx.set(updated_ctx)
     if refusal is not None:
         raise _quota_exceeded(
             request,
