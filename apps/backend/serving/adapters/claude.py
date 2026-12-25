@@ -17,8 +17,6 @@ direct ``AnthropicAdapter`` via the ``claude_format`` module.
 from __future__ import annotations
 
 import json
-import time
-import uuid
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -36,19 +34,14 @@ from serving.utils.tokens import dispatched_output_cap
 
 from .base import BaseAdapter
 from .claude_format import (
-    USAGE_EVENTS,
-    ToolCallAccumulator,
-    build_final_usage,
+    ClaudeChatStreamState,
     chat_fields,
     convert_messages,
-    handle_stream_event,
-    is_output_event,
     map_stop_reason,
     parse_response_content,
     parse_usage,
     report_usage_so_far,
 )
-from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
 from .upstream_limiter import (
     UpstreamSlot,
@@ -161,28 +154,11 @@ class ClaudeAdapter(BaseAdapter):
         }
 
         total_content = ""
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_input_tokens = 0
-        cache_creation_input_tokens = 0
-        cache_read_reported = False
-
-        def usage_so_far() -> dict[str, Any]:
-            return build_final_usage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_input_tokens=cache_read_input_tokens,
-                cache_creation_input_tokens=cache_creation_input_tokens,
-                cache_read_reported=cache_read_reported,
-            )
-
-        finish_reason = "stop"
-        accumulator = ToolCallAccumulator()
-        saw_output = False
-        saw_end = False
         # What thinking this stream leaves out may cost: the max_tokens sent.
-        output_cap = dispatched_output_cap(
-            payload, "max_tokens", route_limit=self.config.max_output_length
+        state = ClaudeChatStreamState(
+            output_cap=dispatched_output_cap(
+                payload, "max_tokens", route_limit=self.config.max_output_length
+            )
         )
 
         logger.debug(f"Starting stream to: {loggable_url(endpoint)}")
@@ -217,7 +193,7 @@ class ClaudeAdapter(BaseAdapter):
                 # Accept either a raw JSON line or an SSE 'data: ' prefixed one.
                 raw = line.removeprefix("data: ")
                 if raw.strip() == "[DONE]":
-                    saw_end = True
+                    state.mark_done()
                     break
                 try:
                     chunk_data = json.loads(raw)
@@ -273,21 +249,26 @@ class ClaudeAdapter(BaseAdapter):
 
                     # Extract usage
                     usage_data = chunk_data.get("usage") or {}
-                    input_tokens = int(usage_data.get("input_tokens", 0) or 0)
-                    output_tokens = int(usage_data.get("output_tokens", 0) or 0)
-                    cache_read_input_tokens = int(usage_data.get("cache_read_input_tokens", 0) or 0)
-                    cache_creation_input_tokens = int(
+                    state.input_tokens = int(usage_data.get("input_tokens", 0) or 0)
+                    state.output_tokens = int(usage_data.get("output_tokens", 0) or 0)
+                    state.cache_read_input_tokens = int(
+                        usage_data.get("cache_read_input_tokens", 0) or 0
+                    )
+                    state.cache_creation_input_tokens = int(
                         usage_data.get("cache_creation_input_tokens", 0) or 0
                     )
-                    cache_read_reported = (
-                        cache_read_reported or usage_data.get("cache_read_input_tokens") is not None
+                    state.cache_read_reported = (
+                        state.cache_read_reported
+                        or usage_data.get("cache_read_input_tokens") is not None
                     )
                     thinking_tokens = int(usage_data.get("thinking_tokens", 0) or 0)
                     # Disjoint counts: a prompt read whole from the cache has 0 input.
                     prompt_tokens = (
-                        input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+                        state.input_tokens
+                        + state.cache_read_input_tokens
+                        + state.cache_creation_input_tokens
                     )
-                    report_usage_so_far(chunk_data, usage_so_far())
+                    report_usage_so_far(chunk_data, state.usage_so_far())
 
                     if full_text:
                         total_content = full_text
@@ -311,60 +292,31 @@ class ClaudeAdapter(BaseAdapter):
                         messages=messages,
                         total_content=total_content,
                         prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
-                        completion_tokens_override=output_tokens if output_tokens > 0 else None,
+                        completion_tokens_override=(
+                            state.output_tokens if state.output_tokens > 0 else None
+                        ),
                         finish_reason=finish_reason,
                         provider=self.config.provider,
                         base_url=self.config.base_url,
-                        cache_read_tokens=cache_read_input_tokens,
-                        cache_write_tokens=cache_creation_input_tokens,
-                        cache_read_reported=cache_read_reported,
+                        cache_read_tokens=state.cache_read_input_tokens,
+                        cache_write_tokens=state.cache_creation_input_tokens,
+                        cache_read_reported=state.cache_read_reported,
                         reasoning_tokens=thinking_tokens,
                     )
                     upstream_outcome = 200
                     yield done_sentinel()
                     return
 
-                # Before the handler keeps a tool call's JSON back: a router
-                # waiting on a first token must hear it now.
-                if not saw_output and is_output_event(chunk_data):
-                    saw_output = True
-                    report_first_token(slot)
-
-                # Normal streaming events — delegate to shared handler
-                result = handle_stream_event(chunk_data, accumulator, headers)
-
-                if result.hidden_reasoning:
-                    report_hidden_reasoning(output_cap)
-                if result.input_tokens:
-                    input_tokens = result.input_tokens
-                if result.output_tokens:
-                    output_tokens = result.output_tokens
-                if result.cache_read_tokens:
-                    cache_read_input_tokens = result.cache_read_tokens
-                if result.cache_read_reported:
-                    cache_read_reported = True
-                if result.cache_write_tokens:
-                    cache_creation_input_tokens = result.cache_write_tokens
-                if chunk_type in USAGE_EVENTS:
-                    report_usage_so_far(chunk_data, usage_so_far())
-
+                # Normal streaming events — delegate to shared stream state
+                result = state.handle_event(chunk_data, slot=slot, headers=headers)
                 if result.text_delta:
                     total_content += result.text_delta
                     yield self.format_stream_chunk(
                         result.text_delta, self.config.id, completion_id=completion_id
                     )
-
-                if result.finish_reason:
-                    finish_reason = result.finish_reason
-                    saw_end = True
-
                 if result.is_done:
-                    saw_end = True
                     break
-            if not saw_end:
-                # A clean close is no proof the generation finished: report it,
-                # as openai_compat does, rather than end a cut-off answer as stop.
-                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+            state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
             # Loop ran to completion or broke on ``is_done``: the upstream
             # answered, so the concurrency level it was asked to hold was fine.
             upstream_outcome = 200
@@ -390,29 +342,10 @@ class ClaudeAdapter(BaseAdapter):
             # disconnect that closes this generator mid-stream.
             slot.release(status_code=upstream_outcome)
 
-        completed_tools = accumulator.get_completed(finish_reason)
-        if completed_tools:
-            yield self.format_tool_chunk(completed_tools, self.config.id)
-            # Do NOT override a "length" finish: a tool call truncated at
-            # max_tokens must stay "length" so the client sees max_tokens
-            # rather than a spuriously complete tool call.
-            if finish_reason in (None, "", "stop"):
-                finish_reason = "tool_calls"
-
-        # Build and emit final usage chunk with _routing metadata
-        usage_obj = usage_so_far()
-        final_chunk = {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": usage_obj,
-            "_routing": {
-                "provider": self.config.provider,
-                "base_url": self.config.base_url,
-                "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
-            },
+        routing = {
+            "provider": self.config.provider,
+            "base_url": self.config.base_url,
+            "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        yield final_chunk
-        yield done_sentinel()
+        for chunk in state.final_chunks(self, completion_id=completion_id, routing=routing):
+            yield chunk
