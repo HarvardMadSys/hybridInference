@@ -55,8 +55,8 @@ def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] 
 
     API key authorization writes those fields
     (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
-    and a model reserved for the application is served to those keys alone. An
-    administrator's metadata may hold anything else.
+    and besides administrators only those keys are served a model reserved for
+    the application. An administrator's metadata may hold anything else.
     """
     named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
     if named:
@@ -2400,7 +2400,7 @@ class ModelVisibilityItem(BaseModel):
     override_required_role: str | None = None
     effective_required_role: str
     #: The applications the model is reserved for (``API_KEY_AUTHORIZATION_RESERVED_MODELS``):
-    #: only their requests reach it. Empty when it is not reserved.
+    #: only their requests and administrators reach it. Empty when it is not reserved.
     reserved_for: list[str] = Field(default_factory=list)
 
 

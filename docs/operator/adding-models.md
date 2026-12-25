@@ -48,8 +48,8 @@ and check that `/v1/chat/completions` answers `400`.
   **Connect GPU server** start models that way; a catalog entry without
   `required_role` is open at once ([defaults](#model-fields)).
 - Use an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` doesn't reserve. A
-  reserved id reaches that application's users regardless of role, and nobody
-  else can call it, admins included.
+  reserved id reaches that application's users regardless of role, so they could
+  call the model before it passes.
 - Batch catalog edits and restart once per round of tests. Only route edits in
   **Routes** apply live, and a restart can cut requests in flight.
 - Test one route at a time, because fallback hides a dead route. With an admin
