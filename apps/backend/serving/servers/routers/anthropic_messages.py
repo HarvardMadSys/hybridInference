@@ -162,7 +162,6 @@ from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
 from serving.servers.routers.routing_refusal import (
-    NO_ROUTE_RETRY_AFTER_SECONDS,
     no_route_refusal,
     unsupported_modality_message,
     unsupported_modality_refusal,
@@ -4211,6 +4210,13 @@ async def _execute_messages_bound(
     # that conceals the served model may be gone.
     asked_model = auto_selection.requested if auto_selection is not None else model_id
 
+    def _dispatch_unavailable() -> MessagesError:
+        refusal = no_route_refusal(asked_model, request_id, reasoning=resolved is not None)
+        message = f"{refusal.code}: {refusal.message}" if refusal.code else refusal.message
+        return _messages_error(
+            refusal.status, message, error_type="overloaded_error", headers=refusal.headers
+        )
+
     is_streaming = bool(body.get("stream"))
     if is_streaming:
         sse_headers = {
@@ -4665,7 +4671,13 @@ async def _execute_messages_bound(
                 stream_failed = True
                 stream_exception = exc
                 stream_status_code = 503
-                stream_error_message = no_route_refusal(asked_model, request_id).message
+                refusal = _dispatch_unavailable()
+                stream_error_message = refusal.message
+                # A strict Nimbus parent is still waiting for this cloud
+                # stream's first frame. Only that parent can defer HTTP status.
+                if carry is not None and resolved is not None and not sent_frames:
+                    assert messages_stream is not None
+                    messages_stream.admission_error = refusal
                 stream_error_operator = operator_safe_error(exc)
                 logger.warning(
                     f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
@@ -4868,6 +4880,8 @@ async def _execute_messages_bound(
                 if isinstance(outcome, MessagesStream):
                     try:
                         async for frame in outcome.frames:
+                            if outcome.admission_error is not None:
+                                messages_stream.admission_error = outcome.admission_error
                             yield frame
                     finally:
                         await outcome.aclose()
@@ -5098,21 +5112,16 @@ async def _execute_messages_bound(
         )
         return _messages_error(400, error_message, error_type="invalid_request_error")
     except (AllCircuitsOpenError, TargetUnavailableError) as exc:
-        error_message = no_route_refusal(asked_model, request_id).message
+        refusal = _dispatch_unavailable()
         logger.warning(f"[{request_id}] Routed messages() unavailable: {operator_safe_error(exc)}")
         _log_and_observe_ns_failure(
             exc,
             status_code=503,
-            error_message=error_message,
+            error_message=refusal.message,
             operator_error=operator_safe_error(exc),
             observe=False,
         )
-        return _messages_error(
-            503,
-            error_message,
-            error_type="overloaded_error",
-            headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
-        )
+        return refusal
     except TimeoutError as exc:
         # A connection that timed out opening is a TimeoutError too, but nothing
         # was sent: an unreachable upstream (502), as a refused connection is,
