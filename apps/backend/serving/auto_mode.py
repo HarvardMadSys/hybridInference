@@ -57,12 +57,11 @@ from routing.model_selection import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
-from serving.config.settings import has_role
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.protocols.text_completions import completion_model, is_completion_model
-from serving.reserved_models import is_model_reserved_for
 from serving.routing_runtime.checkout import (
     BoundRequestExecution,
+    boot_epoch_role_denied,
     checkout_model,
     resolve_live_routing_table,
 )
@@ -286,6 +285,13 @@ class AutoMode:
             )
             if route is None or not route.adapters or completion_model(route):
                 continue
+            canonical = (
+                cand_bundle.model_id
+                if cand_bundle is not None
+                else route_canonical_model_id(route, model_id)
+            )
+            if live_table is not None and live_table.security_gate.is_model_retired(canonical):
+                continue
             effective_required_role = (
                 live_table.effective_required_role_for_bundle(cand_bundle)
                 if live_table is not None and cand_bundle is not None
@@ -299,25 +305,9 @@ class AutoMode:
                 effective_required_role=effective_required_role,
                 grant_scope=grant_scope,
             )
-            canonical = (
-                cand_bundle.model_id
-                if cand_bundle is not None
-                else route_canonical_model_id(route, model_id)
-            )
-            if (
-                denial is None
-                and live_table is not None
-                and cand_bundle is not None
-                and cand_bundle.stamp.epoch == "boot"
+            if denial is not None or boot_epoch_role_denied(
+                live_table, cand_bundle, canonical, user_ctx
             ):
-                policy = live_table.security_gate.policy_for(canonical)
-                if (
-                    policy is not None
-                    and not is_model_reserved_for(canonical, user_ctx)
-                    and not has_role((user_ctx or {}).get("role") or "free", policy.required_role)
-                ):
-                    continue
-            if denial is not None:
                 continue
             blocked = (
                 live_table is not None
@@ -351,8 +341,18 @@ class AutoMode:
             raise AutoModelUnavailable(404)
         key, source = session if session is not None else (None, None)
         excluded_models: set[str] = set()
+        unreachable_models: set[str] = set()
+        rechecked_info: dict[str, _Reachable] = {}
         max_attempts = len(profile.candidates) + 1
         last_reachable: dict[str, _Reachable] = {}
+
+        def _filtered_reachable(current: Mapping[str, _Reachable]) -> dict[str, _Reachable]:
+            return {
+                mid: rechecked_info.get(mid, entry)
+                for mid, entry in current.items()
+                if mid not in unreachable_models
+            }
+
         for _ in range(max_attempts):
             reachable = await self.reachable(
                 requested,
@@ -371,44 +371,56 @@ class AutoMode:
             decision = select(profile, features, catalog, state)
             chosen = decision.chosen
             if chosen is None:
-                raise _unavailable(requested, profile.candidates, reachable, features)
+                raise _unavailable(
+                    requested, profile.candidates, _filtered_reachable(reachable), features
+                )
 
             execution = checkout_model(
                 chosen.model_id,
                 router_exec=router_exec,
                 app_services=app_services,
             )
+            mark_unreachable = False
+            updated_reachable: _Reachable | None = None
             try:
                 valid = (
                     execution.route is not None
                     and bool(execution.route.adapters)
                     and not completion_model(execution.route)
                 )
+                if not valid:
+                    mark_unreachable = True
                 if valid:
                     denial = await execution.check_access(
                         user_ctx, visibility_resolver=visibility_resolver
                     )
-                    valid = denial is None
+                    if denial is not None:
+                        valid = False
+                        mark_unreachable = True
                 if valid and execution.security_gate is not None:
-                    valid = (
-                        not execution.security_gate.is_model_retired(execution.canonical_model_id)
-                        and execution.security_gate.transition_block_for(
-                            execution.canonical_model_id
-                        )
-                        is None
-                    )
+                    if execution.security_gate.is_model_retired(execution.canonical_model_id):
+                        valid = False
+                        mark_unreachable = True
+                    elif (
+                        execution.security_gate.transition_block_for(execution.canonical_model_id)
+                        is not None
+                    ):
+                        valid = False
                 if valid:
                     eligible = execution.effective_router_exec.eligible_adapters(
                         execution.canonical_model_id
                     )
-                    valid = bool(eligible) and (
-                        drop_reason(
-                            chosen,
-                            candidate_info([adapter.config for adapter, _ in eligible]),
-                            features,
-                        )
-                        is None
-                    )
+                    if not eligible:
+                        valid = False
+                    else:
+                        eligible_info = candidate_info([adapter.config for adapter, _ in eligible])
+                        if drop_reason(chosen, eligible_info, features) is not None:
+                            valid = False
+                            updated_reachable = _Reachable(
+                                canonical=execution.canonical_model_id,
+                                info=eligible_info,
+                                up=False,
+                            )
                 if valid and validator is not None:
                     verdict = validator(execution, chosen)
                     if inspect.isawaitable(verdict):
@@ -421,6 +433,10 @@ class AutoMode:
             if not valid:
                 execution.release()
                 excluded_models.add(chosen.model_id)
+                if mark_unreachable:
+                    unreachable_models.add(chosen.model_id)
+                elif updated_reachable is not None:
+                    rechecked_info[chosen.model_id] = updated_reachable
                 continue
 
             try:
@@ -450,7 +466,9 @@ class AutoMode:
                 raise
             return selection, execution
 
-        raise _unavailable(requested, profile.candidates, last_reachable, features)
+        raise _unavailable(
+            requested, profile.candidates, _filtered_reachable(last_reachable), features
+        )
 
     async def select(
         self,

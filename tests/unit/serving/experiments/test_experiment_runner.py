@@ -659,3 +659,53 @@ def test_a_sample_waits_for_its_users_arm_as_long_as_the_users_request_may_run(m
     assert runner_module.primary_wait_seconds() == 3660.0
     monkeypatch.setattr(runner_module, "longest_request_seconds", lambda: None)
     assert runner_module.primary_wait_seconds() == 6 * 3600.0 + 60.0
+
+
+@pytest.mark.parametrize("failure_point", ["add_copy", "shadow_context", "create_task"])
+async def test_shadow_launch_failure_releases_target_lease_inflight_and_pair(
+    monkeypatch, failure_point: str
+):
+    gw = await _gateway()
+    released_leases = 0
+
+    class _FakeLease:
+        def release(self) -> None:
+            nonlocal released_leases
+            released_leases += 1
+
+    monkeypatch.setattr(
+        runner_module,
+        "acquire_shadow_target_lease",
+        lambda *_args, **_kwargs: (True, _FakeLease()),
+    )
+
+    if failure_point == "add_copy":
+        monkeypatch.setattr(
+            gw.runner._usage,
+            "add_copy",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("usage failed")),
+        )
+    elif failure_point == "shadow_context":
+        monkeypatch.setattr(
+            runner_module,
+            "shadow_context",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("context failed")),
+        )
+    else:
+        loop = asyncio.get_running_loop()
+
+        class _FailingLoop:
+            def create_task(self, *_args, **_kwargs):
+                raise RuntimeError("create_task failed")
+
+        monkeypatch.setattr(runner_module.asyncio, "get_running_loop", lambda: _FailingLoop())
+        assert loop is not None
+
+    try:
+        assert await gw.runner.capture(_capture()) is None
+        assert released_leases == 1
+        assert gw.runner._in_flight.total == 0
+        assert len(gw.runner._pairs) == 0
+        assert len(gw.runner._shadows) == 0
+    finally:
+        await gw.close()
