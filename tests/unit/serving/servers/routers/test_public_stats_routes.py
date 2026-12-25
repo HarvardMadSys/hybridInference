@@ -14,6 +14,7 @@ from serving.config.settings import get_settings
 from serving.servers.deps import get_db_pool
 from serving.servers.routers import public_stats, site_config
 from tests.fixtures.application_documents import seed_site
+from tests.fixtures.site_reports import ExampleStats, install_stats
 
 MANIFEST = """\
 schema_version: 1
@@ -30,6 +31,7 @@ SNAPSHOT = {"schema_version": 1, "totals": {"tokens": 42}}
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
+    install_stats(monkeypatch)
     get_settings.cache_clear()
     get_distribution_config.cache_clear()
     yield
@@ -133,3 +135,23 @@ async def test_turning_the_flag_off_hides_a_kept_snapshot_at_once(monkeypatch, t
     _activate(monkeypatch, tmp_path, "  public_stats: false\n")
 
     assert (await _get_many(db, 1))[0].status_code == 404
+
+
+async def test_manifest_alone_cannot_expose_an_old_snapshot(monkeypatch, tmp_path):
+    _activate(monkeypatch, tmp_path, "  public_stats: true\n")
+    install_stats(monkeypatch, None)
+    db = _db({"payload": SNAPSHOT})
+    assert (await _get(db)).status_code == 404
+    assert _reads(db) == 0
+    assert "public_stats" not in (await _get(db, "/site-config")).json()["features"]
+
+
+async def test_the_installed_policy_filters_a_preexisting_snapshot(monkeypatch, tmp_path):
+    class TotalsOnly(ExampleStats):
+        def project(self, payload):
+            return {"totals": payload["totals"]}
+
+    install_stats(monkeypatch, TotalsOnly())
+    _activate(monkeypatch, tmp_path, "  public_stats: true\n")
+    db = _db({"payload": {**SNAPSHOT, "extra": "private"}})
+    assert (await _get(db)).json() == {"totals": SNAPSHOT["totals"]}

@@ -4,28 +4,20 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { ConsentChecklist, NO_CONSENT, type ConsentProgress } from '@/app/signup/SignupConsentStep';
 import { useAuth } from '@/components/providers';
-import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useConsentCopy } from '@/components/providers/useConsentCopy';
 import { useT } from '@/components/providers/useT';
 import { Button } from '@/components/ui/Button';
 import { giveResearchConsent } from '@/lib/api/user';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
-import { fill } from '@/lib/utils/interpolate';
 
 /**
- * Shown in place of a console page to a signed-in account that has not
- * consented to research use while the deployment asks for it
- * (`research_consent_required`): an account that signed up before the
- * deployment asked, or that single sign-on or first-run setup created.
- *
- * It asks what sign-up asks a new account: the research terms and every
- * confirmation, through the same checklist. Agreeing records the consent and
- * the page appears; declining signs the account out of this browser. Admin is
- * not behind it (`ProtectedRoute`'s `askResearchConsent`), so an administrator
- * can always reach the setting; the gate says so to one.
+ * The deployment decides who is asked, what is shown and which confirmations
+ * to collect. Only the console can refresh an account or end its session.
+ * Administrators retain access to the settings that control collection.
  */
-export function ResearchConsentGate(): JSX.Element {
+export function AccountConsentGate(): JSX.Element {
   const t = useT();
-  const branding = useBranding();
+  const screen = useConsentCopy()?.sign_in;
   const { state, refreshUser, logout } = useAuth();
   const [progress, setProgress] = useState<ConsentProgress>(NO_CONSENT);
   const [pending, setPending] = useState<'agree' | 'decline' | null>(null);
@@ -41,7 +33,7 @@ export function ResearchConsentGate(): JSX.Element {
       if (!(await refreshUser())) {
         setError(
           t(
-            'auth.research_gate.reload_failed',
+            'auth.consent.reload_failed',
             'Your consent was recorded, but your account could not be reloaded. Try again.',
           ),
         );
@@ -72,36 +64,23 @@ export function ResearchConsentGate(): JSX.Element {
   return (
     <div className="mx-auto w-full max-w-3xl py-6 sm:py-10">
       <section
-        aria-labelledby="research-gate-title"
+        aria-labelledby="account-consent-title"
         className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm sm:p-8"
       >
-        <p className="text-xs font-semibold tracking-wide text-gray-500">
-          {t('auth.research_gate.kicker', 'BEFORE YOU CONTINUE')}
-        </p>
-        <h1 id="research-gate-title" className="mt-1 text-xl font-semibold text-gray-900">
-          {t('auth.research_gate.title', 'Consent to research use')}
+        <p className="text-xs font-semibold tracking-wide text-gray-500">{screen?.kicker}</p>
+        <h1 id="account-consent-title" className="mt-1 text-xl font-semibold text-gray-900">
+          {screen?.title ?? t('auth.consent.terms_title', 'Terms of Service')}
         </h1>
-        <p className="mt-2 text-sm text-gray-600">
-          {fill(
-            t(
-              'auth.research_gate.intro',
-              '{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.',
-            ),
-            { app_name: branding.appName },
-          )}
-        </p>
+        <p className="mt-2 text-sm text-gray-600">{screen?.intro}</p>
         {state.user?.is_admin ? (
           <p className="mt-2 text-sm text-gray-600">
-            {t(
-              'auth.research_gate.admin',
-              'As an administrator, you can open Admin without agreeing.',
-            )}{' '}
+            {t('auth.consent.admin', 'As an administrator, you can open Admin without agreeing.')}{' '}
             <Link
               href="/dashboard/admin"
               className="font-medium text-blue-600 hover:text-blue-700"
               prefetch={false}
             >
-              {t('auth.research_gate.admin_link', 'Open Admin')}
+              {t('auth.consent.admin_link', 'Open Admin')}
             </Link>
           </p>
         ) : null}
@@ -114,7 +93,7 @@ export function ResearchConsentGate(): JSX.Element {
           <ConsentChecklist
             progress={progress}
             onProgress={setProgress}
-            research
+            surface="sign_in"
             bleed
             actions={(complete) => (
               <div className="flex flex-col gap-2 sm:flex-row-reverse">
@@ -124,7 +103,7 @@ export function ResearchConsentGate(): JSX.Element {
                   isLoading={pending === 'agree'}
                   onClick={agree}
                 >
-                  {t('auth.research_gate.agree', 'Agree and continue')}
+                  {screen?.submit ?? t('auth.consent.agree', 'Agree and continue')}
                 </Button>
                 <Button
                   className="sm:flex-1"
@@ -133,7 +112,7 @@ export function ResearchConsentGate(): JSX.Element {
                   isLoading={pending === 'decline'}
                   onClick={decline}
                 >
-                  {t('auth.research_gate.decline', 'Decline and sign out')}
+                  {screen?.decline ?? t('auth.consent.decline', 'Decline and sign out')}
                 </Button>
               </div>
             )}

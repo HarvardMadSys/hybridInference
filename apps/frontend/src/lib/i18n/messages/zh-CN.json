@@ -187,30 +187,18 @@
     "source": "Age requirement",
     "text": "年龄要求"
   },
-  "auth.consent.all_required": [
-    {
-      "source": "All confirmations are required to continue.",
-      "text": "每一项都勾选后才能继续。"
-    },
-    {
-      "source": "All four confirmations are required to continue.",
-      "text": "四项都勾选后才能继续。"
-    }
-  ],
+  "auth.consent.all_required": {
+    "source": "All confirmations are required to continue.",
+    "text": "每一项都勾选后才能继续。"
+  },
   "auth.consent.continue": {
     "source": "Continue",
     "text": "继续"
   },
-  "auth.consent.intro": [
-    {
-      "source": "Please read the terms and confirm each item below.",
-      "text": "请阅读条款，并逐项确认以下内容。"
-    },
-    {
-      "source": "{app_name} is an experimental research service. Please read and confirm each item below.",
-      "text": "{app_name} 是一项实验性研究服务。请阅读并逐项确认以下内容。"
-    }
-  ],
+  "auth.consent.intro": {
+    "source": "Please read the terms and confirm each item below.",
+    "text": "请阅读条款，并逐项确认以下内容。"
+  },
   "auth.consent.kicker": {
     "source": "BEFORE YOU START",
     "text": "开始之前"
@@ -218,86 +206,6 @@
   "auth.consent.progress": {
     "source": "{done} of {total} confirmed",
     "text": "已确认 {done}/{total} 项"
-  },
-  "auth.consent.research_body": {
-    "source": "{app_name} is operated to study how people and software agents use large language models. If you participate, we may collect and analyze:",
-    "text": "运营 {app_name} 是为了研究人和软件 Agent 如何使用大语言模型。如果你参与，我们可能会收集并分析："
-  },
-  "auth.consent.research_consent": {
-    "source": "I consent to participate in this research and to the collection and analysis of my {app_name} usage data.",
-    "text": "我同意参与这项研究，并同意研究团队收集和分析我在 {app_name} 上的使用数据。"
-  },
-  "auth.consent.research_contact": {
-    "source": "If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team at {contact_email}.",
-    "text": "如果你对这项研究有任何疑问、顾虑或投诉，或者认为参与研究给你造成了伤害，请通过 {contact_email} 联系研究团队。"
-  },
-  "auth.consent.research_contact_fallback": {
-    "source": "If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team through the operator of this deployment.",
-    "text": "如果你对这项研究有任何疑问、顾虑或投诉，或者认为参与研究给你造成了伤害，请通过本部署的运营方联系研究团队。"
-  },
-  "auth.consent.research_item_1": {
-    "source": "prompts sent through {app_name};",
-    "text": "通过 {app_name} 发送的提示词；"
-  },
-  "auth.consent.research_item_2": {
-    "source": "model responses;",
-    "text": "模型的回复；"
-  },
-  "auth.consent.research_item_3": {
-    "source": "tool calls and tool outputs;",
-    "text": "工具调用及其输出；"
-  },
-  "auth.consent.research_item_4": {
-    "source": "model and provider information;",
-    "text": "模型和提供方信息；"
-  },
-  "auth.consent.research_item_5": {
-    "source": "timestamps and request/session information;",
-    "text": "时间戳以及请求和会话信息；"
-  },
-  "auth.consent.research_item_6": {
-    "source": "token counts, latency, routing, and other usage metadata.",
-    "text": "token 数量、延迟、路由和其他使用元数据。"
-  },
-  "auth.consent.research_title": {
-    "source": "Research participation",
-    "text": "参与研究"
-  },
-  "auth.consent.research_use": {
-    "source": "These data may be used by the research team to characterize LLM workloads, evaluate serving systems, and publish research results.",
-    "text": "研究团队可能会利用这些数据刻画 LLM 工作负载、评估推理服务系统，并发表研究成果。"
-  },
-  "auth.consent.research_voluntary": {
-    "source": "Participation is voluntary. If you do not agree, you cannot use the research service.",
-    "text": "参与完全自愿。如果你不同意，将无法使用这项研究服务。"
-  },
-  "auth.consent.research_warning": {
-    "source": "Do not submit passwords, credentials, confidential information, regulated data, or sensitive personal information.",
-    "text": "请不要提交密码、凭据、保密信息、受监管的数据或敏感个人信息。"
-  },
-  "auth.consent.sharing_body_1": {
-    "source": "Some data from this study may be included in research publications or released as a research dataset. Released data may include sanitized prompts and responses, tool calls and outputs, timing information, model and framework information, and usage and performance metadata.",
-    "text": "这项研究的部分数据可能会出现在研究论文中，或作为研究数据集公开发布。发布的数据可能包括清洗后的提示词和回复、工具调用及输出、时间信息、模型和框架信息，以及使用和性能元数据。"
-  },
-  "auth.consent.sharing_body_2": {
-    "source": "All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.",
-    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会删除或遮盖直接标识信息以及检测到的个人身份信息。但自动清洗无法保证清除每一处敏感或可识别的细节。"
-  },
-  "auth.consent.sharing_body_3": {
-    "source": "Once de-identified data have been publicly released, it may no longer be possible to withdraw or delete those copies.",
-    "text": "去标识化的数据一旦公开发布，可能就无法再撤回或删除这些副本。"
-  },
-  "auth.consent.sharing_consent": {
-    "source": "I understand and consent to the sharing and possible public release of de-identified research data derived from my {app_name} usage.",
-    "text": "我理解并同意：由我在 {app_name} 上的使用所产生的去标识化研究数据，可以被共享并可能公开发布。"
-  },
-  "auth.consent.sharing_future_use": {
-    "source": "Your sanitized information may be used in future research studies or shared with other researchers for future studies without asking for your informed consent again.",
-    "text": "你经过清洗的信息，可能会用于今后的研究，或共享给其他研究人员用于今后的研究，届时不会再次征求你的知情同意。"
-  },
-  "auth.consent.sharing_title": {
-    "source": "Research data sharing",
-    "text": "研究数据共享"
   },
   "auth.consent.terms_agree": {
     "source": "I agree to the Terms of Service.",
@@ -335,37 +243,29 @@
     "source": "Before you create an account",
     "text": "创建账户之前"
   },
-  "auth.research_gate.admin": {
+  "auth.consent.unavailable": {
+    "source": "The required terms are unavailable. Reload before continuing.",
+    "text": "暂时无法加载需要确认的条款。请刷新页面后再继续。"
+  },
+  "auth.consent.admin": {
     "source": "As an administrator, you can open Admin without agreeing.",
     "text": "你是管理员，不同意也可以打开管理后台。"
   },
-  "auth.research_gate.admin_link": {
+  "auth.consent.admin_link": {
     "source": "Open Admin",
     "text": "打开管理后台"
   },
-  "auth.research_gate.agree": {
+  "auth.consent.agree": {
     "source": "Agree and continue",
     "text": "同意并继续"
   },
-  "auth.research_gate.decline": {
+  "auth.consent.decline": {
     "source": "Decline and sign out",
     "text": "拒绝并退出登录"
   },
-  "auth.research_gate.intro": {
-    "source": "{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.",
-    "text": "{app_name} 现在请所有用户同意其研究条款。请阅读条款并逐项确认后继续。如果你拒绝，将会退出登录。"
-  },
-  "auth.research_gate.kicker": {
-    "source": "BEFORE YOU CONTINUE",
-    "text": "继续之前"
-  },
-  "auth.research_gate.reload_failed": {
+  "auth.consent.reload_failed": {
     "source": "Your consent was recorded, but your account could not be reloaded. Try again.",
     "text": "已记录你的同意，但未能重新加载账号信息。请再试一次。"
-  },
-  "auth.research_gate.title": {
-    "source": "Consent to research use",
-    "text": "同意将数据用于研究"
   },
   "auth.email_bind.bind_hint": {
     "source": "We will send a verification link to this address.",
@@ -5373,10 +5273,6 @@
     "source": "Number of API requests (including errors). Retries count as separate requests.",
     "text": "API 请求的次数，出错的也算在内。每次重试都单独计一次。"
   },
-  "dashboard.usage.research_notice": {
-    "source": "Prompts and responses may be logged and, after anonymization, published or open-sourced for research.",
-    "text": "提示词和回复可能会被记录，并在匿名化处理后为研究目的发布或开源。"
-  },
   "dashboard.usage.resets_at": {
     "source": "Resets at {time}.",
     "text": "将在 {time} 重置。"
@@ -7093,62 +6989,6 @@
     "source": "Nickname updated successfully!",
     "text": "昵称已更新！"
   },
-  "stats.active_per_week": {
-    "source": "Active per week",
-    "text": "每周活跃数"
-  },
-  "stats.agents.all": {
-    "source": "All agents",
-    "text": "全部 Agent"
-  },
-  "stats.agents.also_seen_one": {
-    "source": "Also seen: {count} chat app ({names}).",
-    "text": "另外还出现了 {count} 个聊天应用（{names}）。"
-  },
-  "stats.agents.also_seen_other": {
-    "source": "Also seen: {count} chat apps ({names}).",
-    "text": "另外还出现了 {count} 个聊天应用（{names}）。"
-  },
-  "stats.agents.col_accounts": {
-    "source": "Accounts",
-    "text": "账户数"
-  },
-  "stats.agents.col_agent": {
-    "source": "Agent",
-    "text": "Agent"
-  },
-  "stats.agents.col_kind": {
-    "source": "Kind",
-    "text": "类型"
-  },
-  "stats.agents.intro": {
-    "source": "Requests named {clients} distinct clients in their User-Agent header, counting each name once across versions and platforms. Matching those names and system prompts against known tools gives {products} agent products.",
-    "text": "请求的 User-Agent 头里出现了 {clients} 个不同的客户端，同一个名字的不同版本和平台只算一次。把这些名字和系统提示词与已知工具对照，可以识别出 {products} 个 Agent 产品。"
-  },
-  "stats.agents.kind_coding": {
-    "source": "Coding",
-    "text": "编程"
-  },
-  "stats.agents.kind_general": {
-    "source": "General-purpose",
-    "text": "通用"
-  },
-  "stats.agents.known": {
-    "source": "Known agent products",
-    "text": "已识别的 Agent 产品"
-  },
-  "stats.agents.products": {
-    "source": "Agent products",
-    "text": "Agent 产品"
-  },
-  "stats.agents.share": {
-    "source": "Share of tokens by kind of client",
-    "text": "各类客户端的 token 占比"
-  },
-  "stats.agents.title": {
-    "source": "Agents calling the API",
-    "text": "调用 API 的 Agent"
-  },
   "stats.continent.af": {
     "source": "Africa",
     "text": "非洲"
@@ -7177,70 +7017,6 @@
     "source": "South America",
     "text": "南美洲"
   },
-  "stats.countries.all": {
-    "source": "Every country and territory seen",
-    "text": "出现过的所有国家和地区"
-  },
-  "stats.countries.any": {
-    "source": "Any traffic",
-    "text": "有请求"
-  },
-  "stats.countries.fewer": {
-    "source": "Fewer requests",
-    "text": "请求较少"
-  },
-  "stats.countries.intro": {
-    "source": "Requests came from {count} countries and territories on {continents} continents.",
-    "text": "请求来自 {continents} 个大洲的 {count} 个国家和地区。"
-  },
-  "stats.countries.intro_and_since": {
-    "source": "{intro} {since}",
-    "text": "{intro}{since}"
-  },
-  "stats.countries.legend": {
-    "source": "Hover or tap a country on the map, or hover a code, for its name.",
-    "text": "把鼠标移到或点按地图上的国家，或把鼠标移到代码上，可以看到名称。"
-  },
-  "stats.countries.map": {
-    "source": "World map of the {count} countries and territories requests came from, shaded by how many requests each sent. The list below names them all.",
-    "text": "世界地图，标出了发出请求的 {count} 个国家和地区，并按各自的请求数着色。下面的列表列出了全部名称。"
-  },
-  "stats.countries.map_share": {
-    "source": "{share} of requests",
-    "text": "占请求的 {share}"
-  },
-  "stats.countries.min": {
-    "source": "{min}+ requests",
-    "text": "请求 {min} 次以上"
-  },
-  "stats.countries.min_week": {
-    "source": "{min}+ requests that week",
-    "text": "当周请求 {min} 次以上"
-  },
-  "stats.countries.more": {
-    "source": "More requests",
-    "text": "请求较多"
-  },
-  "stats.countries.none": {
-    "source": "No requests",
-    "text": "没有请求"
-  },
-  "stats.countries.since": {
-    "source": "Country counts start on {date}.",
-    "text": "国家和地区的统计从 {date} 开始。"
-  },
-  "stats.countries.title": {
-    "source": "Countries and territories",
-    "text": "国家和地区"
-  },
-  "stats.countries.top": {
-    "source": "Share of requests, top {count}",
-    "text": "请求占比，前 {count} 名"
-  },
-  "stats.error": {
-    "source": "Usage stats could not be loaded. Try again in a few minutes.",
-    "text": "使用统计加载失败，过几分钟再试试。"
-  },
   "stats.kind.chat": {
     "source": "Chat apps",
     "text": "聊天应用"
@@ -7261,38 +7037,6 @@
     "source": "General-purpose agents",
     "text": "通用 Agent"
   },
-  "stats.languages.accounts": {
-    "source": "Accounts writing in each language",
-    "text": "使用各语言的账户数"
-  },
-  "stats.languages.intro": {
-    "source": "We detected {count} languages in the messages people send. English comes first, but {non_english} of the {classified} accounts we could classify also wrote in another language. The count comes from a sample of {sampled} messages, so it is a lower bound.",
-    "text": "我们在用户发送的消息里识别出 {count} 种语言。英语排第一，但在 {classified} 个能识别语言的账户中，有 {non_english} 个也用过其他语言。这个数字来自 {sampled} 条消息的抽样，所以只是下限。"
-  },
-  "stats.languages.show_all": {
-    "source": "Show all {count} languages",
-    "text": "显示全部 {count} 种语言"
-  },
-  "stats.languages.show_top": {
-    "source": "Show the top {count}",
-    "text": "只显示前 {count} 种"
-  },
-  "stats.languages.title": {
-    "source": "Languages people write in",
-    "text": "大家用什么语言写作"
-  },
-  "stats.languages.weekly": {
-    "source": "Languages detected per week",
-    "text": "每周识别出的语言数"
-  },
-  "stats.loading": {
-    "source": "Loading usage stats…",
-    "text": "正在加载使用统计…"
-  },
-  "stats.measure": {
-    "source": "Measure",
-    "text": "统计口径"
-  },
   "stats.meta_description": {
     "source": "Tokens served, countries, languages and agents on {app_name}, refreshed daily.",
     "text": "{app_name} 处理的 token、请求来源国家、写作语言和调用 Agent，每天更新。"
@@ -7301,153 +7045,9 @@
     "source": "Usage stats | {app_name}",
     "text": "使用统计 | {app_name}"
   },
-  "stats.method.accounts": {
-    "source": "Accounts.",
-    "text": "账户。"
-  },
-  "stats.method.accounts_body": {
-    "source": "Approved users are accounts that have been let in; the waiting list is sign-ups still waiting for review. Both are counted when the snapshot is made.",
-    "text": "“已通过的用户”是已经放行的账户；“等待审核”是还在排队审核的注册申请。两者都按生成快照那一刻的数字计算。"
-  },
-  "stats.method.agents": {
-    "source": "Agents.",
-    "text": "Agent。"
-  },
-  "stats.method.agents_body": {
-    "source": "A client is the product name at the start of the User-Agent header, ignoring version and platform; generic HTTP libraries, SDKs and browsers are not counted. A client or product needs {min_requests} successful requests to count. Account counts below {min_accounts} are shown as “{withheld}”.",
-    "text": "客户端指 User-Agent 头开头的产品名，忽略版本和平台；通用的 HTTP 库、SDK 和浏览器不计入。一个客户端或产品至少要有 {min_requests} 次成功请求才会被统计。账户数少于 {min_accounts} 时显示为“{withheld}”。"
-  },
-  "stats.method.countries": {
-    "source": "Countries.",
-    "text": "国家和地区。"
-  },
-  "stats.method.countries_body": {
-    "source": "Each request's IP address is geolocated when it is logged; only the country is kept. Addresses that cannot be placed are left out.",
-    "text": "每个请求在记录日志时会根据 IP 地址定位，只保留国家或地区。无法定位的地址不计入。"
-  },
-  "stats.method.languages": {
-    "source": "Languages.",
-    "text": "语言。"
-  },
-  "stats.method.languages_body": {
-    "source": "Each week we sample up to 8 distinct messages per account, strip code and markup, and identify the language of each sentence with fastText's lid.176 model. A language counts for an account when at least two sampled messages are mainly in it. Romanized writing, such as Hindi in Latin script, cannot be detected.",
-    "text": "每周从每个账户最多抽取 8 条不同的消息，去掉代码和标记后，用 fastText 的 lid.176 模型逐句识别语言。一个账户至少有两条抽样消息主要使用某种语言，才算这个账户用了这种语言。用拉丁字母书写的语言（比如用拉丁字母写的印地语）无法识别。"
-  },
-  "stats.method.models": {
-    "source": "Models.",
-    "text": "模型。"
-  },
-  "stats.method.models_body": {
-    "source": "Each request counts under the model it named, so an alias counts as its model and an auto model as itself, not the model chosen to serve it. Models not offered to the public, and models since retired, are counted together as “{other}”.",
-    "text": "每个请求都记在它指定的模型名下：别名记在对应的模型上，自动模型记在它自己名下，而不是实际处理请求的那个模型。没有对外开放的模型和已经下线的模型，统一算作“{other}”。"
-  },
-  "stats.method.title": {
-    "source": "How these numbers are counted",
-    "text": "这些数字是怎么统计的"
-  },
-  "stats.method.tokens": {
-    "source": "Tokens.",
-    "text": "Token。"
-  },
-  "stats.method.tokens_body": {
-    "source": "Successful requests only, excluding our own health checks. Input counts the whole prompt, including cached prefixes. Weeks start on Monday (UTC).",
-    "text": "只统计成功的请求，不包括我们自己的健康检查。输入 token 按完整的提示词计算，缓存命中的前缀也算在内。每周从周一开始（UTC）。"
-  },
-  "stats.model": {
-    "source": "Model",
-    "text": "模型"
-  },
-  "stats.models.bars_requests": {
-    "source": "{model}, requests per day. Busiest day {date}: {value} requests.",
-    "text": "{model}，每日请求数。最忙的一天是 {date}：{value} 次请求。"
-  },
-  "stats.models.bars_tokens": {
-    "source": "{model}, tokens per day. Busiest day {date}: {value} tokens.",
-    "text": "{model}，每日 token 数。最忙的一天是 {date}：{value} 个 token。"
-  },
-  "stats.models.footnote": {
-    "source": "Each row is scaled to that model's busiest day. The first and last days are partial and drawn fainter. Hover or focus a row's bars for a day's value.",
-    "text": "每一行都按该模型最忙的那天缩放。第一天和最后一天的数据不完整，画得淡一些。把鼠标移到或聚焦到某一行的柱子上，可以看到当天的数值。"
-  },
-  "stats.models.intro": {
-    "source": "Requests and tokens per day for each of the {count} models we offer.",
-    "text": "我们提供的 {count} 个模型每天的请求数和 token 数。"
-  },
-  "stats.models.intro_and_top": {
-    "source": "{intro} {top}",
-    "text": "{intro}{top}"
-  },
-  "stats.models.intro_with_other": {
-    "source": "Requests and tokens per day for each of the {count} models we offer, with every other model counted together.",
-    "text": "我们提供的 {count} 个模型每天的请求数和 token 数，其余模型合并统计。"
-  },
-  "stats.models.other": {
-    "source": "Other models",
-    "text": "其他模型"
-  },
-  "stats.models.per_day": {
-    "source": "Per day",
-    "text": "每日"
-  },
-  "stats.models.requests_per_day": {
-    "source": "Requests per day, by model",
-    "text": "各模型每日请求数"
-  },
-  "stats.models.share": {
-    "source": "Share",
-    "text": "占比"
-  },
-  "stats.models.title": {
-    "source": "Traffic by model",
-    "text": "各模型的流量"
-  },
-  "stats.models.tokens_per_day": {
-    "source": "Tokens per day, by model",
-    "text": "各模型每日 token 数"
-  },
-  "stats.models.top": {
-    "source": "{model} served {share} of all tokens.",
-    "text": "其中 {model} 处理了全部 token 的 {share}。"
-  },
-  "stats.models.value_request_one": {
-    "source": "{value} request",
-    "text": "{value} 次请求"
-  },
-  "stats.models.value_request_other": {
-    "source": "{value} requests",
-    "text": "{value} 次请求"
-  },
-  "stats.models.value_token_one": {
-    "source": "{value} token",
-    "text": "{value} 个 token"
-  },
-  "stats.models.value_token_other": {
-    "source": "{value} tokens",
-    "text": "{value} 个 token"
-  },
   "stats.partial_day": {
     "source": "{date} · partial day",
     "text": "{date} · 不完整的一天"
-  },
-  "stats.partial_note": {
-    "source": "The first and last days are partial and drawn fainter.",
-    "text": "第一天和最后一天的数据不完整，画得淡一些。"
-  },
-  "stats.partial_week": {
-    "source": "Partial week",
-    "text": "不完整的一周"
-  },
-  "stats.requests": {
-    "source": "Requests",
-    "text": "请求"
-  },
-  "stats.requests_per_day": {
-    "source": "Requests per day",
-    "text": "每日请求数"
-  },
-  "stats.subtitle": {
-    "source": "Who has access, how much we serve, where requests come from, which languages people write in, and which agents send them. Aggregates only, refreshed daily.",
-    "text": "谁在用、我们提供了多少服务、请求来自哪里、大家用什么语言写作、又是哪些 Agent 在发请求。只展示汇总数据，每天更新。"
   },
   "stats.tile.agents": {
     "source": "Agent clients",
@@ -7457,14 +7057,6 @@
     "source": "{multi} used by more than one account; {products} known agent products",
     "text": "{multi} 个被多个账户使用；已识别 {products} 个 Agent 产品"
   },
-  "stats.tile.approved": {
-    "source": "Approved users",
-    "text": "已通过的用户"
-  },
-  "stats.tile.approved_note": {
-    "source": "Accounts with access to the API",
-    "text": "有权使用 API 的账户"
-  },
   "stats.tile.countries": {
     "source": "Countries & territories",
     "text": "国家和地区"
@@ -7473,18 +7065,6 @@
     "source": "{count} with {min}+ requests, on {continents} continents",
     "text": "其中 {count} 个请求数达到 {min} 次以上，分布在 {continents} 个大洲"
   },
-  "stats.tile.languages": {
-    "source": "Languages",
-    "text": "语言"
-  },
-  "stats.tile.languages_none": {
-    "source": "Not measured on this deployment",
-    "text": "这个部署没有统计这一项"
-  },
-  "stats.tile.languages_note": {
-    "source": "{count} of {classified} classified accounts also write in a language other than English",
-    "text": "在 {classified} 个能识别语言的账户中，有 {count} 个还会用英语以外的语言"
-  },
   "stats.tile.tokens": {
     "source": "Tokens served",
     "text": "已处理的 token"
@@ -7492,42 +7072,6 @@
   "stats.tile.tokens_note": {
     "source": "{requests} requests from {accounts} accounts",
     "text": "来自 {accounts} 个账户的 {requests} 次请求"
-  },
-  "stats.tile.waiting": {
-    "source": "Waiting list",
-    "text": "等待审核"
-  },
-  "stats.tile.waiting_none": {
-    "source": "No sign-ups are waiting for review",
-    "text": "目前没有待审核的注册申请"
-  },
-  "stats.tile.waiting_note": {
-    "source": "Sign-ups waiting for review",
-    "text": "等待审核的注册申请"
-  },
-  "stats.tiles.since": {
-    "source": "Totals since {since}. The charts below cover the last {days} days.",
-    "text": "自 {since} 起的累计数字。下方图表只显示最近 {days} 天。"
-  },
-  "stats.title": {
-    "source": "{app_name} usage stats",
-    "text": "{app_name} 使用统计"
-  },
-  "stats.tokens": {
-    "source": "Tokens",
-    "text": "Token"
-  },
-  "stats.tokens.intro": {
-    "source": "{tokens} tokens over {days} days: {input} input and {output} output. Agents resend their whole conversation on every turn, so input dominates, and at least {cached} of it was served from the prompt cache.",
-    "text": "{days} 天里共处理 {tokens} 个 token：输入 {input}，输出 {output}。Agent 每一轮都会把整段对话重新发一遍，所以输入占了大头，其中至少 {cached} 来自提示词缓存。"
-  },
-  "stats.tokens_per_day": {
-    "source": "Tokens per day",
-    "text": "每日 token 数"
-  },
-  "stats.tooltip_tokens": {
-    "source": "{total} ({input} in, {output} out)",
-    "text": "{total}（输入 {input}，输出 {output}）"
   },
   "stats.unavailable": {
     "source": "Usage stats are not published for this site yet.",
@@ -7540,14 +7084,6 @@
   "stats.week_of_partial": {
     "source": "Week of {date} · partial",
     "text": "{date} 这一周 · 不完整"
-  },
-  "stats.window": {
-    "source": "{start} – {end} · {days} days · updated {updated}",
-    "text": "{start} – {end} · 共 {days} 天 · 更新于 {updated}"
-  },
-  "stats.withheld": {
-    "source": "fewer than {count}",
-    "text": "少于 {count}"
   },
   "team.avatar_label": {
     "source": "Placeholder avatar for {name}",
@@ -7573,30 +7109,18 @@
     "source": "The people behind",
     "text": "幕后团队 ·"
   },
-  "terms.header.intro": [
-    {
-      "source": "Last updated: December 7, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-      "text": "最近更新：2026 年 12 月 7 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-    },
-    {
-      "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-      "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-    }
-  ],
+  "terms.header.intro": {
+    "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+    "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+  },
   "terms.header.title": {
     "source": "Terms of Service",
     "text": "服务条款"
   },
-  "terms.s1.body_1": [
-    {
-      "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
-      "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
-    },
-    {
-      "source": "{app_name} provides access to hosted and routed large language model inference.",
-      "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
-    }
-  ],
+  "terms.s1.body_1": {
+    "source": "{app_name} provides access to hosted and routed large language model inference.",
+    "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
+  },
   "terms.s1.body_2": {
     "source": "The service may route requests across local inference servers and remote model providers. Available models, providers, limits, features, latency, throughput, output quality, and routing behavior may change without notice, and there is no performance guarantee.",
     "text": "本服务可能会把请求路由到本地推理服务器或远程模型提供方。可用的模型、提供方、限额、功能、延迟、吞吐量、输出质量和路由方式都可能随时调整，恕不另行通知，也不对性能作任何保证。"
@@ -7657,23 +7181,9 @@
     "source": "4. Quotas and Limits",
     "text": "4. 额度与限制"
   },
-  "terms.s5.body_1": [
-    {
-      "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-      "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-    },
-    {
-      "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-      "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-    }
-  ],
-  "terms.s5.body_2": {
-    "source": "All data will be anonymized before they are used for research or released: we sanitize all text to remove or redact sensitive or identifying content. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
-    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会清洗所有文本，删除或遮盖其中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"
-  },
-  "terms.s5.body_3": {
-    "source": "Logged requests are analyzed to study how the service is used, and anonymized data derived from them — such as sanitized prompts and responses, usage statistics, and routing metrics — may be published or open-sourced to support reproducible research. Any such release is intended to contain only de-identified data, but, as noted above, sanitization cannot guarantee that all sensitive information is removed.",
-    "text": "我们会分析已记录的请求，以研究本服务的使用方式。由此产生的匿名数据（例如清洗后的提示词和回复、使用统计和路由指标）可能会公开发布或开源，以支持可复现的研究。任何此类发布都只打算包含去标识化的数据，但正如上文所说，清洗无法保证所有敏感信息都被清除。"
+  "terms.s5.body_1": {
+    "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+    "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
   },
   "terms.s5.body_4": {
     "source": "Do not submit sensitive personal information, confidential information, regulated data, secrets, credentials, or data you are not authorized to process through the service.",

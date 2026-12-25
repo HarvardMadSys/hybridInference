@@ -71,19 +71,19 @@ msgid ""
 "`SITE_ASSETS_DIR`"
 msgstr "Admin 中的 `SITE_BRANDING`；可选的图片通过 `SITE_ASSETS_DIR` 挂载"
 
-#: ../operator/distribution-customization.md
-msgid ""
-"Research consent: research terms with participation and data-sharing "
-"confirmations"
-msgstr "研究同意：带有研究参与和数据共享确认项的研究版条款"
+#: ../operator/distribution-customization.md:30
+msgid "Research consent"
+msgstr "研究同意"
 
-#: ../operator/distribution-customization.md
+#: ../operator/distribution-customization.md:16
 msgid ""
-"`signup_research_consent` on the Sign-up tab in Admin, seeded by the "
-"`SIGNUP_RESEARCH_CONSENT` environment variable"
-msgstr ""
-"Admin 中 Sign-up 标签页上的 `signup_research_consent`，由环境变量 "
-"`SIGNUP_RESEARCH_CONSENT` 提供初始值"
+"A [consent policy](../developer/backend-extensions.md#consent-policy) and"
+" the Admin sign-up switch"
+msgstr "[授权策略](../developer/backend-extensions.md#consent-policy)及管理后台的注册开关"
+
+#: ../operator/distribution-customization.md:16
+msgid "Restart to install the policy. The switch applies on settings refresh."
+msgstr "安装策略需要重启。开关在配置刷新后生效。"
 
 #: ../operator/distribution-customization.md
 msgid "Models, endpoints, aliases, weights and router settings"
@@ -176,13 +176,32 @@ msgstr ""
 "config` 传递，所以镜像显示什么由固定的那一对源码提交决定。它的依赖来自应用的 lockfile，而不是模块自己的 "
 "`node_modules`。"
 
-#: ../operator/distribution-customization.md:30
-msgid "Research consent"
-msgstr "研究同意"
-
 #: ../operator/distribution-customization.md:32
 msgid ""
-"With `signup_research_consent` on, sign-up requires research consent, "
+"Install the distribution extension before upgrading a site that collects "
+"consent. Upgrade the gateway before its console. While a new console sees"
+" an old gateway's opt-in flag without the terms, its default checklist "
+"cannot be accepted. To roll back, restore the previous console and "
+"gateway together before reverting the extension. No database migration or"
+" timestamp backfill is needed."
+msgstr "已收集授权的站点应先安装发行版扩展，再依次升级网关和控制台。如果新版控制台只收到旧网关的开关，未收到条款，则无法提交默认确认清单。回滚时先同时还原旧版控制台和网关，再还原扩展。无需迁移数据库或回填时间戳。"
+
+#: ../operator/distribution-customization.md:39
+msgid ""
+"The existing `signup_research_consent` switch in Admin → Sign-up still "
+"uses `SIGNUP_RESEARCH_CONSENT` as its seed. A stored value wins. If it is"
+" on but no policy is registered, registration closes and the consent "
+"endpoint refuses writes. Without a policy, research exports and consent-"
+"filtered experiments admit no requests. Switching off collection "
+"preserves previous grants and a registered policy can still evaluate "
+"those grants."
+msgstr ""
+"管理后台的注册设置仍用 `SIGNUP_RESEARCH_CONSENT` 为 `signup_research_consent` "
+"提供初值，已存储的值优先。开关开启但未注册策略时，站点关闭注册，授权接口拒绝写入。没有策略时，科研导出和要求授权的实验都不会接收任何请求。关闭授权收集后，历史授权保留，已注册的策略仍可判断这些授权是否适用。"
+
+#: ../operator/distribution-customization.md:46
+msgid ""
+"With the switch and policy active, sign-up requires research consent, "
 "recorded with the account. Any account without it, including those that "
 "signed up earlier and those created by single sign-on or first-run setup,"
 " is asked at its next console sign-in, can open only Admin until it "
@@ -190,33 +209,29 @@ msgid ""
 "way. Consent is recorded once, with no terms version; nothing withdraws "
 "it, and changing the research terms doesn't ask again."
 msgstr ""
-"开启 `signup_research_consent` "
-"时，注册必须给出研究同意，同意会记录在账号上。任何没有给出同意的账号，包括更早注册的账号以及由单点登录或首次运行设置创建的账号，都会在下一次登录控制台时被询问；回答之前除"
-" Admin 外打不开任何页面，拒绝则会被退出登录。无论如何，API key "
-"都照常可用。同意只记录一次，不带条款版本；没有任何操作会撤回它，修改研究条款也不会再次询问。"
+"开关和策略均生效时，注册必须获得科研授权并记录在账户中。尚未同意的账户（包括早期注册、单点登录或首次设置时创建的账户）下次登录控制台时需要确认。在此之前只能打开管理后台，拒绝则退出登录。API"
+" 密钥始终可用。授权只记录一次，不保存条款版本，不提供撤回操作，条款变更也不会再次询问。"
 
-#: ../operator/distribution-customization.md:40
+#: ../operator/distribution-customization.md:54
 msgid ""
-"For a research dataset, export from Admin → Recent Requests with "
-"**Research consent only** (`research_consent=true` on "
-"`/admin/export/requests`). It includes only the requests each account "
-"sent at or after its consent, and identifies accounts by id alone, "
-"without name or email. With **Include prompt & response**, it also leaves "
-"out client addresses, user agents, session, key and project ids, and the "
-"request fields in which a client names its own users (such as `user` and "
-"`metadata`)."
+"[Site reports](../developer/backend-extensions.md#site-reports) supply "
+"two independent export permissions. `include_content=true` requests "
+"prompts and responses. `research_consent=true` restricts the export to "
+"eligible requests made at or after consent and applies the distribution's"
+" field selection. The gateway checks these permissions for direct "
+"requests and previously issued download links. Without either permission,"
+" administrators can still export ordinary request metadata."
 msgstr ""
-"制作研究数据集时，请在 Admin → Recent Requests 中勾选 **Research consent only** 后导出（即 "
-"`/admin/export/requests` 的 "
-"`research_consent=true`）。导出只包含每个账号在同意之时及之后发送的请求，并且只用 id 标识账号，不含名称或邮箱。勾选 **Include prompt & response** "
-"时，还会去掉客户端地址、User-Agent、会话、key 和项目的 id，以及客户端用来标明其自身用户的请求字段（如 `user` 和 `metadata`）。"
+"[站点报告](../developer/backend-extensions.md#site-"
+"reports)提供两项独立的导出权限。`include_content=true` "
+"请求导出提示词和回复。`research_consent=true` "
+"只导出授权时或之后发出且符合条件的请求，并按发行版策略筛选字段。网关会对直接请求和此前签发的下载链接检查这些权限。即使两项权限都没有，管理员仍可导出普通请求元数据。"
 
-#: ../operator/distribution-customization.md:46
+#: ../operator/distribution-customization.md:56
 msgid ""
-"Prompt, response, tool and error text is not sanitised: it goes out as "
-"stored, with any names, addresses or secrets it contains. Review and clean "
-"it before you share the dataset."
-msgstr "提示词、回复、工具和错误文本不做脱敏：它们按存储的原样导出，其中的姓名、地址或密钥也会一并导出。分享数据集之前，请先检查并清理。"
+"Review every dataset before sharing. Consent filtering alone cannot "
+"remove names, addresses or secrets from free text."
+msgstr "分享前请审查每个数据集。仅按授权筛选无法移除自由文本中的姓名、地址或密钥。"
 
 #: ../operator/distribution-customization.md:45
 msgid "Configuration-only customization"
@@ -303,11 +318,11 @@ msgstr ""
 msgid "`features.public_stats: true`"
 msgstr ""
 
-#: ../operator/distribution-customization.md
+#: ../operator/distribution-customization.md:87
 msgid ""
-"Publishes usage statistics; see [Public usage statistics](#public-usage-"
-"statistics)"
-msgstr "公开用量统计；见[公开用量统计](#public-usage-statistics)"
+"Allows publication under an installed policy. See [Public usage "
+"statistics](#public-usage-statistics)."
+msgstr "允许按已安装的策略发布数据。请参阅[公开用量统计](#public-usage-statistics)。"
 
 #: ../operator/distribution-customization.md
 msgid "`accounting.currency`"
@@ -339,24 +354,38 @@ msgstr ""
 msgid "Public usage statistics"
 msgstr "公开用量统计"
 
-#: ../operator/distribution-customization.md:85
+#: ../operator/distribution-customization.md:98
 msgid ""
-"With `features.public_stats: true`, schedule `python -m "
-"serving.analytics.public_stats` with the backend's environment, `DB_*` "
-"and `BACKEND_EXTENSIONS` included, for example through `docker compose "
-"exec backend`. Without a stored model catalog, its snapshot has no per-"
-"model section. Charts and headline numbers start at the oldest log in the"
-" retained tables; `--weeks N` limits the charts to the last N weeks. To "
-"count rows pruned before those tables existed, stream their `api_logs` "
-"archives through `python -m serving.analytics.public_stats_backfill`, "
-"which refuses any range it would count twice."
+"Install a [publication policy](../developer/backend-extensions.md#site-"
+"reports) and schedule `python -m serving.analytics.public_stats` with the"
+" backend's `DB_*` and `BACKEND_EXTENSIONS` settings. The policy selects "
+"fields, disclosure thresholds and whether to sample text for language "
+"statistics. Without a policy the job exits before opening the database."
 msgstr ""
-"开启 `features.public_stats: true` 后，请定时运行 `python -m "
-"serving.analytics.public_stats`，运行时使用后端的环境变量（包括 `DB_*` 和 "
-"`BACKEND_EXTENSIONS`），例如通过 `docker compose exec "
-"backend`。没有已保存的模型目录时，它生成的快照不含按模型统计的部分。图表和顶部的数字都从保留表中最早的日志开始；`--weeks N` "
-"可让图表只覆盖最近 N 周。若要统计这些表出现之前就已删除的行，把它们的 `api_logs` 归档通过 `python -m "
-"serving.analytics.public_stats_backfill` 读入；任何会被重复统计的范围它都会拒绝。"
+"安装[发布策略](../developer/backend-extensions.md#site-reports)并使用后端的 `DB_*` 和 "
+"`BACKEND_EXTENSIONS` 设置定时运行 `python -m "
+"serving.analytics.public_stats`。策略决定公开字段、披露阈值以及是否抽样原文用于语言统计。未安装策略时，任务会在连接数据库前退出。"
+
+#: ../operator/distribution-customization.md:100
+msgid ""
+"`features.public_stats: true` allows the gateway to publish a permitted "
+"snapshot at `/public-stats`. The console also needs the matching panel. "
+"Turning off publication hides the endpoint without stopping scheduled "
+"aggregation. Before stopping the job, check any log retention process "
+"that relies on its checkpoints."
+msgstr ""
+"`features.public_stats: true` 允许网关通过 `/public-stats` "
+"发布策略允许的快照。控制台还需要配套面板。关闭发布会隐藏端点，定时聚合仍可运行。停止任务前，请检查依赖其检查点的日志保留流程。"
+
+#: ../operator/distribution-customization.md:102
+msgid ""
+"Use `--weeks N` to limit the chart window. Without a stored model catalog"
+" the snapshot omits the model breakdown. For earlier archives, `python -m"
+" serving.analytics.public_stats_backfill` checks for overlap with "
+"retained data before counting a range."
+msgstr ""
+"使用 `--weeks N` 限制图表的时间窗口。如果没有存储模型目录，快照将省略按模型划分的数据。对于早期归档，`python -m "
+"serving.analytics.public_stats_backfill` 会在统计前检查时间范围是否与保留的数据重叠。"
 
 #: ../operator/distribution-customization.md:95
 msgid "Activating a manifest"
@@ -550,4 +579,3 @@ msgid ""
 "Promote the tested image and configuration together, and keep the "
 "previous pair for rollback."
 msgstr "只把一起测试过的镜像和配置一并推广，并保留上一对以便回滚。"
-

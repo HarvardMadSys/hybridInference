@@ -117,11 +117,12 @@ header, `<main>` and footer; the host adds none. `AuthFrame` must render the
 shared form it receives as `children` and keep any `topbar` and `legal` nodes.
 Its headings and page identifier let one frame serve all five account routes.
 
-A module without the legal set keeps the console's terms and confirmations: age
-and the terms, plus, with `signup_research_consent` on, the research version of
-the terms with research participation and data sharing. A module with it gets
-its `TermsContent` rendered wherever a visitor meets the terms, so they accept
-exactly what the site publishes:
+A module without the legal set uses the console's age and terms confirmations.
+When a deployment collects consent, its registered policy supplies additional
+text and confirmations. The sign-up switch alone cannot provide terms.
+
+A module with the legal set shows its own `TermsContent` in both places where
+visitors read the terms.
 
 - at `/terms`, as the `children` of `TermsFrame` (`headingLevel` 2, `compact`
   false);
@@ -136,11 +137,11 @@ the account pages link privacy to `/terms#terms-s5`.
 Type `consentItems` as `ConsentItems` (a plain `ConsentItem[]` doesn't promise
 one item and fails the type check), with unique `id`s. Items unlock once the
 visitor has read the terms to the end, and sign-up sends `accepted_tos` only
-when every item is checked. With `signup_research_consent` on, the checked
-items also count as research consent: sign-up sends `research_consent`, the
-gateway requires it, and the console asks an account that hasn't consented for
-the same items at its next sign-in, so the module's terms must then ask for
-research participation and data sharing.
+when every item is checked. With a registered policy and
+`signup_research_consent` on, the checked items also count as research
+consent. Sign-up sends `research_consent` and accounts without a grant see the
+same checklist at sign-in. Keep the module's terms and confirmations consistent
+with the policy. The module replaces the default checklist in both flows.
 
 `authMessages` changes wording, never validation or required fields. The host
 keeps only string values for keys in `AUTH_MESSAGE_KEYS`, so console-page

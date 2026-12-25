@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { consentTerms } from '@/test-utils/consent';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -37,22 +38,22 @@ vi.mock('@/lib/api/user', () => ({
 }));
 
 const RESEARCH_CONFIG = {
+  consentTerms,
   ...buildTimeSiteConfig,
   features: { ...buildTimeSiteConfig.features, researchConsent: true },
 };
 
-// What sign-up asks under the research terms, asked again here.
+// This site asks only for terms and extra items on return, in its own order.
 const CONFIRMATIONS = [
-  /i confirm that i am at least 18 years old/i,
   /i agree to the terms of service/i,
-  /i consent to participate in this research/i,
-  /i understand and consent to the sharing and possible public release/i,
+  /i agree to publication/i,
+  /i agree to join the study/i,
 ];
 
-function renderPage(askResearchConsent?: boolean): void {
+function renderPage(askAccountConsent?: boolean): void {
   render(
     <SiteConfigProvider initialConfig={RESEARCH_CONFIG}>
-      <ProtectedRoute askResearchConsent={askResearchConsent}>
+      <ProtectedRoute askAccountConsent={askAccountConsent}>
         <p>The page</p>
       </ProtectedRoute>
     </SiteConfigProvider>,
@@ -86,18 +87,35 @@ describe('the research consent question', () => {
     renderPage();
 
     expect(screen.getByText('The page')).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'Consent to research use' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Account terms' })).toBeNull();
+  });
+
+  it('allows a decline but never records acceptance without the policy', async () => {
+    render(
+      <SiteConfigProvider initialConfig={{ ...RESEARCH_CONFIG, consentTerms: undefined }}>
+        <ProtectedRoute>
+          <p>The page</p>
+        </ProtectedRoute>
+      </SiteConfigProvider>,
+    );
+    expect(screen.getByRole('button', { name: 'Agree and continue' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Decline and sign out' }));
+    await waitFor(() => expect(logout).toHaveBeenCalledOnce());
+    expect(giveResearchConsent).not.toHaveBeenCalled();
   });
 
   it('asks an account without consent before the page, with every research confirmation', () => {
     renderPage();
 
     expect(screen.queryByText('The page')).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Consent to research use' })).toBeInTheDocument();
-    for (const name of CONFIRMATIONS) {
-      expect(screen.getByRole('checkbox', { name })).toBeInTheDocument();
-    }
-    expect(screen.getByRole('button', { name: 'Agree and continue' })).toBeDisabled();
+    expect(screen.getByRole('heading', { name: 'Account terms' })).toBeInTheDocument();
+    const boxes = screen.getAllByRole('checkbox');
+    expect(boxes).toHaveLength(CONFIRMATIONS.length);
+    CONFIRMATIONS.forEach((name, index) => {
+      expect(boxes[index]).toHaveAccessibleName(name);
+      expect(boxes[index]).not.toBeChecked();
+    });
+    expect(screen.getByRole('button', { name: 'Join the study' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Decline and sign out' })).toBeEnabled();
     // Only an administrator is offered a way around it.
     expect(screen.queryByRole('link', { name: 'Open Admin' })).toBeNull();
@@ -113,7 +131,7 @@ describe('the research consent question', () => {
     renderPage();
 
     confirmEverything();
-    const agree = screen.getByRole('button', { name: 'Agree and continue' });
+    const agree = screen.getByRole('button', { name: 'Join the study' });
     expect(agree).toBeEnabled();
     fireEvent.click(agree);
 
@@ -137,11 +155,11 @@ describe('the research consent question', () => {
     renderPage();
 
     confirmEverything();
-    fireEvent.click(screen.getByRole('button', { name: 'Agree and continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Join the study' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
     expect(refreshUser).not.toHaveBeenCalled();
-    expect(screen.getByRole('heading', { name: 'Consent to research use' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Account terms' })).toBeInTheDocument();
   });
 
   it('reads the profile again when the deployment stopped asking meanwhile (409)', async () => {
@@ -153,7 +171,7 @@ describe('the research consent question', () => {
     renderPage();
 
     confirmEverything();
-    fireEvent.click(screen.getByRole('button', { name: 'Agree and continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Join the study' }));
 
     await waitFor(() => expect(refreshUser).toHaveBeenCalledOnce());
   });

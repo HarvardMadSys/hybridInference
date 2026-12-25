@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.analytics.site_reports import site_reports
 from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
     MAX_IN_FLIGHT_KEY,
@@ -73,6 +74,7 @@ from serving.experiments.filters import (
 )
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_prompt
+from serving.experiments.research_policy import is_research_id
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -352,6 +354,13 @@ class ExperimentRunner:
         request_id = (req_ctx.get() or {}).get("request_id") or secrets.token_hex(12)
         features: RequestFeatures | None = None
         for experiment in experiments:
+            # An old row may still be running when a site removes the platform.
+            # Never replay it without both a mounted platform and a consent filter.
+            if is_research_id(experiment.experiment_id) and (
+                site_reports().research_platform is None
+                or not experiment.filters.research_consent_only
+            ):
+                continue
             unit = unit_key(
                 experiment.sample_by,
                 request_id=str(request_id),

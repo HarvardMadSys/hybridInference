@@ -1,6 +1,21 @@
 import { branding as buildTimeBranding, type Branding } from './branding';
 
+import type { ConsentCopy } from './site-config-document.server';
+
 export interface RuntimeSiteConfig {
+  consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
+  reportPanels?: Partial<
+    Record<
+      | 'usage_insights'
+      | 'user_portraits'
+      | 'automation_score'
+      | 'duplicate_accounts'
+      | 'content_export'
+      | 'research_export',
+      string
+    >
+  >;
+  identityClients?: Readonly<Record<string, string>>;
   accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;
   agentsUrl: string;
@@ -27,12 +42,7 @@ export interface RuntimeSiteConfig {
      * On unless the deployment turns them off.
      */
     organizations: boolean;
-    /**
-     * The deployment asks new users to consent to research use of their
-     * requests (`signup_research_consent`): the research version of the
-     * console's terms and its four sign-up confirmations. Off: neutral terms
-     * and two confirmations.
-     */
+    /** The deployment requires additional confirmations before registration. */
     researchConsent: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */

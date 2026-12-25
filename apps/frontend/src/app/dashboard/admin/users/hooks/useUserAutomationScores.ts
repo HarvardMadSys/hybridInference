@@ -1,19 +1,18 @@
 'use client';
 
-import { getBulkAutomationScores } from '@/lib/api/admin';
-import type { UserAutomationScore } from '@/lib/api/admin';
+import type { RowScore } from '@/report-ui/contract';
+import { useReports } from '@/report-ui/useReports';
 import { useBulkUserQuery } from './useBulkUserQuery';
 
-/**
- * Bulk automation scores for the current page of users. Gated behind `enabled`
- * so the (comparatively expensive) scoring only runs when the admin clicks the
- * "Score automation" button, not on every page load.
- */
-export function useBulkAutomationScores(userIds: string[], days = 30, enabled = false) {
-  return useBulkUserQuery<UserAutomationScore>({
+/** Scoring is expensive and runs only after an administrator requests it. */
+export function useBulkAutomationScores(userIds: string[], enabled = false) {
+  const { automation } = useReports();
+  const query = useBulkUserQuery<RowScore>({
     userIds,
-    queryKey: (key) => ['admin', 'users', 'automation-scores', 'bulk', days, key],
-    fetchChunk: async (chunk) => (await getBulkAutomationScores(chunk, days)).scores,
-    enabled,
+    queryKey: (key) => ['admin', 'users', 'automation-scores', 'bulk', key],
+    fetchChunk: async (chunk) => (automation ? automation.scores(chunk) : {}),
+    enabled: !!automation && enabled,
   });
+  // A disabled query may still hold values from the previous site configuration.
+  return automation ? query : { ...query, data: undefined };
 }
