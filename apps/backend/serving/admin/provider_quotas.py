@@ -26,17 +26,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from routing.routewise.quota import (
-    ProviderQuotaReport,
-    QuotaFetcher as RoutingQuotaFetcher,
-    QuotaUsageWindow,
-)
 from serving.adapters import dynamic_keys
 from serving.config.app_config import config_value
 from serving.schemas_admin import ProviderQuotaResult
 from serving.utils.upstream_errors import mask_provider_key
+
+if TYPE_CHECKING:
+    from routing.routewise.quota import (
+        ProviderQuotaReport,
+        QuotaFetcher as RoutingQuotaFetcher,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -416,6 +417,8 @@ def resolve_serving_quota_fetcher(provider: str) -> RoutingQuotaFetcher | None:
         return None
 
     async def run() -> list[ProviderQuotaReport]:
+        from routing.routewise.quota import ProviderQuotaReport, QuotaUsageWindow
+
         results = await spec.fetch(None, None)
         return [
             ProviderQuotaReport(
