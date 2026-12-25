@@ -633,19 +633,29 @@ msgstr "移除模型"
 msgid "For a model with [managed Nimbus engines](routing.md#managing-nimbus-in-admin), stop each process in **Admin → Routing → Routes**, wait for **Stopped** and remove the local engines first."
 msgstr "若模型使用[托管的 Nimbus 引擎](routing.md#managing-nimbus-in-admin)，请在 **Admin → Routing → Routes** 中逐一停止进程，等待状态变为 **Stopped**，再移除本地引擎。"
 
-#: ../operator/adding-models.md:259
+#: ../operator/adding-models.md:266
 msgid ""
 "Delete the model's last route in **Admin → Routing**. The model leaves "
 "`MODEL_CATALOG`, stops serving at once, drops out of other processes at "
 "their next refresh and isn't registered at the next start. Admin asks you"
 " to confirm with a code, your password or a fresh single sign-on; "
-"`ADMIN_TOKEN` can't. Deleting a route while others remain only hides it, "
-"and **Restore** brings it back."
+"`ADMIN_TOKEN` can't."
 msgstr ""
 "在 **Admin → Routing** 中删除模型的最后一条路由。模型会从 `MODEL_CATALOG` "
 "中移除，立即停止服务，其他进程在下次刷新时将其去掉，下次启动也不会注册它。Admin "
-"会请你用验证码、密码或重新单点登录来确认；`ADMIN_TOKEN` 无法确认。如果还有其他路由，删除一条路由只是把它隐藏起来，可以用 "
-"**Restore** 恢复。"
+"会请你用验证码、密码或重新单点登录来确认；`ADMIN_TOKEN` 无法确认。"
+
+#: ../operator/adding-models.md:271
+msgid ""
+"When other routes remain, deleting a catalog route stops traffic to it and "
+"hides it from both the route list and **Add provider**. The gateway still "
+"reserves its IDs. The console cannot undo this deletion. For a temporary "
+"pause, use **Disable** and then **Enable**. Runtime-added routes are deleted "
+"permanently and can be added again."
+msgstr ""
+"如果模型还有其他路由，删除一条目录路由后，网关就不再向它发送请求，路由列表和 **Add provider** "
+"中也不再显示它。网关仍会保留该路由的 ID。此操作无法在控制台撤销。若只想暂时停用路由，"
+"请使用 **Disable**，需要时再用 **Enable** 启用。运行时添加的路由会被永久删除，但可以重新添加。"
 
 #: ../operator/adding-models.md:262
 msgid "Verify it through the gateway"

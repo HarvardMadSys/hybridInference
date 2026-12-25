@@ -150,7 +150,7 @@ health verdict degraded.
 |---|---|---|
 | `weight_override` | a `provider_weight_overrides` row for that (model, endpoint) | admin console → routing weights |
 | `provider_disabled` | a `disabled_providers` row for that provider label | admin console → providers |
-| `route_disabled` | a `provider_route_states` row that disables or removes the route | admin console → routing (enable or restore the route) |
+| `route_disabled` | a `provider_route_states` row that disables or removes the route | Enable a disabled route in Admin → Routing. For a removed catalog route, use the [provider-route-removals API](#api-endpoints). |
 | `routing_yaml` | the local/remote split `RoutingManager` applies once at boot, only without a database | the overlay's `ROUTING_POLICY` |
 | `configured_zero` | `weight: 0` in the model registry | the overlay's `MODEL_CATALOG` |
 

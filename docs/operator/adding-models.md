@@ -267,8 +267,12 @@ Delete the model's last route in **Admin → Routing**. The model leaves
 `MODEL_CATALOG`, stops serving at once, drops out of other processes at their
 next refresh and isn't registered at the next start. Admin asks you to confirm
 with a code, your password or a fresh single sign-on; `ADMIN_TOKEN` can't.
-Deleting a route while others remain only hides it, and **Restore** brings it
-back.
+
+When other routes remain, deleting a catalog route stops traffic to it and
+hides it from both the route list and **Add provider**. The gateway still
+reserves its IDs. The console cannot undo this deletion. For a temporary
+pause, use **Disable** and then **Enable**. Runtime-added routes are deleted
+permanently and can be added again.
 
 ## Verify it through the gateway
 
