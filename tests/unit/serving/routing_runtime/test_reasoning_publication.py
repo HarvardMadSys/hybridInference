@@ -107,7 +107,7 @@ def test_legacy_boot_preserves_intersection_and_warning(caplog):
 
 @pytest.mark.asyncio
 async def test_auto_snapshot_tracks_stopped_and_restored_default():
-    services, db, store, rec = _world()
+    _services, db, store, rec = _world()
     boot = rec.readonly_snapshot()
     db.weights[(MODEL_ID, "deep")] = 0.0
     db.bump(MODEL_ID)
@@ -162,7 +162,7 @@ async def test_recreated_runtime_model_does_not_inherit_catalog_efforts():
 
 @pytest.mark.asyncio
 async def test_removed_route_only_contributes_after_restore():
-    services, db, store, rec = _world()
+    _services, db, store, rec = _world()
     db.route_states[(MODEL_ID, "fast")] = (False, True)
     db.bump(MODEL_ID)
     await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
