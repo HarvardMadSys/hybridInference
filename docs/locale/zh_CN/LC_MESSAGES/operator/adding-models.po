@@ -389,18 +389,9 @@ msgstr ""
 "固定每条路由，通过 `/v1/chat/completions` 发送 "
 "`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、一个编造的级别和不带级别的请求；路由没有映射时，这个端点会把任何级别都转发下去。记录哪些被接受，以及一个需要思考的问题几次采样的推理长度中位数。"
 
-#: ../operator/adding-models.md:154
-msgid ""
-"Set `reasoning_efforts` to the levels every route accepted; `/v1/models` "
-"lists only those. `/v1/chat/completions` and `/v1/responses` don't "
-"enforce the list, so to refuse other levels or rename them, use a "
-"`reasoning_effort_map` that includes `medium` (OpenAI's default) and "
-"`high` (what Claude Code sends when its user chose nothing)."
-msgstr ""
-"把 `reasoning_efforts` 设为每条路由都接受的级别；`/v1/models` "
-"只列出这些。`/v1/chat/completions` 和 `/v1/responses` "
-"不强制执行这个列表，所以要拒绝其他级别或重命名级别，请使用 `reasoning_effort_map`，并在其中包括 "
-"`medium`（OpenAI 的默认级别）和 `high`（Claude Code 在用户没有选择时发送的级别）。"
+#: ../operator/adding-models.md:156
+msgid "In the default mode, set `reasoning_efforts` to the levels every route accepted; `/v1/models` lists only those. `/v1/chat/completions` and `/v1/responses` don't enforce the list, so to refuse other levels or rename them, use a `reasoning_effort_map` that includes `medium` (OpenAI's default) and `high` (what Claude Code sends when its user chose nothing)."
+msgstr "默认模式下，把 `reasoning_efforts` 设为所有路由都支持的档位，`/v1/models` 只列出这些档位。`/v1/chat/completions` 和 `/v1/responses` 不强制执行此限制。要拒绝或重命名其他档位，请配置 `reasoning_effort_map`，并包含 `medium`（OpenAI 的默认档位）和 `high`（Claude Code 在用户未选择时发送的档位）。"
 
 #: ../operator/adding-models.md:159
 msgid ""
@@ -1153,9 +1144,9 @@ msgstr ""
 "请求头，或请求 `/anthropic/v1/models`）中是 `capabilities.effort`，包含 `supported`，以及"
 " `low`、`medium`、`high`、`xhigh` 和 `max` 各一个 `{\"supported\": true|false}`。"
 
-#: ../operator/adding-models.md:342
-msgid "A value is listed only if every route delivers it. A route delivers:"
-msgstr "只有每条路由都兑现某个取值时才会列出它。路由兑现的是："
+#: ../operator/adding-models.md:353
+msgid "By default, the listing contains only levels that every route delivers. [Strict models](#strict-reasoning-selection) list the union of levels from enabled interactive routes in first-seen order. A route delivers the following levels in the default mode."
+msgstr "默认情况下，目录只列出所有路由都支持的档位。[严格模式](#strict-reasoning-selection) 下，目录按首次出现的顺序列出已启用交互式路由支持的全部档位。默认模式按以下规则确定每条路由支持的档位。"
 
 #: ../operator/adding-models.md:344
 msgid "the keys of its `reasoning_effort_map`;"
@@ -1251,12 +1242,20 @@ msgid "Strict reasoning selection"
 msgstr "严格模式下的推理档位选择"
 
 #: ../operator/adding-models.md:408
-msgid "Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict each request to endpoints that support its level. Leave it off during a rolling upgrade until all workers support this setting. Every enabled non-lab route must use an OpenAI-compatible adapter with a map or matching preset. An optional model field, `default_reasoning_effort`, supplies a public level when neither the caller nor Auto supplies one. At least one configured non-lab route must support it. Disabling its last serving route or setting that route's weight to zero keeps the default configured. Requests that rely on that default receive 503 until a route returns. Other supported levels remain available."
-msgstr "在 `MODEL_CATALOG` 中把聊天模型的 `strict_reasoning` 设为 `true`，网关就只会选择支持请求档位的端点。滚动升级期间请保持关闭，直到所有工作进程都支持该设置。每条已启用的非实验室路由都必须使用兼容 OpenAI 的适配器，并配置映射或匹配的预设。调用方和 Auto 都没有指定档位时，网关采用模型可选字段 `default_reasoning_effort` 指定的公开档位。至少一条配置中的非实验室路由必须支持该档位。停用最后一条支持默认档位的路由或将其权重设为零后，默认设置会保留。依赖该默认值的请求会收到 503，直到有路由恢复。其他受支持的档位仍然可用。"
+msgid "Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict each request to endpoints that support its level. Leave it off during a rolling upgrade until all workers support this setting. Every enabled non-lab route must use an OpenAI-compatible adapter with a map or matching preset. An optional model field, `default_reasoning_effort`, supplies a public level when neither the caller nor Auto supplies one. At least one configured non-lab route must support it. Disabling its last serving route or setting that route's weight to zero keeps the default configured but removes it from the available levels. Requests that rely on that default receive 503 until a route returns. Other supported levels remain available."
+msgstr "在 `MODEL_CATALOG` 中把聊天模型的 `strict_reasoning` 设为 `true`，网关就只会选择支持请求档位的端点。滚动升级期间请保持关闭，直到所有工作进程都支持该设置。每条已启用的非实验室路由都必须使用兼容 OpenAI 的适配器，并配置映射或匹配的预设。调用方和 Auto 都没有指定档位时，网关采用模型可选字段 `default_reasoning_effort` 指定的公开档位。至少一条配置中的非实验室路由必须支持该档位。停用最后一条支持默认档位的路由或将其权重设为零后，默认设置会保留，目录会从可用列表中移除该档位。依赖该默认值的请求会收到 503，直到有路由恢复。其他受支持的档位仍然可用。"
 
 #: ../operator/adding-models.md:416
-msgid "For example, a route with `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` accepts Off and High. A second route with only `{\"high\":\"high\"}` may serve High and cannot take an Off request, even after the first route fails. The public catalog still lists the levels shared by all routes."
-msgstr "例如，配置了 `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` 的路由支持关闭思考和高档推理。另一条仅配置了 `{\"high\":\"high\"}` 的路由可以处理高档请求，即使第一条路由故障，它也不能接手关闭思考的请求。公开目录仍然只列出所有路由都支持的档位。"
+msgid "For example, a route with `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` accepts Off and High. A second route with only `{\"high\":\"high\"}` may serve High and cannot take an Off request, even after the first route fails. The public catalog lists both `none` and `high`. A disabled or batch-only lab route cannot add a choice to this list."
+msgstr "例如，配置了 `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` 的路由支持关闭思考和高档推理。另一条仅配置了 `{\"high\":\"high\"}` 的路由可以处理高档请求，即使第一条路由故障，它也不能接手关闭思考的请求。公开目录会列出 `none` 和 `high`。已停用的路由和只用于批处理的实验室路由不会增加目录中的选项。"
+
+#: ../operator/adding-models.md:422
+msgid "The OpenAI listing includes `reasoning.default_effort` for strict models. A null value means there is no model default. Playground shows **Auto** to omit the control and **Off** only when `none` is offered. Off sends `reasoning_effort: \"none\"` in Chat, `reasoning.effort: \"none\"` in Responses, and `thinking: {\"type\": \"disabled\"}` in Messages. Anthropic listings keep their five effort flags and never include `none` as an effort level."
+msgstr "采用 OpenAI 格式的目录会为严格模型返回 `reasoning.default_effort`，空值表示没有设置模型默认档位。在 Playground 中选择 **Auto** 会省略控制参数。只有模型提供 `none` 时才会显示 **Off**。选择关闭后，Chat 发送 `reasoning_effort: \"none\"`，Responses 发送 `reasoning.effort: \"none\"`，Messages 发送 `thinking: {\"type\": \"disabled\"}`。Anthropic 格式的目录保留五个档位标记，不把 `none` 列为推理档位。"
+
+#: ../operator/adding-models.md:429
+msgid "In Admin, check **Reasoning coverage** before saving a mapping. A single route has no fallback for that level. A cloud-only level may incur provider charges. Counts describe configured coverage, independent of current health, request-specific restrictions and provider quotas."
+msgstr "在 Admin 保存映射之前，先查看 **Reasoning coverage**（推理档位覆盖情况）。只有一条路由时，该档位没有备用路由。仅由云端提供的档位可能产生供应商费用。数量反映配置的覆盖情况，不考虑当前健康状态、单次请求的限制或供应商配额。"
 
 #: ../operator/adding-models.md:434
 msgid "Declare `none` only after verifying the engine actually disables thinking. For endpoints with a different switch, set `reasoning_off_mode` on that route or in its capability override. Removing `none` from an Admin mapping deactivates the saved switch. Restoring that level reuses the switch. Chat also recognizes `chat_template_kwargs.thinking=false` and `chat_template_kwargs.enable_thinking=false` as Off. Conflicting switches return 400 before dispatch."

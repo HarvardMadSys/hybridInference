@@ -10705,6 +10705,114 @@ def _stored_capabilities(op_store) -> dict | None:
 
 
 @pytest.mark.asyncio
+async def test_admin_omits_effort_controls_for_completion_only_routes(admin_client):
+    client, _, router, _, _ = admin_client
+    for adapter, _ in router.routes["minimax-fast"].adapters:
+        adapter.config.model_type = "completion"
+        adapter.config.reasoning_effort_map = {"high": "high"}
+    listing = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    assert listing.status_code == 200, listing.text
+    rows = listing.json()["routes"]
+    assert rows
+    for row in rows:
+        assert row["reasoning_effort_mappable"] is False
+        assert row.get("reasoning_efforts_published") is None
+        assert row.get("model_reasoning_efforts_published") is None
+        assert "model_reasoning_coverage" not in row
+
+
+def test_coverage_uses_deployment_ownership_and_excludes_lab_and_disabled_routes():
+    from routing.routers import RouteConfig
+    from serving.routing_runtime.reasoning import compile_policy
+
+    def route_entry(eid, deployment, levels, **kwargs):
+        config = ModelConfig(
+            id="strict",
+            name="strict",
+            endpoint_id=eid,
+            provider="shared",
+            base_url="http://localhost:8000/v1",
+            deployment_type=deployment,
+            strict_reasoning=True,
+            reasoning_effort_map={level: level for level in levels},
+            **kwargs,
+        )
+        return OpenAICompatAdapter(config), 1
+
+    route = RouteConfig(
+        adapters=[
+            route_entry("local", "self_hosted", ["max", "high"]),
+            route_entry("cloud", "provider_api", ["none", "high"]),
+            route_entry("lab", "self_hosted", ["none"], route_metadata={"lab_machine": "lab"}),
+            route_entry("stopped", "provider_api", ["max", "low"]),
+        ]
+    )
+    policy = compile_policy(route, disabled=frozenset({"stopped"}))
+    assert provider_routes._reasoning_coverage(route, policy).model_dump() == {
+        "default_effort": None,
+        "levels": [
+            {"effort": "max", "local": 1, "cloud": 0},
+            {"effort": "high", "local": 1, "cloud": 1},
+            {"effort": "none", "local": 0, "cloud": 1},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_capability_edit_cannot_remove_the_last_configured_default(admin_client):
+    client, store, router, _, _ = admin_client
+    services = client.app.state.services
+    model = "minimax-fast"
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+        level = "high" if cfg.endpoint_id == FEATHERLESS else "low"
+        cfg.reasoning_effort_map = {level: level}
+    _resync_catalog_seeds(services)
+    original = services.live_routing_table.resolve(model)
+    assert original.reasoning_policy.endpoints["high"] == {FEATHERLESS}
+    response = await client.put(
+        EFFORT_CAPABILITIES_PATH,
+        json=_with_effort_map(DEFAULT_CAPABILITIES, {"low": "low"}),
+        headers=AUTH,
+    )
+    assert response.status_code == 422, response.text
+    assert "default_reasoning_effort" in response.text
+    store.upsert_route_capability_override.assert_not_awaited()
+    assert services.live_routing_table.resolve(model) is original
+
+
+@pytest.mark.asyncio
+async def test_strict_admin_save_returns_coverage_from_the_new_publication(admin_client):
+    client, _, router, _, _ = admin_client
+    for adapter, _weight in router.routes["minimax-fast"].adapters:
+        adapter.config.strict_reasoning = True
+        adapter.config.default_reasoning_effort = "high"
+        adapter.config.reasoning_effort_map = {"high": "high"}
+    _resync_catalog_seeds(client.app.state.services)
+    response = await client.put(
+        EFFORT_CAPABILITIES_PATH,
+        json=_with_effort_map(DEFAULT_CAPABILITIES, {"none": "none", "high": "high"}),
+        headers=AUTH,
+    )
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["reasoning_included"] is True
+    assert row["model_reasoning_efforts_published"] == ["high", "none"]
+    assert row["model_reasoning_coverage"] == {
+        "default_effort": "high",
+        "levels": [
+            {"effort": "high", "local": 0, "cloud": 3},
+            {"effort": "none", "local": 0, "cloud": 1},
+        ],
+    }
+    listed = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
+    for sibling in listed.json()["routes"]:
+        assert sibling["model_reasoning_coverage"] == row["model_reasoning_coverage"]
+
+
+@pytest.mark.asyncio
 async def test_each_row_carries_the_levels_the_model_listing_publishes(admin_client):
     """A row also says what /v1/models lists for the whole model: the levels every route takes."""
     client, _op_store, route_executor, _routewise, _verify = admin_client
@@ -11205,8 +11313,9 @@ async def test_off_mode_is_preserved_by_an_older_capability_editor(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["disable", "zero"])
-async def test_strict_default_can_go_offline_and_recover(admin_client, operation):
+@pytest.mark.parametrize("operation", ["disable", "zero", "synced_zero"])
+async def test_strict_default_can_go_offline_and_recover(admin_client, operation, monkeypatch):
+    from serving.config.weight_overrides import WeightOverrideResolver
     from serving.protocols.reasoning import ReasoningIntent
     from serving.routing_runtime.reasoning import ReasoningRefusal
 
@@ -11214,6 +11323,9 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     _RouteStateTable(client, store, router)
     store.log_admin_action = AsyncMock()
     services = client.app.state.services
+    services.weight_override_resolver = router.weight_override_resolver = WeightOverrideResolver(
+        store
+    )
     model = "minimax-fast"
     for adapter, _ in router.routes[model].adapters:
         cfg = adapter.config
@@ -11234,12 +11346,65 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
 
     table = services.live_routing_table
     original = table.resolve(model)
-    response = await change(True)
-    assert response.status_code == 200, response.text
+    # Reconciliation publishes the next bundle before it awaits retirement
+    # of the old router. Shared resolvers may still have the old version.
+    stopping = []
+    stop = original.router.stop
+
+    async def read_during_stop():
+        try:
+            stopping.append(
+                await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+            )
+        finally:
+            await stop()
+
+    monkeypatch.setattr(original.router, "stop", read_during_stop)
+    read_configs = store.list_provider_route_configs_for_model.side_effect
+
+    async def refresh_during_list(*args, **kwargs):
+        store.list_provider_route_configs_for_model.side_effect = read_configs
+        if operation == "synced_zero":
+            # A write from another worker does not update this worker's resolver.
+            await store.upsert_weight_override(model, FEATHERLESS, 0.0, "other")
+            await services.routing_reconciler.reconcile_model(model, op_store=store)
+        else:
+            response = await change(True)
+            assert response.status_code == 200, response.text
+        return await read_configs(*args, **kwargs)
+
+    monkeypatch.setattr(
+        store.list_provider_route_configs_for_model, "side_effect", refresh_during_list
+    )
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    assert listing.status_code == 200, listing.text
+    old = next(row for row in listing.json()["routes"] if row["route_id"] == FEATHERLESS)
+    assert old["reasoning_included"] is True
+    assert "high" in old["model_reasoning_efforts_published"]
+    assert old["disabled"] is False
+    assert old["effective_weight"] > 0
     current = table.resolve(model)
     assert current is not original
     assert model not in services.routing_retry_models
     assert current.reasoning_policy.supported_efforts == ("low",)
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    rows = {row["route_id"]: row for row in listing.json()["routes"]}
+    [during_stop] = stopping
+    assert during_stop.status_code == 200, during_stop.text
+    transitioning = {row["route_id"]: row for row in during_stop.json()["routes"]}
+    for published in (transitioning, rows):
+        target = published[FEATHERLESS]
+        assert target["reasoning_included"] is False
+        assert target["model_reasoning_efforts_published"] == ["low"]
+        assert target["disabled"] is (operation == "disable")
+        assert (target["effective_weight"] == 0) is (operation != "disable")
+    assert rows[FEATHERLESS]["reasoning_included"] is False
+    assert rows[CHUTES]["reasoning_included"] is True
+    for row in rows.values():
+        assert row["model_reasoning_coverage"] == {
+            "default_effort": "high",
+            "levels": [{"effort": "low", "local": 0, "cloud": 2}],
+        }
     # Rebuilding from the persisted state must also publish the restricted set.
     await services.routing_reconciler.reconcile_model(model, op_store=store)
     current = table.resolve(model)
@@ -11258,31 +11423,12 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     policy = restored.reasoning_policy
     assert "high" in policy.supported_efforts
     assert policy.scope(policy.resolve(ReasoningIntent()), restored.route) == {FEATHERLESS}
-
-
-@pytest.mark.asyncio
-async def test_capability_edit_cannot_remove_the_last_configured_default(admin_client):
-    client, store, router, _, _ = admin_client
-    services = client.app.state.services
-    model = "minimax-fast"
-    for adapter, _ in router.routes[model].adapters:
-        cfg = adapter.config
-        cfg.strict_reasoning = True
-        cfg.default_reasoning_effort = "high"
-        level = "high" if cfg.endpoint_id == FEATHERLESS else "low"
-        cfg.reasoning_effort_map = {level: level}
-    _resync_catalog_seeds(services)
-    original = services.live_routing_table.resolve(model)
-    assert original.reasoning_policy.endpoints["high"] == {FEATHERLESS}
-    response = await client.put(
-        EFFORT_CAPABILITIES_PATH,
-        json=_with_effort_map(DEFAULT_CAPABILITIES, {"low": "low"}),
-        headers=AUTH,
-    )
-    assert response.status_code == 422, response.text
-    assert "default_reasoning_effort" in response.text
-    store.upsert_route_capability_override.assert_not_awaited()
-    assert services.live_routing_table.resolve(model) is original
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    rows = {row["route_id"]: row for row in listing.json()["routes"]}
+    assert rows[FEATHERLESS]["reasoning_included"] is True
+    assert {"effort": "high", "local": 0, "cloud": 1} in rows[CHUTES]["model_reasoning_coverage"][
+        "levels"
+    ]
 
 
 @pytest.mark.asyncio
@@ -11321,6 +11467,100 @@ async def test_strict_off_switch_survives_removing_and_restoring_none(admin_clie
         policy = services.live_routing_table.resolve("minimax-fast").reasoning_policy
         assert ("none" in policy.endpoints) == ("none" in levels)
         assert policy.bindings[FEATHERLESS].off_mode == mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "list_all", "save"])
+async def test_admin_reasoning_rows_hold_one_publication_during_refresh(
+    admin_client, monkeypatch, operation
+):
+    """Re-publish the same endpoint while the response is waiting for storage."""
+    client, store, router, _, _ = admin_client
+    model = "minimax-fast"
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        level = "high" if cfg.endpoint_id == FEATHERLESS and operation != "save" else "low"
+        cfg.reasoning_effort_map = {level: level}
+    _resync_catalog_seeds(client.app.state.services)
+    url = "/admin/routing/provider-routes"
+    coverage = MagicMock(wraps=provider_routes._reasoning_coverage)
+    monkeypatch.setattr(provider_routes, "_reasoning_coverage", coverage)
+
+    async def save(level):
+        response = await client.put(
+            EFFORT_CAPABILITIES_PATH,
+            json=_with_effort_map(DEFAULT_CAPABILITIES, {level: level}),
+            headers=AUTH,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def listing():
+        response = await client.get(
+            url if operation == "list_all" else f"{url}/{model}", headers=AUTH
+        )
+        assert response.status_code == 200, response.text
+        return [row for row in response.json()["routes"] if row["model_id"] == model]
+
+    owner, name = (
+        (store.list_provider_route_configs_for_model, "side_effect")
+        if operation == "list"
+        else (provider_routes, "_api_key_ref")
+    )
+    read = getattr(owner, name)
+    refreshed = False
+
+    async def refresh_then_read(*args, **kwargs):
+        nonlocal refreshed
+        if not refreshed:
+            refreshed = True
+            await save("max")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, refresh_then_read)
+    original = [await save("high")] if operation == "save" else await listing()
+    assert refreshed
+
+    def check(rows, level, source):
+        target = next(row for row in rows if row["route_id"] == FEATHERLESS)
+        assert target["capabilities"]["reasoning_effort_map"] == {level: level}
+        assert target["reasoning_effort_source"] == source
+        assert target["reasoning_efforts_published"] == [level]
+        assert target["reasoning_included"] is True
+        for row in rows:
+            assert set(row["model_reasoning_efforts_published"]) == {"low", level}
+            levels = row["model_reasoning_coverage"]["levels"]
+            assert {item["effort"]: item["cloud"] for item in levels} == {"low": 2, level: 1}
+
+    check(original, "high", "override" if operation == "save" else "configured")
+    coverage.reset_mock()
+    check(await listing(), "max", "override")
+    coverage.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_admin_injected_route_uses_its_own_state(admin_client, monkeypatch):
+    from dataclasses import replace
+
+    from serving.config.weight_overrides import WeightOverrideResolver
+
+    client, store, router, _, _ = admin_client
+    services = client.app.state.services
+    model = "minimax-fast"
+    _resync_catalog_seeds(services)
+    published = services.live_routing_table.resolve(model)
+    # An explicitly supplied route can have the same model and endpoint IDs.
+    monkeypatch.setitem(router.routes, model, replace(published.route))
+    states = _RouteStateTable(client, store, router)
+    states.resolver.set_state(model, FEATHERLESS, RouteState(disabled=True))
+    services.weight_override_resolver = WeightOverrideResolver(store)
+    services.weight_override_resolver.set_override(model, FEATHERLESS, 3.0)
+    response = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    assert response.status_code == 200, response.text
+    row = next(row for row in response.json()["routes"] if row["route_id"] == FEATHERLESS)
+    assert row["disabled"] is True
+    assert row["effective_weight"] == 3.0
 
 
 @pytest.mark.asyncio

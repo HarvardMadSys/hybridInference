@@ -1507,6 +1507,48 @@ describe('ProviderRoutesTab', () => {
     expect(setRouteWeight).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshes strict reasoning coverage after zeroing a weight', async () => {
+    const fixed = {
+      ...route,
+      strategy: 'fixed',
+      effective_weight: 1,
+      model_reasoning_coverage: {
+        default_effort: 'high',
+        levels: [{ effort: 'high', local: 0, cloud: 1 }],
+      },
+    };
+    const listed = {
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [fixed],
+    };
+    vi.mocked(listProviderRoutes)
+      .mockResolvedValueOnce(listed)
+      .mockResolvedValue({
+        ...listed,
+        routes: [
+          {
+            ...fixed,
+            effective_weight: 0,
+            reasoning_included: false,
+            model_reasoning_coverage: { default_effort: 'high', levels: [] },
+          },
+        ],
+      });
+    vi.mocked(listRouteWeights).mockResolvedValue([]);
+    vi.mocked(setRouteWeight).mockResolvedValue({
+      ...fixed,
+      override_weight: 0,
+      effective_weight: 0,
+    });
+    render(<ProviderRoutesTab />);
+    const input = await screen.findByLabelText('Runtime weight for minimax-fast:featherless-api');
+    fireEvent.change(input, { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+    await waitFor(() => expect(listProviderRoutes).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Disabled')).toBeVisible();
+  });
+
   it('edits fixed route weights in place, saves each change on Save, and resets one on its click', async () => {
     const fixedRoute = { ...route, strategy: 'fixed' };
     vi.mocked(listProviderRoutes).mockResolvedValue({
@@ -4079,6 +4121,37 @@ describe('ProviderRoutesTab', () => {
           target: { value: upstream },
         });
       };
+
+      it('previews changes to strict route coverage while editing a mapping', async () => {
+        const dialog = await renderWithRoute({
+          ...mappedRoute,
+          self_hosted: false,
+          deployment_type: 'provider_api',
+          reasoning_included: true,
+          reasoning_efforts_published: ['none', 'high'],
+          model_reasoning_efforts_published: ['none', 'high', 'max'],
+          model_reasoning_coverage: {
+            default_effort: 'high',
+            levels: [
+              { effort: 'none', local: 0, cloud: 1 },
+              { effort: 'high', local: 1, cloud: 1 },
+              { effort: 'max', local: 1, cloud: 0 },
+            ],
+          },
+        });
+        const form = within(dialog);
+        expect(form.getByText('high (default)')).toBeVisible();
+        expect(form.getByText('1 local · 1 cloud')).toBeVisible();
+        expect(form.getByText('1 cloud · Cloud only · Single route')).toBeVisible();
+        expect(form.getByText('1 local · Single route')).toBeVisible();
+        expect(form.queryByText(/levels all its routes take/)).toBeNull();
+        addRow(dialog, 'max', 'max');
+        expect(form.getByText('No longer listed')).toBeVisible();
+        expect(form.getByText('max').parentElement).toHaveTextContent('1 local · 1 cloud');
+        expect(form.getByText('high (default)').parentElement).toHaveTextContent(
+          '1 local · Single route',
+        );
+      });
 
       it("updates the model's levels on its other routes after a save", async () => {
         const levels = ['low', 'high', 'max'];

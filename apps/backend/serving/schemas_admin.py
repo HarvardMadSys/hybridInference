@@ -2435,6 +2435,21 @@ class RouteLegacyEffortItem(BaseModel):
     reasoning_efforts_published: list[str] | None
 
 
+class EffortCoverage(BaseModel):
+    """Enabled interactive routes that can deliver one public level."""
+
+    effort: str
+    local: int
+    cloud: int
+
+
+class ModelReasoningCoverage(BaseModel):
+    """Model-wide preview for strict routes in the admin form."""
+
+    default_effort: str | None
+    levels: list[EffortCoverage]
+
+
 class ProviderRouteItem(BaseModel):
     """Runtime provider target for one model route candidate."""
 
@@ -2494,10 +2509,12 @@ class ProviderRouteItem(BaseModel):
     # The public levels this route delivers, as the model listings read it from
     # the live route: a list (maybe empty), or ``None`` when it is unknown.
     reasoning_efforts_published: list[str] | None = None
-    # The public levels the model listings publish for the whole model now
-    # (``model_effort_domain`` over its live routes): only the levels every
-    # route delivers, or ``None`` when any route's are unknown.
+    # Legacy intersection or the strict interactive union published by this worker.
     model_reasoning_efforts_published: list[str] | None = None
+    model_reasoning_coverage: ModelReasoningCoverage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reasoning_included: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     reasoning_effort_source: Literal["preset", "override", "configured", "unknown"] = "unknown"
     reasoning_effort_preset_label: str | None = None
 

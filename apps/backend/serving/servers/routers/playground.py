@@ -16,7 +16,7 @@ from serving import organizations
 from serving.config.runtime_settings import get_runtime_settings
 from serving.config.settings import has_role
 from serving.model_access import model_access_denial
-from serving.model_effort_capabilities import model_effort_domain
+from serving.model_effort_capabilities import model_reasoning
 from serving.protocols.request_limits import MAX_MESSAGES, MAX_TOOLS
 from serving.protocols.text_completions import completion_model
 from serving.servers.auth import (
@@ -129,6 +129,7 @@ class PlaygroundModelItem(BaseModel):
     provider: str
     providers: list[PlaygroundProviderItem] = []
     reasoning_efforts: list[str] = []
+    default_effort: str | None = None
 
 
 # Human-friendly display names for provider kinds.
@@ -380,7 +381,7 @@ async def list_models(
     canonical_models: dict[str, PlaygroundModelItem] = {}
     show_routes = _is_admin(_admin)
 
-    for model_id, route in router_exec.routes.items():
+    for model_id, route in tuple(router_exec.routes.items()):
         if not getattr(route, "published", True) or not route.adapters or completion_model(route):
             continue
 
@@ -415,19 +416,21 @@ async def list_models(
                 )
             )
 
+        reasoning = model_reasoning(route)
         canonical_models[canonical_id] = PlaygroundModelItem(
             id=canonical_id,
             name=primary_cfg.name,
             provider=primary_cfg.provider,
             providers=providers,
-            reasoning_efforts=model_effort_domain(adapter for adapter, _ in route.adapters) or [],
+            reasoning_efforts=reasoning.levels or [],
+            **reasoning.defaults,
         )
 
     models = sorted(
         canonical_models.values(),
         key=lambda model: (model.name.lower(), model.id.lower()),
     )
-    return {"models": [model.model_dump() for model in models]}
+    return {"models": [model.model_dump(exclude_unset=True) for model in models]}
 
 
 class PlaygroundChatRequest(BaseModel):

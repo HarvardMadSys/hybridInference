@@ -47,6 +47,11 @@ export interface RequestOptions {
   tools?: SelectedTool[];
 }
 
+function messagesReasoning(effort: string | null): Record<string, unknown> {
+  if (effort === 'none') return { thinking: { type: 'disabled' } };
+  return effort ? { output_config: { effort } } : {};
+}
+
 /** The body each API format expects, from the same session state. */
 export function buildRequest(api: PlaygroundApi, options: RequestOptions): Record<string, unknown> {
   const { model, history, systemPrompt, temperature, maxTokens, reasoningEffort, provider } =
@@ -72,7 +77,7 @@ export function buildRequest(api: PlaygroundApi, options: RequestOptions): Recor
       messages: formatHistory('messages', history),
       temperature,
       max_tokens: maxTokens,
-      ...(reasoningEffort ? { output_config: { effort: reasoningEffort } } : {}),
+      ...messagesReasoning(reasoningEffort),
       ...(tools.length ? { tools: messagesTools(tools) } : {}),
       stream: true,
     };
@@ -378,9 +383,9 @@ export function buildPythonCode(
       `    model=${JSON.stringify(options.model)},`,
       `    max_tokens=${options.maxTokens},`,
       `    temperature=${options.temperature},`,
-      ...(options.reasoningEffort
-        ? [`    output_config={"effort": ${JSON.stringify(options.reasoningEffort)}},`]
-        : []),
+      ...Object.entries(messagesReasoning(options.reasoningEffort)).flatMap(([key, value]) =>
+        pyBlock(key, value),
+      ),
       ...system,
       ...pyHistory('messages', options.history, ''),
       ...pyTools('messages', options.tools ?? []),

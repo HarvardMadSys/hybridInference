@@ -38,7 +38,7 @@ from fastapi import APIRouter, Depends, Query, status
 from serving import organizations
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
 from serving.model_access import disabled_models_of
-from serving.model_catalog import agent_model_reasoning_efforts, agent_visible_models
+from serving.model_catalog import AgentCatalog, agent_model_reasoning, agent_visible_models
 from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
@@ -150,8 +150,9 @@ async def model_catalog(
             "subject_unavailable",
             "That user cannot be resolved.",
         )
+    catalog = AgentCatalog(dict(router_exec.routes))
     models = await agent_visible_models(
-        router_exec,
+        catalog,
         visibility_resolver=visibility_resolver,
         user_ctx={
             "role": user.get("role") or "free",
@@ -168,6 +169,7 @@ async def model_catalog(
             ),
         },
     )
+    efforts, defaults = agent_model_reasoning(catalog, models)
     return {
         "user_id": user["id"],
         "role": user.get("role") or "free",
@@ -176,11 +178,12 @@ async def model_catalog(
         # it used to when it could read this registry in-process. It resolves
         # once and works in canonical ids from there; nothing downstream — the
         # grant, the store, the scope check — ever sees an alias.
-        "aliases": _aliases_for(router_exec, models),
+        "aliases": _aliases_for(catalog, models),
         # Which models can be told how hard to think, and with which words.
         # Additive: a control plane that predates this key sees no efforts
         # anywhere and offers no such control, which is the behaviour it had.
-        "reasoning_efforts": agent_model_reasoning_efforts(router_exec, models),
+        "reasoning_efforts": efforts,
+        **({"default_reasoning_efforts": defaults} if defaults else {}),
     }
 
 

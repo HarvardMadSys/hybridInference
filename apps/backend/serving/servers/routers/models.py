@@ -51,8 +51,7 @@ from serving.config.runtime_settings import get_runtime_settings
 from serving.model_access import model_access_denial
 from serving.model_effort_capabilities import (
     anthropic_capabilities,
-    model_effort_domain,
-    openai_reasoning,
+    model_reasoning,
 )
 from serving.pricing import PricingUnavailableError, effective_pricing, effective_pricing_usd
 from serving.protocols.text_completions import is_completion_model
@@ -238,9 +237,7 @@ async def _format_anthropic_model_list(
             "display_name": primary.name or canonical_id,
             "created_at": _CREATED_AT_ISO,
         }
-        capabilities = anthropic_capabilities(
-            model_effort_domain(adapter for adapter, _ in route.adapters)
-        )
+        capabilities = anthropic_capabilities(model_reasoning(route).levels)
         if capabilities is not None:
             entry["capabilities"] = capabilities
         data.append(entry)
@@ -412,9 +409,7 @@ async def _build_model_list_async(
             # Any adapter marking the model on-demand makes the whole model
             # on-demand: a probe that hits the lazy route still pins its GPU.
             on_demand=any(cfg.on_demand for cfg in configs),
-            reasoning=openai_reasoning(
-                model_effort_domain(adapter for adapter, _ in route.adapters)
-            ),
+            reasoning=model_reasoning(route).openai(),
         )
         # Optional OpenRouter-specific metadata
         if model_id != canonical_id:

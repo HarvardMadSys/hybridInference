@@ -9,10 +9,16 @@ import pytest
 
 from routing.model_selection import RequestFeatures, TurnKind
 from serving.auto_mode import _registered_catalog, _registered_catalog_from_snapshot
+from serving.model_access import ModelAccessDenial
+from serving.model_catalog import agent_model_reasoning, agent_visible_models
 from serving.protocols.reasoning import ReasoningIntent
+from serving.reserved_models import ENV_RESERVED_MODELS, KEY_APPLICATION_KEY
+from serving.routing_runtime.checkout import checkout_model
 from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.routing_runtime.seeding import capture_catalog_inputs
 from serving.servers import bootstrap
+from serving.servers.routers.admin.provider_routes import _reasoning_coverage
+from serving.servers.routers.models import _build_model_list_async
 from tests.fixtures.routing_runtime import (
     ALIAS,
     MODEL_ID,
@@ -52,6 +58,70 @@ def _world(*, strict=True):
     return services, db, store, rec
 
 
+async def _assert_catalog(services, levels, *, strict=True):
+    listing = await _build_model_list_async(
+        services.router, {}, user_ctx={"role": "free"}, app_services=services
+    )
+    listed = {model.id: model.reasoning for model in listing.data}
+    efforts, defaults = agent_model_reasoning(services.router, [MODEL_ID])
+    if not levels:
+        assert MODEL_ID not in listed and ALIAS not in listed
+        assert not efforts and not defaults
+        return
+    expected = {"supported_efforts": levels}
+    if strict:
+        expected["default_effort"] = "max"
+        route = services.router.routes[MODEL_ID]
+        coverage = _reasoning_coverage(route, route.reasoning_policy)
+        assert coverage.default_effort == "max"
+        assert [(c.effort, c.local, c.cloud) for c in coverage.levels] == [
+            (level, 0, 1) for level in levels
+        ]
+    assert listed[MODEL_ID] == expected
+    assert efforts == {MODEL_ID: levels}
+    assert defaults == ({MODEL_ID: "max"} if strict else {})
+
+
+@pytest.mark.asyncio
+async def test_reserved_reasoning_catalog_and_alias_respect_admin_scope(monkeypatch):
+    monkeypatch.setenv(ENV_RESERVED_MODELS, f"agent.example.org={MODEL_ID}")
+    services, _, store, rec = _world()
+    await rec.reconcile_all(op_store=store, start_managed=False)
+    router = services.router
+    admin = {"role": "admin", "authenticated": True}
+    for user, denial in [
+        ({"role": "admin"}, None),
+        (admin, None),
+        ({**admin, KEY_APPLICATION_KEY: "other.example.org"}, None),
+        ({"role": "free", KEY_APPLICATION_KEY: "agent.example.org"}, None),
+        ({"role": "admin", "authenticated": False}, ModelAccessDenial.RESERVED),
+        ({"role": "free"}, ModelAccessDenial.RESERVED),
+        ({**admin, "key_allowed_models": ["other"]}, ModelAccessDenial.OUTSIDE_KEY),
+        ({**admin, "project_allowed_models": ["other"]}, ModelAccessDenial.OUTSIDE_PROJECT),
+        ({**admin, "tag_allowed_models": []}, ModelAccessDenial.OUTSIDE_TAG),
+        ({**admin, "disabled_models": [MODEL_ID]}, ModelAccessDenial.DISABLED),
+    ]:
+        listing = await _build_model_list_async(router, {}, user_ctx=user, app_services=services)
+        visible = await agent_visible_models(router, user_ctx=user)
+        expected = [MODEL_ID] if denial is None else []
+        assert [model.id for model in listing.data] == visible == expected
+        efforts, defaults = agent_model_reasoning(router, visible)
+        if expected:
+            assert efforts == {MODEL_ID: ["none", "max"]}
+            assert defaults == {MODEL_ID: "max"}
+        else:
+            assert not efforts and not defaults
+        async with checkout_model(ALIAS, router_exec=router, app_services=services) as execution:
+            assert execution.canonical_model_id == MODEL_ID
+            assert await execution.check_access(user) is denial
+
+    # A grant narrows execution. The owner's listing deliberately ignores grant scope.
+    async with checkout_model(ALIAS, router_exec=router, app_services=services) as execution:
+        restricted = {**admin, "agent_allowed_models": []}
+        assert await execution.check_access(restricted) is ModelAccessDenial.OUTSIDE_GRANT
+        assert await execution.check_access(restricted, grant_scope=False) is None
+
+
 def _startup(services, rec):
     profile = {"candidates": [{"model": ALIAS, "reasoning_effort": "max"}]}
     document = {"auto": {"default_profile": "fast", "profiles": {"fast": profile}}}
@@ -75,6 +145,7 @@ async def test_auto_boot_accepts_a_level_served_by_one_endpoint(reconcile, caplo
     assert f"{ALIAS}@max: model accepts" not in caplog.text
     catalog = _registered_catalog_from_snapshot(snapshot)
     assert catalog == _registered_catalog(services.router.routes)
+    await _assert_catalog(services, ["none", "max"])
     assert (
         catalog[ALIAS].reasoning_efforts == catalog[MODEL_ID].reasoning_efforts == {"none", "max"}
     )
@@ -107,7 +178,7 @@ def test_legacy_boot_preserves_intersection_and_warning(caplog):
 
 @pytest.mark.asyncio
 async def test_auto_snapshot_tracks_stopped_and_restored_default():
-    _services, db, store, rec = _world()
+    services, db, store, rec = _world()
     boot = rec.readonly_snapshot()
     db.weights[(MODEL_ID, "deep")] = 0.0
     db.bump(MODEL_ID)
@@ -116,6 +187,7 @@ async def test_auto_snapshot_tracks_stopped_and_restored_default():
     assert _registered_catalog_from_snapshot(snapshot)[ALIAS].reasoning_efforts == {"none"}
     policy = snapshot.models[MODEL_ID].reasoning_policy
     assert policy.default_effort == "max"
+    await _assert_catalog(services, ["none"])
     with pytest.raises(ReasoningRefusal) as exc:
         policy.scope(policy.resolve(ReasoningIntent()), stopped.route)
     assert exc.value.status == 503
@@ -123,6 +195,7 @@ async def test_auto_snapshot_tracks_stopped_and_restored_default():
     del db.weights[(MODEL_ID, "deep")]
     db.bump(MODEL_ID)
     await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
+    await _assert_catalog(services, ["none", "max"])
     for current in (boot, rec.readonly_snapshot()):
         assert _registered_catalog_from_snapshot(current)[ALIAS].reasoning_efforts == {
             "none",
@@ -141,6 +214,7 @@ async def test_recreated_runtime_model_does_not_inherit_catalog_efforts():
     rec.seed_from_services()
     assert not _registered_catalog_from_snapshot(rec.readonly_snapshot())
     assert not _registered_catalog(services.router.routes)
+    await _assert_catalog(services, [])
 
     seed_cloud_candidate(db, model_id=MODEL_ID, route_id="deep", port=9122)
     db.candidates[(MODEL_ID, "deep")]["capabilities"] = {
@@ -156,19 +230,21 @@ async def test_recreated_runtime_model_does_not_inherit_catalog_efforts():
     current = rec.readonly_snapshot()
     assert current.resolve_model(ALIAS) is None
     assert current.models[MODEL_ID].reasoning_policy is None
+    await _assert_catalog(services, ["low"], strict=False)
     assert _registered_catalog_from_snapshot(current)[MODEL_ID].reasoning_efforts == {"low"}
     assert _registered_catalog_from_snapshot(old)[ALIAS].reasoning_efforts == {"none", "max"}
 
 
 @pytest.mark.asyncio
 async def test_removed_route_only_contributes_after_restore():
-    _services, db, store, rec = _world()
+    services, db, store, rec = _world()
     db.route_states[(MODEL_ID, "fast")] = (False, True)
     db.bump(MODEL_ID)
     await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
     removed = rec.readonly_snapshot()
     view = removed.models[MODEL_ID]
     assert "fast" in view.removed_routes
+    await _assert_catalog(services, ["max"])
     assert _registered_catalog_from_snapshot(removed)[ALIAS].reasoning_efforts == {"max"}
     with pytest.raises(ReasoningRefusal) as exc:
         view.reasoning_policy.resolve(ReasoningIntent("off"))
@@ -179,6 +255,7 @@ async def test_removed_route_only_contributes_after_restore():
     await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
     restored = rec.readonly_snapshot()
     assert "fast" not in restored.models[MODEL_ID].removed_routes
+    await _assert_catalog(services, ["none", "max"])
     assert _registered_catalog_from_snapshot(restored)[ALIAS].reasoning_efforts == {"none", "max"}
     assert _registered_catalog_from_snapshot(removed)[ALIAS].reasoning_efforts == {"max"}
 
