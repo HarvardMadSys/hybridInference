@@ -59,13 +59,12 @@ from serving.adapters.anthropic_translator import (
     INPUT_SEED_SINK_KEY,
     OPENAI_USAGE_SINK_KEY,
     ROUTING_SINK_KEY,
-    OpenAIToAnthropicStreamTranslator,
     UntranslatableRequest,
     has_unreadable_document,
-    merge_stream_routing_chunk,
+    messages_from_chat,
     normalize_inline_system,
-    openai_response_to_anthropic,
     openai_usage_record,
+    stream_messages_from_chat,
 )
 from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
@@ -883,17 +882,7 @@ class _RoutedMessagesDispatcher:
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
                 usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
             raise
-        resp = openai_response_to_anthropic(
-            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
-        )
-        if usage_sink is not None and isinstance(oai_resp, dict):
-            upstream_usage = oai_resp.get("usage")
-            if isinstance(upstream_usage, dict) and upstream_usage:
-                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
-            upstream_routing = oai_resp.get("_routing")
-            if isinstance(upstream_routing, dict) and upstream_routing:
-                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
-        return resp
+        return messages_from_chat(oai_resp, body, usage_sink)
 
     async def stream_messages(
         self,
@@ -908,66 +897,15 @@ class _RoutedMessagesDispatcher:
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=True
         )
-        tools = oai_params.get("tools")
-        try:
-            input_estimate = estimate_prompt_tokens_bounded(
-                oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
-            )
-        except Exception:
-            input_estimate = 0
-        if usage_sink is not None:
-            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
-        translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""),
-            input_tokens_estimate=input_estimate,
-            stop_sequences=body.get("stop_sequences"),
-        )
         with self._bundle_lease_ctx():
             raw_upstream = self.router.stream_chat_completion(
                 self.canonical, oai_messages, **oai_params
             )
         upstream = wrap_stream_with_bundle_lease(raw_upstream, self.bundle_lease)
-        async with contextlib.aclosing(upstream) as upstream_iter:
-            try:
-                async for openai_chunk in upstream_iter:
-                    frames = list(translator.feed(openai_chunk))
-                    if usage_sink is not None:
-                        if translator.routing is not None:
-                            usage_sink[ROUTING_SINK_KEY] = translator.routing
-                        if translator.attempt_started_at is not None:
-                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
-                    for ant in frames:
-                        yield ant
-            except BaseException as exc:
-                if usage_sink is not None:
-                    merged_routing = translator.routing
-                    exc_routing = getattr(exc, "_routing", None)
-                    if isinstance(exc_routing, dict) and exc_routing:
-                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
-                    if merged_routing is not None:
-                        usage_sink[ROUTING_SINK_KEY] = merged_routing
-                # Not on a cancellation or a closed generator, which must not yield.
-                if isinstance(exc, Exception):
-                    for ant in translator.abort():
-                        yield ant
-                raise
-        translator_usage = translator.usage
-        final_usage: dict[str, Any] = {
-            "input_tokens": translator_usage.get("input_tokens", 0),
-            "output_tokens": translator_usage.get("output_tokens", 0),
-        }
-        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-            if key in translator_usage:
-                final_usage[key] = translator_usage[key]
-        openai_usage = translator.openai_usage
-        if openai_usage is not None:
-            final_usage[OPENAI_USAGE_SINK_KEY] = openai_usage
-        if usage_sink is not None:
-            if translator.routing is not None:
-                final_usage[ROUTING_SINK_KEY] = translator.routing
-            usage_sink.update(final_usage)
-        for ant in translator.finalize():
-            yield ant
+        relay = stream_messages_from_chat(upstream, body, oai_messages, oai_params, usage_sink)
+        async with contextlib.aclosing(relay) as frames:
+            async for frame in frames:
+                yield frame
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -2218,8 +2156,6 @@ def _resolve_stream_usage(
     #    instead, unless the upstream reported usage before it: an estimate
     #    made before the upstream was asked. It goes to step 2, which bills the
     #    tool definitions too, as a stream cut before message_start is billed.
-    from serving.adapters.anthropic_translator import INPUT_SEED_SINK_KEY
-
     seed = request_usage.get(INPUT_SEED_SINK_KEY)
     acc_usage = response_acc.get("usage") if isinstance(response_acc, dict) else None
     if isinstance(acc_usage, dict):
