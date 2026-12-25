@@ -1033,3 +1033,37 @@ async def test_a_pin_reaches_a_cloud_route_whose_circuit_is_open(composed: bool,
 
     assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
     assert (local.chat_calls, cloud.chat_calls) == (0, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("allowed", [_CLOUD_ENDPOINT, _LOCAL_ENDPOINT])
+async def test_composed_open_circuit_respects_the_only_allowed_endpoint(allowed, stream):
+    """A strict effort's sole endpoint is open. The other domain cannot serve it."""
+    from routing.route_scope import CanonicalEndpointIds
+
+    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
+    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
+    shared = _shared_router(local, remote)
+    composed = _registry(shared).get_router(_MODEL_ID)
+    assert isinstance(composed, HybridRouter)
+    health = shared.endpoint_health_registry
+    for _ in range(20):
+        health.record_failure(allowed, reason="test")
+    scope = CanonicalEndpointIds({allowed})
+    options = RoutingRequestOptions(endpoint_scope=scope)
+    assert not shared.eligible_adapters(_MODEL_ID, endpoint_scope=scope)
+    assert len(shared.eligible_adapters(_MODEL_ID)) == 1
+    before = health.snapshot()
+
+    with pytest.raises(AllCircuitsOpenError):
+        if stream:
+            async for _ in composed.stream_chat_completion(
+                _MODEL_ID, _MESSAGES, routing_options=options
+            ):
+                pytest.fail("No admitted endpoint may start a stream")
+        else:
+            await composed.chat_completion(_MODEL_ID, _MESSAGES, routing_options=options)
+    assert not (local.chat_calls or remote.chat_calls or local.stream_calls or remote.stream_calls)
+    assert health.snapshot() == before

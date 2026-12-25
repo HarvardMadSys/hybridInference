@@ -157,7 +157,9 @@ def _route_info(
             # default's only endpoint is offline. Check all other constraints.
             return replace(candidate_info(configs), reasoning_efforts=frozenset(policy.endpoints))
 
-    info = candidate_info([adapter.config for adapter, _ in entries])
+    # With no admitted endpoint, still describe the configured model's other
+    # limits for refusal reporting. Never use this fallback for dispatch.
+    info = candidate_info([adapter.config for adapter, _ in entries or route.adapters])
     if policy is None:
         return info
     available = {endpoint_id_for_adapter(a) for a, _ in entries}
@@ -225,7 +227,6 @@ class _Reachable:
     info: CandidateInfo
     #: Whether an endpoint is admitted now (``eligible_adapters``).
     up: bool
-    refusal: int | None = None
     dropped: tuple[tuple[Candidate, DropReason], ...] = ()
 
 
@@ -245,7 +246,6 @@ def _candidate_entry(
     """
     dropped = []
     accepted = None
-    refusal = None
     fallback = None
     for candidate in candidates:
         try:
@@ -253,7 +253,6 @@ def _candidate_entry(
                 route, entries, features=features, intent=intent, candidate=candidate
             )
         except ReasoningRefusal as exc:
-            refusal = max(refusal or 0, exc.status)
             dropped.append(
                 (candidate, DropReason.UNAVAILABLE if exc.status == 503 else DropReason.EFFORT)
             )
@@ -264,9 +263,12 @@ def _candidate_entry(
             accepted = info
         else:
             dropped.append((candidate, reason))
-    if fallback is None:
-        return _Reachable(canonical, _route_info(route, entries), False, refusal)
-    return _Reachable(canonical, accepted or fallback, True, dropped=tuple(dropped))
+    return _Reachable(
+        canonical,
+        accepted or fallback or _route_info(route, entries),
+        bool(entries) and fallback is not None,
+        dropped=tuple(dropped),
+    )
 
 
 @dataclass
@@ -418,14 +420,15 @@ class AutoMode:
             )
             effective_router = cand_bundle.route_table if cand_bundle is not None else router_exec
             eligible = [] if blocked else effective_router.eligible_adapters(canonical)
-            entries = eligible or route.adapters
-            if eligible and features is not None and policy_for(route) is not None:
+            if features is not None and policy_for(route) is not None:
+                # Even offline, distinguish an unsupported level from a known
+                # one with no admitted endpoint. Check only accessible models.
                 reachable[model_id] = _candidate_entry(
-                    canonical, route, entries, candidates, features, intent or ReasoningIntent()
+                    canonical, route, eligible, candidates, features, intent or ReasoningIntent()
                 )
             else:
                 reachable[model_id] = _Reachable(
-                    canonical, _route_info(route, entries), bool(eligible)
+                    canonical, _route_info(route, eligible or route.adapters), bool(eligible)
                 )
         return reachable
 
@@ -463,12 +466,6 @@ class AutoMode:
             )
             last_reachable = reachable
             catalog = {model_id: entry.info for model_id, entry in reachable.items() if entry.up}
-            if not catalog and any(entry.refusal for entry in reachable.values()):
-                if any(entry.refusal != 400 for entry in reachable.values()):
-                    raise unavailable()
-                raise ReasoningRefusal(
-                    "No model in this Auto tier supports the requested reasoning controls"
-                )
             state = self.sessions.get(key) if key is not None else None
             # A failed checkout for one level need not exclude other levels
             # of this model. Keep the original tier version and ordering.
@@ -630,7 +627,7 @@ def _unavailable(
     candidates: Sequence[Candidate],
     reachable: Mapping[str, _Reachable],
     features: RequestFeatures,
-) -> AutoModelUnavailable:
+) -> AutoModelUnavailable | ReasoningRefusal:
     """Say why nothing could serve, in terms that do not name the tier's models."""
     reasons: list[DropReason] = []
     for candidate in candidates:
@@ -644,6 +641,10 @@ def _unavailable(
                 503, f"No provider is currently available for model '{requested}'"
             )
         reasons.append(reason)
+    # A known effort may recover. A different level failing the tools or
+    # context check does not make that refusal permanent.
+    if DropReason.UNAVAILABLE in reasons:
+        return unavailable()
     for reason in reasons:
         if reason is DropReason.CONTEXT:
             return AutoModelUnavailable(
@@ -656,6 +657,10 @@ def _unavailable(
             )
         if reason is DropReason.TOOLS:
             return AutoModelUnavailable(400, f"No model '{requested}' can use supports tools")
+    if DropReason.EFFORT in reasons:
+        return ReasoningRefusal(
+            "No model in this Auto tier supports the requested reasoning controls"
+        )
     return AutoModelUnavailable(404)
 
 
