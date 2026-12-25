@@ -211,6 +211,21 @@ class _Harness:
 
 
 @pytest.mark.asyncio
+async def test_a_cut_off_stream_pays_for_its_tool_definitions_as_written():
+    """Not for the escapes of a description outside ASCII, which no upstream reads."""
+    function = {"name": "weather", "description": "查询一个城市的天气预报。" * 100}
+    tools = [{"type": "function", "function": function}]
+    harness = _Harness()
+    harness.session._params["tools"] = tools
+
+    await harness.run_then_cancel([_routing_chunk(), _delta_chunk({"content": "The"})])
+
+    assert harness.row()["usage"]["prompt_tokens"] == estimate_prompt_tokens_bounded(
+        MESSAGES, extra_texts=(json.dumps(tools, ensure_ascii=False),)
+    )
+
+
+@pytest.mark.asyncio
 async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     harness = _Harness()
     await harness.run_then_cancel(

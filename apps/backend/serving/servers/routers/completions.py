@@ -597,7 +597,7 @@ def _finalize_cancelled_reply(
             tool_texts: tuple[str, ...] = ()
             if isinstance(tools, list) and tools:
                 with contextlib.suppress(TypeError, ValueError):
-                    tool_texts = (json.dumps(tools),)
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
             prompt_tokens = estimate_prompt_tokens_bounded(
                 calls.pending_messages,
                 extra_texts=(*tool_texts, *tool_and_reasoning_texts(calls.pending_messages)),

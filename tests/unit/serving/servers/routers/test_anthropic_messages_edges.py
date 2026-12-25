@@ -25,6 +25,7 @@ from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.anthropic_upstream import record_upstream
 from tests.fixtures.request_bodies import (
     record_decodes,
@@ -179,6 +180,19 @@ def test_the_output_text_skips_what_is_not_a_block():
 
     assert amod._accumulated_output_text(acc) == "araw-args"
     assert amod._accumulated_output_text(None) == ""
+
+
+def test_tool_text_outside_ascii_is_counted_as_it_was_written():
+    """Escaped, a Chinese character is six characters long, and a cut-off request paid for them."""
+    acc = {"content": [{"type": "tool_use", "name": "write", "input": {"text": "北京天气"}}]}
+    assert amod._accumulated_output_text(acc) == 'write{"text": "北京天气"}'
+
+    tools = [{"name": "weather", "description": "查询一个城市的天气预报。" * 20}]
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    added = amod._estimate_request_input_tokens(
+        {**body, "tools": tools}
+    ) - amod._estimate_request_input_tokens(body)
+    assert added == estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
 
 
 # --- the SSE splitter -------------------------------------------------------------------

@@ -1967,7 +1967,7 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     tools = request_payload.get("tools")
     if isinstance(tools, list) and tools:
         with contextlib.suppress(TypeError, ValueError):
-            tool_texts = (json.dumps(tools),)
+            tool_texts = (json.dumps(tools, ensure_ascii=False),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
     return estimate_prompt_tokens_bounded(
@@ -2004,7 +2004,7 @@ def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True
                 parts.append(inp)
             elif inp:
                 with contextlib.suppress(TypeError, ValueError):
-                    parts.append(json.dumps(inp))
+                    parts.append(json.dumps(inp, ensure_ascii=False))
     return "".join(parts)
 
 
@@ -5104,7 +5104,7 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
         max_chars=COUNT_TOKENS_MAX_CHARS,
         extra_texts=(
             *tool_and_reasoning_texts(oai_messages),
-            *([json.dumps(tools)] if tools else []),
+            *([json.dumps(tools, ensure_ascii=False)] if tools else []),
         ),
     )
 

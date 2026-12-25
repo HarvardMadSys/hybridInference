@@ -162,6 +162,18 @@ def test_count_tokens_counts_what_an_earlier_turn_sent_back(block, text):
     assert 0 <= added - estimate_text_tokens(text) <= 10
 
 
+def test_count_tokens_counts_tool_definitions_as_written():
+    """Escaped to ASCII, a Chinese description would count several times its tokens."""
+    description = "查询一个城市的天气预报。" * 20
+    body = _body()
+    without = anthropic_messages._count_request_tokens(_body())
+    body["tools"][0]["description"] += description
+
+    added = anthropic_messages._count_request_tokens(body) - without
+
+    assert added == pytest.approx(estimate_text_tokens(description), abs=2)
+
+
 def test_count_tokens_counts_a_document_sent_as_text():
     text = "Refunds are paid within five working days of the request. " * 20
     with_document = _body()
