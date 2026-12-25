@@ -936,10 +936,7 @@ class LiveRoutingTable:
                 self._routewise_states[bundle.model_id] = rw_router.runtime_state
                 bind_lease = getattr(rw_router, "bind_bundle_lease_source", None)
                 if callable(bind_lease):
-                    bind_lease(
-                        bundle._try_acquire_active_lease,
-                        inflight_fork_source=bundle.try_fork_inflight_lease,
-                    )
+                    bind_lease(bundle._try_acquire_active_lease)
             else:
                 existing_state = self._routewise_states.get(bundle.model_id)
                 if existing_state is not None:

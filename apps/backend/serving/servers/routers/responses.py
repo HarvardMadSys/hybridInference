@@ -283,7 +283,12 @@ async def render_responses_http(
         if result.chat_stream is not None:
             # Registered before priming so an uncommitted HTTPException still
             # releases any started stream at the end of the request.
-            streams.append(result.chat_stream)
+            try:
+                streams.append(result.chat_stream)
+            except BaseException:
+                await close_body(result.events, quiet=True)
+                await result.chat_stream.aclose()
+                raise
             try:
                 await await_while_connected(request, result.chat_stream.prime())
             except ClientDisconnectedError:
@@ -421,26 +426,31 @@ async def execute_responses(
         # role gate, unsupported modality) propagate as ``HTTPException`` here;
         # ``render_responses_http`` primes ``chat_stream`` before any byte is
         # sent so an upstream refusal before the first byte does the same.
-        frames = None
-        chat_stream = None
-        if isinstance(outcome, ChatStream):
-            frames = outcome.chunks()
-            chat_stream = outcome
-        return ResponsesStream(
-            _response_events(
-                frames,
-                response_store=response_store,
-                body=echo,
-                model=model,
-                response_id=response_id,
-                created_at=created_at,
-                previous_response_id=previous_response_id,
-                store=store,
-                convo_messages=conversation,
-                user_id=user_id,
-            ),
-            chat_stream=chat_stream,
-        )
+        try:
+            frames = None
+            chat_stream = None
+            if isinstance(outcome, ChatStream):
+                frames = outcome.chunks()
+                chat_stream = outcome
+            return ResponsesStream(
+                _response_events(
+                    frames,
+                    response_store=response_store,
+                    body=echo,
+                    model=model,
+                    response_id=response_id,
+                    created_at=created_at,
+                    previous_response_id=previous_response_id,
+                    store=store,
+                    convo_messages=conversation,
+                    user_id=user_id,
+                ),
+                chat_stream=chat_stream,
+            )
+        except BaseException:
+            if isinstance(outcome, ChatStream):
+                await outcome.aclose()
+            raise
 
     # Non-streaming: translate the chat completion to a Response.
     chat_result = outcome.body if isinstance(outcome, ChatResponse) else outcome

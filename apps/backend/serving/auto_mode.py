@@ -31,6 +31,7 @@ Behaviour: ``docs/operator/routing.md`` (Auto models).
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -56,13 +57,20 @@ from routing.model_selection import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
+from serving.config.settings import has_role
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.protocols.text_completions import completion_model
+from serving.reserved_models import is_model_reserved_for
+from serving.routing_runtime.checkout import (
+    BoundRequestExecution,
+    checkout_model,
+    resolve_live_routing_table,
+)
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Callable, Hashable, Mapping, Sequence
 
     from serving.adapters.base import ModelConfig
     from serving.protocols.reasoning import ReasoningIntent
@@ -225,6 +233,7 @@ class AutoMode:
         visibility_resolver: Any | None,
         *,
         grant_scope: bool = True,
+        app_services: Any | None = None,
     ) -> dict[str, _Reachable]:
         """Return the tier's models this caller may use, by the names candidates use.
 
@@ -237,22 +246,64 @@ class AutoMode:
         profile = self.config.resolve(requested)
         if profile is None:
             return {}
+        live_table = resolve_live_routing_table(app_services, router_exec)
         reachable: dict[str, _Reachable] = {}
         for model_id in dict.fromkeys(candidate.model_id for candidate in profile.candidates):
-            route = router_exec.routes.get(model_id)
+            cand_bundle = None
+            if live_table is not None:
+                if live_table.security_gate.is_model_retired(model_id):
+                    continue
+                resolved_bundle = live_table.resolve(model_id)
+                if (
+                    resolved_bundle is not None
+                    and resolved_bundle.model_type != "embedding"
+                    and router_exec.routes.get(model_id) is resolved_bundle.route
+                ):
+                    cand_bundle = resolved_bundle
+            route = (
+                cand_bundle.route if cand_bundle is not None else router_exec.routes.get(model_id)
+            )
             if route is None or not route.adapters or completion_model(route):
                 continue
+            effective_required_role = (
+                live_table.effective_required_role_for_bundle(cand_bundle)
+                if live_table is not None and cand_bundle is not None
+                else None
+            )
             denial = await model_access_denial(
                 route,
                 model_id,
                 user_ctx,
                 visibility_resolver=visibility_resolver,
+                effective_required_role=effective_required_role,
                 grant_scope=grant_scope,
             )
+            canonical = (
+                cand_bundle.model_id
+                if cand_bundle is not None
+                else route_canonical_model_id(route, model_id)
+            )
+            if (
+                denial is None
+                and live_table is not None
+                and cand_bundle is not None
+                and cand_bundle.stamp.epoch == "boot"
+            ):
+                policy = live_table.security_gate.policy_for(canonical)
+                if (
+                    policy is not None
+                    and not is_model_reserved_for(canonical, user_ctx)
+                    and not has_role((user_ctx or {}).get("role") or "free", policy.required_role)
+                ):
+                    continue
             if denial is not None:
                 continue
-            canonical = route_canonical_model_id(route, model_id)
-            eligible = router_exec.eligible_adapters(canonical)
+            blocked = (
+                live_table is not None
+                and live_table.security_gate.transition_block_for(canonical) is not None
+            )
+            effective_router = cand_bundle.route_table if cand_bundle is not None else router_exec
+            eligible = [] if blocked else effective_router.eligible_adapters(canonical)
             entries = eligible or route.adapters
             reachable[model_id] = _Reachable(
                 canonical=canonical,
@@ -260,6 +311,125 @@ class AutoMode:
                 up=bool(eligible),
             )
         return reachable
+
+    async def select_with_checkout(
+        self,
+        requested: str,
+        features: RequestFeatures,
+        *,
+        router_exec: Any,
+        user_ctx: dict[str, Any] | None,
+        visibility_resolver: Any | None,
+        session: tuple[Hashable, str | None] | None,
+        app_services: Any | None = None,
+        validator: Callable[[BoundRequestExecution, Candidate], Any] | None = None,
+    ) -> tuple[AutoSelection, BoundRequestExecution]:
+        """Choose a model, lock its ``BoundRequestExecution``, validate it, then commit session state."""
+        profile = self.config.resolve(requested)
+        if profile is None:
+            raise AutoModelUnavailable(404)
+        key, source = session if session is not None else (None, None)
+        excluded_models: set[str] = set()
+        max_attempts = len(profile.candidates) + 1
+        last_reachable: dict[str, _Reachable] = {}
+        for _ in range(max_attempts):
+            reachable = await self.reachable(
+                requested,
+                router_exec,
+                user_ctx,
+                visibility_resolver,
+                app_services=app_services,
+            )
+            last_reachable = reachable
+            catalog = {
+                model_id: entry.info
+                for model_id, entry in reachable.items()
+                if entry.up and model_id not in excluded_models
+            }
+            state = self.sessions.get(key) if key is not None else None
+            decision = select(profile, features, catalog, state)
+            chosen = decision.chosen
+            if chosen is None:
+                raise _unavailable(requested, profile.candidates, reachable, features)
+
+            execution = checkout_model(
+                chosen.model_id,
+                router_exec=router_exec,
+                app_services=app_services,
+            )
+            try:
+                valid = (
+                    execution.route is not None
+                    and bool(execution.route.adapters)
+                    and not completion_model(execution.route)
+                )
+                if valid:
+                    denial = await execution.check_access(
+                        user_ctx, visibility_resolver=visibility_resolver
+                    )
+                    valid = denial is None
+                if valid and execution.security_gate is not None:
+                    valid = (
+                        not execution.security_gate.is_model_retired(execution.canonical_model_id)
+                        and execution.security_gate.transition_block_for(
+                            execution.canonical_model_id
+                        )
+                        is None
+                    )
+                if valid:
+                    eligible = execution.effective_router_exec.eligible_adapters(
+                        execution.canonical_model_id
+                    )
+                    valid = bool(eligible) and (
+                        drop_reason(
+                            chosen,
+                            candidate_info([adapter.config for adapter, _ in eligible]),
+                            features,
+                        )
+                        is None
+                    )
+                if valid and validator is not None:
+                    verdict = validator(execution, chosen)
+                    if inspect.isawaitable(verdict):
+                        verdict = await verdict
+                    valid = bool(verdict)
+            except BaseException:
+                execution.release()
+                raise
+
+            if not valid:
+                execution.release()
+                excluded_models.add(chosen.model_id)
+                continue
+
+            try:
+                if decision.next_state is not None:
+                    switches = decision.next_state.switches
+                else:
+                    switches = state.switches if state is not None else 0
+                assert execution.route is not None
+                selection = AutoSelection(
+                    requested=requested,
+                    decision=decision,
+                    candidate=chosen,
+                    model_id=execution.canonical_model_id,
+                    turn=features.turn,
+                    prompt_tokens=features.prompt_tokens,
+                    session_source=source if key is not None else None,
+                    switches=switches,
+                    served_names=served_model_names(
+                        [adapter.config for adapter, _ in execution.route.adapters],
+                        chosen.model_id,
+                    ),
+                )
+                if key is not None and decision.next_state is not None:
+                    self.sessions.put(key, decision.next_state)
+            except BaseException:
+                execution.release()
+                raise
+            return selection, execution
+
+        raise _unavailable(requested, profile.candidates, last_reachable, features)
 
     async def select(
         self,
@@ -270,6 +440,7 @@ class AutoMode:
         user_ctx: dict[str, Any] | None,
         visibility_resolver: Any | None,
         session: tuple[Hashable, str | None] | None,
+        app_services: Any | None = None,
     ) -> AutoSelection:
         """Choose the model for one request to ``requested`` and remember it for the session.
 
@@ -281,41 +452,22 @@ class AutoMode:
             visibility_resolver: Source of runtime visibility overrides.
             session: The session's key and its source, from :func:`session_key`,
                 or ``None`` when the request belongs to no session.
+            app_services: Optional application services providing ``live_routing_table``.
 
         Raises:
             AutoModelUnavailable: No candidate can serve the request.
         """
-        profile = self.config.resolve(requested)
-        if profile is None:
-            raise AutoModelUnavailable(404)
-        reachable = await self.reachable(requested, router_exec, user_ctx, visibility_resolver)
-        catalog = {model_id: entry.info for model_id, entry in reachable.items() if entry.up}
-        key, source = session if session is not None else (None, None)
-        state = self.sessions.get(key) if key is not None else None
-        decision = select(profile, features, catalog, state)
-        chosen = decision.chosen
-        if chosen is None:
-            raise _unavailable(requested, profile.candidates, reachable, features)
-        if key is not None and decision.next_state is not None:
-            self.sessions.put(key, decision.next_state)
-        if decision.next_state is not None:
-            switches = decision.next_state.switches
-        else:
-            switches = state.switches if state is not None else 0
-        route = router_exec.routes[chosen.model_id]
-        return AutoSelection(
-            requested=requested,
-            decision=decision,
-            candidate=chosen,
-            model_id=reachable[chosen.model_id].canonical,
-            turn=features.turn,
-            prompt_tokens=features.prompt_tokens,
-            session_source=source if key is not None else None,
-            switches=switches,
-            served_names=served_model_names(
-                [adapter.config for adapter, _ in route.adapters], chosen.model_id
-            ),
+        selection, execution = await self.select_with_checkout(
+            requested,
+            features,
+            router_exec=router_exec,
+            user_ctx=user_ctx,
+            visibility_resolver=visibility_resolver,
+            session=session,
+            app_services=app_services,
         )
+        execution.release()
+        return selection
 
 
 def _unavailable(

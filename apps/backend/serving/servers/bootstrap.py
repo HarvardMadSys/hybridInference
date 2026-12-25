@@ -2080,6 +2080,7 @@ async def _start_experiments(services: AppServices) -> None:
             pricing_lookup=services.pricing_lookup or PricingLookup(router=services.router),
             runtime_settings=services.runtime_settings,
             response_store=services.responses_store,
+            live_routing_table=services.live_routing_table,
         ),
         model_router_registry=services.model_router_registry,
         op_store=services.operational_store,

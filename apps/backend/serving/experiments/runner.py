@@ -90,6 +90,10 @@ from serving.experiments.variants import (
 from serving.experiments.writer import ResultWriter
 from serving.model_access import route_canonical_model_id
 from serving.protocols.structured_output import requested_format
+from serving.routing_runtime.checkout import (
+    acquire_shadow_target_lease,
+    resolve_live_routing_table,
+)
 from serving.servers.middleware.timeout import longest_request_seconds
 from serving.servers.routers.anthropic_messages import (
     may_reroute_small_call,
@@ -498,6 +502,18 @@ class ExperimentRunner:
             shadow_request_id=shadow_id,
         )
 
+        target_lease: Any | None = None
+        if reason is None:
+            target_ok, target_lease = acquire_shadow_target_lease(
+                resolve_live_routing_table(self._live, self._router),
+                target_model=plan.target_model,
+                adapter=plan.route.adapter if plan.route is not None else None,
+                router=plan.router,
+            )
+            if not target_ok:
+                self._in_flight.release(experiment.experiment_id, plan.target_key)
+                reason = "target_unavailable"
+
         if reason is not None:
             sample = dataclasses.replace(sample, decline_reason=reason)
             if not self._pairs.open_declined(shadow_id, sample, wait_s=wait_s):
@@ -506,16 +522,24 @@ class ExperimentRunner:
             self.counts[f"declined:{reason}"] += 1
             return fork
 
+        dispatch: EngineDispatch | MessagesTarget | None = None
         try:
-            dispatch: EngineDispatch | MessagesTarget = (
+            dispatch = (
                 MessagesTarget(
-                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                    plan,
+                    experiment_id=experiment.experiment_id,
+                    registry=self._registry,
+                    bundle_lease=target_lease,
                 )
                 if capture.surface == SURFACE_MESSAGES
                 else EngineDispatch(
-                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                    plan,
+                    experiment_id=experiment.experiment_id,
+                    registry=self._registry,
+                    bundle_lease=target_lease,
                 )
             )
+            target_lease = None
             request = ShadowRequest(
                 surface=capture.surface,
                 body=capture.raw_body,
@@ -536,9 +560,14 @@ class ExperimentRunner:
                 self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
             )
         except BaseException:
+            if dispatch is not None:
+                dispatch.release()
+            elif target_lease is not None:
+                target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
         if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
+            dispatch.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             self.counts["registry_full"] += 1
             return None
@@ -699,6 +728,7 @@ class ExperimentRunner:
     def _settle(self, job: _Shadow, failure: BaseException | None) -> None:
         """Release the shadow's caps and hand its arm to the pair registry."""
         job.settled = True
+        job.dispatch.release()
         experiment_id = job.experiment.experiment_id
         self._in_flight.release(experiment_id, job.target_key)
         try:

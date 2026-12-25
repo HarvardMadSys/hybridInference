@@ -136,7 +136,7 @@ from serving.protocols.text_completions import (
     chat_refusal,
     completion_model,
 )
-from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
+from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.servers.auth import (
     _next_utc_midnight,
@@ -744,7 +744,7 @@ class _SpillCarry:
     start: float
     offload: str
     nimbus: NimbusRouter | None = None
-    bound_bundle: Any | None = None
+    execution: BoundRequestExecution | None = None
     dispatched: bool = False
 
 
@@ -820,7 +820,7 @@ class _RoutedMessagesDispatcher:
         session_id: str | None = None,
         caller_role: str | None = None,
         model_role_exempt: bool = False,
-        bundle_lease: Any | None = None,
+        lease_scope: Any | None = None,
     ) -> None:
         """Bind *router* to one ``/v1/messages`` request context."""
         self.router = router
@@ -832,10 +832,12 @@ class _RoutedMessagesDispatcher:
         self.session_id = session_id
         self.caller_role = caller_role
         self.model_role_exempt = model_role_exempt
-        self.bundle_lease = bundle_lease
+        self.lease_scope = lease_scope
 
-    def _bundle_lease_ctx(self) -> Any:
-        return req_ctx.push_bundle_lease(self.bundle_lease)
+    def _lease_ctx(self) -> Any:
+        if self.lease_scope is not None:
+            return self.lease_scope.push_context()
+        return contextlib.nullcontext()
 
     def _prepare_openai_call(
         self,
@@ -873,7 +875,7 @@ class _RoutedMessagesDispatcher:
             body, request_id=request_id, stream=False
         )
         try:
-            with self._bundle_lease_ctx():
+            with self._lease_ctx():
                 oai_resp = await self.router.chat_completion(
                     self.canonical, oai_messages, **oai_params
                 )
@@ -897,11 +899,15 @@ class _RoutedMessagesDispatcher:
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=True
         )
-        with self._bundle_lease_ctx():
+        with self._lease_ctx():
             raw_upstream = self.router.stream_chat_completion(
                 self.canonical, oai_messages, **oai_params
             )
-        upstream = wrap_stream_with_bundle_lease(raw_upstream, self.bundle_lease)
+        upstream = (
+            self.lease_scope.wrap_stream(raw_upstream)
+            if self.lease_scope is not None
+            else raw_upstream
+        )
         relay = stream_messages_from_chat(upstream, body, oai_messages, oai_params, usage_sink)
         async with contextlib.aclosing(relay) as frames:
             async for frame in frames:
@@ -1090,6 +1096,7 @@ async def _resolve(
     lab_routes: bool = False,
     dispatch: MessagesDispatch | None = None,
     effective_required_role: str | None = None,
+    execution: BoundRequestExecution | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -1106,7 +1113,7 @@ async def _resolve(
     checks of the model it asked for, and none of the route's is picked.
     """
     canonical = resolve_anthropic_alias(model_id)
-    route = router_exec.routes.get(canonical)
+    route = execution.route if execution is not None else router_exec.routes.get(canonical)
     if route is None:
         req_ctx.mark_model_not_found()
         raise HTTPException(404, model_not_found_detail(model_id, canonical, user_ctx=user_ctx))
@@ -1115,16 +1122,18 @@ async def _resolve(
     # Anthropic's display names only, a registry alias is a route-table key of
     # its own, and the visibility override, the denylist and a grant's list
     # all name the canonical id (serving/model_access.py).
-    if (
-        await model_access_denial(
+    denial = (
+        await execution.check_access(user_ctx, visibility_resolver=model_visibility_resolver)
+        if execution is not None
+        else await model_access_denial(
             route,
             canonical,
             user_ctx,
             visibility_resolver=model_visibility_resolver,
             effective_required_role=effective_required_role,
         )
-        is not None
-    ):
+    )
+    if denial is not None:
         req_ctx.mark_model_not_found()
         raise HTTPException(404, model_not_found_detail(model_id, canonical, user_ctx=user_ctx))
     if not route.adapters:
@@ -1353,6 +1362,7 @@ async def _maybe_reroute_small_reasoning_call(
     request_id: str,
     *,
     pin_model: bool = False,
+    execution: BoundRequestExecution | None = None,
 ):
     """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model.
 
@@ -1360,6 +1370,8 @@ async def _maybe_reroute_small_reasoning_call(
     applies, ``body["model"]`` and ``body["max_tokens"]`` are mutated in place.
     Any failure to resolve the target leaves everything unchanged. ``pin_model``
     (a batch item, or an experiment's shadow) leaves the request on its model.
+    When *execution* is supplied, target validation and binding swap run
+    atomically via :meth:`BoundRequestExecution.try_rebind`.
     """
     max_tokens = body.get("max_tokens")
     if pin_model:
@@ -1373,6 +1385,43 @@ async def _maybe_reroute_small_reasoning_call(
     # Master switch (admin runtime toggle), checked only once the cheap gates pass.
     if not await _reroute_enabled():
         return canonical, route, adapter
+
+    if execution is not None:
+        if _SMALL_MAXTOK_REROUTE_TARGET is None:
+            return canonical, route, adapter
+
+        async def _validate_target(cand_exec: BoundRequestExecution) -> tuple[str, Any, Any]:
+            assert _SMALL_MAXTOK_REROUTE_TARGET is not None
+            return await _resolve(
+                _SMALL_MAXTOK_REROUTE_TARGET,
+                cand_exec.effective_router_exec,
+                user_ctx,
+                model_visibility_resolver,
+                size_prompt=lambda a: _prompt_tokens(body, a),
+                execution=cand_exec,
+            )
+
+        def _commit_target(_rebound: BoundRequestExecution, resolved: tuple[str, Any, Any]) -> None:
+            new_canon, _new_rt, _new_adp = resolved
+            body["model"] = new_canon
+            body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
+
+        rebound, resolved = await execution.try_rebind(
+            _SMALL_MAXTOK_REROUTE_TARGET,
+            validator=_validate_target,
+            on_commit=_commit_target,
+            alias_normalizer=resolve_anthropic_alias,
+            recoverable_exceptions=(HTTPException,),
+        )
+        if not rebound or resolved is None:
+            return canonical, route, adapter
+        new_canonical, new_route, new_adapter = resolved
+        logger.info(
+            f"[{request_id}] Rerouted small-budget reasoning call: {canonical} "
+            f"(max_tokens={max_tokens}) -> {new_canonical} (max_tokens={body['max_tokens']})"
+        )
+        return new_canonical, new_route, new_adapter
+
     try:
         new_canonical, new_route, new_adapter = await _resolve(
             _SMALL_MAXTOK_REROUTE_TARGET,
@@ -2808,7 +2857,7 @@ class MessagesStream:
     claim here instead, since an unstarted generator runs no ``finally``.
     """
 
-    __slots__ = ("_release_unstarted", "_started", "frames", "headers")
+    __slots__ = ("_release_unstarted", "_started", "_stream_lease", "frames", "headers")
 
     def __init__(
         self,
@@ -2823,6 +2872,24 @@ class MessagesStream:
         self.headers = headers
         self._started = started
         self._release_unstarted = release_unstarted
+        self._stream_lease: Any | None = None
+
+    def bind_stream_lease(self, owner: Any) -> None:
+        """Attach the handed-off stream lease owner to this stream."""
+        self._stream_lease = owner
+
+    def release_stream_lease(self) -> None:
+        """Idempotently release the handed-off stream lease owner."""
+        owner = self._stream_lease
+        self._stream_lease = None
+        if owner is not None:
+            owner.release()
+
+    def fork_spill_execution(self) -> BoundRequestExecution:
+        """Fork a same-bundle child execution for Nimbus cloud spillover before release."""
+        if self._stream_lease is None:
+            raise RuntimeError("Cannot fork spillover execution without an active stream lease")
+        return self._stream_lease.fork_child_execution()
 
     def release_if_unstarted(self) -> None:
         """Release the claim of a stream that never started; leave a started one alone.
@@ -2832,12 +2899,19 @@ class MessagesStream:
         which is idempotent for a claim.
         """
         if not self._started():
-            self._release_unstarted()
+            try:
+                self._release_unstarted()
+            finally:
+                self.release_stream_lease()
 
     async def aclose(self) -> None:
         """Close the stream, releasing the claim whether or not it ever started."""
-        self.release_if_unstarted()
-        await self.frames.aclose()
+        try:
+            self.release_if_unstarted()
+            await self.frames.aclose()
+        finally:
+            if not self._started():
+                self.release_stream_lease()
 
 
 MessagesOutcome = MessagesResponse | MessagesError | MessagesStream
@@ -2953,7 +3027,11 @@ async def anthropic_messages(
         MessagesConstraints.online(),
     )
     if isinstance(outcome, MessagesStream):
-        _streams.append(outcome)
+        try:
+            _streams.append(outcome)
+        except BaseException:
+            await outcome.aclose()
+            raise
     elif isinstance(outcome, MessagesError):
         # Answered, not raised: an experiment's copy point reads it from here.
         note_error_answer(request, status=outcome.status, error=outcome.message)
@@ -2980,12 +3058,32 @@ async def execute_messages(
     caused by ``BatchRoutesPaused`` is raised, for the batch worker to give the
     item back.
     """
+    if carry is not None and carry.execution is not None:
+        async with carry.execution:
+            running = _execute_messages_entry(
+                body, ctx, services, constraints, carry=carry, carried_execution=carry.execution
+            )
+            del body
+            return await running
+    running = _execute_messages_entry(
+        body, ctx, services, constraints, carry=carry, carried_execution=None
+    )
+    del body
+    return await running
+
+
+async def _execute_messages_entry(
+    body: Any,
+    ctx: ExecutionContext,
+    services: MessagesServices,
+    constraints: MessagesConstraints,
+    *,
+    carry: _SpillCarry | None,
+    carried_execution: BoundRequestExecution | None,
+) -> MessagesOutcome:
     user_ctx = ctx.user_ctx
     router_exec = services.router
-    log_store = services.log_store
-    op_store = services.op_store
     model_visibility_resolver = services.visibility
-    completions_logger = services.completions_logger
     # A declined request's second pass is the same request (_SpillCarry), and
     # an experiment's shadow keeps the id it was sampled under.
     if carry is not None:
@@ -3079,6 +3177,26 @@ async def execute_messages(
     auto_selection: AutoSelection | None = None
     # What the client sent, for the log, taken before the rewrite below.
     client_request: dict[str, Any] | None = None
+    if carried_execution is not None:
+        running = _execute_messages_bound(
+            carried_execution,
+            body=body,
+            model_id=model_id,
+            intent=intent,
+            auto_selection=None,
+            client_request=None,
+            ctx=ctx,
+            services=services,
+            constraints=constraints,
+            carry=carry,
+            request_id=request_id,
+            start=start,
+            ip_info=ip_info,
+            affinity_key=affinity_key,
+        )
+        del body, client_request
+        return await running
+
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
         prompt_messages, prompt_tools = prefill_inputs(body)
@@ -3088,7 +3206,7 @@ async def execute_messages(
             side_call=_is_tool_safety_check(body),
         )
         try:
-            auto_selection = await auto_mode.select(
+            auto_selection, execution = await auto_mode.select_with_checkout(
                 model_id,
                 features,
                 router_exec=router_exec,
@@ -3099,7 +3217,9 @@ async def execute_messages(
                     session_identity(ctx.origin.headers, body),
                     conversation_fingerprint(prompt_messages),
                 ),
+                app_services=services.app_services,
             )
+            del prompt_messages, prompt_tools, features
         except AutoModelUnavailable as exc:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3121,46 +3241,68 @@ async def execute_messages(
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
             return _messages_error(exc.status_code, exc.detail or "")
-        client_request = _copy_of(body)
-        if client_request is None:
-            return _messages_error(400, _NESTED_TOO_DEEPLY)
-        apply_to_anthropic_body(auto_selection, body, intent)
-        hide_served_model(auto_selection)
-        model_id = auto_selection.model_id
+    else:
+        execution = checkout_model(
+            model_id,
+            router_exec=router_exec,
+            app_services=services.app_services,
+            alias_normalizer=resolve_anthropic_alias,
+        )
 
-    live_table = (
-        getattr(services.app_services, "live_routing_table", None)
-        if services.dispatch is None
-        and ctx.shadow is None
-        and services.app_services is not None
-        and router_exec is getattr(services.app_services, "router", None)
-        else None
-    )
-    bound_bundle: Any | None = None
-    bundle_lease: Any | None = None
-    if carry is not None and carry.bound_bundle is not None:
-        bound_bundle = carry.bound_bundle
-        bundle_lease = bound_bundle.acquire_lease()
-    elif live_table is not None:
-        resolved_alias = resolve_anthropic_alias(model_id)
-        cand_bundle, cand_lease = live_table.acquire(resolved_alias)
-        if cand_bundle is not None:
-            if (
-                cand_bundle.model_type != "embedding"
-                and router_exec.routes.get(resolved_alias) is cand_bundle.route
-            ):
-                bound_bundle = cand_bundle
-                bundle_lease = cand_lease
-            else:
-                cand_lease.release()
+    async with execution:
+        if auto_selection is not None:
+            client_request = _copy_of(body)
+            if client_request is None:
+                return _messages_error(400, _NESTED_TOO_DEEPLY)
+            apply_to_anthropic_body(auto_selection, body, intent)
+            hide_served_model(auto_selection)
+            model_id = auto_selection.model_id
+        running = _execute_messages_bound(
+            execution,
+            body=body,
+            model_id=model_id,
+            intent=intent,
+            auto_selection=auto_selection,
+            client_request=client_request,
+            ctx=ctx,
+            services=services,
+            constraints=constraints,
+            carry=carry,
+            request_id=request_id,
+            start=start,
+            ip_info=ip_info,
+            affinity_key=affinity_key,
+        )
+        del body, client_request
+        return await running
 
-    def _release_messages_bundle_lease() -> None:
-        nonlocal bundle_lease
-        if bundle_lease is not None:
-            bundle_lease.release()
-            bundle_lease = None
 
-    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
+async def _execute_messages_bound(
+    execution: BoundRequestExecution,
+    *,
+    body: dict[str, Any],
+    model_id: str,
+    intent: ReasoningIntent,
+    auto_selection: AutoSelection | None,
+    client_request: dict[str, Any] | None,
+    ctx: ExecutionContext,
+    services: MessagesServices,
+    constraints: MessagesConstraints,
+    carry: _SpillCarry | None,
+    request_id: str,
+    start: float,
+    ip_info: Any,
+    affinity_key: str,
+) -> MessagesOutcome:
+    user_ctx = ctx.user_ctx
+    router_exec = services.router
+    log_store = services.log_store
+    op_store = services.op_store
+    model_visibility_resolver = services.visibility
+    completions_logger = services.completions_logger
+
+    bound_bundle = execution.bundle
+    effective_router_exec = execution.effective_router_exec
 
     try:
         canonical, _route, adapter = await _resolve(
@@ -3188,18 +3330,10 @@ async def execute_messages(
                 )
             ),
             dispatch=services.dispatch,
-            effective_required_role=(
-                live_table.effective_required_role_for_bundle(bound_bundle)
-                if live_table is not None
-                else (
-                    bound_bundle.required_role
-                    if (bound_bundle is not None and bound_bundle.stamp.epoch != "boot")
-                    else None
-                )
-            ),
+            effective_required_role=execution.effective_required_role,
+            execution=execution,
         )
     except HTTPException as exc:
-        _release_messages_bundle_lease()
         if isinstance(exc.__cause__, BatchRoutesPaused):
             # Not an answer for the caller: the batch worker gives the item
             # back to wait for a lab machine (serving.batch.dispatch).
@@ -3233,16 +3367,12 @@ async def execute_messages(
         # only draws the line at a non-string detail. The rejection log above
         # keeps the raw detail server-side either way.
         return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
-    except BaseException:
-        _release_messages_bundle_lease()
-        raise
 
     # The request's one snapshot, what the client sent: logged as the body, and
     # the source of the logged messages further down. An auto request took it
     # before selection rewrote the body.
     request_payload_for_log = client_request if client_request is not None else _copy_of(body)
     if request_payload_for_log is None:
-        _release_messages_bundle_lease()
         return _messages_error(400, _NESTED_TOO_DEEPLY)
 
     # Which session this request belongs to. This is the surface Claude Code
@@ -3275,40 +3405,22 @@ async def execute_messages(
     # body["model"]/["max_tokens"] in place; request_payload_for_log above keeps
     # the original client request intact.
     _orig_model, _orig_max_tokens = canonical, body.get("max_tokens")
-    try:
-        canonical, _route, adapter = await _maybe_reroute_small_reasoning_call(
-            canonical,
-            _route,
-            adapter,
-            body,
-            router_exec,
-            user_ctx,
-            model_visibility_resolver,
-            request_id,
-            # A shadow is served where its experiment sends it. A request the
-            # reroute would take is not sampled (``may_reroute_small_call``).
-            pin_model=constraints.pin_model or services.dispatch is not None,
-        )
-        if canonical != _orig_model:
-            _release_messages_bundle_lease()
-            bound_bundle = None
-            if live_table is not None:
-                rerouted_bundle, rerouted_lease = live_table.acquire(canonical)
-                if rerouted_bundle is not None:
-                    if (
-                        rerouted_bundle.model_type != "embedding"
-                        and router_exec.routes.get(canonical) is rerouted_bundle.route
-                    ):
-                        bound_bundle = rerouted_bundle
-                        bundle_lease = rerouted_lease
-                    else:
-                        rerouted_lease.release()
-            effective_router_exec = (
-                bound_bundle.route_table if bound_bundle is not None else router_exec
-            )
-    except BaseException:
-        _release_messages_bundle_lease()
-        raise
+    canonical, _route, adapter = await _maybe_reroute_small_reasoning_call(
+        canonical,
+        _route,
+        adapter,
+        body,
+        router_exec,
+        user_ctx,
+        model_visibility_resolver,
+        request_id,
+        # A shadow is served where its experiment sends it. A request the
+        # reroute would take is not sampled (``may_reroute_small_call``).
+        pin_model=constraints.pin_model or services.dispatch is not None,
+        execution=execution,
+    )
+    bound_bundle = execution.bundle
+    effective_router_exec = execution.effective_router_exec
     reroute_info = (
         {
             "from": _orig_model,
@@ -3337,7 +3449,6 @@ async def execute_messages(
 
     def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
         """Refuse a nimbus model's request no route its router allows may take."""
-        _release_messages_bundle_lease()
         if carry is None:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3379,11 +3490,7 @@ async def execute_messages(
 
     caller_role_for_gate = (user_ctx or {}).get("role") or "free"
     model_role_exempt = bool(_is_reserved_for(route_model, user_ctx))
-    security_gate = (
-        live_table.security_gate
-        if live_table is not None
-        else getattr(effective_router_exec, "dispatch_gate", None)
-    )
+    security_gate = execution.security_gate
     dispatcher: _RoutedMessagesDispatcher | None = None
     observation_router: RouteWiseRouter | None = None
     nimbus = carry.nimbus if carry is not None else None
@@ -3481,7 +3588,6 @@ async def execute_messages(
             try:
                 require_source_pricing(chosen.config)
             except HTTPException as exc:
-                _release_messages_bundle_lease()
                 return _messages_error(
                     exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                 )
@@ -3510,7 +3616,6 @@ async def execute_messages(
                         for cand in cloud_candidates:
                             require_source_pricing(cand.config)
                     except HTTPException as exc:
-                        _release_messages_bundle_lease()
                         return _messages_error(
                             exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                         )
@@ -3526,7 +3631,7 @@ async def execute_messages(
                         ),
                         caller_role=caller_role_for_gate if security_gate is not None else None,
                         model_role_exempt=model_role_exempt if security_gate is not None else False,
-                        bundle_lease=bundle_lease,
+                        lease_scope=execution.lease_scope(),
                     )
     elif (
         constraints.adapter_requirement is None
@@ -3580,7 +3685,6 @@ async def execute_messages(
                     for cand in eligible_for_rw or route_candidates:
                         require_source_pricing(cand.config)
                 except HTTPException as exc:
-                    _release_messages_bundle_lease()
                     return _messages_error(
                         exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                     )
@@ -3596,10 +3700,12 @@ async def execute_messages(
                     ),
                     caller_role=caller_role_for_gate if security_gate is not None else None,
                     model_role_exempt=model_role_exempt if security_gate is not None else False,
-                    bundle_lease=bundle_lease,
+                    lease_scope=execution.lease_scope(),
                 )
 
-    async def _serve_on_cloud(spill: _Spill) -> MessagesOutcome:
+    async def _serve_on_cloud(
+        spill: _Spill, *, fork_source: BoundRequestExecution | MessagesStream
+    ) -> MessagesOutcome:
         """Serve the request once more, as the client sent it, on the model's cloud routes.
 
         Under the same id and start, and on the same model, so the log row is
@@ -3608,20 +3714,30 @@ async def execute_messages(
         its failure is logged here: the stream may already have answered 200.
         """
         _log_offload(canonical, spill.offload, request_id)
+        child_execution = (
+            fork_source.fork_spill_execution()
+            if isinstance(fork_source, MessagesStream)
+            else fork_source.fork_child_execution()
+        )
         handed = _SpillCarry(
             request_id=request_id,
             start=start,
             offload=spill.offload,
             nimbus=nimbus,
-            bound_bundle=bound_bundle,
+            execution=child_execution,
         )
-        outcome = await execute_messages(
-            _copy_of(request_payload_for_log),
-            ctx,
-            services,
-            replace(constraints, pin_model=True, reasoning_intent=intent),
-            carry=handed,
-        )
+        try:
+            outcome = await execute_messages(
+                _copy_of(request_payload_for_log),
+                ctx,
+                services,
+                replace(constraints, pin_model=True, reasoning_intent=intent),
+                carry=handed,
+            )
+        except BaseException:
+            if not child_execution.handed_off:
+                child_execution.release()
+            raise
         if isinstance(outcome, MessagesError) and not handed.dispatched and log_store:
             _schedule_log_store_task(
                 request_id=request_id,
@@ -3665,12 +3781,11 @@ async def execute_messages(
     health_registry = (
         services.dispatch.health
         if services.dispatch is not None
-        else router_exec.endpoint_health_registry
+        else effective_router_exec.endpoint_health_registry
     )
     if adapter.native_format == "openai" and has_unreadable_document(body):
         # Before the claim, as the refusals below, so a streamed request gets a 400 too.
         unreadable = _unreadable_document_message(model_id)
-        _release_messages_bundle_lease()
         if carry is None:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3694,7 +3809,6 @@ async def execute_messages(
         if adapter.native_format == "openai" and (
             refused := _undeclared_mapped_effort(body, adapter)
         ):
-            _release_messages_bundle_lease()
             return _messages_error(400, refused.message)
         # The native passthrough forwards this body and the beta header as sent,
         # and refuses work it cannot bill (serving.adapters.anthropic). Asked
@@ -3704,7 +3818,6 @@ async def execute_messages(
             unbillable := unbilled_work_refusal(body, forwarded_headers)
         ):
             logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
-            _release_messages_bundle_lease()
             if carry is None:
                 _log_rejection(  # its row is written after the 4xx is sent
                     ctx,
@@ -3719,7 +3832,6 @@ async def execute_messages(
             return _messages_error(400, unbillable)
         dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
         if dispatch_claim is None:
-            _release_messages_bundle_lease()
             return _messages_error(
                 503, f"No provider is currently available for model '{model_id}'"
             )
@@ -3734,7 +3846,6 @@ async def execute_messages(
         if scoped_eligible:
             refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
             if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
-                _release_messages_bundle_lease()
                 return _messages_error(400, refusals[0].message)
     if carry is not None:
         # From here this pass logs its own outcome (_SpillCarry).
@@ -3818,7 +3929,9 @@ async def execute_messages(
     prefill_anchor = prompt_anchor(prefill_messages) if schedules_by_priority else None
     # A shadow's prefill is charged apart from the router's (MessagesDispatch).
     prefill_load = (
-        services.dispatch.prefill if services.dispatch is not None else router_exec.prefill_load
+        services.dispatch.prefill
+        if services.dispatch is not None
+        else effective_router_exec.prefill_load
     )
     prefill_affinity = affinity_key
 
@@ -3942,10 +4055,20 @@ async def execute_messages(
         }
 
         gen_started = False
+        messages_stream: MessagesStream | None = None
 
         async def _gen():
             nonlocal gen_started
             gen_started = True
+            try:
+                async with contextlib.aclosing(_run_messages_stream_gen()) as inner_frames:
+                    async for frame in inner_frames:
+                        yield frame
+            finally:
+                if messages_stream is not None:
+                    messages_stream.release_stream_lease()
+
+        async def _run_messages_stream_gen():
             # Bound to this generator's execution: see _begin_prefill.
             prefill_lease = _begin_prefill()
             request_usage: dict[str, Any] = {
@@ -4418,8 +4541,6 @@ async def execute_messages(
                 stream_status_code = 504 if timed_out else 499
                 raise
             finally:
-                if not (spilled and admission_spill is not None):
-                    _release_messages_bundle_lease()
                 if owns_endpoint_lifecycle:
                     prefill_load.release(prefill_lease)
                     health_registry.end_dispatch(dispatch_claim)
@@ -4437,7 +4558,7 @@ async def execute_messages(
                         base_metadata=metadata,
                         raw_routing=raw_routing,
                         fallback_adapter=adapter,
-                        router_exec=router_exec,
+                        router_exec=effective_router_exec,
                         canonical=canonical,
                         request_id=request_id,
                         router_dispatched=dispatcher is not None,
@@ -4572,33 +4693,31 @@ async def execute_messages(
                 drop_tracebacks([stream_exception])
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
-                # answer is this stream's.
-                try:
-                    outcome = await _serve_on_cloud(admission_spill)
-                    if isinstance(outcome, MessagesStream):
-                        try:
-                            async for frame in outcome.frames:
-                                yield frame
-                        finally:
-                            await outcome.aclose()
-                    elif isinstance(outcome, MessagesError):
-                        yield _error_frame(outcome.error_type, outcome.message)
-                finally:
-                    _release_messages_bundle_lease()
-            else:
-                _release_messages_bundle_lease()
+                # answer is this stream's. The parent stream lease stays live
+                # until _gen()'s outer finally, so _serve_on_cloud forks a
+                # child execution cleanly from it.
+                assert messages_stream is not None
+                outcome = await _serve_on_cloud(admission_spill, fork_source=messages_stream)
+                if isinstance(outcome, MessagesStream):
+                    try:
+                        async for frame in outcome.frames:
+                            yield frame
+                    finally:
+                        await outcome.aclose()
+                elif isinstance(outcome, MessagesError):
+                    yield _error_frame(outcome.error_type, outcome.message)
 
         def _release_unstarted_stream() -> None:
             if owns_endpoint_lifecycle:
                 health_registry.end_dispatch(dispatch_claim)
-            _release_messages_bundle_lease()
 
-        return MessagesStream(
+        messages_stream = MessagesStream(
             _gen(),
             headers=sse_headers,
             started=lambda: gen_started,
             release_unstarted=_release_unstarted_stream,
         )
+        return execution.handoff(messages_stream)
 
     prefill_lease = _begin_prefill()
     # This request's own sink: the adapter's OpenAI-shaped counts for the log,
@@ -4626,7 +4745,7 @@ async def execute_messages(
             base_metadata=metadata,
             raw_routing=raw_routing,
             fallback_adapter=adapter,
-            router_exec=router_exec,
+            router_exec=effective_router_exec,
             canonical=canonical,
             request_id=request_id,
             router_dispatched=dispatcher is not None,
@@ -4668,7 +4787,6 @@ async def execute_messages(
         )
         drop_tracebacks([exc])
 
-    spilled_to_cloud = False
     try:
         gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
         ns_ctx_entries: dict[str, Any] = {
@@ -4710,9 +4828,7 @@ async def execute_messages(
                 ),
                 admission_spill,
             )
-        if resp is _SPILLED and admission_spill is not None:
-            spilled_to_cloud = True
-        elif owns_endpoint_lifecycle:
+        if not (resp is _SPILLED and admission_spill is not None) and owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease, prefill_confirmed=True)
     except HTTPException as exc:
         error_message = scrub_error_for_user(exc, request_id, exc.status_code)
@@ -4879,7 +4995,7 @@ async def execute_messages(
                 base_metadata=metadata,
                 raw_routing=request_usage.get(ROUTING_SINK_KEY),
                 fallback_adapter=adapter,
-                router_exec=router_exec,
+                router_exec=effective_router_exec,
                 canonical=canonical,
                 request_id=request_id,
                 router_dispatched=dispatcher is not None,
@@ -4909,15 +5025,10 @@ async def execute_messages(
         if owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease)
             health_registry.end_dispatch(dispatch_claim)
-        if not spilled_to_cloud:
-            _release_messages_bundle_lease()
 
     if resp is _SPILLED and admission_spill is not None:
         # Declined by its admission process: the cloud serves it, and logs it.
-        try:
-            return await _serve_on_cloud(admission_spill)
-        finally:
-            _release_messages_bundle_lease()
+        return await _serve_on_cloud(admission_spill, fork_source=execution)
     if owns_endpoint_lifecycle:
         health_registry.record_success(dispatch_endpoint_id)
     if auto_selection is not None and isinstance(resp, dict) and "model" in resp:
@@ -4949,7 +5060,7 @@ async def execute_messages(
         base_metadata=metadata,
         raw_routing=raw_routing,
         fallback_adapter=adapter,
-        router_exec=router_exec,
+        router_exec=effective_router_exec,
         canonical=canonical,
         request_id=request_id,
         router_dispatched=dispatcher is not None,
@@ -5042,24 +5153,41 @@ async def anthropic_count_tokens(
     # not blind the client's context tracking.
     # An auto model is visible when the caller may use any of its tier's
     # models. Which one would serve does not change the estimate below.
-    auto_mode = await auto_mode_for(model_id, getattr(request.app.state, "services", None))
+    app_services = getattr(request.app.state, "services", None)
+    auto_mode = await auto_mode_for(model_id, app_services)
     try:
         if auto_mode is not None:
             if not await auto_mode.reachable(
-                model_id, router_exec, user_ctx, model_visibility_resolver
+                model_id,
+                router_exec,
+                user_ctx,
+                model_visibility_resolver,
+                app_services=app_services,
             ):
                 req_ctx.mark_model_not_found()
                 raise HTTPException(404, model_not_found_detail(model_id, user_ctx=user_ctx))
         else:
-            _canonical, route, _adapter = await _resolve(
-                model_id, router_exec, user_ctx, model_visibility_resolver, for_dispatch=False
-            )
-            # /v1/messages refuses this body on every route of the model, so no
-            # count of it would be right. A native route reads the document.
-            if has_unreadable_document(body) and all(
-                entry[0].native_format == "openai" for entry in route.adapters
-            ):
-                return _anthropic_error(400, _unreadable_document_message(model_id))
+            async with checkout_model(
+                model_id,
+                router_exec=router_exec,
+                app_services=app_services,
+                alias_normalizer=resolve_anthropic_alias,
+            ) as count_execution:
+                _canonical, route, _adapter = await _resolve(
+                    model_id,
+                    count_execution.effective_router_exec,
+                    user_ctx,
+                    model_visibility_resolver,
+                    for_dispatch=False,
+                    effective_required_role=count_execution.effective_required_role,
+                    execution=count_execution,
+                )
+                # /v1/messages refuses this body on every route of the model, so no
+                # count of it would be right. A native route reads the document.
+                if has_unreadable_document(body) and all(
+                    entry[0].native_format == "openai" for entry in route.adapters
+                ):
+                    return _anthropic_error(400, _unreadable_document_message(model_id))
     except HTTPException as exc:
         # Visibility check only, and _resolve's messages are static contract
         # text; see the note on the same call in the messages handler.

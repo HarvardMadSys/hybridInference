@@ -489,8 +489,9 @@ async def _chat_services(services: Any, app: Any) -> Any:
         completions_logger=await get_completions_logger(services),
         pricing_lookup=await get_pricing_lookup(services),
         cost_tracker=await get_cost_tracker(services),
-        # The services the route reads off its application: auto-mode config.
-        app_services=getattr(getattr(app, "state", None), "services", None),
+        # The services the route reads off its application: auto-mode config and
+        # live routing table.
+        app_services=getattr(getattr(app, "state", None), "services", None) or services,
     )
 
 
@@ -542,8 +543,8 @@ async def _run_messages(
             visibility=getattr(services, "model_visibility_resolver", None),
             completions_logger=await get_completions_logger(services),
             # The services the Messages route reads off its application: the
-            # auto-mode configuration and where a rejection row is written.
-            app_services=getattr(getattr(app, "state", None), "services", None),
+            # auto-mode configuration, live routing table, and rejection logging.
+            app_services=getattr(getattr(app, "state", None), "services", None) or services,
         ),
         # Served only by an adapter that takes the item as written, never
         # rerouted, under the anthropic-version the batch was created with.
@@ -576,7 +577,11 @@ async def _run_responses(
     )
     if isinstance(outcome, ResponsesStream):
         # Never expected (stream is forced off); closed here, answered as a 502.
-        await outcome.events.aclose()
+        try:
+            await outcome.events.aclose()
+        finally:
+            if outcome.chat_stream is not None:
+                await outcome.chat_stream.aclose()
     return outcome
 
 
