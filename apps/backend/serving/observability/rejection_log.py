@@ -591,7 +591,7 @@ async def log_rejection_from(
     # and the row would not even carry the job column the cost report keys on.
     metadata.update(ledger_attribution(user, started_at=time.time()))
     # Tag persisted probe rejections so consumers that exclude probes via this
-    # field (e.g. PostgresLogStore.get_model_activity) don't miscount them as
+    # field (e.g. PostgresLogStore.get_routewise_bootstrap_rows) don't miscount them as
     # real-user traffic. Only reached when log_synthetic_probes opted them in,
     # and only for a trusted caller — an untrusted caller must not be able to
     # tag its own rows out of those aggregates.

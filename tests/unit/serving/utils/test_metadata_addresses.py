@@ -106,11 +106,14 @@ def test_the_socket_factory_refuses_before_creating_a_socket(address, monkeypatc
 
 
 @pytest.mark.parametrize("address", ["10.1.2.3", "::1"])
-def test_the_socket_factory_opens_an_ordinary_socket_otherwise(address):
+def test_the_socket_factory_opens_an_ordinary_socket_otherwise(address, monkeypatch):
     family, type_, proto, _, _ = _addr_info(address)
+    # Asked for, not opened: a machine without IPv6 has no socket for ``::1``.
+    monkeypatch.setattr(socket, "socket", lambda **wanted: wanted)
 
-    with refuse_metadata_socket(_addr_info(address)) as sock:
-        assert (sock.family, sock.type, sock.proto) == (family, type_, proto)
+    sock = refuse_metadata_socket(_addr_info(address))
+
+    assert sock == {"family": family, "type": type_, "proto": proto}
 
 
 @pytest_asyncio.fixture

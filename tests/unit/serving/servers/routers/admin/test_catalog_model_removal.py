@@ -14,7 +14,8 @@ from serving.servers.routers.admin.provider_routes import (
     BASELINE_ENTRIES_ATTR,
     retire_models_removed_from_catalog,
 )
-from tests.fixtures.app_config_store import FakeAppConfigStore, row
+from tests.fixtures.app_config_store import RoutingConfigStore, row
+from tests.fixtures.routing_runtime import FakeOperationalStore, InMemoryVersionedRoutingDB
 
 
 def _model(model_id: str, *, alias: str | None = None) -> dict:
@@ -42,8 +43,8 @@ def _namespace(router: FixedRouter) -> AppServices:
     )
 
 
-async def _load(text: str) -> FakeAppConfigStore:
-    store = FakeAppConfigStore([row("MODEL_CATALOG", text)])
+async def _load(text: str, operational: _Store | None = None) -> RoutingConfigStore:
+    store = RoutingConfigStore(operational, [row("MODEL_CATALOG", text)])
     await app_config.load(store, bootstrap=False)
     app_config.attach(store)
     return store
@@ -83,22 +84,17 @@ async def test_an_invalid_catalog_does_not_retire_config_models():
     assert "keep-alias" in router.routes
 
 
-class _Store:
-    """The visibility overrides and settings of the operational store."""
+class _Store(FakeOperationalStore):
+    """The operational store with only visibility overrides and settings in it."""
 
     def __init__(self, overrides: dict[str, str], settings: dict[str, str] | None = None):
-        self.overrides = dict(overrides)
-        self.settings = dict(settings or {})
-
-    async def get_model_visibility_override(self, model_id):
-        role = self.overrides.get(model_id)
-        return None if role is None else {"model_id": model_id, "required_role": role}
+        super().__init__(InMemoryVersionedRoutingDB())
+        self.overrides = self.db.visibility_overrides
+        self.overrides.update(overrides)
+        self.db.settings.update(settings or {})
 
     async def delete_model_visibility_override(self, model_id):
         return self.overrides.pop(model_id, None) is not None
-
-    async def get_setting(self, key):
-        return self.settings.get(key)
 
 
 def _with_store(router: FixedRouter, store) -> AppServices:
@@ -155,7 +151,7 @@ async def test_retirement_keeps_an_override_that_did_not_widen_the_model(catalog
 async def test_retirement_keeps_the_override_of_a_model_created_in_admin_under_the_id():
     router = _register({**_model("gone"), "required_role": "admin"})
     store = _Store({"gone": "free"}, {"model_required_role:gone": "free"})
-    await _load(encode({"models": []}))
+    await _load(encode({"models": []}), store)
 
     await retire_models_removed_from_catalog(_with_store(router, store))
 

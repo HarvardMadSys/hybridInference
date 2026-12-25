@@ -16,7 +16,11 @@ from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions
-from tests.fixtures.request_bodies import record_decodes, with_too_many_values
+from tests.fixtures.request_bodies import (
+    record_decodes,
+    text_of_too_many_values,
+    with_too_many_values,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -166,7 +170,7 @@ async def test_a_body_that_is_not_json_is_decoded_once_by_the_gate_and_the_route
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
     assert resp.json()["error"]["message"].startswith("Request body is not valid JSON")
-    assert decoded == [path]
+    assert decoded == ["from_json", "Request.json"]
 
 
 _HI = [{"role": "user", "content": "hi"}]
@@ -208,6 +212,26 @@ async def test_a_body_of_too_many_values_is_a_413_before_it_is_decoded(
     error = resp.json()["error"]
     assert (error["type"], error["code"]) == ("request_too_large", 413)
     assert decoded == []
+    assert adapter.last_messages is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/completion"])
+async def test_tool_calls_of_too_many_values_are_a_413_before_a_route_reads_them(
+    compat_app: FastAPI, compat_client: AsyncClient, path: str
+):
+    """A call's arguments are one string of the body, and JSON that a route decodes."""
+    adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
+    function = {"name": "f", "arguments": text_of_too_many_values()}
+    call = {"id": "c", "type": "function", "function": function}
+    turn = {"role": "assistant", "content": None, "tool_calls": [call]}
+
+    resp = await compat_client.post(path, json={"model": "trk", "messages": [*_HI, turn]})
+
+    assert resp.status_code == 413
+    error = resp.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
     assert adapter.last_messages is None
 
 

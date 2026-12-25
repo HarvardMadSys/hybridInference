@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 import pytest
 import pytest_asyncio
 
+from serving.storage import account_rows, postgres_log
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres
 
@@ -100,13 +101,34 @@ async def test_hard_delete_reaches_rows_that_name_the_owner_in_metadata(log_stor
     assert await _request_ids(pool) == {"req-purge-other"}
 
 
+async def _plan(conn, sql: str) -> list[str]:
+    return [row["QUERY PLAN"] for row in await conn.fetch(f"EXPLAIN {sql}", _OWNER, 200)]
+
+
+async def test_a_callers_rows_are_read_through_the_accounts_own_index(log_store):
+    """Also where the planner expects another read to be cheaper.
+
+    It does here once it has statistics: a table of a few rows is quicker to
+    read whole. For a heavy account it does on a large table too.
+    """
+    _store, pool = log_store
+    await _seed(pool, request_id="req-purge-authed", user_id=_OWNER, owner_id=None)
+
+    callers_sql, _ = postgres_log._ERASE_SLICES_SQL
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("ANALYZE api_logs")
+        await conn.execute(account_rows.NEWEST_FIRST_READ_SETTINGS)
+        plan = await _plan(conn, callers_sql)
+    assert any("using idx_api_logs_user_cost" in line for line in plan), plan
+
+
 async def test_the_purge_can_use_the_credential_owner_index(log_store):
     """The metadata predicate must be one the planner can match to the index.
 
     The partial index exists for this one query, and its predicate is written
     as ``IS NOT NULL`` precisely so an equality lookup can be proved to imply
-    it. If that proof fails the index is unusable and the purge scans the
-    largest table in the deployment while holding a transaction open.
+    it. If that proof fails the index is unusable and each slice of the purge
+    scans the largest table in the deployment.
 
     Planned with sequential scans disabled: on a table this size a seq scan is
     genuinely cheaper, so the question here is whether the index *can* serve
@@ -115,12 +137,8 @@ async def test_the_purge_can_use_the_credential_owner_index(log_store):
     _store, pool = log_store
     await _seed(pool, request_id="req-purge-audit", user_id=None, owner_id=_OWNER)
 
+    _, owners_sql = postgres_log._ERASE_SLICES_SQL
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL enable_seqscan = off")
-        plan = await conn.fetch(
-            "EXPLAIN DELETE FROM api_logs "
-            "WHERE user_id = $1 OR metadata->>'credential_owner_id' = $1",
-            _OWNER,
-        )
-    rendered = [row["QUERY PLAN"] for row in plan]
-    assert any("idx_api_logs_credential_owner" in line for line in rendered), rendered
+        plan = await _plan(conn, owners_sql)
+    assert any("idx_api_logs_credential_owner" in line for line in plan), plan

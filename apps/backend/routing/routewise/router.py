@@ -65,9 +65,10 @@ from routing.routers import (
     adapter_supports_modalities,
     describe_route_refusals,
     exceeds_context_window,
+    release_errors,
     request_refusals_end_fallback,
 )
-from routing.streaming import has_non_empty_content
+from routing.streaming import close_stream, has_non_empty_content
 from routing.telemetry import (
     adapter_pricing_snapshot,
     failed_attempt,
@@ -405,6 +406,15 @@ def _primary_failure_starts_backup(exc: BaseException) -> bool:
     )
 
 
+def _take_leg_failures(adapter: BaseAdapter) -> list[tuple[str | None, BaseException]]:
+    """Take a hedge's failed legs and their errors off it; none for any other adapter."""
+    legs = getattr(adapter, "leg_failures", None) if isinstance(adapter, HedgedAdapter) else None
+    if not legs:
+        return []
+    adapter.leg_failures = []
+    return legs
+
+
 def _attempt_failures(
     adapter: BaseAdapter,
     endpoint_id: str,
@@ -416,10 +426,7 @@ def _attempt_failures(
     raises the primary's error for the whole; any other attempt is the one
     endpoint and the error it raised.
     """
-    legs = getattr(adapter, "leg_failures", None) if isinstance(adapter, HedgedAdapter) else None
-    if legs:
-        return list(legs)
-    return [(endpoint_id, exc)]
+    return _take_leg_failures(adapter) or [(endpoint_id, exc)]
 
 
 def _refused_for_its_content(obs: RoutingObservation) -> bool:
@@ -457,17 +464,6 @@ def _row_refused_for_its_content(status_code: Any) -> bool:
 # empty completion -- is its verdict on the response, not an endpoint fault.
 _ATTEMPT_TTFT_MS_KEY = "attempt_ttft_ms"
 _ATTEMPT_COMPLETED_KEY = "attempt_completed"
-
-
-async def _close_stream(stream: Any) -> None:
-    """Close an async stream that may still be open; a failure to close is not raised.
-
-    A no-op for a stream that already finished. Cancellation still propagates.
-    """
-    aclose = getattr(stream, "aclose", None)
-    if callable(aclose):
-        with contextlib.suppress(Exception):
-            await aclose()
 
 
 def _memoized_cdf_ms(profile: ProviderProfile, now: float) -> Callable[[float], float]:
@@ -1439,10 +1435,6 @@ class RouteWiseRouter:
         """Bind active and in-flight bundle-lease factories for probes and detached hedges."""
         self._bundle_lease_source = source
         self._inflight_bundle_lease_fork = inflight_fork_source or source
-
-    def _fork_inflight_bundle_lease(self) -> Any:
-        source = self._inflight_bundle_lease_fork
-        return source() if callable(source) else None
 
     async def _probe_endpoint(
         self,
@@ -2555,7 +2547,8 @@ class RouteWiseRouter:
         self,
         *,
         model_id: str,
-        decision: RoutingDecision,
+        trace: RoutingTrace,
+        metadata: dict[str, Any],
         context: dict[str, Any] | None,
         prompt_tokens: int,
         predicted_output_tokens: float,
@@ -2570,7 +2563,8 @@ class RouteWiseRouter:
         with self._route_commit_lock:
             return self._select_checkpoint_backup_locked(
                 model_id=model_id,
-                decision=decision,
+                trace=trace,
+                metadata=metadata,
                 context=context,
                 prompt_tokens=prompt_tokens,
                 predicted_output_tokens=predicted_output_tokens,
@@ -2586,7 +2580,8 @@ class RouteWiseRouter:
         self,
         *,
         model_id: str,
-        decision: RoutingDecision,
+        trace: RoutingTrace,
+        metadata: dict[str, Any],
         context: dict[str, Any] | None,
         prompt_tokens: int,
         predicted_output_tokens: float,
@@ -2612,7 +2607,7 @@ class RouteWiseRouter:
         candidates = [
             candidate
             for candidate in candidates
-            if candidate.endpoint_id not in decision.trace.excluded_endpoint_ids
+            if candidate.endpoint_id not in trace.excluded_endpoint_ids
         ]
         # One read of the primary's CDF per value for this checkpoint: every
         # backup candidate, and the look ahead below, ask for the same ones.
@@ -2684,7 +2679,11 @@ class RouteWiseRouter:
                 list((context or {}).get("messages") or ()),
                 (context or {}).get("params") or {},
             )
-        except (TargetUnavailableError, AllCircuitsOpenError, KeyPoolEmpty):
+        except KeyPoolEmpty as refusal:
+            # Logged, never charged, as when a primary is chosen.
+            self._on_failure(backup.endpoint_id, exc=refusal)
+            return None
+        except (TargetUnavailableError, AllCircuitsOpenError):
             return None
         reservation = self._commit_candidate(backup)
         if reservation is None:
@@ -2692,7 +2691,7 @@ class RouteWiseRouter:
 
         try:
             self._record_hedge_dispatch(
-                decision=decision,
+                metadata,
                 backup=backup,
                 elapsed_sec=elapsed_sec,
                 success_probability=current.success_probability,
@@ -2751,13 +2750,12 @@ class RouteWiseRouter:
 
     def _record_hedge_dispatch(
         self,
+        meta: dict[str, Any],
         *,
-        decision: RoutingDecision,
         backup: FeasibleProviderCandidate,
         elapsed_sec: float,
         success_probability: float,
     ) -> None:
-        meta = decision.metadata
         meta["backup_provider"] = backup.endpoint_id
         meta["backup_provider_type"] = backup.provider_type
         meta["hedge_delay_ms"] = elapsed_sec * 1000.0
@@ -3075,7 +3073,11 @@ class RouteWiseRouter:
                     list(context.get("messages") or ()),
                     context.get("params") or {},
                 )
-            except (TargetUnavailableError, KeyPoolEmpty):
+            except (TargetUnavailableError, KeyPoolEmpty) as refusal:
+                if isinstance(refusal, KeyPoolEmpty):
+                    # Logged, never charged. No attempt follows that would log
+                    # it, and the key-pool exhaustion burst rule counts these.
+                    self._on_failure(selected.endpoint_id, exc=refusal)
                 admission_refused.add(selected.endpoint_id)
                 candidates = [c for c in candidates if c.endpoint_id != selected.endpoint_id]
                 if not candidates:
@@ -3107,19 +3109,22 @@ class RouteWiseRouter:
                         trace=trace,
                     )
                     if hedge_plan is not None:
-
+                        # The decision owns the adapter, and the adapter this function:
+                        # naming the decision here would keep both, and the prompt,
+                        # until a full garbage collection.
                         def _select_checkpoint_backup_for_request(
                             elapsed_sec: float,
                             checkpoint_ts: float,
                             *,
-                            decision: RoutingDecision = decision,
+                            metadata: dict[str, Any] = metadata,
                             selected: FeasibleProviderCandidate = selected,
                             checkpoints_sec: tuple[float, ...] = hedge_plan.checkpoints_sec,
                             latency_slo_sec: float = hedge_plan.latency_slo_sec,
                         ) -> CheckpointBackupDispatch | None:
                             return self._select_checkpoint_backup(
                                 model_id=model_id,
-                                decision=decision,
+                                trace=trace,
+                                metadata=metadata,
                                 context=context,
                                 prompt_tokens=prompt_tokens,
                                 predicted_output_tokens=prediction.tokens,
@@ -3569,7 +3574,7 @@ class RouteWiseRouter:
                 # adapter's stream -- a hedge's legs, and the backup's capacity
                 # with them -- to the event loop's async-generator finalizer,
                 # which runs at some later point, in another context.
-                await _close_stream(stream)
+                await close_stream(stream)
             finally:
                 if getattr(adapter, "config", None) is not original_config:
                     decision.metadata["backup_won"] = True
@@ -3743,6 +3748,12 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+                failures.extend(_take_leg_failures(decision.adapter))
+            # Their tracebacks hold this frame; kept, they would keep the whole
+            # request until a full garbage collection.
+            last_error = None
+            release_errors(error for _, error in failures)
+            failures.clear()
 
     async def stream_chat_completion(
         self,
@@ -3830,7 +3841,7 @@ class RouteWiseRouter:
                         # yield above; close the attempt now, in this task, so
                         # its stream and reservation are released here and
                         # not by the event loop's finalizer later.
-                        await _close_stream(attempt_stream)
+                        await close_stream(attempt_stream)
 
                     decision.metadata["is_streaming"] = True
                     routing: dict[str, Any] = {}
@@ -3922,6 +3933,12 @@ class RouteWiseRouter:
         finally:
             if decision is not None:
                 decision.release()
+                failures.extend(_take_leg_failures(decision.adapter))
+            # Their tracebacks hold this frame; kept, they would keep the whole
+            # request until a full garbage collection.
+            last_error = None
+            release_errors(error for _, error in failures)
+            failures.clear()
 
     @staticmethod
     def _validate_routing_options(

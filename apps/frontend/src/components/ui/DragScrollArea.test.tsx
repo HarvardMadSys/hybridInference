@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -82,6 +81,50 @@ describe('DragScrollArea', () => {
     expect(wrapper.scrollLeft).toBe(wrapper.scrollWidth);
 
     fireEvent.keyDown(wrapper, { key: 'Home' });
+    expect(wrapper.scrollLeft).toBe(0);
+  });
+
+  it('leaves a key with a modifier to the browser, as Alt+Left goes back a page', () => {
+    const { container } = render(
+      <DragScrollArea>
+        <div>row</div>
+      </DragScrollArea>,
+    );
+    const wrapper = container.firstElementChild as HTMLDivElement;
+    forceOverflow(wrapper);
+    fireEvent(window, new Event('resize'));
+    wrapper.scrollLeft = 200;
+
+    // `fireEvent` returns false once the default action is prevented.
+    expect(fireEvent.keyDown(wrapper, { key: 'ArrowLeft', altKey: true })).toBe(true);
+    expect(wrapper.scrollLeft).toBe(200);
+    expect(fireEvent.keyDown(wrapper, { key: 'ArrowLeft' })).toBe(false);
+  });
+
+  it('stays where a drag or a key put it when the scrollbar above reports the move before', () => {
+    const { container } = render(
+      <DragScrollArea drag="mouse" topScrollbarLabel="Scroll sideways">
+        <div>row</div>
+      </DragScrollArea>,
+    );
+    const wrapper = container.firstElementChild as HTMLDivElement;
+    forceOverflow(wrapper);
+    fireEvent(window, new Event('resize'));
+    const above = screen.getByLabelText('Scroll sideways');
+    const mouse = { pointerId: 1, pointerType: 'mouse', button: 0 };
+
+    // A browser sends each `scroll` event a frame after the move it reports.
+    fireEvent.pointerDown(wrapper, { ...mouse, clientX: 200 });
+    fireEvent.pointerMove(wrapper, { ...mouse, clientX: 150 });
+    fireEvent.scroll(wrapper);
+    fireEvent.pointerMove(wrapper, { ...mouse, clientX: 100 });
+    fireEvent.scroll(above);
+    expect(wrapper.scrollLeft).toBe(100);
+
+    fireEvent.keyDown(wrapper, { key: 'End' });
+    fireEvent.scroll(wrapper);
+    fireEvent.keyDown(wrapper, { key: 'Home' });
+    fireEvent.scroll(above);
     expect(wrapper.scrollLeft).toBe(0);
   });
 

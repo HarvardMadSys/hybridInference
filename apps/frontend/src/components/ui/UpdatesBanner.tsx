@@ -1,20 +1,17 @@
 'use client';
 
-import dynamic from 'next/dynamic';
 import { useEffect, useState } from 'react';
 import { getPublicSiteUpdates, type PublicSiteUpdate } from '@/lib/api/updates';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
-
-// Carries the Markdown renderer, which a page without an announcement has no use for.
-const loadBody = () => import('./UpdatesBannerBody');
-const UpdatesBannerBody = dynamic(loadBody, { ssr: false });
 
 export function UpdatesBanner(): JSX.Element | null {
   const { storageKeyPrefix } = useBranding();
   const t = useT();
   const dismissKey = `${storageKeyPrefix}:dismissed-banner`;
   const [banner, setBanner] = useState<PublicSiteUpdate | null>(null);
+  // Carries the Markdown renderer, which a page without an announcement has no use for.
+  const [BannerBody, setBannerBody] = useState<typeof import('./UpdatesBannerBody').default>();
   const [dismissed, setDismissed] = useState(true);
 
   useEffect(() => {
@@ -23,9 +20,11 @@ export function UpdatesBanner(): JSX.Element | null {
       .then(async ({ banner: published }) => {
         // Banners are dismissed per-id, so publishing a new banner re-shows it.
         if (!published || localStorage.getItem(dismissKey) === published.id) return;
-        // The renderer first, so the banner appears once and whole.
-        if (published.body) await loadBody();
+        // The renderer first, so the banner appears once and whole. Not through
+        // `next/dynamic`, which draws an empty body before the loaded one.
+        const loaded = published.body && (await import('./UpdatesBannerBody'));
         if (!active) return;
+        if (loaded) setBannerBody(() => loaded.default);
         setBanner(published);
         setDismissed(false);
       })
@@ -48,9 +47,9 @@ export function UpdatesBanner(): JSX.Element | null {
     <div className="relative w-full rounded-2xl border border-crimson/20 bg-crimson/5 px-5 py-3 pr-12 text-sm text-gray-800 shadow-subtle">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <span className="font-semibold text-crimson">{banner.title}</span>
-        {banner.body && (
+        {banner.body && BannerBody && (
           <span className="[&_a]:text-crimson [&_a]:underline">
-            <UpdatesBannerBody text={banner.body} />
+            <BannerBody text={banner.body} />
           </span>
         )}
         {banner.link_url && (

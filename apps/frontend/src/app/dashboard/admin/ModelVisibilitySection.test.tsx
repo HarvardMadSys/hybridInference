@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -6,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { chooseOption } from '@/test-utils/select';
 
+import { ModelReservationSection } from './ModelReservationSection';
 import { ModelVisibilitySection } from './ModelVisibilitySection';
 
 vi.mock('@/lib/api/admin', () => ({
   listModelVisibility: vi.fn(),
+  updateModelReservation: vi.fn(),
   updateModelVisibility: vi.fn(),
 }));
 
@@ -300,6 +301,31 @@ describe('ModelVisibilitySection', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['user', 'models'] });
     });
   });
+
+  it('shows the saved role in Reserved Models too, which reads the same list', async () => {
+    vi.mocked(listModelVisibility).mockResolvedValue({
+      ...TWO_MODELS,
+      applications: [{ application: 'agent.example.org', secret_configured: true, listed: true }],
+    });
+    vi.mocked(updateModelVisibility).mockResolvedValue(updated('gpt-4o-mini', 'internal'));
+    renderWithQueryClient(
+      <>
+        <ModelVisibilitySection onToast={onToast} />
+        <ModelReservationSection onToast={onToast} />
+      </>,
+    );
+    const box = await screen.findByRole('checkbox', {
+      name: 'Reserve gpt-4o-mini for agent.example.org',
+    });
+    const row = within(box.closest('tr')!);
+    expect(row.getByText('free')).toBeInTheDocument();
+
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
+    save();
+    expect(await row.findByText('internal')).toBeInTheDocument();
+    expect(listModelVisibility).toHaveBeenCalledTimes(1);
+  });
+
   it('writes nothing when the list is only opened, browsed and dismissed', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     await renderSection();

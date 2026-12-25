@@ -429,21 +429,48 @@ async def test_one_unresolved_client_failing_everywhere_locks_no_one_else_out():
     assert await check_and_record_login("owner@example.com", UNRESOLVED) == (True, None)
 
 
-async def test_a_signed_in_owner_is_counted_under_its_own_session():
+@pytest.mark.parametrize(
+    "client", [UNRESOLVED, _client(SHARED, resolved=True)], ids=["unresolved", "resolved"]
+)
+async def test_a_signed_in_owner_is_counted_under_its_own_session(client):
     """Anonymous guesses at the name do not reach a re-authentication; its own guesses are bounded."""
     for _ in range(5):
-        await check_and_record_login("admin", UNRESOLVED)
-    assert await check_and_record_login("admin", UNRESOLVED) == (False, "email")
+        await check_and_record_login("admin", client)
+    assert await check_and_record_login("admin", client) == (False, "email")
 
     for _ in range(5):
-        assert await check_and_record_login("admin", UNRESOLVED, session_id="sid-1") == (
-            True,
-            None,
-        )
-    assert await check_and_record_login("admin", UNRESOLVED, session_id="sid-1") == (
-        False,
-        "email",
-    )
+        assert await check_and_record_login("admin", client, session_id="sid-1") == (True, None)
+    assert await check_and_record_login("admin", client, session_id="sid-1") == (False, "email")
     # Another session of the account has its own window; both count account-wide.
-    assert await check_and_record_login("admin", UNRESOLVED, session_id="sid-2") == (True, None)
+    assert await check_and_record_login("admin", client, session_id="sid-2") == (True, None)
     assert len(login_rate_limit._account_attempts["admin"]) == 11
+
+
+async def test_a_full_account_wide_window_does_not_refuse_a_signed_in_owner():
+    """Its own window is the bound instead, wherever the session connects from."""
+    for n in range(10):
+        for _ in range(5):
+            await check_and_record_login("admin", f"203.0.113.{n + 1}")
+    assert await check_and_record_login("admin", OWNER) == (False, "account")
+
+    for n in range(5):
+        address = f"192.0.2.{n + 1}"
+        assert await check_and_record_login("admin", address, session_id="sid-1") == (True, None)
+    assert await check_and_record_login("admin", OWNER, session_id="sid-1") == (False, "email")
+    # Full, it keeps no more than it counts to.
+    assert len(login_rate_limit._account_attempts["admin"]) == 50
+
+
+async def test_the_sessions_of_one_account_have_a_limit_together():
+    """Every sign-in makes a new session: past the account-wide window they share one of their own."""
+    for n in range(10):
+        for _ in range(5):
+            await check_and_record_login("admin", f"203.0.113.{n + 1}")
+
+    allowed = [
+        await check_and_record_login("admin", f"192.0.2.{n + 1}", session_id=f"sid-{n}")
+        for n in range(51)
+    ]
+    assert allowed == [(True, None)] * 50 + [(False, "account")]
+    # Another account's sessions have theirs.
+    assert await check_and_record_login("bob", OWNER, session_id="sid-bob") == (True, None)

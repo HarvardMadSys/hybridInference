@@ -26,6 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
+from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
 from serving.servers.deps import AppServices, get_operational_store
@@ -36,8 +37,10 @@ from serving.storage.batch_store import (
     BatchDeleteInProgress,
     BatchLimitExceeded,
     BatchOwnerUnavailable,
+    _dump_json,
 )
-from tests.fixtures.request_bodies import with_too_many_values
+from tests.fixtures.event_loop import other_task
+from tests.fixtures.request_bodies import text_of_too_many_values, with_too_many_values
 
 MODEL = "glm-4.7"
 ADMIN_MODEL = "admin-model"
@@ -235,6 +238,7 @@ class FakeBatchStore:
                 "custom_id": item["custom_id"],
                 "model_id": item["model_id"],
                 "request": item["request"],
+                "bytes": len(json.dumps(item["request"])),
             }
             for item in failed
             if (item.get("error") or {}).get("code") in codes
@@ -1801,6 +1805,30 @@ async def test_a_result_larger_than_the_budget_still_comes_alone(client, store, 
     assert page["has_more"] is True
 
 
+async def test_a_page_passes_stored_responses_on_as_they_are(client, store):
+    """Decoding each response and encoding it again was most of what a page cost the event loop."""
+    batch = await _create(client, body=_body(4))
+    plain, enveloped, failed, _queued = store.items[batch["id"]]
+    plain.update(status="completed", status_code=200, response={"text": "é", "n": [0.5, 1e-07]})
+    # The one kind of response that must be decoded: it holds what JSONB cannot.
+    stored = json.loads(_dump_json({"text": "\x00"}))
+    enveloped.update(status="completed", status_code=200, response=stored)
+    failed.update(status="failed", status_code=504, error={"code": "timeout", "message": "slow"})
+
+    answer = await client.get(f"/v1/batches/{batch['id']}/results", headers=_auth())
+
+    assert json.dumps(plain["response"]) in answer.text
+    page = answer.json()
+    assert [r["response"] and r["response"]["body"] for r in page["data"]] == [
+        plain["response"],
+        {"text": "\x00"},
+        None,
+        None,
+    ]
+    # It is encoded without the documented model, and must still be one.
+    assert BatchResultsPage.model_validate(page).model_dump() == page
+
+
 @pytest.mark.parametrize("after", ["req_12", "batch_req_x", "batch_req_" + "9" * 19])
 async def test_a_malformed_results_cursor_is_400(client, after):
     batch = await _create(client)
@@ -1855,6 +1883,29 @@ async def test_admission_checks_online_element_limits(client, store, monkeypatch
     )
     assert response.status_code == 400, response.text
     assert "Too many" in _message(response)
+    assert not store.created
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_admission_counts_the_values_inside_tool_calls(client, store, target):
+    """Refused when the batch is created, not when the request runs."""
+    text = text_of_too_many_values()
+    url, headers, body = "/v1/chat/completions", _auth(), _chat()
+    if target == "chat":
+        call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": text}}
+        body["messages"].append({"role": "assistant", "content": None, "tool_calls": [call]})
+    elif target == "messages":
+        url, headers, body = "/v1/messages", _versioned("2023-06-01"), _messages()
+        use = {"type": "tool_use", "id": "t", "name": "f", "input": text}
+        body["messages"].append({"role": "assistant", "content": [use]})
+    else:
+        call = {"type": "function_call", "call_id": "c", "name": "f", "arguments": text}
+        url, body = "/v1/responses", {"model": MODEL, "input": [call]}
+    response = await client.post(
+        "/v1/batches", json={"requests": [_request("bad", body, url=url)]}, headers=headers
+    )
+    assert response.status_code == 400, response.text
+    assert "tool calls holds too many JSON values" in _message(response)
     assert not store.created
 
 
@@ -2044,6 +2095,31 @@ async def test_a_retry_checks_each_request_as_a_create_does(client, store, users
     assert response.status_code in (400, 404), response.text
     assert "custom_id 'only'" in _message(response)
     assert len(store.batches) == 1
+
+
+async def test_checking_long_requests_lets_other_tasks_run(client, store, monkeypatch):
+    messages = [{"role": "user", "content": "hello there"}] * 60
+    requests = [_request(f"r{n}", _chat(messages=messages)) for n in range(400)]  # 1.1 MB
+    async with other_task() as other:
+        seen = []
+
+        async def check(target, body, ctx):
+            seen.append(other.turns)
+            return MODEL, None
+
+        monkeypatch.setattr(batches, "check_item", check)
+        batch = await _create(client, body={"requests": requests})
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
+
+        seen.clear()
+        for item in store.items[batch["id"]]:
+            _fail(item)
+        _finish(store, batch)
+        response = await client.post(f"/v1/batches/{batch['id']}/retry-failed", headers=_auth())
+        assert response.status_code == 200, response.text
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
 
 
 async def test_a_retry_holds_no_more_requests_than_a_create_may(client, store, settings):

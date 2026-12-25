@@ -38,7 +38,7 @@ Role default quotas (`user_daily_quota_<role>`) are stored in USD, but Admin sho
 Every request (chat, Responses, Anthropic `/v1/messages`, embeddings, playground, batches, inference grants, on-behalf requests) is charged at one billing point:
 
 1. **Admission** checks the API key's budgets, then its project's, then the account's daily and monthly quotas.
-2. The request **reserves** an estimate between the flat minimum and the reservation ceiling.
+2. The request **reserves** an estimate between the flat minimum and the reservation ceiling. The stored conversation that `previous_response_id` names counts as part of the prompt.
 3. When it finishes, its **cost** goes to the account, key and project counters.
 
 A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks. A non-streamed request cut off by the gateway's timeout after it went upstream, embeddings included, pays for its estimated input.

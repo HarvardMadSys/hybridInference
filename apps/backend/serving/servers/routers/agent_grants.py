@@ -43,9 +43,6 @@ from serving.servers.routers.internal_auth import (
     require_store as _require_store,
 )
 from serving.user_tags import TAG_ALLOWED_MODELS_KEY
-from serving.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 #: The dispatch token guards the router, not each route in turn.
 #:

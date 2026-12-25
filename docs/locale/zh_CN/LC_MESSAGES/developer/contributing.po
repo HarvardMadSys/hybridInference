@@ -766,8 +766,9 @@ msgstr "Security Scan"
 #: ../developer/contributing.md
 msgid ""
 "`gitleaks detect` over the tree, then `pip-audit` against every exported "
-"requirement, development and documentation tools included"
-msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的全部依赖（含开发与文档工具）跑 `pip-audit`"
+"requirement, development and documentation tools and the optional Nimbus "
+"manager included"
+msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的全部依赖（含开发与文档工具以及可选的 Nimbus 管理服务）跑 `pip-audit`"
 
 #: ../developer/contributing.md
 msgid "`docker-build`"
@@ -794,6 +795,15 @@ msgstr "CI Gate"
 #: ../developer/contributing.md
 msgid "aggregates the results of the jobs above into one check"
 msgstr "把上面各个 job 的结果汇总成一个检查项"
+
+#: ../developer/contributing.md:361
+msgid ""
+"CI installs the packages in `uv.lock`, as the backend image does, and "
+"fails if the file doesn't match `pyproject.toml`. After you change a "
+"dependency, run `uv lock` and commit both files."
+msgstr ""
+"CI 与后端镜像一样，安装 `uv.lock` 中的软件包；如果该文件与 `pyproject.toml` 不一致，CI 会失败。更改依赖后，请运行 `uv"
+" lock` 并提交这两个文件。"
 
 #: ../developer/contributing.md:361
 msgid ""

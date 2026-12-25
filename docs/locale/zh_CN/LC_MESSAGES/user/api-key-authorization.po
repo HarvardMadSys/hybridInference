@@ -249,9 +249,9 @@ msgstr ""
 
 #: ../user/api-key-authorization.md
 msgid ""
-"Too many failed exchanges came from this address. Wait as long as `Retry-"
-"After` says"
-msgstr "来自这个地址的失败兑换次数太多。请按 `Retry-After` 指示的时间等待"
+"Too many exchanges from this address have failed, this one included. A "
+"valid code still works, so start again from the consent page"
+msgstr "来自这个地址的兑换失败次数太多，这一次也失败了。有效的 code 仍可兑换，请从授权确认页面重新开始"
 
 #: ../user/api-key-authorization.md:86
 msgid "Use a reserved model"
@@ -396,8 +396,9 @@ msgstr ""
 #: ../user/api-key-authorization.md:147
 msgid ""
 "Failed exchanges, and requests with a wrong secret, are rate-limited per "
-"client address."
-msgstr "失败的兑换和密钥错误的请求都按客户端地址限流。"
+"client address, each with its own count. The limit never refuses a valid "
+"code."
+msgstr "失败的兑换和密钥错误的请求都按客户端地址限流，各自单独计数。限流不会拒绝有效的 code。"
 
 #: ../user/api-key-authorization.md:149
 msgid ""

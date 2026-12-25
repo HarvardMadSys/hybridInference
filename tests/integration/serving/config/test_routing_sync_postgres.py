@@ -12,7 +12,8 @@ import pytest
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
-from serving.config import live
+from serving.config import app_config, live
+from serving.config.app_config_store import AppConfigStore
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.routing_runtime import provider_specs as runtime_provider_specs
 from serving.servers.deps import AppServices
@@ -44,6 +45,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
 ):
     async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=4)
+        app_config.attach(AppConfigStore(pool))
         router = FixedRouter()
         services = AppServices(
             router=router,

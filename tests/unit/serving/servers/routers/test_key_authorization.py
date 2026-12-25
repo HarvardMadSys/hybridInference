@@ -791,14 +791,21 @@ def test_failed_exchanges_are_limited_per_address(client, store, monkeypatch) ->
     for _ in range(3):
         assert _exchange(client, "guess").status_code == 400
 
-    limited = _exchange(client, code)
-    assert limited.status_code == 429
-    assert limited.json()["error"] == "rate_limited"
-    assert limited.headers["retry-after"] == "3600"
+    for limited in (
+        _exchange(client, "guess"),
+        _exchange(client, _issued_code(client), code_verifier="w" * 64),
+        _exchange(client, code, code_verifier="short"),
+    ):
+        assert limited.status_code == 429
+        assert limited.json()["error"] == "rate_limited"
+        assert limited.headers["retry-after"] == "3600"
 
-    # Refused before the code was looked up: it still works from elsewhere.
-    _from(monkeypatch, "198.51.100.9")
+    # Only what fails is refused: every user's code comes from the application's
+    # one address, and a valid one is exchanged.
     assert _exchange(client, code).status_code == 200
+    # Another address has failures of its own.
+    _from(monkeypatch, "198.51.100.9")
+    assert _exchange(client, "guess").status_code == 400
 
 
 def test_checking_an_address_never_leaves_an_entry_behind(client, monkeypatch) -> None:

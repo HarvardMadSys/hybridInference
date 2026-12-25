@@ -124,6 +124,29 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         )
 
 
+_PRODUCTION_PASSWORD_CONTEXT = None
+
+
+def _install_cheap_password_context():
+    """Patch ``serving.utils.password.pwd_context`` to minimal Argon2id cost once.
+
+    Runs in :func:`pytest_configure` before test modules are imported during
+    collection, so module-level fixture hashes (e.g. ``PASSWORD_HASH =
+    hash_password(...)``) do not bake in production's 64 MiB cost. Returns the
+    saved production context for :func:`production_password_context`.
+    """
+    global _PRODUCTION_PASSWORD_CONTEXT
+    from serving.utils import password
+
+    if _PRODUCTION_PASSWORD_CONTEXT is None:
+        _PRODUCTION_PASSWORD_CONTEXT = password.pwd_context
+        password.pwd_context = _PRODUCTION_PASSWORD_CONTEXT.copy(
+            argon2__memory_cost=8, argon2__time_cost=1, argon2__parallelism=1
+        )
+        password._dummy_hash = None
+    return _PRODUCTION_PASSWORD_CONTEXT
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # Every process (the controller and each xdist worker) runs this before any
     # test: the gateway the server tests start resolves its fence secret from
@@ -132,6 +155,9 @@ def pytest_configure(config: pytest.Config) -> None:
     from tests.fixtures.postgres import FENCE_SECRET
 
     os.environ["ERASURE_FENCE_SECRET"] = FENCE_SECRET
+
+    # Before any test module is imported: use cheap Argon2id for fixture hashes.
+    _install_cheap_password_context()
 
     # Before any test builds an app: route compilation is shared between apps.
     from tests.fixtures import route_contexts
@@ -169,10 +195,30 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         pytest.exit(f"Test database: {failure}", returncode=pytest.ExitCode.USAGE_ERROR)
 
 
+def pytest_collection() -> None:
+    """From here on, before any test module is imported, nothing leaves this machine."""
+    # Not in pytest_configure: xdist's workers start after it, and must still find
+    # the proxy variables, which ``install`` takes out of the environment.
+    from tests.fixtures import offline
+
+    offline.install()
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     migrations = sys.modules.get("tests.fixtures.migrations")
     if migrations is not None:
         migrations.drop_templates()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item: pytest.Item):
+    """Let a test marked ``external``, and its fixtures, reach the network."""
+    if item.get_closest_marker("external") is None:
+        return (yield)
+    from tests.fixtures import offline
+
+    with offline.lifted():
+        return (yield)
 
 
 @pytest.fixture(autouse=True)
@@ -300,22 +346,16 @@ def _reset_provider_registry():
     provider_registry.reset()
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def production_password_context():
-    """Hash passwords with Argon2id's smallest cost; answers the production context.
+    """Return the unpatched production Argon2id context for ``test_password.py``.
 
-    A hash at the production cost takes 64 MiB and about a tenth of a second,
-    and most tests that make one only need a password that verifies. A hash
-    carries its own parameters, so one made at either cost still verifies.
-    ``tests/unit/serving/utils/test_password.py`` puts the production cost back.
+    :func:`pytest_configure` already installs the cheap Argon2id context before
+    any test module is imported. A hash carries its own parameters, so one made
+    at either cost still verifies. ``tests/unit/serving/utils/test_password.py``
+    puts the production context back for its tests.
     """
-    from serving.utils import password
-
-    production = password.pwd_context
-    with pytest.MonkeyPatch.context() as patch:
-        cheap = production.copy(argon2__memory_cost=8, argon2__time_cost=1, argon2__parallelism=1)
-        patch.setattr(password, "pwd_context", cheap)
-        yield production
+    return _install_cheap_password_context()
 
 
 @pytest.fixture(autouse=True)
@@ -355,7 +395,7 @@ def _reset_unresolved_hosts():
     """Let each test's route rebuilds look up every host afresh.
 
     A rebuild that could not resolve a route's host refuses it again without a
-    lookup for a minute (``serving.servers.routers.admin.provider_routes``), in
+    lookup for a minute (``serving.routing_runtime.specs``), in
     a process-wide table: without this, a name one test's stand-in resolver
     failed would stay unresolved for the next test in that worker. The table
     is empty until the module is imported, so a test that never imports it
@@ -363,12 +403,9 @@ def _reset_unresolved_hosts():
     """
 
     def forget() -> None:
-        specs_module = sys.modules.get("serving.routing_runtime.specs")
-        if specs_module is not None:
-            specs_module.reset_unresolved_host_state()
-        module = sys.modules.get("serving.servers.routers.admin.provider_routes")
+        module = sys.modules.get("serving.routing_runtime.specs")
         if module is not None:
-            module.reset_unresolved_host_state()
+            module._reset_unresolved_host_state()
 
     forget()
     yield

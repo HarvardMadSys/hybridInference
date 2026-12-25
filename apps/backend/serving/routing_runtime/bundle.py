@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import threading
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -13,11 +15,13 @@ from serving.adapters import dynamic_keys
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
+from .errors import RoutingConflictError
 from .fence import RoutingSecurityGate, stricter_role
 from .snapshot import freeze_value, thaw_value
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    import concurrent.futures
+    from collections.abc import Callable, Iterable, Mapping
 
     from routing.protocols import RouterProtocol
     from routing.routewise.router import RouteWiseRuntimeState
@@ -43,6 +47,9 @@ CAPABILITY_OVERRIDES_ATTR = "_provider_route_capability_overrides"
 REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
 
 
+_FALLBACK_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
 def _schedule_coro_safe(coro: Any) -> None:
     try:
         loop = asyncio.get_running_loop()
@@ -52,7 +59,14 @@ def _schedule_coro_safe(coro: Any) -> None:
             close()
         return
     task = loop.create_task(coro)
-    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+    _FALLBACK_BG_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _FALLBACK_BG_TASKS.discard(done_task)
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_on_done)
 
 
 class _BundleLease:
@@ -232,22 +246,28 @@ class PublishedModelBundle:
 _ADAPTER_CLOSE_LOCK = threading.Lock()
 
 
-def close_exclusive_adapter(adapter: Any, key_provider: str | None) -> None:
+def close_exclusive_adapter(
+    adapter: Any,
+    key_provider: str | None,
+    *,
+    schedule_coro: Callable[[Any], None] | None = None,
+) -> None:
     """Idempotently unregister and close an exclusive retired adapter at most once."""
     if key_provider:
         with contextlib.suppress(Exception):
             dynamic_keys.unregister_adapter_for_provider(key_provider, adapter)
     with _ADAPTER_CLOSE_LOCK:
-        if getattr(adapter, "_routing_runtime_closed", False):
+        if getattr(adapter, "_routing_runtime_closed", False) is True:
             return
         with contextlib.suppress(Exception):
             adapter._routing_runtime_closed = True
+    scheduler = schedule_coro or _schedule_coro_safe
     aclose = getattr(adapter, "aclose", None)
     if callable(aclose):
         try:
             res = aclose()
             if asyncio.iscoroutine(res):
-                _schedule_coro_safe(res)
+                scheduler(res)
         except Exception:
             logger.debug("Adapter aclose failed during bundle retirement", exc_info=True)
         return
@@ -256,9 +276,26 @@ def close_exclusive_adapter(adapter: Any, key_provider: str | None) -> None:
         try:
             res = close()
             if asyncio.iscoroutine(res):
-                _schedule_coro_safe(res)
+                scheduler(res)
         except Exception:
             logger.debug("Adapter close failed during bundle retirement", exc_info=True)
+
+
+@dataclass
+class _RouterStopRecord:
+    """Tracked single-instance stop operation for a drained ``ManagedRouter``."""
+
+    router: Any | None
+    inner_router: Any | None
+    router_id: int
+    inner_router_id: int | None
+    model_id: str
+    stamp: Any
+    task: asyncio.Task[None] | None = None
+    concurrent_future: concurrent.futures.Future[None] | None = None
+    stop_invoked: bool = False
+    completed: bool = False
+    error: BaseException | None = None
 
 
 @dataclass
@@ -273,6 +310,25 @@ class LiveRoutingTable:
     _routewise_states: dict[str, RouteWiseRuntimeState] = field(default_factory=dict)
     _baseline_adapter_ids: set[int] = field(default_factory=set)
     _retiring_bundles: set[PublishedModelBundle] = field(default_factory=set)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _generation_seq: int = field(default=0, init=False, repr=False)
+    _model_generations: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    _retired_routers: weakref.WeakSet[Any] = field(
+        default_factory=weakref.WeakSet, init=False, repr=False
+    )
+    _active_stop_records: dict[int, _RouterStopRecord] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _active_stop_router_ids: set[int] = field(default_factory=set, init=False, repr=False)
+    _cancelled_unstopped_routers: dict[int, tuple[Any, str, Any]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _active_adapter_tasks: set[asyncio.Task[Any]] = field(
+        default_factory=set, init=False, repr=False
+    )
+    _active_adapter_futures: set[concurrent.futures.Future[Any]] = field(
+        default_factory=set, init=False, repr=False
+    )
 
     def register_baseline_adapters(self, adapters: tuple[Any, ...] | list[Any]) -> None:
         """Remember catalog boot adapters so retiring an override never closes a baseline object."""
@@ -356,12 +412,437 @@ class LiveRoutingTable:
                         ids.add(id(backend))
             return ids
 
-    def _on_bundle_drained(
+    def model_generation(self, canonical_model_id: str) -> int:
+        """Return the monotonic publication/retirement generation for *canonical_model_id*."""
+        with self._lock:
+            return self._model_generations.get(canonical_model_id, 0)
+
+    def _bump_model_generation_locked(self, canonical_model_id: str) -> int:
+        self._generation_seq += 1
+        self._model_generations[canonical_model_id] = self._generation_seq
+        return self._generation_seq
+
+    @staticmethod
+    def bundle_has_closed_adapter(bundle: PublishedModelBundle) -> bool:
+        """Return whether any adapter referenced by *bundle* has already been closed."""
+        if any(
+            getattr(ep.adapter, "_routing_runtime_closed", False) is True for ep in bundle.endpoints
+        ):
+            return True
+        emb = bundle.embedding_adapter
+        if emb is not None:
+            if getattr(emb, "_routing_runtime_closed", False) is True:
+                return True
+            if any(
+                getattr(backend, "_routing_runtime_closed", False) is True
+                for backend in getattr(emb, "backends", ())
+            ):
+                return True
+        return False
+
+    def _capture_running_loop_locked(self) -> asyncio.AbstractEventLoop | None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is not None and not self._loop.is_closed():
+                return self._loop
+            return None
+        self._loop = running
+        return running
+
+    def is_router_retired(self, router: Any) -> bool:
+        """Return whether *router* has been scheduled for stop or already retired."""
+        if router is None:
+            return False
+        if getattr(router, "_routing_runtime_retired", False) is True:
+            return True
+        with self._lock:
+            if id(router) in self._active_stop_router_ids:
+                return True
+            with contextlib.suppress(TypeError):
+                if router in self._retired_routers:
+                    return True
+        return False
+
+    def _mark_router_retired_locked(self, router: Any) -> None:
+        with contextlib.suppress(Exception):
+            router._routing_runtime_retired = True
+        with contextlib.suppress(TypeError):
+            self._retired_routers.add(router)
+
+    def _is_router_managed_by_any_bundle_locked(self, target_router: Any) -> bool:
+        from serving.servers.routewise_compat import routewise_router_for
+
+        for candidate_bundle in (*self._bundles.values(), *self._retiring_bundles):
+            if (
+                candidate_bundle.router is target_router
+                or routewise_router_for(candidate_bundle.router) is target_router
+            ):
+                return True
+        return False
+
+    def _is_router_referenced_by_active_bundles_locked(self, target_router: Any) -> bool:
+        from serving.servers.routewise_compat import routewise_router_for
+
+        for active_bundle in self._bundles.values():
+            if (
+                active_bundle.router is target_router
+                or routewise_router_for(active_bundle.router) is target_router
+            ):
+                return True
+        return False
+
+    def _register_router_stop_locked(
         self,
-        old_bundle: PublishedModelBundle,
+        router: Any,
         *,
-        stop_router: bool,
+        model_id: str,
+        stamp: Any,
+    ) -> _RouterStopRecord | None:
+        if router is None:
+            return None
+        if not isinstance(router, ManagedRouter) and not callable(getattr(router, "stop", None)):
+            return None
+        if self.is_router_retired(router):
+            return self._active_stop_records.get(id(router))
+
+        from serving.servers.routewise_compat import routewise_router_for
+
+        inner_rw = routewise_router_for(router)
+        if inner_rw is router:
+            inner_rw = None
+
+        self._mark_router_retired_locked(router)
+        if inner_rw is not None:
+            self._mark_router_retired_locked(inner_rw)
+
+        router_id = id(router)
+        inner_id = id(inner_rw) if inner_rw is not None else None
+        self._active_stop_router_ids.add(router_id)
+        if inner_id is not None:
+            self._active_stop_router_ids.add(inner_id)
+
+        record = _RouterStopRecord(
+            router=router,
+            inner_router=inner_rw,
+            router_id=router_id,
+            inner_router_id=inner_id,
+            model_id=model_id,
+            stamp=stamp,
+        )
+        self._active_stop_records[router_id] = record
+        self._launch_router_stop_locked(record)
+        return record
+
+    def _launch_router_stop_locked(self, record: _RouterStopRecord) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None:
+            self._loop = running_loop
+            task = running_loop.create_task(
+                self._run_router_stop(record),
+                name=f"routing_runtime.stop_router:{record.model_id}",
+            )
+            record.task = task
+            task.add_done_callback(
+                lambda done_task, rec=record: self._on_router_stop_done(
+                    rec,
+                    cancelled=done_task.cancelled(),
+                )
+            )
+            return
+
+        target_loop = self._loop
+        if target_loop is not None and not target_loop.is_closed() and target_loop.is_running():
+            cf_fut = asyncio.run_coroutine_threadsafe(
+                self._run_router_stop(record),
+                target_loop,
+            )
+            record.concurrent_future = cf_fut
+            cf_fut.add_done_callback(
+                lambda done_fut, rec=record: self._on_router_stop_done(
+                    rec,
+                    cancelled=done_fut.cancelled(),
+                )
+            )
+            return
+
+        self._finish_router_stop(record)
+
+    async def _run_router_stop(self, record: _RouterStopRecord) -> None:
+        router = record.router
+        try:
+            if router is not None:
+                stop_fn = getattr(router, "stop", None)
+                if callable(stop_fn):
+                    record.stop_invoked = True
+                    res = stop_fn()
+                    if inspect.isawaitable(res):
+                        await res
+        except Exception as exc:
+            record.error = exc
+            logger.error(
+                "Managed router stop failed after bundle drain (model=%s, stamp=%s)",
+                record.model_id,
+                record.stamp,
+                extra={
+                    "model": record.model_id,
+                    "stamp": str(record.stamp),
+                },
+                exc_info=True,
+            )
+        finally:
+            router = None
+            self._finish_router_stop(record)
+
+    def _on_router_stop_done(self, record: _RouterStopRecord, *, cancelled: bool) -> None:
+        with self._lock:
+            if record.completed:
+                return
+            router = record.router
+            if cancelled and not record.stop_invoked and router is not None:
+                router_ref: Any = None
+                with contextlib.suppress(TypeError):
+                    router_ref = weakref.ref(router)
+                if router_ref is not None:
+                    self._cancelled_unstopped_routers[record.router_id] = (
+                        router_ref,
+                        record.model_id,
+                        record.stamp,
+                    )
+            self._finish_router_stop(record)
+
+    def _finish_router_stop(self, record: _RouterStopRecord) -> None:
+        with self._lock:
+            record.completed = True
+            self._active_stop_records.pop(record.router_id, None)
+            self._active_stop_router_ids.discard(record.router_id)
+            if record.inner_router_id is not None:
+                self._active_stop_router_ids.discard(record.inner_router_id)
+            record.router = None
+            record.inner_router = None
+
+    def _discard_adapter_task(self, task: asyncio.Task[Any]) -> None:
+        with self._lock:
+            self._active_adapter_tasks.discard(task)
+        if not task.cancelled():
+            with contextlib.suppress(Exception):
+                task.exception()
+
+    def _discard_adapter_future(self, fut: concurrent.futures.Future[Any]) -> None:
+        with self._lock:
+            self._active_adapter_futures.discard(fut)
+        if not fut.cancelled():
+            with contextlib.suppress(Exception):
+                fut.exception()
+
+    def schedule_adapter_close(self, coro: Any) -> None:
+        """Track and schedule an async adapter close coroutine on the owning event loop."""
+        started = False
+
+        async def _run_adapter_close() -> None:
+            nonlocal started
+            started = True
+            try:
+                await coro
+            except Exception:
+                logger.debug("Adapter aclose failed during bundle retirement", exc_info=True)
+            finally:
+                current = asyncio.current_task()
+                if current is not None:
+                    with self._lock:
+                        self._active_adapter_tasks.discard(current)
+
+        def _close_if_unstarted() -> None:
+            if not started:
+                close = getattr(coro, "close", None)
+                if callable(close):
+                    close()
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is not None:
+            with self._lock:
+                self._loop = running_loop
+                task = running_loop.create_task(
+                    _run_adapter_close(),
+                    name="routing_runtime.close_adapter",
+                )
+                self._active_adapter_tasks.add(task)
+
+            def _on_task_done(done_task: asyncio.Task[Any]) -> None:
+                self._discard_adapter_task(done_task)
+                _close_if_unstarted()
+
+            task.add_done_callback(_on_task_done)
+            return
+
+        with self._lock:
+            target_loop = self._loop
+        if target_loop is not None and not target_loop.is_closed() and target_loop.is_running():
+            cf_fut = asyncio.run_coroutine_threadsafe(_run_adapter_close(), target_loop)
+            with self._lock:
+                self._active_adapter_futures.add(cf_fut)
+
+            def _on_future_done(done_fut: concurrent.futures.Future[Any]) -> None:
+                self._discard_adapter_future(done_fut)
+                _close_if_unstarted()
+
+            cf_fut.add_done_callback(_on_future_done)
+            return
+
+        _close_if_unstarted()
+
+    def close_adapter(self, adapter: Any, key_provider: str | None) -> None:
+        """Close and unregister *adapter*, tracking any async close task in this table."""
+        close_exclusive_adapter(
+            adapter,
+            key_provider,
+            schedule_coro=self.schedule_adapter_close,
+        )
+
+    async def _drain_cancelled_unstopped_routers(
+        self,
+        *,
+        only_ids: set[int] | None = None,
     ) -> None:
+        with self._lock:
+            if only_ids is None:
+                entries = list(self._cancelled_unstopped_routers.values())
+                self._cancelled_unstopped_routers.clear()
+            else:
+                entries = []
+                for rid in only_ids:
+                    entry = self._cancelled_unstopped_routers.pop(rid, None)
+                    if entry is not None:
+                        entries.append(entry)
+        for router_ref, model_id, stamp in entries:
+            router = router_ref() if callable(router_ref) else None
+            if router is None:
+                continue
+            try:
+                stop_fn = getattr(router, "stop", None)
+                if callable(stop_fn):
+                    res = stop_fn()
+                    if inspect.isawaitable(res):
+                        await res
+            except Exception:
+                logger.error(
+                    "Managed router stop failed after cancelled drain task (model=%s, stamp=%s)",
+                    model_id,
+                    stamp,
+                    extra={
+                        "model": model_id,
+                        "stamp": str(stamp),
+                    },
+                    exc_info=True,
+                )
+            finally:
+                router = None
+
+    async def _await_stop_records(self, records: list[_RouterStopRecord]) -> None:
+        if not records:
+            return
+        running_loop = asyncio.get_running_loop()
+        for record in records:
+            if record.task is not None:
+                if not record.task.done():
+                    try:
+                        await asyncio.shield(record.task)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
+                    except Exception:
+                        pass
+                if record.task.done() and not record.completed:
+                    self._on_router_stop_done(record, cancelled=record.task.cancelled())
+            elif record.concurrent_future is not None:
+                if not record.concurrent_future.done():
+                    try:
+                        await asyncio.wrap_future(record.concurrent_future, loop=running_loop)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
+                    except Exception:
+                        pass
+                if record.concurrent_future.done() and not record.completed:
+                    self._on_router_stop_done(
+                        record,
+                        cancelled=record.concurrent_future.cancelled(),
+                    )
+
+    async def await_registered_router_stops(self, routers: Iterable[Any]) -> None:
+        """Await already-registered stop tasks for *routers* without scheduling new stops."""
+        with self._lock:
+            self._capture_running_loop_locked()
+            records: list[_RouterStopRecord] = []
+            target_ids: set[int] = set()
+            seen_ids: set[int] = set()
+            for router in routers:
+                if router is None:
+                    continue
+                rid = id(router)
+                target_ids.add(rid)
+                if rid in seen_ids:
+                    continue
+                record = self._active_stop_records.get(rid)
+                if record is not None:
+                    seen_ids.add(rid)
+                    records.append(record)
+        await self._await_stop_records(records)
+        if target_ids:
+            await self._drain_cancelled_unstopped_routers(only_ids=target_ids)
+
+    async def await_drain_tasks(self) -> None:
+        """Await all currently registered router stop and exclusive adapter close tasks."""
+        while True:
+            with self._lock:
+                self._capture_running_loop_locked()
+                records = list(self._active_stop_records.values())
+                adapter_tasks = list(self._active_adapter_tasks)
+                adapter_futures = list(self._active_adapter_futures)
+                has_unstopped = bool(self._cancelled_unstopped_routers)
+            if not records and not adapter_tasks and not adapter_futures and not has_unstopped:
+                return
+            await self._await_stop_records(records)
+            await self._drain_cancelled_unstopped_routers()
+            running_loop = asyncio.get_running_loop()
+            for task in adapter_tasks:
+                if not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
+                    except Exception:
+                        pass
+                if task.done():
+                    with self._lock:
+                        self._active_adapter_tasks.discard(task)
+            for cf_fut in adapter_futures:
+                if not cf_fut.done():
+                    try:
+                        await asyncio.wrap_future(cf_fut, loop=running_loop)
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
+                    except Exception:
+                        pass
+                if cf_fut.done():
+                    with self._lock:
+                        self._active_adapter_futures.discard(cf_fut)
+
+    def _on_bundle_drained(self, old_bundle: PublishedModelBundle) -> None:
         with self._lock:
             self._retiring_bundles.discard(old_bundle)
             still_live = self.live_adapter_ids()
@@ -369,11 +850,29 @@ class LiveRoutingTable:
                 if other is not old_bundle:
                     for ep in other.endpoints:
                         still_live.add(id(ep.adapter))
+                    if other.embedding_adapter is not None:
+                        still_live.add(id(other.embedding_adapter))
+                        for backend in getattr(other.embedding_adapter, "backends", ()):
+                            still_live.add(id(backend))
+
+            if isinstance(
+                old_bundle.router, ManagedRouter
+            ) and not self._is_router_managed_by_any_bundle_locked(old_bundle.router):
+                self._register_router_stop_locked(
+                    old_bundle.router,
+                    model_id=old_bundle.model_id,
+                    stamp=old_bundle.stamp,
+                )
+
+            if old_bundle.model_id not in self._bundles and not any(
+                b.model_id == old_bundle.model_id for b in self._retiring_bundles
+            ):
+                self._routewise_states.pop(old_bundle.model_id, None)
 
         unregistered_providers: set[str] = set()
         for ep in old_bundle.endpoints:
             if id(ep.adapter) not in still_live:
-                close_exclusive_adapter(ep.adapter, ep.spec.key_provider)
+                self.close_adapter(ep.adapter, ep.spec.key_provider)
                 if ep.spec.key_provider:
                     unregistered_providers.add(ep.spec.key_provider)
 
@@ -382,25 +881,42 @@ class LiveRoutingTable:
                 with contextlib.suppress(Exception):
                     self.on_adapter_unregistered(provider)
 
-        if stop_router and isinstance(old_bundle.router, ManagedRouter):
-            _schedule_coro_safe(old_bundle.router.stop())
-
-        with self._lock:
-            if old_bundle.model_id not in self._bundles and not any(
-                b.model_id == old_bundle.model_id for b in self._retiring_bundles
-            ):
-                self._routewise_states.pop(old_bundle.model_id, None)
-
     def publish(
         self,
         bundle: PublishedModelBundle,
         *,
         services: Any | None = None,
         before_visible_commit: Callable[[], None] | None = None,
+        unbundled_prior_router: Any | None = None,
+        expected_generation: int | None = None,
     ) -> PublishedModelBundle | None:
         """Atomically publish *bundle* and schedule ref-counted retirement of any prior bundle."""
         previous_owner_to_stop: Any | None = None
         with self._lock:
+            self._capture_running_loop_locked()
+
+            if (
+                expected_generation is not None
+                and self._model_generations.get(bundle.model_id, 0) != expected_generation
+            ):
+                raise RoutingConflictError(
+                    f"Routing generation for model {bundle.model_id!r} changed concurrently"
+                )
+
+            from serving.servers.routewise_compat import routewise_router_for
+
+            rw_router = routewise_router_for(bundle.router)
+            if self.is_router_retired(bundle.router) or (
+                rw_router is not None and self.is_router_retired(rw_router)
+            ):
+                raise RoutingConflictError(
+                    f"Cannot publish model {bundle.model_id!r} with a retired router instance"
+                )
+            if self.bundle_has_closed_adapter(bundle):
+                raise RoutingConflictError(
+                    f"Cannot publish model {bundle.model_id!r} with an already-closed adapter"
+                )
+
             previous = self._bundles.get(bundle.model_id)
 
             # Run any fallible activation BEFORE mutating aliases, bundles, or credentials.
@@ -416,9 +932,6 @@ class LiveRoutingTable:
                     if self._alias_to_canonical.get(old_alias) == bundle.model_id:
                         self._alias_to_canonical.pop(old_alias, None)
 
-            from serving.servers.routewise_compat import routewise_router_for
-
-            rw_router = routewise_router_for(bundle.router)
             if rw_router is not None:
                 self._routewise_states[bundle.model_id] = rw_router.runtime_state
                 bind_lease = getattr(rw_router, "bind_bundle_lease_source", None)
@@ -436,29 +949,44 @@ class LiveRoutingTable:
 
             self._alias_to_canonical.pop(bundle.model_id, None)
             self._bundles[bundle.model_id] = bundle
+            self._bump_model_generation_locked(bundle.model_id)
             for alias in bundle.aliases:
                 if alias != bundle.model_id:
                     self._alias_to_canonical[alias] = bundle.model_id
 
             if services is not None:
-                self._mirror_publish_to_services_locked(bundle, previous, services)
+                self._mirror_publish_to_services_locked(
+                    bundle,
+                    previous,
+                    services,
+                    unbundled_prior_router=unbundled_prior_router,
+                )
 
             if previous is not None and previous is not bundle:
                 self._retiring_bundles.add(previous)
-                same_router = previous.router is bundle.router
-                previous.mark_retired(
-                    lambda retired, stop=not same_router: self._on_bundle_drained(
-                        retired,
-                        stop_router=stop,
-                    )
+                previous.mark_retired(self._on_bundle_drained)
+
+            if (
+                unbundled_prior_router is not None
+                and unbundled_prior_router is not bundle.router
+                and isinstance(unbundled_prior_router, ManagedRouter)
+                and not self._is_router_managed_by_any_bundle_locked(unbundled_prior_router)
+            ):
+                self._register_router_stop_locked(
+                    unbundled_prior_router,
+                    model_id=bundle.model_id,
+                    stamp=bundle.stamp,
                 )
 
-        if previous_owner_to_stop is not None and previous_owner_to_stop is not (
-            previous.router if previous is not None else None
-        ):
-            stop_fn = getattr(previous_owner_to_stop, "stop", None)
-            if callable(stop_fn):
-                _schedule_coro_safe(stop_fn())
+            if (
+                previous_owner_to_stop is not None
+                and not self._is_router_managed_by_any_bundle_locked(previous_owner_to_stop)
+            ):
+                self._register_router_stop_locked(
+                    previous_owner_to_stop,
+                    model_id=bundle.model_id,
+                    stamp=previous.stamp if previous is not None else bundle.stamp,
+                )
 
         return previous
 
@@ -467,11 +995,14 @@ class LiveRoutingTable:
         canonical_model_id: str,
         *,
         services: Any | None = None,
+        unbundled_prior_router: Any | None = None,
     ) -> PublishedModelBundle | None:
         """Atomically unlink *canonical_model_id* and drain in-flight leases before closing."""
         relinquished_owner: Any | None = None
         with self._lock:
+            self._capture_running_loop_locked()
             previous = self._bundles.pop(canonical_model_id, None)
+            self._bump_model_generation_locked(canonical_model_id)
             existing_state = self._routewise_states.get(canonical_model_id)
             if existing_state is not None:
                 relinquished_owner, _ = existing_state.relinquish_owner()
@@ -488,25 +1019,42 @@ class LiveRoutingTable:
                     if self._alias_to_canonical.get(alias) == canonical_model_id:
                         self._alias_to_canonical.pop(alias, None)
             if services is not None:
-                self._mirror_retire_to_services_locked(canonical_model_id, previous, services)
+                self._mirror_retire_to_services_locked(
+                    canonical_model_id,
+                    previous,
+                    services,
+                    unbundled_prior_router=unbundled_prior_router,
+                )
             if previous is not None:
                 self._retiring_bundles.add(previous)
-                previous.mark_retired(
-                    lambda retired: self._on_bundle_drained(retired, stop_router=True)
+                previous.mark_retired(self._on_bundle_drained)
+            if (
+                unbundled_prior_router is not None
+                and isinstance(unbundled_prior_router, ManagedRouter)
+                and not self._is_router_managed_by_any_bundle_locked(unbundled_prior_router)
+            ):
+                self._register_router_stop_locked(
+                    unbundled_prior_router,
+                    model_id=canonical_model_id,
+                    stamp=previous.stamp if previous is not None else "retire",
                 )
-        if relinquished_owner is not None and relinquished_owner is not (
-            previous.router if previous is not None else None
-        ):
-            stop_fn = getattr(relinquished_owner, "stop", None)
-            if callable(stop_fn):
-                _schedule_coro_safe(stop_fn())
+            if relinquished_owner is not None and not self._is_router_managed_by_any_bundle_locked(
+                relinquished_owner
+            ):
+                self._register_router_stop_locked(
+                    relinquished_owner,
+                    model_id=canonical_model_id,
+                    stamp=previous.stamp if previous is not None else "retire",
+                )
         return previous
 
-    @staticmethod
     def _mirror_publish_to_services_locked(
+        self,
         bundle: PublishedModelBundle,
         previous: PublishedModelBundle | None,
         services: Any,
+        *,
+        unbundled_prior_router: Any | None = None,
     ) -> None:
         shared_router = getattr(services, "router", None)
         if shared_router is not None and hasattr(shared_router, "_lock"):
@@ -592,7 +1140,6 @@ class LiveRoutingTable:
             registry._cache[bundle.model_id] = cached_router
             for alias in bundle.aliases:
                 registry._cache[alias] = cached_router
-            registry._bump_router_revision(bundle.model_id)
 
         managed = getattr(services, "managed_routers", None)
         if isinstance(managed, list):
@@ -601,8 +1148,11 @@ class LiveRoutingTable:
                 for r in (
                     previous.router if previous is not None else None,
                     prior_cached_router,
+                    unbundled_prior_router,
                 )
-                if r is not None and r is not bundle.router
+                if r is not None
+                and r is not bundle.router
+                and not self._is_router_referenced_by_active_bundles_locked(r)
             ]
             if stale_managed:
                 managed[:] = [r for r in managed if all(r is not s for s in stale_managed)]
@@ -611,11 +1161,13 @@ class LiveRoutingTable:
             ):
                 managed.append(bundle.router)
 
-    @staticmethod
     def _mirror_retire_to_services_locked(
+        self,
         canonical_model_id: str,
         previous: PublishedModelBundle | None,
         services: Any,
+        *,
+        unbundled_prior_router: Any | None = None,
     ) -> None:
         shared_router = getattr(services, "router", None)
         aliases = previous.aliases if previous is not None else ()
@@ -646,5 +1198,14 @@ class LiveRoutingTable:
                     registry._cache.pop(alias, None)
 
         managed = getattr(services, "managed_routers", None)
-        if isinstance(managed, list) and previous is not None:
-            managed[:] = [r for r in managed if r is not previous.router]
+        if isinstance(managed, list):
+            stale_managed = [
+                r
+                for r in (
+                    previous.router if previous is not None else None,
+                    unbundled_prior_router,
+                )
+                if r is not None and not self._is_router_referenced_by_active_bundles_locked(r)
+            ]
+            if stale_managed:
+                managed[:] = [r for r in managed if all(r is not s for s in stale_managed)]

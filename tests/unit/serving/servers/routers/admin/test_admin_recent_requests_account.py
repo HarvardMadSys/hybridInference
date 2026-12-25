@@ -1,9 +1,8 @@
 """Admin Recent Requests for one account: ``account_id``, an exact match.
 
-Admin → Users lists an account's requests with it. The substring search
-(``user_id``) matches ids, names and emails, so no index can serve it, and for
-an account with few recent requests it read every account's rows of the week
-until the general pool's minute ran out. These pin the exact filter: the
+Admin → Users lists an account's requests with it, where the substring search
+(``user_id``) lists every account whose id, name or email contains the text.
+These pin the exact filter: the
 account's id compared as is, and a count that needs no join. With nothing but a
 time range beside it, the page is read newest first under the settings that
 keep it to the account's own rows (:mod:`serving.storage.account_rows`), with a
@@ -80,14 +79,14 @@ async def test_a_time_range_beside_the_account_still_reads_its_own_rows():
 
 
 @pytest.mark.asyncio
-async def test_the_search_keeps_its_substring_match_and_plan():
-    pool = _Pool([_row()])
+async def test_the_search_lists_every_account_it_names_under_the_planners_choice():
+    pool = _Pool([_row()], accounts=("user-1", "user-10"))
 
     await _list(pool, "user_id=user-1")
 
-    page_sql = pool.fetches[0][0]
-    assert "l.user_id ILIKE" in page_sql
-    assert "l.user_id = $" not in page_sql
+    page_sql, page_args = pool.fetches[0]
+    assert "l.user_id = ANY($2::text[])" in page_sql
+    assert page_args[1] == ("user-1", "user-10")
     assert "ORDER BY l.timestamp DESC" in page_sql
     assert "l.cost_usd DESC" not in page_sql
     assert not _pinned(pool)

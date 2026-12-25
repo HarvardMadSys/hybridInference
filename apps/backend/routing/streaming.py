@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from serving.stream import stream_chunk_size
@@ -17,6 +18,17 @@ from serving.stream import stream_chunk_size
 #: upstream that streams that much before saying anything is answering, and a
 #: buffer without a bound is one an upstream can grow without limit.
 PRE_CONTENT_BUFFER_MAX_BYTES = 1_000_000
+
+
+async def close_stream(stream: Any) -> None:
+    """Close an async stream that may still be open; a failure to close is not raised.
+
+    A no-op for a stream that already finished. Cancellation still propagates.
+    """
+    aclose = getattr(stream, "aclose", None)
+    if callable(aclose):
+        with contextlib.suppress(Exception):
+            await aclose()
 
 
 def chunk_buffer_size(chunk: Any) -> int:

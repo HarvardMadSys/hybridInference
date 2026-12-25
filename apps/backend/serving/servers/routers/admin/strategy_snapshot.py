@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from fastapi import HTTPException
 
+from serving.config import app_config
 from serving.routing_runtime.errors import RoutingRuntimeError
 from serving.routing_runtime.snapshot import RoutingModelSnapshot
+
+if TYPE_CHECKING:
+    from serving.config.app_config_store import AppConfigStore
+
+
+def require_config_store() -> AppConfigStore:
+    """The configuration store, whose connections every route edit reads and writes on."""
+    store = app_config.attached_store()
+    if store is None:
+        raise HTTPException(
+            503, "Configuration storage is unavailable: the database is not connected."
+        )
+    return store
 
 
 class StrategySnapshot(RoutingModelSnapshot):

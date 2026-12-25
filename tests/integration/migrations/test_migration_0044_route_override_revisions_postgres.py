@@ -11,7 +11,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 async def test_route_overrides_advance_the_model_or_shared_provider_revision():
     """Each row edit advances both the source and the affected scope exactly once."""
-    async with mig.scratch_database() as database:
+    async with mig.migrated_database("0043_keyless_providers") as database:
         version = "0044_route_override_revisions"
         await mig.upgrade(database, version)
         # A rollback keeps the triggers. Upgrading again must install each only once.

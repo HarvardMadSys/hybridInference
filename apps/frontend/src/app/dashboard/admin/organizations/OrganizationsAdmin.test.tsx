@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -114,30 +113,55 @@ beforeEach(() => {
     .mockResolvedValue(list([INSTITUTE, organization({}), COLLEGE]));
   vi.mocked(createOrganization).mockReset();
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe('the Organizations tab', () => {
   it('asks for another period, a status, a search and an order', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     view();
-    await screen.findByRole('link', { name: 'Example University' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole('link', { name: 'Example University' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /30 days/i }));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ period: '30d' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lastQuery()).toMatchObject({ period: '30d' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Suspended 1' }));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ status: 'suspended' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lastQuery()).toMatchObject({ status: 'suspended' });
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search organizations' }), {
       target: { value: ' college ' },
     });
-    await waitFor(() => expect(lastQuery()).toMatchObject({ search: 'college' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(lastQuery()).toMatchObject({ search: 'college' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Members' }));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ sortBy: 'members', order: 'desc' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lastQuery()).toMatchObject({ sortBy: 'members', order: 'desc' });
     fireEvent.click(screen.getByRole('button', { name: /Members/ }));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ sortBy: 'members', order: 'asc' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lastQuery()).toMatchObject({ sortBy: 'members', order: 'asc' });
     fireEvent.click(screen.getByRole('button', { name: 'Organization' }));
-    await waitFor(() => expect(lastQuery()).toMatchObject({ sortBy: 'name', order: 'asc' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lastQuery()).toMatchObject({ sortBy: 'name', order: 'asc' });
   });
 
   it('opens an organization from its row', async () => {
@@ -150,19 +174,37 @@ describe('the Organizations tab', () => {
   });
 
   it('says when no organization matches, and clears the filters', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     view();
-    await screen.findByRole('link', { name: 'Example University' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole('link', { name: 'Example University' })).toBeInTheDocument();
     vi.mocked(listOrganizations).mockResolvedValue(list([], { total: 0 }));
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search organizations' }), {
       target: { value: 'nothing' },
     });
-    await screen.findByText('No organization matches.');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText('No organization matches.')).toBeInTheDocument();
     vi.mocked(listOrganizations).mockResolvedValue(list([INSTITUTE]));
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
 
     // The first page of the whole list, as it was read before the search.
-    await screen.findByRole('link', { name: 'Example Institute of Technology' });
+    expect(
+      screen.getByRole('link', { name: 'Example Institute of Technology' }),
+    ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Example College' })).toBeInTheDocument();
     expect(screen.getByRole('searchbox', { name: 'Search organizations' })).toHaveValue('');
     expect(screen.getByRole('button', { name: 'All 5' })).toHaveAttribute('aria-pressed', 'true');

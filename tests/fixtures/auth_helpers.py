@@ -99,8 +99,6 @@ async def sign_in_on_new_browser(
     await operational_store.create_session(
         session_id=session_id,
         user_id=user_id,
-        refresh_token_hash=hash_refresh_token(f"unused-{uuid4()}"),
-        jti=str(uuid4()),
         sid=sid,
         expires_at=datetime.now(UTC) + expires_in,
     )

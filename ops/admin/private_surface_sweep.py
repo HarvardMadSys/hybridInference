@@ -45,7 +45,64 @@ IGNORED_VALUES = {
     "/home/dev",
 }
 
+_MAILBOX_DOMAINS = (
+    "@gmail.",
+    "@googlemail.",
+    "@outlook.",
+    "@hotmail.",
+    "@live.",
+    "@icloud.",
+    "@me.",
+    "@yahoo.",
+    "@qq.",
+    "@163.",
+    "@126.",
+    "@foxmail.",
+)
+
+_INTERNAL_HOST_TOKENS = (
+    "internal.",
+    "internaldoc.",
+    "spark1",
+    "spark2",
+    "freeinference-direct",
+    "h200",
+    "holygpu",
+    "rtx6000",
+    "gpu",
+    "cxl",
+)
+
 _SNIFF_BYTES = 8192
+
+
+def _may_match(label: str, text: str, lower: str | None) -> tuple[bool, str | None]:
+    """Cheap necessary-substring guard before running a pattern's regex.
+
+    Every guard checks only literal substrings that *must* occur in any match of
+    the corresponding regex; unknown labels fall through to the regex directly.
+    """
+    if label == "personal mailbox":
+        if "@" not in text:
+            return False, lower
+        if lower is None:
+            lower = text.lower()
+        return any(domain in lower for domain in _MAILBOX_DOMAINS), lower
+    if label == "personal home path":
+        return ("/Users/" in text or "/home/" in text), lower
+    if label == "internal hostname":
+        return any(token in text for token in _INTERNAL_HOST_TOKENS), lower
+    if label == "cluster path":
+        return "scratch/" in text, lower
+    if label == "documented admin password":
+        if "@" not in text:
+            return False, lower
+        if lower is None:
+            lower = text.lower()
+        return "admin@admin.com" in lower, lower
+    if label == "cloudflare identifier":
+        return ("account_id" in text or "database_id" in text), lower
+    return True, lower
 
 
 def tracked_files(repo_root: Path) -> list[str]:
@@ -92,7 +149,11 @@ def sweep(repo_root: Path) -> list[str]:
         if text is None:
             continue
 
+        lower: str | None = None
         for label, pattern in PATTERNS.items():
+            possible, lower = _may_match(label, text, lower)
+            if not possible:
+                continue
             for match in pattern.finditer(text):
                 if match.group() in IGNORED_VALUES:
                     continue

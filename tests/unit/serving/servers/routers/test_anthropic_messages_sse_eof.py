@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 
+import aiohttp
 import pytest
 
 from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.servers.routers import anthropic_messages as amod
+from serving.servers.sse import SSEParser
 
 NATIVE_MODEL = "claude-opus-4.7"
 
@@ -170,7 +173,8 @@ async def test_truncated_residue_is_neither_credited_nor_terminated(
     out = await _drain(anthropic_test_client)
     await asyncio.sleep(0)
 
-    assert out == body_bytes
+    # The error event follows the last whole one.
+    assert out.startswith(_MESSAGE_START + b"\nevent: error\n")
     assert calls == []
 
 
@@ -334,7 +338,8 @@ async def test_truncated_utf8_at_eof_is_neither_credited_nor_terminated(
     out = await _drain(anthropic_test_client)
     await asyncio.sleep(0)
 
-    assert out == body_bytes
+    # The error event follows the last whole one.
+    assert out.startswith(_MESSAGE_START + b"\nevent: error\n")
     assert calls == []
 
 
@@ -380,3 +385,236 @@ async def test_deeply_nested_large_split_frame_does_not_abort_stream_or_logging(
     assert captured_log["status_code"] == 200
     assert captured_log["usage"]["output_tokens"] == 7
     assert captured_log["response"]["content"][1]["input"] == deep_json
+
+
+# --- a body that closes before the message has ended --------------------------
+
+_BLOCK_STOP = b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+_STOP_REASON = _UNTERMINATED_MESSAGE_DELTA + b"\n"
+_MESSAGE_STOP = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+_DONE = b"data: [DONE]\n\n"
+_TEXT = _MESSAGE_START + _TEXT_DELTA
+# How a body can stop inside its next event.
+_EVENT_LINE = b"event: content_block_delta\n"
+_CUT_LINE = _EVENT_LINE + b'data: {"type":"content_bl'
+_NO_BLANK_LINE = _TEXT_DELTA.removesuffix(b"\n")
+
+
+@pytest.fixture
+def outcomes(anthropic_compat_router, monkeypatch) -> list[str]:
+    """What the endpoint's health record is told, in order."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    told: list[str] = []
+    monkeypatch.setattr(registry, "record_success", lambda _endpoint_id: told.append("success"))
+    monkeypatch.setattr(registry, "record_failure", lambda _endpoint_id, **_kw: told.append("fail"))
+    return told
+
+
+@pytest.fixture
+def relay(anthropic_test_client, monkeypatch, quiet_alerts):
+    """Stream one request whose upstream sends *body*, then closes it, raises *exc* or goes silent."""
+    from serving.http import AsyncHTTPClient
+
+    async def _relay(body: bytes, exc: Exception | None = None, silent: bool = False) -> bytes:
+        async def _iter():
+            yield body
+            if silent:
+                await asyncio.Event().wait()
+            if exc is not None:
+                raise exc
+
+        if silent:
+            monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.01)
+            monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.02)
+        monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+        out = await _drain(anthropic_test_client)
+        await asyncio.sleep(0)
+        return out
+
+    return _relay
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(_MESSAGE_START, id="no-content"),
+        pytest.param(_TEXT, id="text"),
+        pytest.param(_TEXT + _BLOCK_STOP, id="whole-block"),
+        pytest.param(_TEXT + _STOP_REASON.replace(b'"end_turn"', b"null"), id="no-stop-reason"),
+        pytest.param(_TEXT + _EVENT_LINE, id="inside-an-event"),
+    ],
+)
+async def test_a_body_that_closes_before_the_message_has_ended_is_a_failed_stream(
+    relay, captured_log, outcomes, body
+):
+    """The client gets an error event, the endpoint a failure, and nothing is charged."""
+    out = await relay(body)
+
+    *whole, error = SSEParser().feed(out)
+    assert whole == SSEParser().feed(body)
+    assert error.event == "error"
+    assert json.loads(error.data)["error"]["type"] == "api_error"
+    assert captured_log["status_code"] == 502
+    assert captured_log["error"]
+    assert "ended without" in captured_log["operator_error"]
+    assert captured_log["charge"] is False
+    # The row's cost is computed from its usage.
+    assert not any(captured_log["usage"].values())
+    assert outcomes.count("fail") == 1
+
+
+_BREAKS = {"exc": aiohttp.ClientPayloadError("cut")}
+_GOES_SILENT = {"silent": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unfinished", "end", "status"),
+    [
+        pytest.param(_CUT_LINE, {}, 502, id="cut-line-closes"),
+        pytest.param(_CUT_LINE, _BREAKS, 502, id="cut-line-breaks"),
+        pytest.param(_CUT_LINE, _GOES_SILENT, 504, id="cut-line-goes-silent"),
+        pytest.param(_NO_BLANK_LINE, _BREAKS, 502, id="no-blank-line-breaks"),
+        pytest.param(_NO_BLANK_LINE, _GOES_SILENT, 504, id="no-blank-line-goes-silent"),
+    ],
+)
+async def test_the_error_after_an_unfinished_event_is_an_event_of_its_own(
+    relay, captured_log, outcomes, unfinished, end, status
+):
+    """The client gets every whole event and then the error, and nothing of the unfinished one."""
+    out = await relay(_TEXT + unfinished, **end)
+
+    *whole, error = (event for event in SSEParser().feed(out) if event.data)
+    assert whole == SSEParser().feed(_TEXT)
+    assert (error.event, json.loads(error.data)["type"]) == ("error", "error")
+    assert captured_log["status_code"] == status
+    assert outcomes == ["success", "fail"]
+
+
+@pytest.mark.asyncio
+async def test_the_error_after_a_body_that_is_no_event_stream_can_be_read(relay, captured_log):
+    """A long one is passed on as it comes, and this one stops inside a line."""
+    document = json.dumps({"type": "message", "content": "x" * 70_000}).encode()
+
+    out = await relay(document)
+
+    assert out.startswith(document)
+    (error,) = SSEParser().feed(out)
+    assert (error.event, json.loads(error.data)["type"]) == ("error", "error")
+    assert captured_log["status_code"] == 502
+
+
+@pytest.mark.asyncio
+async def test_a_last_delta_without_its_blank_line_reaches_the_client_before_the_error(
+    relay, captured_log, outcomes
+):
+    out = await relay(_TEXT.rstrip(b"\n"))
+
+    *_, delta, error = SSEParser().feed(out)
+    assert json.loads(delta.data)["delta"]["text"] == "hi"
+    assert (error.event, json.loads(error.data)["type"]) == ("error", "error")
+    assert outcomes == ["success", "fail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    [
+        pytest.param(_DONE, id="done"),
+        pytest.param(_DONE.rstrip(b"\n"), id="done-no-blank-line"),
+        pytest.param(_MESSAGE_STOP, id="message-stop"),
+        pytest.param(_MESSAGE_STOP.rstrip(b"\n"), id="message-stop-no-blank-line"),
+        pytest.param(b'data: {"type":"message_stop"}\n\n', id="message-stop-no-event-line"),
+        pytest.param(_MESSAGE_STOP[:-1] + _DONE, id="message-stop-and-done-in-one-event"),
+        pytest.param(_STOP_REASON, id="stop-reason"),
+        pytest.param(_STOP_REASON.replace(b"end_turn", b"pause_turn"), id="pause-turn"),
+        pytest.param(_STOP_REASON.replace(b"end_turn", b"refusal"), id="refusal"),
+    ],
+)
+async def test_each_sign_that_the_message_has_ended_is_enough_alone(
+    relay, captured_log, outcomes, ending
+):
+    out = await relay(_TEXT + ending)
+
+    assert out.rstrip(b"\n") == (_TEXT + ending).rstrip(b"\n")
+    assert captured_log["status_code"] == 200
+    assert captured_log["charge"] is True
+    assert captured_log["usage"]["input_tokens"] == 4
+    assert outcomes == ["success"]
+
+
+# --- a pause in the middle of the body ----------------------------------------
+
+_WHOLE_STREAM = _TEXT + _TEXT_DELTA + _STOP_REASON + _MESSAGE_STOP
+
+
+def _pauses_between(before: bytes, after: bytes, out: bytes) -> bool:
+    """Whether *out* is *before*, a heartbeat or more, and *after*; others may stand at its ends."""
+    beat = rb"(: keepalive\n\n)"
+    pattern = beat + b"*" + re.escape(before) + beat + b"+" + re.escape(after) + beat + b"*"
+    return re.fullmatch(pattern, out) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    ("whole", "begun"),
+    [
+        pytest.param(b"", b"", id="nothing-yet"),
+        pytest.param(_TEXT, b"", id="between-events"),
+        pytest.param(_TEXT, _EVENT_LINE, id="between-lines"),
+        pytest.param(_TEXT, _CUT_LINE, id="inside-a-line"),
+        pytest.param(_TEXT, _NO_BLANK_LINE, id="before-the-blank-line"),
+    ],
+)
+async def test_a_heartbeat_always_goes_between_two_events(
+    anthropic_test_client, monkeypatch, quiet_alerts, captured_log, whole, begun, newline
+):
+    """The upstream may pause anywhere: the client still reads every event whole."""
+    from serving.http import AsyncHTTPClient
+
+    body, whole, begun = (part.replace(b"\n", newline) for part in (_WHOLE_STREAM, whole, begun))
+
+    async def _iter():
+        if whole:
+            yield whole + begun
+        # A heartbeat falls due on every turn of the event loop.
+        for _ in range(100):
+            await asyncio.sleep(0)
+        yield body.removeprefix(whole + begun)
+
+    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0)
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert _pauses_between(whole, body.removeprefix(whole), out)
+    assert [event for event in SSEParser().feed(out) if event.data] == SSEParser().feed(body)
+    assert captured_log["status_code"] == 200
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_goes_out_while_one_long_event_arrives(
+    anthropic_test_client, monkeypatch, quiet_alerts, captured_log
+):
+    """Nothing of it can be sent yet, and each read starts the wait for the next one anew."""
+    from serving.http import AsyncHTTPClient
+
+    async def _iter():
+        yield _TEXT
+        for byte in _TEXT_DELTA:
+            await asyncio.sleep(0.001)
+            yield bytes([byte])
+        yield _STOP_REASON + _MESSAGE_STOP
+
+    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert _pauses_between(_TEXT, _WHOLE_STREAM.removeprefix(_TEXT), out)
+    assert captured_log["status_code"] == 200

@@ -54,7 +54,7 @@ def _admin_row(user_id: str) -> dict[str, Any]:
 
 
 def _bearer(user_id: str) -> dict[str, str]:
-    token, _jti = create_access_token(user_id, f"{user_id}@example.test", role="admin")
+    token = create_access_token(user_id, f"{user_id}@example.test", role="admin")
     return {"Authorization": f"Bearer {token}"}
 
 

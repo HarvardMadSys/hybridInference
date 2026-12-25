@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import (
     OpenAICompatAdapter,
@@ -61,6 +63,26 @@ class TestZaiModelsDoNotSupportImage:
         assert "image_url" not in str(result["content"])
         # The image URL itself should NOT appear in the final content
         assert "photo.jpg" not in result["content"]
+
+
+# --- the id a client gives a picture stays in the gateway ---
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize("bare", [False, True], ids=["list of parts", "one part"])
+def test_a_pictures_id_is_not_sent(role, bare):
+    """The engine then names the picture by its content."""
+    adapter = _make_adapter(input_modalities=["text", "image"])
+    picture = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+    named = {**picture, "uuid": "page-1"}
+    message = {"role": role, "content": named if bare else [named]}
+
+    (*_, prepared) = adapter._prepare_messages([message])
+
+    assert prepared["role"] == "user"  # where a tool's picture goes too
+    sent = prepared["content"]
+    assert (sent if isinstance(sent, dict) else sent[-1]) == picture
+    assert named["uuid"] == "page-1"  # the request itself is not changed
 
 
 # --- tool media leave the tool message before the payload is built ---

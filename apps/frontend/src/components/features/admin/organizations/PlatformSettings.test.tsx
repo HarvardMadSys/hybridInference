@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -198,7 +197,10 @@ beforeEach(() => {
       connections_disabled: ['example-univ'],
     });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe('the Settings page of an organization, for the platform administrator', () => {
   it('has the controls of the platform administrator; an organization administrator has none', async () => {
@@ -535,6 +537,7 @@ describe('the choices of the Settings page, while they are read', () => {
   });
 
   it('say nothing of a search while it is read, and then what it found', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let found: (list: MemberList) => void = () => {};
     vi.mocked(listOrganizationMembers).mockImplementation((query) =>
       query.search
@@ -544,35 +547,47 @@ describe('the choices of the Settings page, while they are read', () => {
         : Promise.resolve({ total: 120, members: [MEMBERS.members[1], MEMBERS.members[2]] }),
     );
     view();
-    const hint = await screen.findByText(
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const hint = screen.getByText(
       'The first 50 members by name are administrators already. Find the others with the search.',
     );
 
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
       target: { value: 'zoe' },
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     // While the search is read, the hint does not speak of it.
-    await waitFor(() => expect(hint).toBeEmptyDOMElement());
+    expect(hint).toBeEmptyDOMElement();
     expect(
       screen.queryByText('No active member that is not an administrator matches this search.'),
     ).not.toBeInTheDocument();
 
-    await act(async () =>
+    await act(async () => {
       found({
         total: 1,
         members: [
           member({ user_id: 'u-zoe', email: 'zoe.zhou@example.edu', user_name: 'Zoe Zhou' }),
         ],
-      }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole('combobox', { name: 'Member to give the administrator role' }),
-      ).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu'),
-    );
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(
+      screen.getByRole('combobox', { name: 'Member to give the administrator role' }),
+    ).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu');
   });
 
   it('find a member to give the role on the gateway, beyond the first members by name', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.mocked(listOrganizationMembers).mockImplementation(async (query) =>
       query.search
         ? {
@@ -584,10 +599,14 @@ describe('the choices of the Settings page, while they are read', () => {
         : { total: 120, members: MEMBERS.members },
     );
     view();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
 
-    const hint = await screen.findByText(
-      'The first 50 members by name. Find the others with the search.',
-    );
+    const hint = screen.getByText('The first 50 members by name. Find the others with the search.');
     // Said to a screen reader too: a live region that the choice points to.
     expect(hint).toHaveAttribute('role', 'status');
     expect(
@@ -596,8 +615,14 @@ describe('the choices of the Settings page, while they are read', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
       target: { value: ' zoe ' },
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     const picker = screen.getByRole('combobox', { name: 'Member to give the administrator role' });
-    await waitFor(() => expect(picker).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu'));
+    expect(picker).toHaveTextContent('Zoe Zhou · zoe.zhou@example.edu');
     expect(listOrganizationMembers).toHaveBeenLastCalledWith(
       { status: 'active', search: 'zoe', sortBy: 'name', order: 'asc', limit: 50 },
       '/admin/organizations/o-1',
@@ -607,8 +632,14 @@ describe('the choices of the Settings page, while they are read', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: 'Find a member' }), {
       target: { value: 'nobody' },
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
     expect(
-      await screen.findByText('No active member that is not an administrator matches this search.'),
+      screen.getByText('No active member that is not an administrator matches this search.'),
     ).toBeVisible();
     expect(screen.getByRole('button', { name: 'Add administrator' })).toBeDisabled();
   });

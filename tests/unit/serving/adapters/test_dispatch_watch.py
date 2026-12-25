@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import weakref
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock
@@ -125,6 +126,24 @@ def test_a_record_is_sent_once_the_limiter_gives_the_request_its_slot():
 
     assert record.sent
     assert record.provider == "zai"
+
+
+async def test_a_record_does_not_keep_the_task_it_tells_an_attempt_by():
+    """The task's context holds the record: the two would keep each other, and the request."""
+    record = DispatchRecord()
+
+    async def request() -> None:
+        report_sent()
+
+    with _recorded(record):
+        task = asyncio.create_task(request())
+    await task
+    finished = weakref.ref(task)
+    del task
+    await asyncio.sleep(0)
+
+    assert record.sent
+    assert finished() is None
 
 
 async def test_a_hedged_leg_waiting_for_its_slot_leaves_the_other_on_the_wire():

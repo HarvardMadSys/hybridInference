@@ -1,12 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { memo } from 'react';
 
 import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
+import { BoundedMarkdown } from '@/components/ui/BoundedMarkdown';
 import type { UserPortrait, UserPortraitRisk } from '@/lib/api/admin';
-import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
 
 import { MARKDOWN_PROSE, PILL } from './adminStyles';
 import { LabelChip } from './LabelChip';
@@ -40,11 +39,7 @@ export function RiskPill({ risk }: { risk: UserPortraitRisk | null }) {
   return <span className={`${PILL} ${RISK_STYLE[risk]}`}>risk: {risk}</span>;
 }
 
-/**
- * One account's portrait for one day. `showUser` adds the account and a link
- * to its detail panel (the day list); the user panel shows the day instead.
- */
-export function UserPortraitCard({
+function PortraitCard({
   portrait,
   showUser = true,
 }: {
@@ -114,9 +109,7 @@ export function UserPortraitCard({
         <div className={`mt-2 ${MARKDOWN_PROSE}`}>
           {/* Model output written from the account's own prompts: its images
               must not load in an administrator's browser. */}
-          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeImagesAsLinks]}>
-            {portrait.summary}
-          </ReactMarkdown>
+          <BoundedMarkdown text={portrait.summary} />
         </div>
       )}
       {portrait.concerns && portrait.risk && portrait.risk !== 'none' && (
@@ -141,3 +134,9 @@ export function UserPortraitCard({
     </article>
   );
 }
+
+/**
+ * One account's portrait for one day. `showUser` adds the account and a link
+ * to its detail panel (the day list); the user panel shows the day instead.
+ */
+export const UserPortraitCard = memo(PortraitCard);

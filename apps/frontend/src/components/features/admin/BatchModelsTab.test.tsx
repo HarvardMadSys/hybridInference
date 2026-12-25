@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -75,13 +74,11 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: {},
-    recent_seconds: 3600,
     models: [],
     workers: [
       { worker_id: 'host:1:abc', running: 8, stalled: 0, lease_expires_at: null, seen_at: NOW },
     ],
     paused: [],
-    recent: [],
     this_worker: worker(),
     ...overrides,
   };
@@ -643,6 +640,13 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(getModelQueue).toHaveBeenCalledTimes(3);
+  });
+
+  it('waits for a host that takes longer than a minute to answer', async () => {
+    vi.mocked(getModelQueue).mockReturnValue(new Promise(() => {}));
+    renderTab();
+    await advance(MODEL_QUEUE_REFRESH_MS * 3);
+    expect(getModelQueue).toHaveBeenCalledTimes(1);
   });
 });
 

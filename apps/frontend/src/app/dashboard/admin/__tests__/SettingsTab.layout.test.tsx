@@ -1,13 +1,12 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConfigEntry, ConfigResponse } from '@/lib/api/config';
 import type { RuntimeSettingItem } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
 
-import { openSettingsTab, renderSettings } from './settingsTabHarness';
+import { renderSettings } from './settingsTabHarness';
 
 const replaceMock = vi.fn();
 
@@ -238,8 +237,10 @@ vi.mock('@/lib/api/admin', async () => {
 import { getConfig, patchConfig } from '@/lib/api/config';
 import { listRuntimeSettings, updateRuntimeSetting } from '@/lib/api/admin';
 
+let sharedMount = false;
+
 afterEach(() => {
-  cleanup();
+  if (!sharedMount) cleanup();
   vi.clearAllMocks();
 });
 
@@ -262,24 +263,39 @@ const ALL_TABS = [
   'Other',
 ];
 
+function tablist(): HTMLElement {
+  const list = document.querySelector<HTMLElement>('[role="tablist"]');
+  if (!list) throw new Error('Settings tablist is not mounted');
+  return list;
+}
+
+function activePanel(): HTMLElement {
+  const panel = document.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])');
+  if (!panel) throw new Error('No active Settings tabpanel');
+  return panel;
+}
+
+function switchTab(name: string | RegExp) {
+  fireEvent.click(within(tablist()).getByRole('tab', { name }));
+}
+
 /** The sub-tabs are these, in this order, named as a screen reader hears them. */
 function expectTabs(names: string[]) {
-  const tablist = screen.getByRole('tablist', { name: 'Settings sections' });
-  const tabs = within(tablist).getAllByRole('tab');
-  expect(tabs.map((tab) => tab.textContent)).toHaveLength(names.length);
-  names.forEach((name, index) =>
-    expect(within(tablist).getByRole('tab', { name })).toBe(tabs[index]),
-  );
+  const list = tablist();
+  expect(list).toHaveAccessibleName('Settings sections');
+  const tabs = within(list).getAllByRole('tab');
+  expect(tabs).toHaveLength(names.length);
+  names.forEach((name, index) => expect(tabs[index]).toHaveAccessibleName(name));
 }
 
 /** The tab chosen now, by the name it is shown under. */
 function expectSelected(name: string | RegExp) {
-  expect(screen.getByRole('tab', { name })).toHaveAttribute('aria-selected', 'true');
+  expect(within(tablist()).getByRole('tab', { name })).toHaveAttribute('aria-selected', 'true');
 }
 
 /** The sections of the sub-tab on screen, top to bottom. */
 function sectionsShown() {
-  return within(screen.getByRole('tabpanel'))
+  return within(activePanel())
     .queryAllByRole('region')
     .map((region) => region.getAttribute('aria-labelledby'))
     .map((id) => document.getElementById(id!)?.textContent);
@@ -288,7 +304,7 @@ function sectionsShown() {
 /** A category's rows, top to bottom: each setting by its variable, and the heading of those set once. */
 function rowsOf(category: string) {
   return Array.from(
-    screen
+    within(activePanel())
       .getByRole('region', { name: category })
       .querySelectorAll<HTMLElement>('[data-config-key], h3'),
   ).map((row) => row.dataset.configKey ?? row.textContent);
@@ -296,7 +312,7 @@ function rowsOf(category: string) {
 
 /** The Advanced toggle of the tab on screen. */
 function advancedToggle() {
-  return screen.getByRole('button', { name: 'Advanced settings' });
+  return within(activePanel()).getByRole('button', { name: 'Advanced settings' });
 }
 
 /** Open the Advanced of the tab on screen. */
@@ -304,6 +320,12 @@ function openAdvanced() {
   const toggle = advancedToggle();
   if (toggle.getAttribute('aria-expanded') !== 'true') fireEvent.click(toggle);
   expect(toggle).toHaveAttribute('aria-expanded', 'true');
+}
+
+/** Collapse the Advanced of the tab on screen when open. */
+function closeAdvanced() {
+  const toggle = within(activePanel()).queryByRole('button', { name: 'Advanced settings' });
+  if (toggle?.getAttribute('aria-expanded') === 'true') fireEvent.click(toggle);
 }
 
 /** Render, and wait for the runtime settings, which arrive after the configuration. */
@@ -375,7 +397,7 @@ describe('Settings section links', () => {
       });
 
       // Analytics has a tab of its own: the link opened it.
-      const section = screen.getByRole('region', { name: 'Analytics' });
+      const section = within(activePanel()).getByRole('region', { name: 'Analytics' });
       expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'start' });
       expect(scrollIntoView.mock.contexts[0]).toBe(section);
       expectSelected('Analytics');
@@ -408,7 +430,9 @@ describe('Settings section links', () => {
     window.history.replaceState(null, '', '/dashboard/admin/settings#settings-all-tabs');
     await renderLoaded(undefined, { initialTab: 'alerts' });
 
-    await expectScrolledTo(() => screen.getByRole('region', { name: 'All settings' }));
+    await expectScrolledTo(() =>
+      within(activePanel()).getByRole('region', { name: 'All settings' }),
+    );
     expectSelected('Overview');
     expect(replaceMock).toHaveBeenCalledWith('/dashboard/admin/settings#settings-all-tabs', {
       scroll: false,
@@ -425,7 +449,9 @@ describe('Settings section links', () => {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
 
-    await expectScrolledTo(() => screen.getByRole('region', { name: 'Routing (advanced)' }));
+    await expectScrolledTo(() =>
+      within(activePanel()).getByRole('region', { name: 'Routing (advanced)' }),
+    );
     expectSelected('Routing');
     expect(advancedToggle()).toHaveAttribute('aria-expanded', 'true');
   });
@@ -439,7 +465,7 @@ describe('Settings section links', () => {
     expect(alerts).toHaveTextContent('No channel');
     fireEvent.click(within(alerts).getByRole('button', { name: 'Open Alerts' }));
 
-    await expectScrolledTo(() => screen.getByRole('region', { name: 'Alerts' }));
+    await expectScrolledTo(() => within(activePanel()).getByRole('region', { name: 'Alerts' }));
     expectSelected('Alerts');
     // The address says where, as the link's would: a reload or a share lands there too.
     expect(replaceMock).toHaveBeenLastCalledWith(
@@ -450,82 +476,164 @@ describe('Settings section links', () => {
 });
 
 describe('Admin → Settings sub-tabs', () => {
-  it('opens on the Overview, with every tab that has something to show under its heading', async () => {
-    await renderLoaded();
-
-    // Integrations has nothing on this gateway, so it is not listed.
-    expectTabs(ALL_TABS);
-    expectSelected('Overview');
-    // The headings group the tabs for the eye; a screen reader hears the tabs alone.
-    const tablist = screen.getByRole('tablist', { name: 'Settings sections' });
-    for (const heading of ['Access', 'Inference', 'Monitoring', 'Deployment']) {
-      expect(within(tablist).getByText(heading)).toHaveAttribute('aria-hidden', 'true');
-    }
-    expect(screen.getByText(/^What is set up, what still needs a value/)).toBeVisible();
-    // The page says at a glance that two required settings are missing and nothing is unsaved.
-    expect(screen.getByText('2 required settings missing')).toBeVisible();
-    expect(screen.getByText('No unsaved changes')).toBeVisible();
-    expect(sectionsShown()).toEqual(['Setup status', 'All settings']);
-  });
-
-  it('says on the Overview how each thing stands, and opens the tab that changes it', async () => {
-    await renderLoaded();
-
-    const lines = Array.from(document.querySelectorAll<HTMLElement>('[data-overview-item]'));
-    expect(lines.map((line) => line.dataset.overviewItem)).toEqual(['site', 'signup', 'alerts']);
-    expect(lines[0]).toHaveTextContent('The site is named Gateway.');
-    expect(lines[1]).toHaveTextContent('New users may sign up.');
-    expect(screen.getByText('1 thing needs a look.')).toBeVisible();
-
-    // Every other tab is listed with what it holds, and opens on a click.
-    const all = within(screen.getByRole('region', { name: 'All settings' }));
-    expect(all.getAllByRole('button')).toHaveLength(ALL_TABS.length - 1);
-    fireEvent.click(all.getByRole('button', { name: /^Batches/ }));
-    expectSelected('Batches');
-    expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings?tab=batches', {
-      scroll: false,
+  describe('read-only tab placement', () => {
+    beforeAll(async () => {
+      sharedMount = true;
+      await renderLoaded();
     });
-  });
 
-  it.each([
-    [
-      'Sign-up',
-      // The switches sit with the sign-up configuration of the same topic.
-      ['Sign-up Controls', 'Sign-up policy', 'Sign-up'],
-      ['Sign-up (advanced)'],
-    ],
-    // RouteWise, with no RouteWise model, shows its empty state: no section of its own.
-    ['Routing', ['Routing', 'Request Handling'], ['Routing (advanced)', 'RouteWise parameters']],
-    [
-      'Alerts',
-      // Snoozing first; the channel next; the long list of types to mute last.
-      ['Alert Notifications', 'Alerts', 'Alert Types'],
-      ['Alerts (advanced)'],
-    ],
-    ['Logging & privacy', ['Request Logging'], ['Server log']],
-    // A document is shown on the tab it configures, under its own name.
-    ['General', ['General'], ['Branding']],
-  ])(
-    'opens %s on what is commonly changed, and keeps the rest under Advanced, collapsed',
-    async (tab, top, advanced) => {
-      await renderLoaded(new RegExp(`^${tab}`));
+    afterEach(() => {
+      closeAdvanced();
+      switchTab('Overview');
+    });
 
-      expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
-      expect(sectionsShown()).toEqual(top);
-      openAdvanced();
-      expect(sectionsShown()).toEqual([...top, ...advanced]);
-    },
-  );
+    afterAll(() => {
+      sharedMount = false;
+      cleanup();
+    });
 
-  it.each([
-    ['Usage limits', ['Per-User Concurrency', 'Daily Quotas']],
-    // A category no tab names, and a runtime setting no group takes.
-    ['Other', ['Future things', 'Other Runtime Settings']],
-  ])('shows all of %s at once, with nothing under Advanced', async (tab, sections) => {
-    await renderLoaded(new RegExp(`^${tab}`));
+    it('opens on the Overview, with every tab that has something to show under its heading', () => {
+      // Integrations has nothing on this gateway, so it is not listed.
+      expectTabs(ALL_TABS);
+      expectSelected('Overview');
+      // The headings group the tabs for the eye; a screen reader hears the tabs alone.
+      const list = tablist();
+      for (const heading of ['Access', 'Inference', 'Monitoring', 'Deployment']) {
+        expect(within(list).getByText(heading)).toHaveAttribute('aria-hidden', 'true');
+      }
+      expect(screen.getByText(/^What is set up, what still needs a value/)).toBeVisible();
+      // The page says at a glance that two required settings are missing and nothing is unsaved.
+      expect(screen.getByText('2 required settings missing')).toBeVisible();
+      expect(screen.getByText('No unsaved changes')).toBeVisible();
+      expect(sectionsShown()).toEqual(['Setup status', 'All settings']);
+    });
 
-    expect(sectionsShown()).toEqual(sections);
-    expect(screen.queryByRole('button', { name: 'Advanced settings' })).not.toBeInTheDocument();
+    it('says on the Overview how each thing stands, and opens the tab that changes it', () => {
+      const lines = Array.from(document.querySelectorAll<HTMLElement>('[data-overview-item]'));
+      expect(lines.map((line) => line.dataset.overviewItem)).toEqual(['site', 'signup', 'alerts']);
+      expect(lines[0]).toHaveTextContent('The site is named Gateway.');
+      expect(lines[1]).toHaveTextContent('New users may sign up.');
+      expect(screen.getByText('1 thing needs a look.')).toBeVisible();
+
+      // Every other tab is listed with what it holds, and opens on a click.
+      const all = within(within(activePanel()).getByRole('region', { name: 'All settings' }));
+      expect(all.getAllByRole('button')).toHaveLength(ALL_TABS.length - 1);
+      fireEvent.click(all.getByRole('button', { name: /^Batches/ }));
+      expectSelected('Batches');
+      expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings?tab=batches', {
+        scroll: false,
+      });
+    });
+
+    it('moves between tabs with the keyboard, and opens one on Enter or a click', () => {
+      const list = tablist();
+      expect(list).toHaveAccessibleName('Settings sections');
+      const tabs = within(list).getAllByRole('tab');
+      // One stop in the tab order: the chosen tab.
+      expect(tabs.map((tab) => tab.tabIndex)).toEqual(
+        tabs.map((_, index) => (index === 0 ? 0 : -1)),
+      );
+
+      tabs[0].focus();
+      fireEvent.keyDown(tabs[0], { key: 'ArrowDown' });
+      expect(tabs[1]).toHaveFocus();
+      fireEvent.keyDown(tabs[1], { key: 'ArrowRight' });
+      expect(tabs[2]).toHaveFocus();
+      fireEvent.keyDown(tabs[2], { key: 'End' });
+      expect(tabs[tabs.length - 1]).toHaveFocus();
+      // Past either end, around to the other.
+      fireEvent.keyDown(tabs[tabs.length - 1], { key: 'ArrowDown' });
+      expect(tabs[0]).toHaveFocus();
+      fireEvent.keyDown(tabs[0], { key: 'ArrowUp' });
+      expect(tabs[tabs.length - 1]).toHaveFocus();
+      fireEvent.keyDown(tabs[tabs.length - 1], { key: 'Home' });
+      expect(tabs[0]).toHaveFocus();
+
+      // Moving opens nothing; the tab with focus opens as a button does.
+      fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' });
+      expectSelected('Overview');
+      expect(replaceMock).not.toHaveBeenCalled();
+      fireEvent.click(tabs[tabs.length - 1]);
+      expectSelected('Other');
+      expect(tabs[tabs.length - 1].tabIndex).toBe(0);
+      expect(tabs[0].tabIndex).toBe(-1);
+    });
+
+    it.each([
+      [
+        'Sign-up',
+        // The switches sit with the sign-up configuration of the same topic.
+        ['Sign-up Controls', 'Sign-up policy', 'Sign-up'],
+        ['Sign-up (advanced)'],
+      ],
+      // RouteWise, with no RouteWise model, shows its empty state: no section of its own.
+      ['Routing', ['Routing', 'Request Handling'], ['Routing (advanced)', 'RouteWise parameters']],
+      [
+        'Alerts',
+        // Snoozing first; the channel next; the long list of types to mute last.
+        ['Alert Notifications', 'Alerts', 'Alert Types'],
+        ['Alerts (advanced)'],
+      ],
+      ['Logging & privacy', ['Request Logging'], ['Server log']],
+      // A document is shown on the tab it configures, under its own name.
+      ['General', ['General'], ['Branding']],
+    ])(
+      'opens %s on what is commonly changed, and keeps the rest under Advanced, collapsed',
+      (tab, top, advanced) => {
+        switchTab(new RegExp(`^${tab}`));
+
+        expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
+        expect(sectionsShown()).toEqual(top);
+        openAdvanced();
+        expect(sectionsShown()).toEqual([...top, ...advanced]);
+      },
+    );
+
+    it.each([
+      ['Usage limits', ['Per-User Concurrency', 'Daily Quotas']],
+      // A category no tab names, and a runtime setting no group takes.
+      ['Other', ['Future things', 'Other Runtime Settings']],
+    ])('shows all of %s at once, with nothing under Advanced', (tab, sections) => {
+      switchTab(new RegExp(`^${tab}`));
+
+      expect(sectionsShown()).toEqual(sections);
+      expect(
+        within(activePanel()).queryByRole('button', { name: 'Advanced settings' }),
+      ).not.toBeInTheDocument();
+    });
+
+    it.each([
+      [
+        'General',
+        // A section of nothing else needs no heading for them.
+        { General: ['SITE_NAME'] },
+        { Branding: ['SITE_BRANDING'] },
+      ],
+      [
+        'Alerts',
+        // The alert channel goes with its webhooks, which are set once, at the top.
+        { Alerts: ['ALERTS_ENABLED', 'Usually set once'] },
+        {
+          'Alerts (advanced)': [
+            'FAILED_REQUEST_ALERT_THRESHOLD',
+            'Usually set once',
+            'DEPLOYMENT_ENV',
+          ],
+        },
+      ],
+    ])(
+      'lists the settings usually set once after the others of their section, on %s',
+      (tab, top, advanced) => {
+        switchTab(new RegExp(`^${tab}`));
+        for (const [section, rows] of Object.entries(top)) {
+          expect(rowsOf(section), section).toEqual(rows);
+        }
+        openAdvanced();
+        for (const [section, rows] of Object.entries(advanced)) {
+          expect(rowsOf(section), section).toEqual(rows);
+        }
+      },
+    );
   });
 
   it('opens the Overview, and says so in the address, for a tab this gateway does not list', async () => {
@@ -543,14 +651,14 @@ describe('Admin → Settings sub-tabs', () => {
     await renderSettings(undefined, { initialTab: 'other' });
 
     // Its runtime settings may be on their way: the tab it names waits, listed.
-    await screen.findByRole('tab', { name: 'Other' });
+    await waitFor(() => expect(within(tablist()).getByRole('tab', { name: 'Other' })).toBeTruthy());
     expectSelected('Other');
     expect(replaceMock).not.toHaveBeenCalled();
 
     await act(async () => {
       finishRuntime({ settings: [runtime('log_full_payload', false)] });
     });
-    expect(screen.queryByRole('tab', { name: 'Other' })).not.toBeInTheDocument();
+    expect(within(tablist()).queryByRole('tab', { name: 'Other' })).not.toBeInTheDocument();
     expectSelected('Overview');
     expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings', { scroll: false });
   });
@@ -567,7 +675,7 @@ describe('Admin → Settings sub-tabs', () => {
       }),
     );
     await renderSettings(undefined, { initialTab: 'other' });
-    await screen.findByRole('tab', { name: 'Other' });
+    await waitFor(() => expect(within(tablist()).getByRole('tab', { name: 'Other' })).toBeTruthy());
 
     await act(async () => {
       finishRuntime({ settings: [runtime('mystery_knob', 5)] });
@@ -575,38 +683,6 @@ describe('Admin → Settings sub-tabs', () => {
     expectSelected('Other');
     expect(screen.getByLabelText('mystery_knob value')).toBeVisible();
     expect(replaceMock).not.toHaveBeenCalled();
-  });
-
-  it('moves between tabs with the keyboard, and opens one on Enter or a click', async () => {
-    await renderLoaded();
-    const tablist = screen.getByRole('tablist', { name: 'Settings sections' });
-    const tabs = within(tablist).getAllByRole('tab');
-    // One stop in the tab order: the chosen tab.
-    expect(tabs.map((tab) => tab.tabIndex)).toEqual(tabs.map((_, index) => (index === 0 ? 0 : -1)));
-
-    tabs[0].focus();
-    fireEvent.keyDown(tabs[0], { key: 'ArrowDown' });
-    expect(tabs[1]).toHaveFocus();
-    fireEvent.keyDown(tabs[1], { key: 'ArrowRight' });
-    expect(tabs[2]).toHaveFocus();
-    fireEvent.keyDown(tabs[2], { key: 'End' });
-    expect(tabs[tabs.length - 1]).toHaveFocus();
-    // Past either end, around to the other.
-    fireEvent.keyDown(tabs[tabs.length - 1], { key: 'ArrowDown' });
-    expect(tabs[0]).toHaveFocus();
-    fireEvent.keyDown(tabs[0], { key: 'ArrowUp' });
-    expect(tabs[tabs.length - 1]).toHaveFocus();
-    fireEvent.keyDown(tabs[tabs.length - 1], { key: 'Home' });
-    expect(tabs[0]).toHaveFocus();
-
-    // Moving opens nothing; the tab with focus opens as a button does.
-    fireEvent.keyDown(tabs[0], { key: 'ArrowLeft' });
-    expectSelected('Overview');
-    expect(replaceMock).not.toHaveBeenCalled();
-    fireEvent.click(tabs[tabs.length - 1]);
-    expectSelected('Other');
-    expect(tabs[tabs.length - 1].tabIndex).toBe(0);
-    expect(tabs[0].tabIndex).toBe(-1);
   });
 
   it('keeps a section with an unsaved change on screen under a collapsed Advanced, with its change', async () => {
@@ -618,21 +694,27 @@ describe('Admin → Settings sub-tabs', () => {
 
     fireEvent.click(advancedToggle());
     expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
-    const routing = screen.getByRole('region', { name: 'Routing (advanced)' });
+    const routing = within(activePanel()).getByRole('region', { name: 'Routing (advanced)' });
     expect(within(routing).getByLabelText('Request timeout (seconds)')).toHaveValue(90);
     expect(within(routing).getByText('1 unsaved change')).toBeVisible();
-    expect(screen.getByText(/stays on screen\.$/)).toBeVisible();
-    expect(screen.getByRole('tab', { name: 'Routing, unsaved changes' })).toBeInTheDocument();
+    expect(within(activePanel()).getByText(/stays on screen\.$/)).toBeVisible();
+    expect(
+      within(tablist()).getByRole('tab', { name: 'Routing, unsaved changes' }),
+    ).toBeInTheDocument();
 
     // Another tab and back: the change is still there, and so is its section.
-    await openSettingsTab('Alerts');
-    await openSettingsTab(/^Routing/);
-    expect(screen.getByLabelText('Request timeout (seconds)')).toHaveValue(90);
+    switchTab('Alerts');
+    switchTab(/^Routing/);
+    expect(within(activePanel()).getByLabelText('Request timeout (seconds)')).toHaveValue(90);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Routing (advanced)' }));
-    expect(screen.queryByRole('region', { name: 'Routing (advanced)' })).not.toBeInTheDocument();
-    expect(screen.queryByText(/stays on screen\.$/)).not.toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Routing' })).toBeInTheDocument();
+    fireEvent.click(
+      within(activePanel()).getByRole('button', { name: 'Discard changes to Routing (advanced)' }),
+    );
+    expect(
+      within(activePanel()).queryByRole('region', { name: 'Routing (advanced)' }),
+    ).not.toBeInTheDocument();
+    expect(within(activePanel()).queryByText(/stays on screen\.$/)).not.toBeInTheDocument();
+    expect(within(tablist()).getByRole('tab', { name: 'Routing' })).toBeInTheDocument();
     expect(patchConfig).not.toHaveBeenCalled();
   });
 
@@ -646,7 +728,7 @@ describe('Admin → Settings sub-tabs', () => {
     });
 
     expect(advancedToggle()).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByRole('region', { name: 'Routing (advanced)' })).toBeVisible();
+    expect(within(activePanel()).getByRole('region', { name: 'Routing (advanced)' })).toBeVisible();
     expect(concealed).not.toHaveAttribute('hidden');
   });
 
@@ -655,8 +737,8 @@ describe('Admin → Settings sub-tabs', () => {
     ['analytics_growth_rate_enabled', 'Growth Rate', false],
   ] as const)('saves the independent %s switch from Analytics', async (key, label, initial) => {
     await renderLoaded();
-    await openSettingsTab('Analytics');
-    const analytics = within(screen.getByRole('region', { name: 'Analytics' }));
+    switchTab('Analytics');
+    const analytics = within(within(activePanel()).getByRole('region', { name: 'Analytics' }));
     const toggle = analytics.getByRole('switch', { name: `Toggle ${label}` });
     expect(analytics.getByText(label)).toBeVisible();
     expect(analytics.getAllByRole('switch')).toHaveLength(4);
@@ -680,74 +762,53 @@ describe('Admin → Settings sub-tabs', () => {
     }
   });
 
-  it.each([
-    [
-      'General',
-      // A section of nothing else needs no heading for them.
-      { General: ['SITE_NAME'] },
-      { Branding: ['SITE_BRANDING'] },
-    ],
-    [
-      'Alerts',
-      // The alert channel goes with its webhooks, which are set once, at the top.
-      { Alerts: ['ALERTS_ENABLED', 'Usually set once'] },
-      {
-        'Alerts (advanced)': [
-          'FAILED_REQUEST_ALERT_THRESHOLD',
-          'Usually set once',
-          'DEPLOYMENT_ENV',
-        ],
-      },
-    ],
-  ])(
-    'lists the settings usually set once after the others of their section, on %s',
-    async (tab, top, advanced) => {
-      await renderLoaded(new RegExp(`^${tab}`));
-      for (const [section, rows] of Object.entries(top)) {
-        expect(rowsOf(section), section).toEqual(rows);
-      }
-      openAdvanced();
-      for (const [section, rows] of Object.entries(advanced)) {
-        expect(rowsOf(section), section).toEqual(rows);
-      }
-    },
-  );
-
   it('keeps unsaved changes while another sub-tab is open, and says where they are', async () => {
     await renderLoaded(/^Sign-up/);
     expectSelected('Sign-up');
 
-    fireEvent.change(screen.getByLabelText('New-account notification emails'), {
+    fireEvent.change(within(activePanel()).getByLabelText('New-account notification emails'), {
       target: { value: 'admins@example.test' },
     });
-    expect(screen.getByRole('tab', { name: 'Sign-up, unsaved changes' })).toBeInTheDocument();
+    expect(
+      within(tablist()).getByRole('tab', { name: 'Sign-up, unsaved changes' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('1 unsaved change across all tabs')).toBeVisible();
 
-    await openSettingsTab(/^Routing/);
+    switchTab(/^Routing/);
     expect(screen.queryByLabelText('New-account notification emails')).not.toBeVisible();
-    fireEvent.click(screen.getByRole('switch', { name: 'Toggle auto mode enabled' }));
-    expect(screen.getByRole('tab', { name: 'Routing, unsaved changes' })).toBeInTheDocument();
+    fireEvent.click(
+      within(activePanel()).getByRole('switch', { name: 'Toggle auto mode enabled' }),
+    );
+    expect(
+      within(tablist()).getByRole('tab', { name: 'Routing, unsaved changes' }),
+    ).toBeInTheDocument();
 
-    await openSettingsTab('Alerts');
+    switchTab('Alerts');
     // Still said on the tabs that are not on screen: a dot for the eye, words in the name.
     for (const name of ['Sign-up, unsaved changes', 'Routing, unsaved changes']) {
-      expect(screen.getByRole('tab', { name })).toHaveAttribute('aria-selected', 'false');
+      expect(within(tablist()).getByRole('tab', { name })).toHaveAttribute(
+        'aria-selected',
+        'false',
+      );
     }
 
-    await openSettingsTab(/^Sign-up/);
-    expect(screen.getByLabelText('New-account notification emails')).toHaveValue(
+    switchTab(/^Sign-up/);
+    expect(within(activePanel()).getByLabelText('New-account notification emails')).toHaveValue(
       'admins@example.test',
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Sign-up' }));
-    expect(screen.getByRole('tab', { name: 'Sign-up' })).toBeInTheDocument();
-
-    await openSettingsTab(/^Routing/);
-    expect(screen.getByRole('switch', { name: 'Toggle auto mode enabled' })).toHaveAttribute(
-      'aria-checked',
-      'true',
+    fireEvent.click(
+      within(activePanel()).getByRole('button', { name: 'Discard changes to Sign-up' }),
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Request Handling' }));
-    expect(screen.getByRole('tab', { name: 'Routing' })).toBeInTheDocument();
+    expect(within(tablist()).getByRole('tab', { name: 'Sign-up' })).toBeInTheDocument();
+
+    switchTab(/^Routing/);
+    expect(
+      within(activePanel()).getByRole('switch', { name: 'Toggle auto mode enabled' }),
+    ).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(
+      within(activePanel()).getByRole('button', { name: 'Discard changes to Request Handling' }),
+    );
+    expect(within(tablist()).getByRole('tab', { name: 'Routing' })).toBeInTheDocument();
     expect(patchConfig).not.toHaveBeenCalled();
     expect(updateRuntimeSetting).not.toHaveBeenCalled();
   });
@@ -781,10 +842,9 @@ describe('Admin → Settings sub-tabs', () => {
     expect(concurrency).toHaveTextContent('Usage limits');
     // A section with its own API is found by its name too, and says where it lives.
     expect(screen.getByText(/and 1 section matches by name/)).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Batch Concurrency' })).toBeVisible();
-    expect(
-      screen.getByRole('region', { name: 'Batch Concurrency' }).parentElement?.parentElement,
-    ).toHaveTextContent(/^Batches/);
+    const batchConcurrency = screen.getByRole('region', { name: 'Batch Concurrency' });
+    expect(batchConcurrency).toBeVisible();
+    expect(batchConcurrency.parentElement?.parentElement).toHaveTextContent(/^Batches/);
     expect(screen.queryByRole('region', { name: 'Usage Insights' })).not.toBeInTheDocument();
 
     // And a setting by the plain name it is shown under.
@@ -809,10 +869,9 @@ describe('Admin → Settings sub-tabs', () => {
       screen.getByText(/0 settings match, from every tab, and 1 section matches by name/),
     ).toBeInTheDocument();
     expect(screen.queryByText('No settings match.')).not.toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Usage Insights' })).toBeVisible();
-    expect(
-      screen.getByRole('region', { name: 'Usage Insights' }).parentElement?.parentElement,
-    ).toHaveTextContent(/^Analytics/);
+    const usageInsights = screen.getByRole('region', { name: 'Usage Insights' });
+    expect(usageInsights).toBeVisible();
+    expect(usageInsights.parentElement?.parentElement).toHaveTextContent(/^Analytics/);
     expect(screen.queryByRole('region', { name: 'Batch Concurrency' })).not.toBeInTheDocument();
 
     // Nothing in such a section is ever missing.
@@ -844,12 +903,12 @@ describe('Admin → Settings sub-tabs', () => {
 
     // Cleared, the change waits under the collapsed Advanced, on screen.
     fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
-    await openSettingsTab(/^Routing/);
+    switchTab(/^Routing/);
     expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
     expect(
-      within(screen.getByRole('region', { name: 'Routing (advanced)' })).getByLabelText(
-        'Request timeout (seconds)',
-      ),
+      within(
+        within(activePanel()).getByRole('region', { name: 'Routing (advanced)' }),
+      ).getByLabelText('Request timeout (seconds)'),
     ).toHaveValue(90);
   });
 
@@ -883,8 +942,10 @@ describe('Admin → Settings sub-tabs', () => {
     await waitFor(() => expect(listRuntimeSettings).toHaveBeenCalledTimes(1));
 
     // A tab whose Advanced holds only configuration has nothing to open.
-    await openSettingsTab('Sign-up');
+    switchTab('Sign-up');
     expect(sectionsShown()).toEqual(['Sign-up Controls', 'Sign-up policy']);
-    expect(screen.queryByRole('button', { name: 'Advanced settings' })).not.toBeInTheDocument();
+    expect(
+      within(activePanel()).queryByRole('button', { name: 'Advanced settings' }),
+    ).not.toBeInTheDocument();
   });
 });

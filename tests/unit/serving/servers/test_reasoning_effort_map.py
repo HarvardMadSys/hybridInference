@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -35,12 +35,18 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.auto_mode import AUTO_MODE_SETTING_KEY, AutoMode
 from serving.config.runtime_settings import RuntimeSettings
-from serving.exceptions import scrub_error_for_user
+from serving.exceptions import (
+    scrub_error_for_user,
+    user_safe_error_for_log,
+    user_safe_upstream_error,
+)
 from serving.http import AsyncHTTPClient
 from serving.servers.auth import optional_verify_api_key, verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models, responses
+from serving.utils.errors import format_exception_for_db
+from tests.fixtures.anthropic_upstream import claude_code_requests_with_thinking_off
 from tests.fixtures.auto_mode_gateway import _SettingsStore
 from tests.fixtures.completions import VisibilityResolver
 from tests.fixtures.model_catalog import register_models_text
@@ -340,11 +346,20 @@ def test_a_refusal_names_a_long_level_by_its_start():
 
     message = refused.value.message
     assert len(message) < 200
-    assert message.endswith("is not supported by this model; supported: low, high, max")
-    started = time.thread_time()
-    shown = scrub_error_for_user(refused.value, "req_1", 400)
-    assert time.thread_time() - started < 0.2
+    assert message.startswith("reasoning effort ' ")
+    assert message.endswith("… is not supported by this model; supported: low, high, max")
+    row = format_exception_for_db(refused.value)
+    assert len(row) < 200
+
+    # Bound the actual work: both paths scrub only the short text, once each.
+    with patch(
+        "serving.exceptions.user_safe_upstream_error", wraps=user_safe_upstream_error
+    ) as scrub:
+        shown = scrub_error_for_user(refused.value, "req_1", 400)
+        logged = user_safe_error_for_log(row, 400)
+    assert [call.args[0] for call in scrub.call_args_list] == [message, row]
     assert shown.endswith("supported: low, high, max (request_id: req_1)")
+    assert shown == f"{logged} (request_id: req_1)"
 
 
 # -- the registry -------------------------------------------------------------
@@ -653,13 +668,35 @@ async def test_auto_default_only_applies_when_unspecified(gateway, surface, stre
 @pytest.mark.parametrize("model", ["legacy-passthrough", "mapped"])
 @pytest.mark.parametrize("surface", ["chat", "messages"])
 async def test_contradictory_controls_never_reach_a_provider(gateway, model, surface):
-    path, body = _request(surface, model, "high", stream=False)
-    body["thinking"] = {"type": "disabled"}
+    path, body = _request(surface, model, None, stream=False)
+    body |= {"thinking": {"type": "disabled"}, "reasoning_effort": "high"}
     response = await gateway.post(path, body)
     assert response.status_code == 400, response.text
     assert "thinking.type" in response.text
-    assert ("reasoning_effort" if surface == "chat" else "output_config.effort") in response.text
+    assert "reasoning_effort" in response.text
     assert not gateway.primary.bodies and not gateway.legacy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["mapped", "auto-target", "legacy-dropped"])
+@pytest.mark.parametrize(
+    "recorded",
+    [pytest.param(r, id=name) for name, r in claude_code_requests_with_thinking_off()],
+)
+async def test_an_output_effort_beside_disabled_thinking_is_left_out(gateway, model, recorded):
+    """The route gets what the same request sends it without the effort.
+
+    The turn asks for ``xhigh``, the title for ``high``. Of the routes one maps
+    ``high`` and refuses ``xhigh``, one forwards ``high``, and one takes no effort.
+    """
+    body = {**recorded["body"], "model": model}
+    rest = {key: value for key, value in body["output_config"].items() if key != "effort"}
+    for each in ({**body, "output_config": rest}, body):
+        response = await gateway.post(recorded["path"], each)
+        assert response.status_code == 200, response.text
+    alone, pair = (gateway.primary if model == "mapped" else gateway.legacy).bodies
+    assert pair == alone
+    assert "reasoning_effort" not in pair
 
 
 @pytest.mark.asyncio

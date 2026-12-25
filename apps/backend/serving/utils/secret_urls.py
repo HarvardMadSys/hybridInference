@@ -28,7 +28,8 @@ every *other* outbound call the gateway makes, and a blanket
 from the one sink being fixed.
 
 Used by the alert senders (``serving.observability.alerts`` and
-``serving.admin.failed_request_alerter``) and deliberately nothing else.
+``serving.admin.failed_request_alerter``) and the playground's MCP client
+(``serving.mcp_client``), and deliberately nothing else.
 """
 
 from __future__ import annotations

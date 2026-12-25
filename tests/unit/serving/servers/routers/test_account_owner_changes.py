@@ -785,13 +785,16 @@ async def test_owner_codes_go_only_to_the_accounts_own_number(
     store = Store(phone_account())
     store.get_user_by_phone.return_value = owner
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="owner", email=None)
+    token = create_access_token(user_id="owner", email=None)
     await phone_auth_routes.send_phone_code(
         request(authorization=f"Bearer {token}"),
         PhoneCodeRequest(phone=PHONE, purpose=purpose),
+        BackgroundTasks(),
         store,
     )
-    assert store.reserve_phone_code.call_args.kwargs["user_id"] == "owner"
+    # Any other number is sent nothing, and nothing is counted against it.
+    reserved = [call.kwargs["user_id"] for call in store.reserve_phone_code.await_args_list]
+    assert reserved == (["owner"] if sent else [])
     assert sender.await_count == (1 if sent else 0)
 
 

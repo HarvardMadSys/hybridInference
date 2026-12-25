@@ -953,12 +953,6 @@ export async function getRequestMetrics(
 // Performance metrics — prompt/response length, TTFT, Throughput distributions
 // ----------------------------------------------------------------------------
 
-export interface AdminHistogramBucket {
-  lower_bound: number;
-  upper_bound: number | null;
-  count: number;
-}
-
 export interface AdminMetricDistribution {
   count: number;
   mean: number | null;
@@ -968,7 +962,6 @@ export interface AdminMetricDistribution {
   p90: number | null;
   p95: number | null;
   p99: number | null;
-  histogram: AdminHistogramBucket[];
 }
 
 export interface AdminPerformanceMetricsWindow {
@@ -1242,8 +1235,8 @@ export async function listRecentRequests(
   // backend widens `days` to reach its start.
   window: RequestWindow | null = null,
   // One account's requests: its exact id, not the substring search `userId`
-  // runs over ids, names and emails. The backend reads them through that
-  // account's own rows, where the search reads every account's of the lookback.
+  // runs over ids, names and emails, which can name several accounts. The
+  // backend reads them through that account's own rows.
   accountId?: string,
 ): Promise<AdminRecentRequestsResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
@@ -4117,14 +4110,12 @@ export interface RoutewiseDecisionBucket {
 }
 
 // Window-level hedge KPIs. hedge_rate is over all requests; backup_win_rate is
-// over hedged requests. median_hedge_delay_ms is null when no hedged rows carry
-// a delay sample.
+// over hedged requests.
 export interface RoutewiseHedgeSummary {
   hedged: number;
   hedge_rate: number;
   backup_won: number;
   backup_win_rate: number;
-  median_hedge_delay_ms: number | null;
 }
 
 export interface RoutewiseDecisionsResponse {
@@ -4132,8 +4123,6 @@ export interface RoutewiseDecisionsResponse {
   range: RoutewiseDecisionsRange;
   bucket_seconds: number;
   total_requests: number;
-  unattributed_requests: number;
-  lp_status_counts: Record<string, number>;
   selection_share: RoutewiseSelectionShareItem[];
   hedge_summary: RoutewiseHedgeSummary;
   buckets: RoutewiseDecisionBucket[];

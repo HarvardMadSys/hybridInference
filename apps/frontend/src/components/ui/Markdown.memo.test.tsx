@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 //
 // How often a message's Markdown is parsed: once per text, not once per draw.
 // Its own file, because it replaces the parser with one that counts.

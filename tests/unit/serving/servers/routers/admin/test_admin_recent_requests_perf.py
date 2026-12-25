@@ -120,29 +120,31 @@ async def test_list_user_filter_matches_id_name_and_email(admin_client_capture):
 
     Regression test for the bug where searching for a user only matched an
     exact user id, so admins effectively could only find users visible on the
-    current page. Both COUNT and SELECT must run the broadened predicate (and
-    the COUNT must join ``users`` so the name/email columns resolve).
+    current page. The accounts are looked up first, and both COUNT and SELECT
+    read the log by their ids: as one condition over the log and its joined
+    ``users`` the search used no index and read every request of the period.
     """
     client, calls, _logger = admin_client_capture
 
-    resp = await client.get("/admin/recent-requests?user_id=alice")
+    resp = await client.get("/admin/recent-requests?user_id=al_ice")
     assert resp.status_code == 200, resp.text
 
     count_query, count_args = calls["fetchrow"][0]
-    select_query, select_args = calls["fetch"][0]
+    (lookup_query, lookup_args), (select_query, select_args) = calls["fetch"]
 
-    expected = (
-        "(l.user_id ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.user_name ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.email ILIKE '%' || $2 || '%' ESCAPE '\\' "
-        "OR u.login_name ILIKE '%' || $2 || '%' ESCAPE '\\')"
-    )
-    assert expected in count_query
-    assert expected in select_query
-    # COUNT must join users so u.user_name / u.email are available there too.
-    assert "LEFT JOIN users u ON u.id = l.user_id" in count_query
-    assert count_args[1] == "alice"
-    assert select_args[1] == "alice"
+    assert "FROM users WHERE" in lookup_query
+    assert "api_logs" not in lookup_query
+    for column in ("id", "user_name", "email", "login_name"):
+        assert f"{column} ILIKE '%' || $1 || '%' ESCAPE '\\'" in lookup_query
+    assert lookup_args == ("al\\_ice",)
+
+    for query, args in ((count_query, count_args), (select_query, select_args)):
+        assert "l.user_id = ANY($2::text[])" in query
+        assert "ILIKE" not in query
+        # No account matches here. The text itself is still looked for: the log
+        # may hold an id that has no account.
+        assert args[1] == ("al_ice",)
+    assert "JOIN users" not in count_query
 
 
 @pytest.mark.asyncio

@@ -958,11 +958,13 @@ msgid ""
 "changes and applies the bundle in one transaction. Secrets missing from "
 "the bundle keep their values. Other stored settings missing from it are "
 "removed, except application documents and `CATALOG_SECRET_*` credentials,"
-" which you reset yourself."
+" which you reset yourself. The [ledger currency](accounting.md) belongs "
+"to the database: the bundle names it, and a restore never changes it."
 msgstr ""
 "**Backup** 导出所有应用文档、设置项、provider、运行时路由和覆盖项，不含秘密值；**Backup with secrets** "
 "在再次确认后包含它们。恢复会先预览与安全相关的修改，再在一个事务中应用备份包。备份包中没有的秘密值保持原值。备份包中没有的其他已保存设置项会被删除，但应用文档和"
-" `CATALOG_SECRET_*` 凭据除外，它们需要你自己重置。"
+" `CATALOG_SECRET_*` "
+"凭据除外，它们需要你自己重置。[账本币种](accounting.md)属于数据库：备份包会写明它，但恢复从不改动它。"
 
 #: ../operator/configuration.md:322
 msgid ""
@@ -1198,6 +1200,30 @@ msgstr ""
 "配置好短信服务后，`SMS_AUTH_ENABLED` "
 "会开启用手机号注册、登录和绑定。绑定的号码仅凭验证码即可登录，所以绑定或移除号码需要密码（或在身份提供方重新登录一次），并会通知已验证的邮箱。移除号码会让其他会话退出登录；如果它是账户唯一的登录方式，则不能移除。管理员可以在"
 " **Admin → Users** 中移除号码。"
+
+#: ../operator/configuration.md:453
+msgid "Before you turn it on:"
+msgstr "开启之前："
+
+#: ../operator/configuration.md:455
+msgid ""
+"Set up the captcha, a Cloudflare Turnstile widget: first its site key, as"
+" `signup.turnstile_site_key` in [`SITE_BRANDING`](distribution-"
+"customization.md#runtime-branding), then its secret key, as "
+"`TURNSTILE_SECRET_KEY`. Every request for a code then needs a solved "
+"captcha, and so does sign-up by email. With the secret key alone, the "
+"console shows no captcha and the gateway refuses those requests."
+msgstr ""
+"配置人机验证（一个 Cloudflare Turnstile 组件）：先把它的站点密钥（site key）填入 [`SITE_BRANDING"
+"`](distribution-customization.md#runtime-branding) 的 "
+"`signup.turnstile_site_key`，再把它的私钥（secret key）设为 "
+"`TURNSTILE_SECRET_KEY`。此后每次请求验证码都需要先通过人机验证，用邮箱注册也一样。如果只设置了私钥，控制台不会显示人机验证，网关会拒绝这些请求。"
+
+#: ../operator/configuration.md:462
+msgid ""
+"Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from, "
+"such as `+86`."
+msgstr "把 `SMS_ALLOWED_PREFIXES` 设为你接受的号码的国家代码，例如 `+86`。"
 
 #: ../operator/configuration.md:440
 msgid "SMTP"

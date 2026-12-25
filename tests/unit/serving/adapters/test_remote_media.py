@@ -895,6 +895,21 @@ async def test_chat_for_a_self_hosted_anthropic_engine_carries_the_image_inline(
 
 
 @pytest.mark.asyncio
+async def test_a_system_messages_image_reaches_an_anthropic_engine_as_its_link(media, monkeypatch):
+    """The system prompt is text, which an image's data would fill with base64."""
+    media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")
+    url = f"{media.base}/cat.png"
+    adapter, sent = _anthropic_adapter("http://localhost:8000", monkeypatch)
+    [user] = _user(_image(url))
+
+    await adapter.chat_completion([{**user, "role": "system"}, user], max_tokens=16)
+
+    (forwarded,) = sent
+    assert url in forwarded["system"]
+    assert "base64" not in forwarded["system"]
+
+
+@pytest.mark.asyncio
 async def test_a_messages_body_for_anthropic_keeps_its_url(dns, monkeypatch):
     async def _no_fetch(*_a, **_k):
         raise AssertionError("a provider route fetches nothing")

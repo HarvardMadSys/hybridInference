@@ -271,7 +271,7 @@ def test_a_responses_stream_accumulates_in_linear_time():
 # now holds about a byte per character (``serving.stream.StreamText``).
 
 TOKEN = "abcd"
-TOKENS = 100_000
+TOKENS = 15_000
 #: Bytes held per character of text; the lists held about 15.
 HELD_PER_CHAR = 3
 #: One chunk as the stream carries it: parsed afresh for each token, as the

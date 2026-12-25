@@ -315,7 +315,10 @@ async def test_delete_account_code_requires_a_signed_in_account(setup):
     store = Store(phone_account())
     with pytest.raises(HTTPException) as exc:
         await phone_auth_routes.send_phone_code(
-            request(), PhoneCodeRequest(phone=PHONE, purpose="delete_account"), store
+            request(),
+            PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
+            BackgroundTasks(),
+            store,
         )
     assert exc.value.status_code == 401
     store.reserve_phone_code.assert_not_called()
@@ -341,14 +344,18 @@ async def test_delete_account_code_goes_only_to_the_accounts_own_number(
     store = Store(phone_account())
     store.get_user_by_phone.return_value = owner
     store.session_is_live = AsyncMock(return_value=True)
-    token, _ = create_access_token(user_id="owner", email=None)
+    token = create_access_token(user_id="owner", email=None)
     await phone_auth_routes.send_phone_code(
         request(authorization=f"Bearer {token}"),
         PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
+        BackgroundTasks(),
         store,
     )
-    assert store.reserve_phone_code.call_args.kwargs["user_id"] == "owner"
-    assert store.reserve_phone_code.call_args.kwargs["purpose"] == "delete_account"
+    # Any other number is sent nothing, and nothing is counted against it.
+    reserved = [call.kwargs for call in store.reserve_phone_code.await_args_list]
+    assert [(code["user_id"], code["purpose"]) for code in reserved] == (
+        [("owner", "delete_account")] if sent else []
+    )
     assert sender.await_count == (1 if sent else 0)
 
 

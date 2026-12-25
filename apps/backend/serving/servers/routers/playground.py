@@ -90,14 +90,12 @@ from serving.user_tags import (
     TAG_QUOTA_MONTHLY_KEY,
     tag_concurrency_cap,
 )
-from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
     from serving.spend_ledger import Reservation
 
-logger = get_logger(__name__)
 
 router = APIRouter(prefix="/internal/playground", tags=["Playground"])
 

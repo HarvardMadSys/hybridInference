@@ -19,8 +19,10 @@ from serving.observability.alerts import (
     _STATE_TRANSITIONS,
     _TRANSITIONS,
     AlertSeverity,
+    WeComSink,
     _base_url,
     _detect_environment,
+    _fit_wecom_card,
     _format_message,
     _post_to_slack,
     _post_to_wecom,
@@ -1433,6 +1435,40 @@ async def test_wecom_payload_content_is_truncated():
     assert sent is True
     assert content == "a" * 4093 + "…"
     assert len(content.encode("utf-8")) <= 4096
+
+
+async def test_a_long_wecom_card_says_how_many_lines_it_cuts():
+    posted = []
+
+    def handler(request):
+        posted.append(json.loads(request.content)["markdown"]["content"])
+        return httpx.Response(200, json={"errcode": 0})
+
+    sink = WeComSink("https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc")
+    details = {f"line_{n}": "中" * 60 for n in range(30)} | {"more": "6 more"}
+    card = sink.render(AlertSeverity.WARN, "A long card", details)
+    with patch("serving.observability.alerts.httpx.AsyncClient", _real_client_over(handler)):
+        assert await sink.post(card, dedupe_key="K")
+
+    [content] = posted
+    assert len(content.encode("utf-8")) <= 4096
+    whole, sent = card.split("\n"), content.split("\n")
+    shown = [line for line in sent if line in whole]
+    assert shown[0] == whole[0]
+    assert f"• **Lines Cut To Fit:** {len(whole) - len(shown)}" in sent
+    end = whole[whole.index("• **More:** 6 more") :]
+    assert sent[-len(end) :] == end
+
+
+@pytest.mark.parametrize("length", [1000, 3600, 5000])
+def test_a_long_last_value_leaves_a_wecom_card_its_start(length):
+    details = {"first": "中" * 1000, "last": "a" * length}
+    card = WeComSink("https://wecom.test").render(AlertSeverity.WARN, "A card", details)
+
+    content = _fit_wecom_card(card)
+
+    assert len(content.encode("utf-8")) <= 4096
+    assert content.startswith(card[: card.index("中") + 500])
 
 
 async def test_alert_slack_refuses_to_send_when_both_channels_are_configured(monkeypatch, caplog):

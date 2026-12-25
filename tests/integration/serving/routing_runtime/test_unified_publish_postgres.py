@@ -124,8 +124,7 @@ async def test_cold_start_admin_commit_and_two_worker_sync_converge(
     clean_registries,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -153,7 +152,9 @@ async def test_cold_start_admin_commit_and_two_worker_sync_converge(
             bundle_b1 = worker_b.live_routing_table.resolve(MODEL_A)
             assert bundle_a1 is not None and bundle_b1 is not None
             assert bundle_a1.stamp == bundle_b1.stamp
-            assert bundle_a1.stamp.epoch != "in-memory"
+            async with cfg_store.connection() as conn:
+                stored, _contracts = await revisions.read_version(conn, source="routing")
+            assert stored is not None and bundle_a1.stamp.epoch == stored.epoch
             assert {ep.spec.route_id for ep in bundle_a1.endpoints} == {f"{MODEL_A}:r1"}
 
             # Admin commits a second candidate and tightens role on Worker A.
@@ -208,8 +209,7 @@ async def test_backup_restore_epoch_rotation_rejects_inflight_and_retires_remove
     clean_registries,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -293,8 +293,7 @@ async def test_repeatable_read_check_stamp_fresh_rejects_stale_build_on_concurre
     clean_registries,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -370,8 +369,7 @@ async def test_nimbus_routewise_slo_inheritance_converges_across_two_workers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PostgreSQL triggers + unified reconciler keep Nimbus+RouteWise SLO consistent across workers."""
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -486,8 +484,7 @@ async def test_per_model_route_state_reads_and_catalog_routewise_stale_offload_i
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Postgres per-model state queries isolate bundle state and Catalog RouteWise tolerates stale offload."""
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -608,8 +605,7 @@ async def test_pr3_uncalibrated_routewise_rejects_disable_remove_delete_before_d
     """PR 3 P1 regression: disable, catalog remove, and runtime delete preflight uncalibrated RouteWise."""
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -758,8 +754,7 @@ async def test_pr3_concurrent_model_and_candidate_create_fenced_with_409(
 
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -886,8 +881,7 @@ async def test_pr3_reenable_preserves_other_worker_canary_weight_sequential_and_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PR 3 P1 regression: re-enabling a route never deletes another worker's canary weight."""
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1004,8 +998,7 @@ async def test_pr3_candidate_create_rolls_back_capability_override_cleanup_in_sa
 
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1092,8 +1085,7 @@ async def test_pr3_post_commit_refresh_failure_records_audit_and_returns_503_unt
 
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1201,8 +1193,7 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
 
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1370,8 +1361,7 @@ async def test_pr3_catalog_model_removal_fenced_against_concurrent_route_add(
     from serving.config.documents import encode, parse
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1497,8 +1487,7 @@ async def test_pr3_offload_delete_protection_reads_db_snapshot_on_unsynced_worke
     from routing.offload import OffloadPolicy
     from serving.config.offload_routes import encode_offload_policy, offload_route_setting_key
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1550,8 +1539,7 @@ async def test_pr3_unsynced_capability_edit_preserves_db_reasoning_effort_map(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PR 3 P2 regression: editing capabilities on an unsynced worker preserves DB effort map."""
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1651,8 +1639,7 @@ async def test_pr3_post_commit_refresh_conflict_returns_503_not_409(
     from serving.routing_runtime.errors import RoutingConflictError
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1744,8 +1731,7 @@ async def test_pr3_lagged_worker_cannot_add_orphan_route_after_model_delete(
     from serving.config.documents import encode
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -1938,8 +1924,7 @@ async def test_pr3_catalog_model_delete_post_commit_reload_timeout_retires_and_a
     from serving.config.documents import encode, parse
     from serving.servers.routers.admin import provider_routes
 
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)
@@ -2080,8 +2065,7 @@ async def test_pr3_lagged_worker_cannot_edit_deleted_catalog_model(
     from serving.servers.routers.admin import provider_routes
 
     monkeypatch.delenv("MODEL_CATALOG", raising=False)
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
         cfg_store = AppConfigStore(pool)

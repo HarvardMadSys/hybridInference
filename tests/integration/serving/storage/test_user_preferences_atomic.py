@@ -9,9 +9,7 @@ import random
 from datetime import UTC, datetime, timedelta
 
 import pytest
-
-from serving.exceptions import PreferencesTooLargeError
-from serving.storage.base import USER_PREFERENCES_MAX_BYTES
+from asyncpg.exceptions import UntranslatableCharacterError
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
 
@@ -101,11 +99,6 @@ async def test_writes_to_different_keys_do_not_lose_each_other(auth_backend, tes
         assert stored["llm_prober_layout"] == layout
         assert stored["disabled_models"] == [f"m{round_}"]
 
-    assert await store.delete_user_preference(test_user["id"], "llm_prober_layout")
-    stored = await _stored(db_pools.pool, test_user["id"])
-    assert "llm_prober_layout" not in stored
-    assert stored["locale"]["value"] == "zh-CN"
-
 
 @pytest.mark.asyncio
 async def test_a_row_without_an_object_and_a_missing_user(auth_backend, test_user):
@@ -125,12 +118,23 @@ async def test_a_row_without_an_object_and_a_missing_user(auth_backend, test_use
     assert kept == _choice("zh-CN", T0)
 
     assert not await store.set_user_preference("no-such-user", "k", 1)
-    assert not await store.delete_user_preference("no-such-user", "k")
     assert await store.set_user_preference_if_newer("no-such-user", "locale", {}, T0) is None
 
 
+@pytest.mark.asyncio
+async def test_a_value_jsonb_cannot_store_is_refused_and_changes_nothing(auth_backend, test_user):
+    """A NUL, which jsonb refuses: the exception handler answers this error with a 400."""
+    store, _, db_pools, _ = auth_backend
+    await store.set_user_preference(test_user["id"], "k", ["kept"])
+
+    with pytest.raises(UntranslatableCharacterError):
+        await store.set_user_preference(test_user["id"], "k", ["a\x00b"])
+
+    assert (await _stored(db_pools.pool, test_user["id"]))["k"] == ["kept"]
+
+
 # ---------------------------------------------------------------------------
-# Bounded writes, and reads that never carry a whole document per request
+# Reads that never carry a whole document per request
 # ---------------------------------------------------------------------------
 
 
@@ -140,35 +144,6 @@ def _layout(names: int, length: int = 40) -> dict:
         "direct_providers": {},
         "e2e_models": [],
     }
-
-
-@pytest.mark.asyncio
-async def test_a_write_that_would_overfill_the_document_is_refused_and_changes_nothing(
-    auth_backend, test_user
-):
-    store, _, db_pools, _ = auth_backend
-    user_id = test_user["id"]
-    await store.set_user_preference_if_newer(user_id, "locale", _choice("en", T0), T0)
-    small = _layout(3)
-    assert await store.set_user_preference(
-        user_id, "llm_prober_layout", small, max_total_bytes=USER_PREFERENCES_MAX_BYTES
-    )
-
-    # Fits on its own, but not beside what the document already holds.
-    alone = len(json.dumps(_layout(160)))
-    assert alone < 8000
-    with pytest.raises(PreferencesTooLargeError):
-        await store.set_user_preference(
-            user_id, "llm_prober_layout", _layout(160), max_total_bytes=alone
-        )
-
-    stored = await _stored(db_pools.pool, user_id)
-    assert stored["llm_prober_layout"] == small
-    assert stored["locale"]["value"] == "en"
-    # A missing user is still "no such user", not "too large".
-    assert not await store.set_user_preference(
-        "no-such-user", "llm_prober_layout", small, max_total_bytes=USER_PREFERENCES_MAX_BYTES
-    )
 
 
 @pytest.mark.asyncio
@@ -219,9 +194,3 @@ async def test_an_oversized_document_stored_earlier_reads_as_its_request_entries
     assert len(json.dumps(await _stored(db_pools.pool, user_id))) > 800_000
 
     assert await store.get_user_preferences(user_id) == {"disabled_models": ["m-off"]}
-
-    # The account holder's next save replaces it: the bound is on the result.
-    assert await store.set_user_preference(
-        user_id, "llm_prober_layout", _layout(2), max_total_bytes=USER_PREFERENCES_MAX_BYTES
-    )
-    assert (await store.get_user_preferences(user_id))["llm_prober_layout"] == _layout(2)

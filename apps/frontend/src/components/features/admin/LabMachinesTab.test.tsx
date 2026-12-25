@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -730,16 +729,35 @@ describe('LabMachinesTab', () => {
     expect(screen.getByTestId('lab-machine-box-a')).toBeInTheDocument();
   });
 
-  it('does not read while the page is hidden', async () => {
+  it('does not read while the page is hidden, and reads at once on coming back', async () => {
     vi.useFakeTimers();
     vi.mocked(getLabMachines).mockResolvedValue(machines());
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     render(<LabMachinesTab />);
     await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
       await vi.advanceTimersByTimeAsync(LAB_REFRESH_MS * 2);
     });
     expect(getLabMachines).toHaveBeenCalledTimes(1);
-    visibility.mockRestore();
+
+    visibility.mockReturnValue('visible');
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getLabMachines).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for a read that takes longer than the interval', async () => {
+    vi.useFakeTimers();
+    vi.mocked(getLabMachines).mockReturnValue(new Promise(() => {}));
+    render(<LabMachinesTab />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LAB_REFRESH_MS * 3);
+    });
+    expect(getLabMachines).toHaveBeenCalledTimes(1);
   });
 });
 

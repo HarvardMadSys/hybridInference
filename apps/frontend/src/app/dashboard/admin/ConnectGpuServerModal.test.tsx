@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
@@ -195,9 +194,18 @@ function fillServer({
   if (key) fireEvent.change(screen.getByLabelText('API key'), { target: { value: key } });
 }
 
+/**
+ * Wait until a step of the dialog is open. React shows it before it runs its
+ * effects, which move focus to its heading and let Escape close the dialog again.
+ */
+async function stepOpens(name: string | RegExp) {
+  const heading = await screen.findByRole('heading', { name });
+  await waitFor(() => expect(heading).toHaveFocus());
+}
+
 async function findModels() {
   fireEvent.click(screen.getByRole('button', { name: 'Find models' }));
-  await screen.findByRole('heading', { name: 'Choose models to serve' });
+  await stepOpens('Choose models to serve');
 }
 
 function choose(servedId: string) {
@@ -225,7 +233,8 @@ function connect() {
 }
 
 async function connectionResults() {
-  return within(await screen.findByRole('region', { name: 'Connection results' }));
+  await stepOpens(/^GPU server (added|connected)$/);
+  return within(screen.getByRole('region', { name: 'Connection results' }));
 }
 
 describe('suggestedModelId', () => {
@@ -603,7 +612,7 @@ describe('ConnectGpuServerModal', () => {
       expect(results.getByText(/^Added a route to/)).toHaveTextContent('Added a route to glm-4.6'),
     );
     // Its button is gone: focus is on the line that says what became of it.
-    expect(results.getByText(/^Added a route to/)).toHaveFocus();
+    await waitFor(() => expect(results.getByText(/^Added a route to/)).toHaveFocus());
     expect(screen.getByRole('heading', { name: 'GPU server connected' })).toBeVisible();
     expect(screen.getByRole('status')).toHaveTextContent('Saved glm-4.6.');
     // That model alone was sent again, as Connect sent it: with no confirmation.
@@ -710,7 +719,7 @@ describe('ConnectGpuServerModal', () => {
     fireEvent.click(again);
 
     const line = (await results.findByText(/It needs a confirmation/)).closest('li');
-    expect(line).toHaveFocus();
+    await waitFor(() => expect(line).toHaveFocus());
     expect(within(line as HTMLElement).queryByRole('button')).toBeNull();
     expect(vi.mocked(createProviderRouteCandidate).mock.calls[1][1]).not.toHaveProperty('password');
     // Shift+Tab is the browser's to move from there, to the Try again above:
@@ -1089,7 +1098,7 @@ describe('ConnectGpuServerModal', () => {
       const field = screen.getByLabelText('Base URL');
       await waitFor(() => expect(field).toHaveAttribute('aria-invalid', 'true'));
       expect(field).toHaveAccessibleDescription(/^Other GPU \(other_gpu\) already connects/);
-      expect(field).toHaveFocus();
+      await waitFor(() => expect(field).toHaveFocus());
       expect(screen.queryByRole('heading', { name: 'Choose models to serve' })).toBeNull();
     });
 
@@ -1162,7 +1171,7 @@ describe('ConnectGpuServerModal', () => {
       expect(onClose).not.toHaveBeenCalled();
 
       answer({ base_url: SERVER, models: [QWEN], truncated: false });
-      await screen.findByRole('heading', { name: 'Choose models to serve' });
+      await stepOpens('Choose models to serve');
       fireEvent.keyDown(window, { key: 'Escape' });
       expect(onClose).toHaveBeenCalledTimes(1);
     });

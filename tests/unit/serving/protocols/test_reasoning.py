@@ -36,6 +36,11 @@ def test_history_and_display_settings_do_not_turn_on_reasoning(surface):
             ("thinking.type", "reasoning_effort"),
         ),
         ("responses", {"reasoning": {"effort": "none"}}, ("reasoning.effort",)),
+        (
+            "messages",
+            {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}},
+            ("thinking.type", "output_config.effort"),
+        ),
     ],
 )
 def test_off_aliases_are_idempotent(surface, body, fields):
@@ -73,6 +78,23 @@ def test_keep_native_budget_and_explicit_level(kind):
             "messages",
             {"thinking": {"type": "adaptive"}, "reasoning_effort": "none"},
             ("thinking.type", "reasoning_effort"),
+        ),
+        (
+            "messages",
+            {
+                "thinking": {"type": "disabled", "budget_tokens": 1024},
+                "output_config": {"effort": "high"},
+            },
+            ("thinking.type", "thinking.budget_tokens", "output_config.effort"),
+        ),
+        (
+            "messages",
+            {
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "high"},
+                "reasoning_effort": "high",
+            },
+            ("thinking.type", "output_config.effort", "reasoning_effort"),
         ),
         (
             "chat",

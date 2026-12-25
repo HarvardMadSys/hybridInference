@@ -135,14 +135,12 @@ msgstr "为 `true` 时，部署的入口可以把该路径直接交给网关。�
 msgid ""
 "A gateway path missing from the manifest must never be reachable from the"
 " internet: FastAPI's `/docs`, `/redoc` and `/openapi.json`, "
-"`/health/deep`, `/health/ready`, `/health/model-activity`, and every "
-"unlisted `/internal` route. The console forwards none of them, and an "
-"entry that splits off a prefix must keep them out too (rules E1 and E7 in"
-" the deployment guide)."
+"`/health/deep`, `/health/ready`, and every unlisted `/internal` route. "
+"The console forwards none of them, and an entry that splits off a prefix "
+"must keep them out too (rules E1 and E7 in the deployment guide)."
 msgstr ""
 "清单中没有的网关路径绝不能从互联网访问：FastAPI 的 `/docs`、`/redoc` 和 "
-"`/openapi.json`，`/health/deep`、`/health/ready`、`/health/model-"
-"activity`，以及所有未列出的 `/internal` "
+"`/openapi.json`，`/health/deep`、`/health/ready`，以及所有未列出的 `/internal` "
 "路由。控制台不转发其中任何一个，分流出某个前缀的入口也必须把它们挡在外面（部署指南中的规则 E1 和 E7）。"
 
 #: ../developer/public-path-table.md:54
@@ -402,9 +400,11 @@ msgstr ""
 
 #: ../developer/public-path-table.md:125
 msgid ""
-"Request and response bodies stream, SSE included, but WebSocket upgrades "
-"would need an upgrade-aware proxy in front of Next.js."
-msgstr "请求和响应体都是流式的，包括 SSE；但 WebSocket 升级需要在 Next.js 前面放一个支持升级的代理。"
+"Request and response bodies stream, SSE included, but a WebSocket gets "
+"`404`: it would need an upgrade-aware proxy in front of Next.js."
+msgstr ""
+"请求和响应体都是流式的，包括 SSE；但 WebSocket 会得到 `404`：它需要在 Next.js "
+"前面放一个支持升级的代理。"
 
 #: ../developer/public-path-table.md:127
 msgid ""

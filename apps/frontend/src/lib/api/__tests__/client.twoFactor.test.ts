@@ -1,7 +1,22 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Client = typeof import('../client');
+
+function makeStorage() {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+}
 
 const API = 'https://console.example';
 
@@ -35,8 +50,8 @@ let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(async () => {
   // The client keeps its token and its challenger in module state.
   vi.resetModules();
+  vi.stubGlobal('sessionStorage', makeStorage());
   client = await import('../client');
-  sessionStorage.clear();
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
   client.setAccessToken(token('admin'));

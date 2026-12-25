@@ -181,7 +181,7 @@ async def test_a_password_reset_ends_every_session(app, op_store):
 
 
 async def test_a_token_naming_no_session_is_refused(app):
-    token, _jti = create_access_token(user_id=USER_ID, email=EMAIL, session_id="sess_unknown")
+    token = create_access_token(user_id=USER_ID, email=EMAIL, session_id="sess_unknown")
 
     async with _browser(app) as browser:
         refused = await _me(browser, {"Authorization": f"Bearer {token}"})
@@ -208,7 +208,7 @@ async def test_an_admin_token_whose_session_ended_is_refused():
     store = MagicMock()
     store.session_is_live = AsyncMock(return_value=False)
     store.get_user_by_id = AsyncMock(return_value={"id": "u-admin", "role": "admin"})
-    token, _jti = create_access_token(
+    token = create_access_token(
         user_id="u-admin", email="admin@example.com", session_id="sess_gone", role="admin"
     )
     request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1)})

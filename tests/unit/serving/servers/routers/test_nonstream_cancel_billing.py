@@ -11,6 +11,7 @@ limiter's ``report_sent``), and logged as 504, or as 499 when the client left.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,8 +28,9 @@ from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.timeout import TimeoutMiddleware
-from serving.servers.routers import anthropic_messages, completions, embeddings, responses
+from serving.servers.routers import completions, responses
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.spend_ledger import ledger_for
 from serving.storage.utils import calculate_cost
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.batch_targets import EMBED, _owner, _setup
@@ -202,6 +204,46 @@ async def test_a_client_that_leaves_after_dispatch_is_billed_and_logged_as_499(
     )
 
 
+async def test_a_request_cut_off_is_billed_for_its_tool_calls(monkeypatch, mock_log_store):
+    """A tool call's arguments are input as the messages' text is."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, store, tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    call = {"id": "c1", "type": "function", "function": {"name": "edit", "arguments": PROMPT}}
+    messages = [
+        {"role": "user", "content": "Shorten the notes."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        response = await client.post("/v1/chat/completions", json=_chat(messages=messages))
+
+    assert response.status_code == 504
+    row = await _logged_row(mock_log_store)
+    assert row["usage"]["prompt_tokens"] == pytest.approx(estimate_text_tokens(PROMPT), rel=0.05)
+    assert await _charged(store, tracker._background_tasks) == pytest.approx(
+        calculate_cost(row["usage"], row["pricing"])
+    )
+
+
+async def test_a_request_cut_off_pays_for_its_tool_definitions_as_written(
+    monkeypatch, mock_log_store
+):
+    """Not for the escapes of a description outside ASCII, which no upstream reads."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, _store, _tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    function = {"name": "weather", "description": "查询一个城市的天气预报。" * 100}
+    tools = [{"type": "function", "function": function}]
+    messages = [{"role": "user", "content": "hi"}]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        await client.post("/v1/chat/completions", json=_chat(messages=messages, tools=tools))
+
+    row = await _logged_row(mock_log_store)
+    as_written = estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
+    assert row["usage"]["prompt_tokens"] == pytest.approx(as_written, rel=0.05)
+
+
 async def test_a_responses_request_the_deadline_cuts_off_after_dispatch_is_billed(
     monkeypatch, mock_log_store
 ):
@@ -299,7 +341,8 @@ async def test_a_messages_request_the_deadline_cuts_off_after_dispatch_is_billed
     prompt_tokens = row["usage"]["prompt_tokens"]
     assert prompt_tokens > 10_000
     assert row["usage"]["completion_tokens"] == 0
-    charged = await _charged(mock_operational_store, set(anthropic_messages._cost_increment_tasks))
+    await ledger_for(mock_operational_store).flush()
+    charged = await _charged(mock_operational_store, set())
     assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
     assert charged == pytest.approx(prompt_tokens * 0.6 / 1_000_000)
 
@@ -350,7 +393,7 @@ async def _embed_past_the_deadline(
             headers={"X-Probe": "synthetic"} if app_options else None,
         )
     assert response.status_code == 504
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
     return logger, store.increments
 
 
@@ -412,7 +455,7 @@ async def test_an_embedding_whose_client_left_is_billed_and_logged_as_499():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
 
     ((_, row),) = logger.calls
     assert (row["status_code"], row["metadata"]["terminal_state"]) == (499, "client_disconnect")

@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -28,6 +29,7 @@ from serving.protocols.request_limits import (
     MAX_STOP_CHARS,
     json_chars_over,
 )
+from serving.utils.errors import echoed_value
 from serving.utils.messages import merge_leading_system_messages
 from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
@@ -129,6 +131,22 @@ def _json_within(value: Any, limit: int) -> Any:
     return value
 
 
+def _client_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """*tool* itself, or ``ValueError`` for one that the provider would run, not the client.
+
+    The gateway charges for a request's tokens, which does not cover the work
+    such a tool does. Messages and batch requests refuse one for the same
+    reason, and the Responses API leaves it out.
+    """
+    kind = tool.get("type")
+    if kind in ("function", "custom") or (kind is None and isinstance(tool.get("function"), dict)):
+        return tool
+    raise ValueError(
+        f"tool type {echoed_value(kind)} is not supported; only function and custom tools, "
+        "which you run yourself, are"
+    )
+
+
 class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     """OpenAI-compatible chat completions request payload.
 
@@ -179,7 +197,7 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     thinking: dict[str, Any] | None = None
 
     # Tools / structured output
-    tools: list[dict[str, Any]] | None = None
+    tools: list[Annotated[dict[str, Any], AfterValidator(_client_tool)]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     parallel_tool_calls: bool | None = None
     response_format: ResponseFormat | None = None

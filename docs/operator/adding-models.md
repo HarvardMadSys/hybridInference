@@ -48,8 +48,8 @@ and check that `/v1/chat/completions` answers `400`.
   **Connect GPU server** start models that way; a catalog entry without
   `required_role` is open at once ([defaults](#model-fields)).
 - Use an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` doesn't reserve. A
-  reserved id reaches that application's users regardless of role, and nobody
-  else can call it, admins included.
+  reserved id reaches that application's users regardless of role, so they could
+  call the model before it passes.
 - Batch catalog edits and restart once per round of tests. Only route edits in
   **Routes** apply live, and a restart can cut requests in flight.
 - Test one route at a time, because fallback hides a dead route. With an admin
@@ -331,10 +331,11 @@ A request is charged its route's `pricing`: one price per kind of token,
 regardless of what the request asks for. `input_cache_writes` is a five-minute
 cache write, and no price depends on prompt length. So the native Anthropic
 adapter refuses anything Anthropic bills higher, such as a one-hour cache or
-fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)).
-A provider that bills long prompts at a higher rate is still charged at these
-prices, so enter its long-prompt rate, or long prompts cost you more than the
-gateway charges for them.
+fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)),
+and an OpenAI-compatible route refuses a one-hour cache marker in a chat
+request. A provider that bills long prompts at a higher rate is still charged at
+these prices, so enter its long-prompt rate, or long prompts cost you more than
+the gateway charges for them.
 
 A model also takes `route` (below), `router` and `router_params`
 ([Choosing a router per model](routing.md#choosing-a-router-per-model)), and
@@ -661,8 +662,11 @@ Errors follow the normal fallback and
 - 401 (a rejected key) and 407 (an egress proxy) count against the circuit and
   page. If every request gets 401, fix the key in
   **Admin → Routing → Providers**.
-- 402 and 403 don't count by themselves, but in an `api_keys:` pool they rotate
-  and then mute the key, so an account out of credit soon opens the circuit.
+- 402 and 403 don't count against the circuit. Providers also use them to
+  refuse a single request, so in an `api_keys:` pool the request tries the other
+  keys, and a key is muted for that caller alone until a second caller has been
+  refused too. When the account is out of credit, the route answers 429 until a
+  mute ends.
 - 403 doesn't page, because providers also use it to refuse single requests.
 
 ## OpenCode Go routes
@@ -697,7 +701,11 @@ The gateway also sends:
   without one, of the conversation's opening. The client's own session id isn't
   sent.
 - `User-Agent: hybridinference/1.0`, because Go asks clients to name
-  themselves. A `User-Agent` in the route's `extra_headers` replaces it.
+  themselves.
+
+It sends both to any OpenAI-compatible route on `opencode.ai`, so Go also works
+as a custom provider added in **Admin → Routing → Providers**. A custom provider
+has no quota card.
 
 Go limits usage per 5 hours, week and month. At a limit it refuses requests:
 they fall back to the model's other routes, and the circuit alert treats it as a

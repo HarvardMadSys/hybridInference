@@ -117,7 +117,6 @@ async def api(monkeypatch, tmp_path):
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", SLACK)
     get_settings.cache_clear()
     app_config.reset_state()
-    auth._CACHE.clear()
     credentials(monkeypatch)
     pool = await postgres.create_pool(min_size=1, max_size=6)
 
@@ -168,7 +167,6 @@ async def api(monkeypatch, tmp_path):
     alerts.reset_dedupe_state()
     await wipe()
     await pool.close()
-    auth._CACHE.clear()
     get_settings.cache_clear()
 
 
@@ -301,7 +299,6 @@ async def test_credential_kinds_are_separate(api):
 async def test_unparseable_credentials_fail_closed(api, monkeypatch):
     client, _rt, _pool = api
     monkeypatch.setenv(auth.WRITE_SETTING, "[{not json")
-    auth._CACHE.clear()
     response = await ingest(client, [trigger()])
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "history_auth_unavailable"
@@ -641,7 +638,6 @@ async def test_a_slow_cadence_source_uses_its_own_stale_bound(api, monkeypatch):
     writers = json.loads(os.environ[auth.WRITE_SETTING])
     writers[0]["stale_after_sec"] = 1800  # a 20-minute cron, with margin
     monkeypatch.setenv(auth.WRITE_SETTING, json.dumps(writers))
-    auth._CACHE.clear()
     await _seed_instances(pool, "status_monitor", NS, "production", 1, age_sec=1200, prefix="cron-")
     status = (await client.get("/admin/alert-history/status", headers=ADMIN)).json()
     production = _target(status, "status_monitor", "production")
@@ -881,7 +877,6 @@ async def test_startup_with_nothing_configured_records_to_postgres(api, monkeypa
     client, rt, pool = api
     monkeypatch.delenv(auth.READ_SETTING)
     monkeypatch.delenv(auth.WRITE_SETTING)
-    auth._CACHE.clear()
     monkeypatch.setenv(runtime_mod.DEPLOYMENT_SETTING, "ahtest-default-on")
     started = runtime_mod.start_runtime(
         db_config=postgres.target().connect_kwargs(), fence_secret=postgres.FENCE_SECRET

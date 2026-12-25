@@ -21,6 +21,8 @@ copy pytest collected, so what several modules share lives in ``tests/fixtures/`
 from __future__ import annotations
 
 import ast
+import functools
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -32,11 +34,12 @@ TOP_LEVEL = frozenset({"serving", "routing", "migrations", "benchmark", "deploy"
 MIRRORED = frozenset({"serving", "routing", "migrations"})
 
 
-def _tracked(*roots: str) -> set[PurePosixPath]:
+@functools.cache
+def _tracked(*roots: str) -> frozenset[PurePosixPath]:
     out = subprocess.run(
         ["git", "ls-files", "-z", "--", *roots], cwd=REPO, capture_output=True, check=True
     ).stdout
-    return {PurePosixPath(n) for n in out.decode().split("\0") if n}
+    return frozenset(PurePosixPath(n) for n in out.decode().split("\0") if n)
 
 
 def _is_test_module(path: PurePosixPath) -> bool:
@@ -48,7 +51,7 @@ def _test_modules() -> list[PurePosixPath]:
     return sorted(p for p in _tracked("tests") if _is_test_module(p))
 
 
-def _import_name(path: PurePosixPath, tracked: set[PurePosixPath]) -> str:
+def _import_name(path: PurePosixPath, tracked: frozenset[PurePosixPath]) -> str:
     """The name the ``prepend`` import mode gives a test module.
 
     It climbs the directories that hold an ``__init__.py``; in one without, the
@@ -127,13 +130,70 @@ def _imported(path: PurePosixPath, node: ast.AST) -> list[str]:
     return [base, *(f"{base}.{alias.name}" for alias in node.names)]
 
 
+_IMPORT_STMT_START = re.compile(r"(?:^|[;:])\s*(?:from|import)\b")
+_RELATIVE_IMPORT_RE = re.compile(r"(?:^|[;:])\s*from\s+\.")
+
+
+def _may_import_test_module(source: str) -> bool:
+    """Return True if *source* contains any import statement that could name a test module.
+
+    Anchors on ``from`` / ``import`` statements (including backslash-continued
+    lines and parenthesized multiline ``from ... import (...)`` blocks) so files
+    without a test-module import skip full ``ast.parse``. Relative imports
+    (``from . ...``) are always parsed conservatively.
+    """
+    if "import" not in source:
+        return False
+    if "test_" not in source and "_test" not in source and not _RELATIVE_IMPORT_RE.search(source):
+        return False
+
+    joined = source.replace("\\\r\n", " ").replace("\\\n", " ")
+    lines = joined.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not _IMPORT_STMT_START.search(line):
+            index += 1
+            continue
+        if _RELATIVE_IMPORT_RE.search(line):
+            return True
+        code = line.split("#", 1)[0]
+        depth = code.count("(") - code.count(")")
+        block = [code]
+        while depth > 0 and index + 1 < len(lines):
+            index += 1
+            nxt = lines[index].split("#", 1)[0]
+            depth += nxt.count("(") - nxt.count(")")
+            block.append(nxt)
+        statement = " ".join(block)
+        if "test_" in statement or "_test" in statement:
+            return True
+        index += 1
+    return False
+
+
+def test_import_prefilter_catches_multiline_and_relative_imports() -> None:
+    assert _may_import_test_module("import tests.unit.test_alpha\n")
+    assert _may_import_test_module(
+        "from tests.unit.ops import (\n    # comment)\n    test_alpha,\n)\n"
+    )
+    assert _may_import_test_module("from tests.unit.ops \\\n import foo_test\n")
+    assert _may_import_test_module("from . import helper\n")
+    assert not _may_import_test_module(
+        "import pytest\nfrom tests.fixtures.postgres import FENCE_SECRET\ndef test_something(): pass\n"
+    )
+
+
 def test_no_test_module_imports_another() -> None:
     tracked = _tracked("tests", "distributions")
     test_modules = {".".join(p.with_suffix("").parts) for p in tracked if _is_test_module(p)}
     found = []
     for path in sorted(p for p in tracked if p.suffix == ".py"):
+        source = (REPO / path).read_text(encoding="utf-8")
+        if not _may_import_test_module(source):
+            continue
         try:
-            tree = ast.parse((REPO / path).read_text(encoding="utf-8"), str(path))
+            tree = ast.parse(source, str(path))
         except SyntaxError:
             continue  # sample data a test reads, not a module anything imports
         for node in ast.walk(tree):

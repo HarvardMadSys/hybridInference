@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
@@ -455,6 +456,30 @@ async def test_the_console_refuses_a_name_in_use_on_create_and_rename(store, con
     assert renamed.json()["detail"] == "A project with that name already exists."
     # Another account may use the name.
     assert elsewhere.status_code == 201
+
+
+async def test_creates_at_the_same_moment_keep_the_project_limit(store, console, monkeypatch):
+    http, _ = console
+    # The Default project is one of the three; an archived one is not.
+    monkeypatch.setattr(projects_api, "_MAX_PROJECTS", 3)
+    await store.create_project(project_id="proj_archive_test", user_id=_USER, name="Archived")
+    await store.archive_project(_USER, "proj_archive_test")
+    all_listed = asyncio.Barrier(4)
+    check_budgets = projects_api._check_budgets
+
+    async def once_all_listed(*args, **kwargs):
+        # Each request has read the list of projects before any of them writes.
+        await all_listed.wait()
+        await check_budgets(*args, **kwargs)
+
+    monkeypatch.setattr(projects_api, "_check_budgets", once_all_listed)
+
+    created = await asyncio.gather(
+        *(http.post("/user/projects", json={"name": f"Project {n}"}) for n in range(4))
+    )
+
+    assert sorted(answer.status_code for answer in created) == [201, 201, 409, 409]
+    assert len(await store.list_projects(_USER)) == 3
 
 
 async def test_revoking_keys_never_brings_back_a_quota_an_admin_replaced(store):

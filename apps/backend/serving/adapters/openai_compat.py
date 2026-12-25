@@ -16,7 +16,7 @@ import aiohttp
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
-from serving.http import MAX_RESPONSE_BODY_BYTES, stream_post_validated
+from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -26,6 +26,7 @@ from serving.protocols.text_completions import (
     TextCompletion,
     chat_chunk_from_engine,
 )
+from serving.servers.middleware.request_log import loggable_url
 from serving.stream import (
     ReusableTimeout,
     StreamChunk,
@@ -415,6 +416,20 @@ def _normalize_text_content(content: Any) -> Any:
     return flatten_text_content(content)
 
 
+def _without_media_ids(content: Any) -> Any:
+    """Return *content* without the ``uuid`` of its parts, as a copy where one has it.
+
+    vLLM takes it for the name of the picture, sound or video in its media
+    cache, which all callers of the engine share. Without it the engine names
+    each by its content.
+    """
+    if isinstance(content, list):
+        return [_without_media_ids(part) if isinstance(part, dict) else part for part in content]
+    if isinstance(content, dict) and "uuid" in content:
+        return {key: value for key, value in content.items() if key != "uuid"}
+    return content
+
+
 def _repaired_tool_arguments(raw: Any) -> str | None:
     """Return a replacement for a tool call's ``arguments``, or None to keep it.
 
@@ -462,10 +477,11 @@ def _repaired_tool_arguments(raw: Any) -> str | None:
         # and RecursionError from a deeply nested argument string, which a
         # client can reach in a few kilobytes because the request body's own
         # parse saw `arguments` as an opaque string and never decoded its
-        # contents. TypeError is belt and braces for a non-str slipping past
-        # the guard.
+        # contents. An integer of more than 4,300 digits, which Python does not
+        # convert, raises a plain ValueError. TypeError is belt and braces for
+        # a non-str slipping past the guard.
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
-    except (json.JSONDecodeError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError):
         parsed = None
     return None if isinstance(parsed, dict) else "{}"
 
@@ -590,6 +606,17 @@ def _pool_affinity_key() -> str | None:
     return ctx.get("auth_key_hash") or "_anon"
 
 
+def _let_go_of_request(replaced: list[BaseException]) -> None:
+    """Drop the tracebacks of errors that a request no longer ends with.
+
+    The HTTP library keeps the error of a connection it could not open, and its
+    traceback would keep the request.
+    """
+    from routing.routers import drop_tracebacks
+
+    drop_tracebacks(replaced)
+
+
 def unpack_first_choice(
     response: dict[str, Any], provider: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -676,10 +703,11 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class _OwnedKeyLease:
-    """Pairs a leased key entry with the exact ``KeyPool`` instance that issued it."""
+    """Pairs a leased key entry, and its key, with the ``KeyPool`` instance that issued it."""
 
     pool: KeyPool
     lease: Any
+    api_key: str
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -728,7 +756,10 @@ class OpenAICompatAdapter(BaseAdapter):
                 provider_label=self._key_pool_provider_label,
             )
 
-        logger.info(f"[OpenAICompat] Initialized for {config.id} at {config.base_url}")
+        # The address may carry a login (user:password@), which no log line shows.
+        logger.info(
+            f"[OpenAICompat] Initialized for {config.id} at {loggable_url(config.base_url)}"
+        )
 
         # Store model ID for per-request processor creation (avoids shared mutable state)
         self._processor_model_id = config.provider_model_id or config.id
@@ -761,8 +792,12 @@ class OpenAICompatAdapter(BaseAdapter):
         role: str | None,
         *,
         pool: KeyPool | None = None,
+        sent: bool = False,
     ) -> KeyPoolExhausted:
-        """Build the pre-flight "no key for this caller" error, typed by cause.
+        """Build the "no key for this caller" error, typed by cause.
+
+        Raise it as it is returned: a local that kept it would keep the request too
+        (see ``serving.http.tries``). ``sent`` says that another key was already used.
 
         Must classify the same way ``KeyPool.acquire`` does, because the surfaces
         and the health logs tell the errors apart. A pool holding no key at all
@@ -774,15 +809,21 @@ class OpenAICompatAdapter(BaseAdapter):
         muted (an endpoint problem) as a tier problem.
         """
         target_pool = pool if pool is not None else self._key_pool
+        error: KeyPoolExhausted
         if target_pool is None or target_pool.size() <= 0:
-            return KeyPoolEmpty.for_provider(provider)
-        message = (
-            f"No active API keys for provider {provider!r} available to "
-            f"role={role or 'unrestricted'}"
-        )
-        if role is not None and target_pool.can_serve_role(None):
-            return KeyPoolRoleRestricted(message)
-        return KeyPoolExhausted(message)
+            error = KeyPoolEmpty.for_provider(provider)
+        else:
+            message = (
+                f"No active API keys for provider {provider!r} available to "
+                f"role={role or 'unrestricted'}"
+            )
+            if role is not None and target_pool.can_serve_role(None, caller=req_ctx.caller()):
+                error = KeyPoolRoleRestricted(message)
+            else:
+                error = KeyPoolExhausted(message)
+        if not sent:
+            error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+        return error
 
     def has_capacity_for_role(self, role: str | None) -> bool:
         """Whether this adapter can serve *role* right now.
@@ -802,7 +843,7 @@ class OpenAICompatAdapter(BaseAdapter):
         pool = self._key_pool
         if pool is None:
             return True
-        return pool.can_serve_role(role)
+        return pool.can_serve_role(role, caller=req_ctx.caller())
 
     def ensure_key_pool(self) -> KeyPool | None:
         """Create a pool from the adapter's static keys if it has none yet.
@@ -988,6 +1029,29 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         return [self._clean_message(msg) for msg in messages]
 
+    def _refuse_long_cache_lifetime(
+        self,
+        messages: list[dict[str, Any]],
+        cleaned: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> None:
+        """Refuse a cache marker this request would send with a ``ttl`` no price covers.
+
+        ``input_cache_writes`` is the price of a five-minute write, whichever
+        API asked for it, so the rule is the one ``/v1/messages`` applies.
+
+        Raises:
+            ServerToolRefused: A marker in the *cleaned* messages or the tools
+                asks for another lifetime (400), before any I/O.
+        """
+        # Imported here: that module imports this one.
+        from .anthropic import refuse_long_chat_cache_lifetime
+
+        tools = params.get("tools") if self.config.supports_tools else None
+        refuse_long_chat_cache_lifetime(
+            {"messages": cleaned, "tools": tools}, {"messages": messages, "tools": tools}
+        )
+
     def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
         """Normalize tool definitions for the active provider profile."""
         return normalize_tools_for_profile(self._usage_profile, tools)
@@ -1034,18 +1098,22 @@ class OpenAICompatAdapter(BaseAdapter):
     def _clean_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Remove None values and normalize text content for API compatibility.
 
-        Structured content (lists of text/image/audio blocks) is forwarded
-        verbatim when the model declares any non-text input modality. For
-        text-only models the blocks are flattened to a plain string so that
-        upstreams which only accept string content don't 400. Block types the
-        model cannot handle are rejected earlier by the router pre-flight, so
-        anything reaching here is safe to pass through.
+        Structured content (lists of text/image/audio blocks) is forwarded as
+        it is, bar the parts' ids (:func:`_without_media_ids`), when the model
+        declares any non-text input modality. For text-only models the blocks
+        are flattened to a plain string so that upstreams which only accept
+        string content don't 400. Block types the model cannot handle are
+        rejected earlier by the router pre-flight, so anything reaching here
+        is safe to pass through.
         """
         cleaned = {k: v for k, v in message.items() if v is not None}
         modalities = self.config.input_modalities or ["text"]
         supports_structured_content = any(m != "text" for m in modalities)
-        if not supports_structured_content and "content" in cleaned:
-            cleaned["content"] = _normalize_text_content(cleaned["content"])
+        if "content" in cleaned:
+            if supports_structured_content:
+                cleaned["content"] = _without_media_ids(cleaned["content"])
+            else:
+                cleaned["content"] = _normalize_text_content(cleaned["content"])
         return cleaned
 
     def _build_headers(self, api_key_override: str | None = None) -> dict[str, str]:
@@ -1139,12 +1207,13 @@ class OpenAICompatAdapter(BaseAdapter):
         active_pool = pool if pool is not None else self._key_pool
         if active_pool is None:
             raise KeyPoolEmpty.for_provider(self._key_pool_provider_label)
+        caller = req_ctx.caller()
         picked = active_pool.acquire_with(
-            affinity_key, self._try_upstream_slot, role=role, exclude=tried
+            affinity_key, self._try_upstream_slot, role=role, exclude=tried, caller=caller
         )
         if picked is not None:
             return picked
-        api_key, lease = active_pool.acquire(affinity_key, role=role, exclude=tried)
+        api_key, lease = active_pool.acquire(affinity_key, role=role, exclude=tried, caller=caller)
         return api_key, lease, None
 
     async def _post_with_pool(
@@ -1183,7 +1252,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
-        for _pool_epoch in range(4):
+        for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
                 headers = {**self._build_headers(), **(request_headers or {})}
@@ -1223,10 +1292,8 @@ class OpenAICompatAdapter(BaseAdapter):
             if max_attempts <= 0:
                 if self._key_pool is not lease_pool:
                     continue
-                err = self._no_usable_key_error(provider, role, pool=lease_pool)
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise err
-            last_error: BaseException | None = None
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
+            refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
             restart_pool_epoch = False
@@ -1254,10 +1321,10 @@ class OpenAICompatAdapter(BaseAdapter):
                             "stage": "acquire",
                         },
                     )
-                    if last_error is not None:
+                    if refused:
                         if not sent_any_upstream:
-                            last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                        raise last_error from exhausted
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
                     if not sent_any_upstream:
                         exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
@@ -1281,7 +1348,8 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            _let_go_of_request(refused)
+                            refused.append(saturated)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1292,7 +1360,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         if not sent_any_upstream:
                             restart_pool_epoch = True
                         break
-                    if not lease_pool.is_key_usable_now(api_key, role=role):
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
                         slot.release(status_code=None)
                         slot_released = True
                         lease_pool.release(lease, status_code=None)
@@ -1315,14 +1383,16 @@ class OpenAICompatAdapter(BaseAdapter):
                             from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 
                             if (
-                                last_error is not None
+                                refused
                                 and isinstance(policy_exc, TargetUnavailableError)
                                 and not isinstance(policy_exc, AllCircuitsOpenError)
                             ):
-                                raise last_error from policy_exc
-                            if last_error is not None:
-                                policy_exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
+                    # Whatever this key brings replaces them.
+                    _let_go_of_request(refused)
                     try:
                         sent_any_upstream = True
                         response = await self.http.json_post(
@@ -1351,7 +1421,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        refused.append(e)
                         continue
                     else:
                         slot.release(status_code=200)
@@ -1384,18 +1454,13 @@ class OpenAICompatAdapter(BaseAdapter):
                     "stage": "all_errored",
                 },
             )
-            if last_error is not None:
+            if refused:
                 if not sent_any_upstream:
-                    last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise last_error
-            err = self._no_usable_key_error(provider, role, pool=lease_pool)
-            if not sent_any_upstream:
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-            raise err
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        err = self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
-        err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-        raise err
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     async def _open_stream_with_pool(
         self,
@@ -1459,7 +1524,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 ),
             )
 
-        for _pool_epoch in range(4):
+        for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
                 headers = {**self._build_headers(), **(request_headers or {})}
@@ -1494,10 +1559,8 @@ class OpenAICompatAdapter(BaseAdapter):
             if max_attempts <= 0:
                 if self._key_pool is not lease_pool:
                     continue
-                err = self._no_usable_key_error(provider, role, pool=lease_pool)
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise err
-            last_error: BaseException | None = None
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
+            refused.clear()
             tried: set[int] = set()
             sent_any_upstream = False
             restart_pool_epoch = False
@@ -1525,10 +1588,10 @@ class OpenAICompatAdapter(BaseAdapter):
                             "stage": "stream_acquire",
                         },
                     )
-                    if last_error is not None:
+                    if refused:
                         if not sent_any_upstream:
-                            last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                        raise last_error from exhausted
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
                     if not sent_any_upstream:
                         exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
@@ -1554,7 +1617,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
-                            last_error = saturated
+                            refused.append(saturated)
                             continue
 
                     if self._key_pool is not lease_pool:
@@ -1565,7 +1628,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         if not sent_any_upstream:
                             restart_pool_epoch = True
                         break
-                    if not lease_pool.is_key_usable_now(api_key, role=role):
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
                         slot.release(status_code=None)
                         slot_released = True
                         lease_pool.release(lease, status_code=None)
@@ -1588,13 +1651,13 @@ class OpenAICompatAdapter(BaseAdapter):
                             from routing.routers import AllCircuitsOpenError, TargetUnavailableError
 
                             if (
-                                last_error is not None
+                                refused
                                 and isinstance(policy_exc, TargetUnavailableError)
                                 and not isinstance(policy_exc, AllCircuitsOpenError)
                             ):
-                                raise last_error from policy_exc
-                            if last_error is not None:
-                                policy_exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
                     try:
                         sent_any_upstream = True
@@ -1635,7 +1698,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
-                        last_error = e
+                        refused.append(e)
                         continue
                     except (TimeoutError, aiohttp.ClientError):
                         slot.release(status_code=None)
@@ -1650,12 +1713,12 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         if sent_any_upstream and getattr(exc, "uncharged_policy_refusal", False):
                             exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
-                            if last_error is not None:
-                                exc.prior_upstream_error = last_error  # type: ignore[attr-defined]
+                            if refused:
+                                exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
 
                     committed_to_caller = True
-                    yield stream_iter, _OwnedKeyLease(lease_pool, lease), first, slot
+                    yield stream_iter, _OwnedKeyLease(lease_pool, lease, api_key), first, slot
                     return
                 finally:
                     if not committed_to_caller:
@@ -1675,18 +1738,13 @@ class OpenAICompatAdapter(BaseAdapter):
                     "stage": "stream_all_errored",
                 },
             )
-            if last_error is not None:
+            if refused:
                 if not sent_any_upstream:
-                    last_error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-                raise last_error
-            err = self._no_usable_key_error(provider, role, pool=lease_pool)
-            if not sent_any_upstream:
-                err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-            raise err
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        err = self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
-        err.uncharged_policy_refusal = True  # type: ignore[attr-defined]
-        raise err
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     def _build_url(self) -> str:
         """Build full endpoint URL (standard OpenAI path)."""
@@ -1856,6 +1914,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         # Build request payload
         payload = {
@@ -1880,7 +1939,9 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Make request
         url = self._build_url()
-        logger.debug(f"[OpenAICompat] POST {url} model={payload.get('model', '<omitted>')}")
+        logger.debug(
+            f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
+        )
         _log_payload = get_settings().log_full_payload
         try:
             from serving.config.runtime_settings import get_runtime_settings_instance
@@ -1931,6 +1992,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         payload = {
             **self.config.extra_body,
@@ -2259,6 +2321,11 @@ class OpenAICompatAdapter(BaseAdapter):
             primed = first
             break  # helper yields exactly once
 
+        def without_key(text: str) -> str:
+            """*text*, an error of this stream's, without the key the request carried."""
+            key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
+            return mask_sent_keys(text, self._build_headers(key))
+
         idle_timeout = get_stream_idle_timeout_seconds()
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
@@ -2347,7 +2414,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 else None
                             )
                             raise UpstreamStreamError(
-                                _stream_error_message(error),
+                                without_key(_stream_error_message(error)),
                                 _stream_error_status(error),
                             )
                         if isinstance(raw_choices, list) and any(
@@ -2410,6 +2477,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 yield formatted
 
                     except (json.JSONDecodeError, RecursionError):
+                        data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
             if not saw_done and not saw_terminal_finish_reason:
@@ -2580,7 +2648,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         url = self._build_embeddings_url()
 
-        logger.debug(f"[OpenAICompat] POST {url} model={payload['model']}")
+        logger.debug(f"[OpenAICompat] POST {loggable_url(url)} model={payload['model']}")
 
         return await self._post_with_pool(
             url, payload, max_body_bytes=embeddings_response_limit(input_data)

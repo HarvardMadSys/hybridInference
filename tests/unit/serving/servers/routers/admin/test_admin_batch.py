@@ -36,7 +36,6 @@ class _FakeBatchStore:
             "interactive": {},
             "workers": [],
             "paused": [],
-            "recent": [],
         }
         #: What ``item_diagnostics`` answers, whatever it is asked.
         self.diagnostics: list[dict] = []
@@ -114,10 +113,8 @@ class _FakeBatchStore:
         page = after_cursor[: max(1, min(limit, max_bytes // self.item_bytes))]
         return page, len(page) < len(after_cursor)
 
-    async def health(
-        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
-    ) -> dict:
-        self.writes.append(("health", recent_seconds, seen_seconds, load_ttl_seconds))
+    async def health(self, *, seen_seconds: float, load_ttl_seconds: float) -> dict:
+        self.writes.append(("health", seen_seconds, load_ttl_seconds))
         return {
             key: [dict(row) for row in value] if isinstance(value, list) else dict(value)
             for key, value in self.health_rows.items()
@@ -735,7 +732,6 @@ async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, st
             }
         ],
         "paused": [{"reason": "quota", "batches": 1, "users": 1, "until": _T}],
-        "recent": [{"outcome": "retry", "code": "timeout", "attempts": 3}],
     }
 
     response = await client.get("/admin/batch/health", headers=ADMIN)
@@ -743,7 +739,7 @@ async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, st
     assert response.status_code == 200
     body = response.json()
     # Interactive load is read with the workers' own TTL; workers are listed longer.
-    assert ("health", 3600, 30.0, 10.0) in store.writes
+    assert ("health", 30.0, 10.0) in store.writes
     models = _by_id(body)
     alias = models["public-model-alias"]
     assert alias["interactive"] == 5
@@ -765,7 +761,6 @@ async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, st
     assert body["paused"] == [
         {"reason": "quota", "batches": 1, "users": 1, "until": int(_T.timestamp())}
     ]
-    assert body["recent"] == [{"outcome": "retry", "code": "timeout", "attempts": 3}]
     assert body["interactive_reserve"] == 2
     assert body["role_concurrency"]["free"] == 8
     assert "interactive" not in body

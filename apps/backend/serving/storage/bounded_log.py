@@ -34,8 +34,10 @@ decoded for a long completion with ``top_logprobs``.
 from __future__ import annotations
 
 import itertools
+import math
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.request_limits import number_chars
 from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
 
 if TYPE_CHECKING:
@@ -104,7 +106,21 @@ _ELLIPSIS = "…"
 def _is_small(value: Any) -> bool:
     if isinstance(value, str):
         return len(value) <= _SMALL_TEXT_CHARS
-    return value is None or isinstance(value, bool | int | float)
+    if value is None or isinstance(value, bool | int | float):
+        return _scalar_chars(value) <= _SMALL_TEXT_CHARS
+    return False
+
+
+def _scalar_chars(value: float | None) -> int:
+    """The characters a number, ``true``, ``false`` or ``null`` is counted as.
+
+    A float counts by its exponent, large or small: PostgreSQL writes a number
+    it stores as JSONB out in full, ``1e300`` as 301 digits.
+    """
+    if value is None:
+        return 4
+    bits = value.bit_length() if isinstance(value, int) else abs(math.frexp(value)[1])
+    return number_chars(bits)
 
 
 def is_client_rejection(status_code: Any) -> bool:
@@ -141,7 +157,12 @@ class _Summary:
         if isinstance(node, str):
             return self._text(node)
         if node is None or isinstance(node, bool | int | float):
-            self.left -= 4
+            chars = _scalar_chars(node)
+            if chars > max(self.left, 4):
+                self.left = 0
+                self.cut = True
+                return _ELLIPSIS
+            self.left -= chars
             return node
         if depth >= _MAX_DEPTH:
             self.cut = True
@@ -259,7 +280,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
         if isinstance(node, str):
             left -= len(node) + 2
         elif node is None or isinstance(node, bool | int | float):
-            left -= 4
+            left -= _scalar_chars(node)
         elif depth >= _MAX_DEPTH:
             return None
         elif isinstance(node, dict):
@@ -271,7 +292,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
                 if isinstance(item, str):
                     left -= len(item) + 2
                 elif item is None or isinstance(item, bool | int | float):
-                    left -= 4
+                    left -= _scalar_chars(item)
                 else:
                     stack.append((item, depth + 1))
                 if left < 0:
@@ -282,7 +303,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
                 if isinstance(item, str):
                     left -= len(item) + 3
                 elif item is None or isinstance(item, bool | int | float):
-                    left -= 5
+                    left -= _scalar_chars(item) + 1
                 else:
                     left -= 1
                     stack.append((item, depth + 1))

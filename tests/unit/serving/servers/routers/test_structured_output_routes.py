@@ -148,10 +148,7 @@ async def _ask(app: FastAPI, route: str, schema: dict[str, Any]) -> str:
     )
 
 
-@pytest.mark.parametrize("route", ROUTES)
-async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_milliseconds(
-    monkeypatch, route
-):
+async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_milliseconds(monkeypatch):
     production_limits(monkeypatch)
     upstream = _Upstream()
     app = _app(monkeypatch, upstream)
@@ -160,17 +157,29 @@ async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_millise
     upstream.answer(json.dumps(list(range(239))))
     gc.collect()
 
-    await _ask(app, route, chain_under_items(12))
+    await _ask(app, "chat-completions", chain_under_items(12))
 
     assert sum(taken) < MOST_CHECK_SECONDS
 
 
-@pytest.mark.parametrize(
-    ("keyword", "route"),
-    [("anyOf", "chat-completions"), *(("not", route) for route in ROUTES)],
-)
+@pytest.mark.parametrize("route", ROUTES)
+async def test_every_route_enforces_the_schema_check_budget(monkeypatch, route):
+    """All routes share the same structured-output check and enforce its budget."""
+    production_limits(monkeypatch)
+    upstream = _Upstream()
+    app = _app(monkeypatch, upstream)
+    taken = time_checks(monkeypatch)
+    upstream.answer("{}")
+    gc.collect()
+
+    assert await _ask(app, route, exponential_schema()) == "{}"
+    assert upstream.calls == 1
+    assert sum(taken) < MOST_CHECK_SECONDS
+
+
+@pytest.mark.parametrize("keyword", ["anyOf", "not"])
 async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_milliseconds(
-    monkeypatch, route, keyword
+    monkeypatch, keyword
 ):
     production_limits(monkeypatch)
     upstream = _Upstream()
@@ -183,23 +192,20 @@ async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_
     upstream.answer(reply)
     gc.collect()
 
-    assert await _ask(app, route, chain_of(keyword)) == reply
+    assert await _ask(app, "chat-completions", chain_of(keyword)) == reply
     assert sum(taken) < MOST_CHECK_SECONDS
 
 
 @pytest.mark.parametrize(
-    ("route", "reply", "depth"),
+    ("reply", "depth"),
     [
-        # Every reply on one route, and one of each kind on the others: all four
-        # call the same check.
-        pytest.param(route, *case, id=f"{name}-{route}")
+        pytest.param(*case, id=name)
         for replies in (DEEP_REPLIES, AMPLIFIED_REPLIES)
-        for place, (name, case) in enumerate(replies.items())
-        for route in (ROUTES if place == 0 else ["chat-completions"])
+        for name, case in replies.items()
     ],
 )
 async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseconds(
-    monkeypatch, caplog, route, reply, depth
+    monkeypatch, caplog, reply, depth
 ):
     caplog.set_level(logging.INFO, logger=structured_output.__name__)
     # The limits stay lifted (tests/conftest.py): the reply's depth alone has to
@@ -213,7 +219,7 @@ async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseco
     upstream.answer(reply)
     gc.collect()
 
-    assert await _ask(app, route, DESCRIBED_TWICE) == reply
+    assert await _ask(app, "chat-completions", DESCRIBED_TWICE) == reply
     assert unchecked_reasons(caplog.records) == nested_too_deep(reply, depth)
     assert sum(taken) < MOST_CHECK_SECONDS
 
@@ -234,10 +240,10 @@ async def test_an_ordinary_reply_nested_9_deep_in_chinese_is_asked_again_when_it
     assert unchecked_reasons(caplog.records) == []
 
 
-@pytest.mark.parametrize("route", ROUTES)
 async def test_a_schema_is_still_applied_in_full_after_another_callers_costly_requests(
-    monkeypatch, route
+    monkeypatch,
 ):
+    route = "chat-completions"
     upstream = _Upstream()
     app = _app(monkeypatch, upstream)
     # 2**2 steps for each integer: an ordinary reply is checked in full, a
@@ -301,7 +307,9 @@ async def test_a_schema_nested_as_deep_as_the_body_parser_takes_never_fails_the_
             else:
                 parsed = middle
 
-        for levels in range(max(1, refused - 64), refused):
+        # The full depth sweep lives in test_structured_output.py; here verify
+        # the HTTP route boundary right below the parser's refusal depth.
+        for levels in sorted({max(1, refused - 4), max(1, refused - 1)}):
             response = await send(levels)
 
             assert response.status_code == 200, levels

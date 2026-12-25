@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import sys
 import time
 import types
 from typing import TYPE_CHECKING, Any
@@ -537,22 +538,35 @@ def _texts(length: int = TEXT_PAD) -> dict[int, str]:
 
     The collector does not track a string, nor a dict or tuple of nothing but
     strings and numbers, so each is found among what the tracked objects refer
-    to, and then what those untracked containers refer to. A held request's
-    coroutines are suspended, and what their frames hold is read through
-    them. Not read: a frame object, which may be one running now, and a
-    coroutine or generator running now, since a running frame's stack may
-    still name what it has freed; and a module, whose names are in a dict
-    read on its own: ``_asyncio``'s also names the iterators it freed to
-    reuse them, and a reference to one would free it twice.
+    to, and then what those untracked containers refer to. When ``gc.freeze()``
+    is active (``only_new_objects``), ``gc.get_objects()`` walks only objects
+    allocated since the freeze (~thousands instead of millions), and we also
+    seed first-party module globals (``serving.*`` / ``routing.*``) and any
+    frozen containers reachable from them so leaks into pre-existing module
+    caches are still caught. A held request's coroutines are suspended, and
+    what their frames hold is read through them. Not read: a frame object,
+    which may be one running now, and a coroutine or generator running now,
+    since a running frame's stack may still name what it has freed; and a
+    module, whose names are in a dict read on its own: ``_asyncio``'s also
+    names the iterators it freed to reuse them, and a reference to one would
+    free it twice.
     """
     gc.collect()
     found: dict[int, str] = {}
-    seen: set[int] = set()
     tracked = gc.get_objects()
-    # Judged by type first: the heap is millions of objects of a few thousand types.
+    # Judged by type first: the heap is many objects of a few types.
     unusual = {kind for kind in set(map(type, tracked)) if issubclass(kind, _SOMETIMES_UNREAD)}
     holders = [value for value in tracked if type(value) not in unusual or not _unread(value)]
+    seen: set[int] = {id(value) for value in holders}
     del tracked
+    # Include first-party module dicts so leaks into pre-existing module globals
+    # or caches are caught even when the rest of the heap is frozen.
+    for name, module in list(sys.modules.items()):
+        if isinstance(module, types.ModuleType) and name.startswith(("serving", "routing")):
+            mod_dict = module.__dict__
+            if id(mod_dict) not in seen:
+                seen.add(id(mod_dict))
+                holders.append(mod_dict)
     # A batch per call: one object at a time took several times as long.
     start = 0
     while start < len(holders):
@@ -563,13 +577,13 @@ def _texts(length: int = TEXT_PAD) -> dict[int, str]:
             if kind is str:
                 if len(value) >= length:
                     found[id(value)] = value
-            elif kind in _CONTAINERS and not gc.is_tracked(value) and id(value) not in seen:
+            elif kind in _CONTAINERS and id(value) not in seen:
                 seen.add(id(value))
                 holders.append(value)
     return found
 
 
-_CONTAINERS = frozenset({dict, list, tuple})
+_CONTAINERS = frozenset({dict, list, tuple, set})
 _SOMETIMES_UNREAD = (
     types.FrameType,
     types.ModuleType,
@@ -670,7 +684,7 @@ _JOINED: dict[str, dict[str, Any]] = {
     ],
 )
 async def test_a_responses_request_holds_its_joined_system_text_once(
-    monkeypatch: pytest.MonkeyPatch, shape: str, stream: bool, store: bool
+    only_new_objects, monkeypatch: pytest.MonkeyPatch, shape: str, stream: bool, store: bool
 ) -> None:
     """The chat request joins a turn's system text into one string, and nothing else copies it.
 

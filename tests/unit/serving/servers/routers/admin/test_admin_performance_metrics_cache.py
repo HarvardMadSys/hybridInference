@@ -61,7 +61,7 @@ def _response(count: int = 0) -> AdminPerformanceMetricsResponse:
             "label": "Last 1 hour",
             "window_minutes": 60,
             **{
-                name: {"count": count, "histogram": []}
+                name: {"count": count}
                 for name in ("prompt_tokens", "completion_tokens", "ttft_ms", "throughput_tps")
             },
         }
@@ -177,7 +177,7 @@ def test_distribution_reads_array_percentiles_from_postgres():
         "pt_percentiles": [15.0, 30.0, 35.0, 39.0],
     }
 
-    distribution = metrics._distribution_from_row(row, "pt", (0, 50), {1: 4})
+    distribution = metrics._distribution_from_row(row, "pt")
 
     assert (distribution.p50, distribution.p90, distribution.p95, distribution.p99) == (
         15.0,

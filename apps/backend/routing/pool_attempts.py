@@ -43,6 +43,7 @@ from routing.routers import (
     counts_as_request_refusal,
     dispatch_walk,
     refusals_reach_limit,
+    release_errors,
     select_surfaced_error,
 )
 
@@ -152,6 +153,20 @@ class AttemptLedger:
                 refused.append(record.get("endpoint_id"))
         return refusals_reach_limit(model_id, refused)
 
+    def __enter__(self) -> AttemptLedger:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Let go of the errors once the request is over.
+
+        Each holds, through its traceback, the frame of the attempt that raised
+        it, which holds this ledger: kept, they would keep the request's prompt
+        until a full garbage collection.
+        """
+        for errors in (self.errors, self.refusals, self.unsent):
+            release_errors(errors)
+            errors.clear()
+
     def raise_after(
         self,
         nothing_tried: Callable[[], BaseException],
@@ -173,7 +188,10 @@ class AttemptLedger:
             routing = getattr(surfaced, "_routing", None)
             if mark is not None and isinstance(routing, dict):
                 mark(routing)
-            raise surfaced
+            try:
+                raise surfaced
+            finally:
+                del surfaced
         if self.refusals:
             raise self.refusals[0]
         if self.unsent:

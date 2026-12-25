@@ -24,10 +24,12 @@ from routing.routers import FixedRouter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys
 from serving.adapters.upstream_limiter import resolve_deployment_classification
+from serving.config import app_config
 from serving.servers.deps import AppServices
 from serving.servers.registry import _make_adapter
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_routes
+from tests.fixtures.app_config_store import RoutingConfigStore
 
 AUTH = {"Authorization": "Bearer test-admin"}
 
@@ -812,6 +814,10 @@ async def admin_client(monkeypatch):
     )
     initial_routewise = registry.get_router("minimax-fast")
 
+    # The config store shares the operational store's database, as startup makes them.
+    op_store.on_connection = MagicMock(return_value=op_store)
+    app_config.attach(RoutingConfigStore(op_store, catalog_models=route_executor.routes))
+
     app = FastAPI()
     app.state.services = AppServices(
         router=route_executor,
@@ -833,13 +839,6 @@ async def admin_client(monkeypatch):
         "serving.servers.routers.admin.provider_routes._verify_provider_route",
         verify_mock,
     )
-
-    async def live_view(services, _op_store, _model_id):
-        return services, None, None
-
-    # A test can attach an in-memory configuration store, which has no database
-    # to read a routing snapshot from. The PostgreSQL tests cover the snapshot.
-    monkeypatch.setattr(provider_routes, "_committed_view", live_view)
 
     async def fake_openrouter_endpoint_payload(_model_id: str):
         return OPENROUTER_ENDPOINT_PAYLOAD

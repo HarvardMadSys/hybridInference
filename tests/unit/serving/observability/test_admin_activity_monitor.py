@@ -22,6 +22,12 @@ from serving.admin.admin_activity_monitor import (
     dangerous_findings,
     new_address_findings,
 )
+from serving.config import app_config
+from serving.config.app_config_registry import static_entries
+from serving.config.runtime_settings import (
+    RUNTIME_SETTINGS_REGISTRY,
+    runtime_setting_security_relevant,
+)
 from serving.observability.alert_config import AdminActivity, alert_config_from_data
 from serving.observability.alerts import (
     _STATE_TRANSITIONS,
@@ -29,6 +35,7 @@ from serving.observability.alerts import (
     reset_transition_state,
 )
 from serving.storage.base import ADMIN_EMAILS_PROMOTION
+from tests.fixtures.app_config_store import FakeAppConfigStore
 
 AT = datetime(2026, 11, 28, 13, 5, tzinfo=UTC)
 ROOT = "user:root"
@@ -154,6 +161,25 @@ def test_each_account_and_address_is_its_own_finding() -> None:
     ]
 
 
+def test_sign_ins_and_actions_are_listed_before_failed_attempts() -> None:
+    findings = new_address_findings(
+        [
+            _sign_in("192.0.2.50", outcome="failure"),
+            _sign_in("192.0.2.51", outcome="failure", minutes=1),
+            _sign_in("192.0.2.53", minutes=3),
+        ],
+        [_action("192.0.2.52", "delete_user", minutes=2)],
+        {},
+    )
+
+    assert [finding.text.split(":")[0] for finding in findings] == [
+        "root@example.org from 192.0.2.52",
+        "root@example.org from 192.0.2.53",
+        "root@example.org from 192.0.2.50",
+        "root@example.org from 192.0.2.51",
+    ]
+
+
 # --- dangerous actions ----------------------------------------------------------
 
 
@@ -246,11 +272,47 @@ def test_giving_back_an_account_with_a_privileged_role_is_dangerous(
             {"key": "API_KEY_PEPPER", "changed": True},
             "changed the setting API_KEY_PEPPER",
         ),
-        ("config.update", {"key": "MODEL_CATALOG", "old_value": 1, "new_value": 2}, None),
+        # Where a model's requests, and the provider's keys with them, are sent.
+        ("config.update", {"key": "MODEL_CATALOG"}, "changed the setting MODEL_CATALOG"),
+        ("config.reset", {"key": "MINIMAX_BASE_URL"}, "reset the setting MINIMAX_BASE_URL"),
+        ("config.update", {"key": "LOG_LEVEL", "old_value": 1, "new_value": 2}, None),
+        ("settings.update", {"key": "auto_mode_enabled"}, None),
     ],
 )
-def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, description) -> None:
+async def test_changing_a_sensitive_or_secret_setting_is_dangerous(
+    action, details, description
+) -> None:
+    await app_config.load(FakeAppConfigStore())
+
     assert dangerous_description(action, details) == description
+
+
+async def test_a_change_of_a_setting_is_dangerous_when_it_needs_confirming() -> None:
+    """One rule decides both, so no setting is guarded and yet left out of the card."""
+    await app_config.load(FakeAppConfigStore())
+
+    for entry in static_entries():
+        reported = dangerous_description("config.update", {"key": entry.key}) is not None
+        assert reported == app_config.security_relevant(entry.key), entry.key
+    for key in RUNTIME_SETTINGS_REGISTRY:
+        reported = dangerous_description("settings.update", {"key": key}) is not None
+        assert reported == runtime_setting_security_relevant(key), key
+
+
+@pytest.mark.parametrize(
+    ("action", "description"),
+    [
+        ("batch.files.download", "downloaded a batch file"),
+        ("batch.results.read", "read a batch's results"),
+        ("batch.results.download", "downloaded a batch's results"),
+        ("set_provider_key_min_role", "changed which roles a provider key serves"),
+        ("set_provider_env_key_min_role", "changed which roles a provider key serves"),
+        ("signup_domain.add", "added a domain to the signup allowlist"),
+        ("signup_domain.remove", "removed a domain from the signup allowlist"),
+    ],
+)
+def test_batch_data_key_roles_and_the_signup_allowlist_are_on_the_card(action, description) -> None:
+    assert dangerous_description(action, {}) == description
 
 
 @pytest.mark.parametrize(
@@ -375,6 +437,27 @@ def test_changing_who_may_use_a_model_is_dangerous(action, details, description)
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "confirmation.refused",
+            {"action": "Exporting secret values", "status": 400},
+            "tried a guarded change: Exporting secret values",
+        ),
+        # A route save audits its refused confirmation as the check it did not make.
+        (
+            "routing.provider_routes.verify",
+            {"model_id": "m", "confirmation_refused": True},
+            "pointed a route at a new target",
+        ),
+        ("routing.provider_routes.verify", {"model_id": "m", "error": "Provider said no"}, None),
+    ],
+)
+def test_a_refused_confirmation_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None
@@ -417,6 +500,48 @@ def test_dangerous_findings_read_as_who_did_what_from_where() -> None:
         "root@example.org permanently deleted an account (u1@example.org) "
         "from 203.0.113.9 at 2026-11-28 13:10 UTC",
     ]
+
+
+def test_a_refused_confirmation_names_its_account_once() -> None:
+    [finding] = dangerous_findings(
+        [
+            {
+                "at": AT,
+                "action": "confirmation.refused",
+                "actor_label": "root@example.org",
+                "ip": "203.0.113.9",
+                "target_label": "u1@example.org",
+                "success": False,
+                "details": {"action": "Giving u1@example.org the admin role", "status": 400},
+            }
+        ]
+    )
+
+    assert finding.text == (
+        "root@example.org tried a guarded change: Giving u1@example.org the admin role, refused, "
+        "from 203.0.113.9 at 2026-11-28 13:05 UTC"
+    )
+
+
+def test_a_finding_names_an_account_whose_name_is_a_word_of_it() -> None:
+    [finding] = dangerous_findings(
+        [
+            {
+                "at": AT,
+                "action": "update_user",
+                "actor_label": "root@example.org",
+                "ip": "203.0.113.9",
+                "target_label": "admin",
+                "success": True,
+                "details": {"values": {"status": "suspended"}, "role": "admin"},
+            }
+        ]
+    )
+
+    assert finding.text == (
+        "root@example.org suspended an administrator account (admin) "
+        "from 203.0.113.9 at 2026-11-28 13:05 UTC"
+    )
 
 
 def test_admin_emails_giving_an_account_the_admin_role_is_named_without_an_address() -> None:

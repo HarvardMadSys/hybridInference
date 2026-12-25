@@ -1,9 +1,6 @@
 """Optional phone registration, login, and explicit account binding."""
 
-import asyncio
 import secrets
-import time
-from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
@@ -15,7 +12,6 @@ from serving.auth import research_consent
 from serving.auth.browser_sessions import (
     complete_sign_in,
     email_verification_required,
-    hash_refresh_token,
     identity_unverified,
     login_response,
     prepare_sign_in,
@@ -56,7 +52,6 @@ from serving.utils.email import (
 )
 from serving.utils.jwt import (
     create_access_token,
-    create_refresh_token,
     generate_session_id,
     generate_ulid,
     get_refresh_token_expire_days,
@@ -72,14 +67,6 @@ from serving.utils.turnstile import verify_turnstile_token
 router = APIRouter(prefix="/phone")
 logger = get_logger(__name__)
 
-# How long recent code sends took, the provider's call included. A request
-# that sends nothing -- a login code for a number with no account, a signup
-# code for one that has an account -- waits as long as one of them, so the
-# time to answer does not tell whether a number is registered.
-_recent_send_seconds: deque[float] = deque(maxlen=32)
-# Before any send has been timed.
-_DEFAULT_SEND_SECONDS = 0.3
-
 
 def _limit_key(request: Request) -> str | None:
     """The client address the code quotas count by: an IPv6 address by its /64.
@@ -91,12 +78,6 @@ def _limit_key(request: Request) -> str | None:
     """
     client = get_client_ip_info(request)
     return normalize_ip_bucket(client.client_ip) if client.resolved else None
-
-
-async def _wait_like_a_send() -> None:
-    await asyncio.sleep(
-        secrets.choice(_recent_send_seconds) if _recent_send_seconds else _DEFAULT_SEND_SECONDS
-    )
 
 
 def _require_enabled(op_store) -> None:
@@ -121,6 +102,15 @@ async def _require_signup() -> None:
         raise HTTPException(
             403, "Public signup is currently disabled. Please contact administrator."
         )
+
+
+def _sign_in_account(user: dict | None) -> str | None:
+    """The account a login code for *user*'s number is for.
+
+    None when the account is deleted, as for a number without one: the two are
+    counted and answered alike, so an answer does not tell them apart.
+    """
+    return user["id"] if user and user["status"] != "deleted" else None
 
 
 async def verify_phone_code(
@@ -155,11 +145,36 @@ async def verify_phone_code(
         raise HTTPException(400, "Invalid or expired verification code.")
 
 
+async def _send_reserved_code(op_store, challenge_id: str, phone: str, code: str) -> str | None:
+    """Text a reserved code and make it usable; what went wrong, or None once it is."""
+    try:
+        sent = await run_in_threadpool(send_verification_sms, phone, code)
+    except Exception:
+        # The provider may expose credentials or OTP values in exceptions.
+        sent = False
+    if not sent:
+        await op_store.invalidate_phone_code(challenge_id)
+        return "Could not send verification code. Please try again later."
+    if not await op_store.activate_phone_code(challenge_id):
+        return "Verification code expired. Please request another code."
+    return None
+
+
 @router.post("/code", response_model=PhoneCodeResponse)
 async def send_phone_code(
-    request: Request, body: PhoneCodeRequest, op_store=Depends(get_operational_store)
+    request: Request,
+    body: PhoneCodeRequest,
+    background_tasks: BackgroundTasks,
+    op_store=Depends(get_operational_store),
 ) -> PhoneCodeResponse:
-    """Send a purpose-bound code after policy, captcha, and durable quota checks."""
+    """Send a purpose-bound code after policy, captcha, and durable quota checks.
+
+    A number to sign in, sign up or bind with may be anyone's: the request is
+    answered before the provider is asked, so neither a wait nor a refusal
+    tells whether the number has an account. A text that was not sent is
+    reported to the operator (:func:`send_verification_sms`). A code to the
+    account's own number is waited for, and answers 503 when it was not sent.
+    """
     _require_enabled(op_store)
     user_id = None
     if body.purpose == "signup":
@@ -171,9 +186,19 @@ async def send_phone_code(
     if not await verify_turnstile_token(body.turnstile_token, client_ip):
         raise HTTPException(400, "Captcha verification failed")
 
+    answer = PhoneCodeResponse(
+        message="If this phone number is eligible, a verification code has been sent.",
+        retry_after=settings.sms_otp_send_cooldown_seconds,
+    )
     existing_user = await op_store.get_user_by_phone(body.phone)
-    if body.purpose == "login" and existing_user:
-        user_id = existing_user["id"]
+    if body.purpose in OWNER_PURPOSES and not (
+        existing_user and existing_user["id"] == user_id and existing_user.get("phone_verified")
+    ):
+        # Only the number verified on this very account can confirm its owner.
+        # Any other number's allowance is not this account's to use.
+        return answer
+    if body.purpose == "login":
+        user_id = _sign_in_account(existing_user)
     code = f"{secrets.randbelow(1_000_000):06d}"
     challenge_id = generate_ulid()
     # A resolved client has its own address quota. Unresolved ones share a
@@ -212,36 +237,20 @@ async def send_phone_code(
 
     eligible = True
     if body.purpose == "login":
-        eligible = bool(existing_user)
+        eligible = user_id is not None
     elif body.purpose == "signup":
         eligible = existing_user is None
-    elif body.purpose in OWNER_PURPOSES:
-        # Only the number verified on this very account can confirm its owner.
-        eligible = bool(
-            existing_user and existing_user["id"] == user_id and existing_user.get("phone_verified")
-        )
     elif existing_user and existing_user["id"] != user_id:
         eligible = False
-    if eligible:
-        started = time.monotonic()
-        try:
-            sent = await run_in_threadpool(send_verification_sms, body.phone, code)
-        except Exception:
-            # The provider may expose credentials or OTP values in exceptions.
-            sent = False
-        if not sent:
-            await op_store.invalidate_phone_code(challenge_id)
-            raise HTTPException(503, "Could not send verification code. Please try again later.")
-        _recent_send_seconds.append(time.monotonic() - started)
-        if not await op_store.activate_phone_code(challenge_id):
-            raise HTTPException(503, "Verification code expired. Please request another code.")
+    if body.purpose in OWNER_PURPOSES:
+        problem = await _send_reserved_code(op_store, challenge_id, body.phone, code)
+        if problem:
+            raise HTTPException(503, problem)
+    elif eligible:
+        background_tasks.add_task(_send_reserved_code, op_store, challenge_id, body.phone, code)
     else:
-        await op_store.invalidate_phone_code(challenge_id)
-        await _wait_like_a_send()
-    return PhoneCodeResponse(
-        message="If this phone number is eligible, a verification code has been sent.",
-        retry_after=settings.sms_otp_send_cooldown_seconds,
-    )
+        background_tasks.add_task(op_store.invalidate_phone_code, challenge_id)
+    return answer
 
 
 @router.post("/signup", response_model=PhoneSignupResponse, status_code=201)
@@ -356,7 +365,7 @@ async def phone_login(
             logger.warning("Phone login event could not be recorded (outcome=%s).", outcome)
 
     try:
-        await verify_phone_code(request, body, "login", op_store, user["id"] if user else None)
+        await verify_phone_code(request, body, "login", op_store, _sign_in_account(user))
     except HTTPException as exc:
         if exc.status_code != 429:
             await record("failure", "invalid_code")
@@ -399,7 +408,7 @@ async def phone_login(
         raise
     user_role = user.get("role") or "free"
     sid = generate_session_id()
-    token, jti = create_access_token(
+    token = create_access_token(
         user_id=user["id"],
         email=user.get("email"),
         session_id=sid,
@@ -413,9 +422,6 @@ async def phone_login(
         phone=body.phone,
         ip=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
-        # The browser's cookie names its browser session, never this one.
-        refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        jti=jti,
         sid=sid,
         expires_at=datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()),
     )

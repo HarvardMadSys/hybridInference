@@ -95,7 +95,7 @@ def _sample_rss_mb(pid: int) -> float | None:
             ["ps", "-o", "rss=", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True
         ).strip()
         return round(int(out) / 1024.0, 2) if out else None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -119,33 +119,76 @@ class _RssPoller:
 
     def stop(
         self, *, win_start: float | None = None, win_end: float | None = None
-    ) -> dict[str, float]:
+    ) -> dict[str, float | int]:
         self._stop.set()
         self._thread.join(timeout=2.0)
         if (val := _sample_rss_mb(self._pid)) is not None:
             self._samples.append((time.monotonic() - self._start_mono, val))
         if not self._samples:
-            return {"avg_mb": 0.0, "peak_mb": 0.0, "end_mb": 0.0, "all_peak_mb": 0.0}
+            return {
+                "avg_mb": 0.0,
+                "peak_mb": 0.0,
+                "end_mb": 0.0,
+                "all_peak_mb": 0.0,
+                "steady_sample_count": 0,
+                "sample_count": 0,
+            }
         all_v = [v for _, v in self._samples]
         win_v = (
             [v for ts, v in self._samples if win_start <= ts <= win_end]
             if (win_start is not None and win_end is not None)
             else all_v
         )
-        win_v = win_v or all_v
+        steady_count = len(win_v)
+        effective_v = win_v or all_v
         return {
-            "avg_mb": round(sum(win_v) / len(win_v), 2),
-            "peak_mb": round(max(win_v), 2),
+            "avg_mb": round(sum(effective_v) / len(effective_v), 2),
+            "peak_mb": round(max(effective_v), 2),
             "end_mb": round(all_v[-1], 2),
             "all_peak_mb": round(max(all_v), 2),
+            "steady_sample_count": steady_count,
+            "sample_count": len(all_v),
         }
+
+    def timeline(self) -> list[dict[str, float]]:
+        """Return timestamped RSS samples captured while polling."""
+        return [{"elapsed_s": round(ts, 3), "rss_mb": val} for ts, val in self._samples]
+
+
+def _engine_build_ldflags(engine_src: Path = GO_ENGINE_SRC, repo_root: Path = REPO_ROOT) -> str:
+    h = hashlib.sha256()
+    with engine_src.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    src_sha = h.hexdigest()
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=str(repo_root), text=True
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=str(repo_root), text=True
+            ).strip()
+        )
+        git_commit = f"{commit}{'-dirty' if dirty else ''}"
+    except (OSError, subprocess.SubprocessError):
+        git_commit = "unknown"
+    build_ver = f"{git_commit}+{src_sha[:12]}"
+    return (
+        f"-X main.engineBuildVersion={build_ver} "
+        f"-X main.engineSourceSHA256={src_sha} "
+        f"-X main.engineGitCommit={git_commit}"
+    )
 
 
 def compile_go_engine(dst_dir: Path) -> Path:
-    """Compile the self-contained Go mock+load engine into *dst_dir*."""
+    """Compile the self-contained Go mock+load engine into *dst_dir* with provenance ldflags."""
     binary = dst_dir / "gateway_bench_engine"
+    ldflags = _engine_build_ldflags()
     subprocess.run(
-        ["go", "build", "-o", str(binary), str(GO_ENGINE_SRC)], check=True, cwd=str(REPO_ROOT)
+        ["go", "build", "-ldflags", ldflags, "-o", str(binary), str(GO_ENGINE_SRC)],
+        check=True,
+        cwd=str(REPO_ROOT),
     )
     return binary
 
@@ -191,6 +234,10 @@ async def _seed_db(
     fault_models: bool = False,
     stream_usage: bool = False,
     single_project: bool = False,
+    db_host: str | None = None,
+    db_port: int | None = None,
+    db_user: str | None = None,
+    db_password: str | None = None,
 ) -> None:
     import asyncpg
 
@@ -212,10 +259,10 @@ async def _seed_db(
     _ = get_settings()
 
     pool = await asyncpg.create_pool(
-        host=BENCH_DB_HOST,
-        port=BENCH_DB_PORT,
-        user=BENCH_DB_USER,
-        password=BENCH_DB_PASSWORD,
+        host=db_host or BENCH_DB_HOST,
+        port=BENCH_DB_PORT if db_port is None else db_port,
+        user=db_user or BENCH_DB_USER,
+        password=BENCH_DB_PASSWORD if db_password is None else db_password,
         database=db_name,
         min_size=1,
         max_size=4,
@@ -381,20 +428,33 @@ def _start_mock(
         stdout=subprocess.DEVNULL,
         stderr=sys.stderr,
     )
-    deadline = time.monotonic() + 15.0
-    while not addr_file.exists() or not addr_file.read_text(encoding="utf-8").strip():
-        if proc.poll() is not None:
-            raise RuntimeError(f"mock provider exited early ({proc.returncode})")
-        if time.monotonic() > deadline:
-            raise TimeoutError("mock provider did not write addr-file")
-        time.sleep(0.05)
-    url = f"http://{addr_file.read_text(encoding='utf-8').strip()}"
-    _wait_http_ok(f"{url}/health", proc=proc)
+    try:
+        deadline = time.monotonic() + 15.0
+        while not addr_file.exists() or not addr_file.read_text(encoding="utf-8").strip():
+            if proc.poll() is not None:
+                raise RuntimeError(f"mock provider exited early ({proc.returncode})")
+            if time.monotonic() > deadline:
+                raise TimeoutError("mock provider did not write addr-file")
+            time.sleep(0.05)
+        url = f"http://{addr_file.read_text(encoding='utf-8').strip()}"
+        _wait_http_ok(f"{url}/health", proc=proc)
+    except BaseException:
+        _terminate(proc)
+        raise
     return proc, url
 
 
 def _start_gateway(
-    tmpdir: Path, db_name: str, api_key_secret: str, jwt_secret: str, args: argparse.Namespace
+    tmpdir: Path,
+    db_name: str,
+    api_key_secret: str,
+    jwt_secret: str,
+    args: argparse.Namespace,
+    *,
+    db_host: str | None = None,
+    db_port: int | None = None,
+    db_user: str | None = None,
+    db_password: str | None = None,
 ) -> tuple[subprocess.Popen[Any], str, dict[str, Any]]:
     from tests.fixtures.postgres import FENCE_SECRET
 
@@ -403,11 +463,11 @@ def _start_gateway(
     gw_env = {
         **os.environ,
         "DB_ENABLED": "true",
-        "DB_HOST": BENCH_DB_HOST,
-        "DB_PORT": str(BENCH_DB_PORT),
+        "DB_HOST": db_host or BENCH_DB_HOST,
+        "DB_PORT": str(BENCH_DB_PORT if db_port is None else db_port),
         "DB_NAME": db_name,
-        "DB_USER": BENCH_DB_USER,
-        "DB_PASSWORD": BENCH_DB_PASSWORD,
+        "DB_USER": db_user or BENCH_DB_USER,
+        "DB_PASSWORD": BENCH_DB_PASSWORD if db_password is None else db_password,
         "USER_AUTH_ENABLED": "true",
         "API_KEY_SECRET": api_key_secret,
         "JWT_SECRET_KEY": jwt_secret,
@@ -430,10 +490,10 @@ def _start_gateway(
         args.http,
         *(["--disable-gc"] if args.disable_gc else []),
     ]
+    if getattr(args, "request_pool", None):
+        cmd.extend(["--request-pool", str(args.request_pool)])
     if getattr(args, "request_probe", None):
-        cmd.extend(
-            ["--request-probe", args.request_probe, "--request-pool", str(args.request_pool)]
-        )
+        cmd.extend(["--request-probe", args.request_probe])
     log_path = tmpdir / "gateway.log"
     with log_path.open("w", encoding="utf-8") as fh:
         proc = subprocess.Popen(
@@ -441,9 +501,10 @@ def _start_gateway(
         )
         try:
             _wait_http_ok(f"{gw_url}/health", timeout_sec=60.0, proc=proc)
-        except Exception:
+            runtime = _http_json(f"{gw_url}/__bench__/telemetry").get("runtime") or {}
+        except BaseException:
+            _terminate(proc)
             fh.flush()
-            raise RuntimeError(
-                f"gateway failed to boot:\n{log_path.read_text(encoding='utf-8')[-2000:]}"
-            ) from None
-    return proc, gw_url, (_http_json(f"{gw_url}/__bench__/telemetry").get("runtime") or {})
+            tail = log_path.read_text(encoding="utf-8")[-2000:] if log_path.exists() else ""
+            raise RuntimeError(f"gateway failed to boot:\n{tail}") from None
+    return proc, gw_url, runtime

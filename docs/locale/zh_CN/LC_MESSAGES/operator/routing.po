@@ -282,8 +282,9 @@ msgstr ""
 #: ../operator/routing.md:111
 msgid ""
 "One failing client can't open a circuit for everyone. Callers are told "
-"apart by affinity key (API key, inference grant or anonymous address):"
-msgstr "一个出错的客户端无法为所有人打开熔断器。调用方按亲和键（API key、推理授权或匿名地址）区分："
+"apart by account, whichever of its API keys or inference grants they use,"
+" and anonymous clients by address:"
+msgstr "一个出错的客户端无法为所有人打开熔断器。调用方按账号区分，无论使用该账号的哪个 API key 或推理授权；匿名客户端按地址区分："
 
 #: ../operator/routing.md:114
 msgid ""
@@ -1483,15 +1484,17 @@ msgid ""
 "Reservations apply immediately. New keys accept `min_role` on `POST "
 "/admin/provider-keys`. Environment reservations survive the key leaving "
 "rotation, and the most restrictive one wins for a credential configured "
-"twice. They work only through the key pool (`openai_compat`, "
-"`openrouter`, and single-key routes once reserved); the `anthropic`, "
-"`claude` and `gemini` adapters ignore them, so gate those models with "
-"`required_role`."
+"twice. When you disable or delete its database key, the environment key "
+"stays in use and takes over the reservation. Reservations work only "
+"through the key pool (`openai_compat`, `openrouter`, and single-key "
+"routes once reserved); the `anthropic`, `claude` and `gemini` adapters "
+"ignore them, so gate those models with `required_role`."
 msgstr ""
 "预留立即生效。新 key 可以在 `POST /admin/provider-keys` 中带上 `min_role`。环境变量的预留在 key "
-"退出轮换后仍然保留；同一凭据配置了两次时，以最严格的预留为准。预留只通过 key "
-"池生效（`openai_compat`、`openrouter`，以及设置预留后的单 key 路由）；`anthropic`、`claude` 和"
-" `gemini` adapter 会忽略预留，所以这些模型请用 `required_role` 来限制。"
+"退出轮换后仍然保留；同一凭据配置了两次时，以最严格的预留为准。停用或删除其中的数据库 key 后，环境变量中的 key "
+"会继续使用，并沿用该预留。预留只通过 key 池生效（`openai_compat`、`openrouter`，以及设置预留后的单 key "
+"路由）；`anthropic`、`claude` 和 `gemini` adapter 会忽略预留，所以这些模型请用 "
+"`required_role` 来限制。"
 
 #: ../operator/routing.md:501
 msgid ""
@@ -1501,6 +1504,15 @@ msgid ""
 msgstr ""
 "`POST /admin/provider-keys/remove-env`（请求体与禁用相同）彻底删除一个环境变量 key：它清空包含该 key"
 " 的设置项，并在重新配置之前拒绝再启用它。"
+
+#: ../operator/routing.md:690
+msgid ""
+"Adding the same key in the Keys tab creates a database key with its own "
+"`min_role`. The environment key stays removed, so no request uses the "
+"credential once that database key is disabled or deleted."
+msgstr ""
+"在 Keys 标签页中添加同一个 key，会创建一个有自己 `min_role` 的数据库 key。环境变量 key "
+"仍保持删除状态，所以这个数据库 key 被停用或删除后，不会再有请求使用该凭据。"
 
 #: ../operator/routing.md:505
 #, python-brace-format
@@ -1519,6 +1531,15 @@ msgid ""
 "It returns 409 if a route would be left with no key; disable the key or "
 "add another first."
 msgstr "如果会有路由因此没有 key，它返回 409；请先停用这个 key 或添加另一个 key。"
+
+#: ../operator/routing.md:696
+msgid ""
+"Restoring a [backup](configuration.md#backup-and-restore) from before the"
+" removal brings the key back. The preview names the key, and an "
+"administrator has to confirm the restore."
+msgstr ""
+"恢复一份在删除之前生成的[备份](configuration.md#backup-and-restore)会让该 key 重新生效。预览会列出这个"
+" key，并且必须由管理员确认恢复。"
 
 #: ../operator/routing.md:512
 msgid "Auto models"
@@ -1582,9 +1603,9 @@ msgid ""
 " when the request sets none)."
 msgstr "该模型不接受候选的 `reasoning_effort`（只在请求自己没有设置时才应用）。"
 
-#: ../operator/routing.md:764
-msgid "**Reasoning defaults.** Auto applies a candidate's effort only when the caller leaves reasoning unspecified. For example, setting `chat_template_kwargs.enable_thinking` to `false` in Chat or `reasoning.effort` to `none` in Responses prevents Auto from adding an effort. Messages requests with explicit reasoning controls also skip the small-budget reroute. Conflicting controls return HTTP 400. A Messages route with only native Anthropic endpoints can pass through disabled thinking alongside `output_config.effort`."
-msgstr "**推理默认值**。只有调用方未指定推理行为时，Auto 才会应用候选模型的默认推理档位。例如，在 Chat 中将 `chat_template_kwargs.enable_thinking` 设为 `false`，或在 Responses 中将 `reasoning.effort` 设为 `none`，Auto 就不会再添加推理档位。显式指定推理行为的 Messages 请求也会跳过小预算重路由。相互冲突的推理参数会返回 HTTP 400。如果 Messages 路由只包含原生 Anthropic 端点，则可以同时透传关闭思考的指令和 `output_config.effort`。"
+#: ../operator/routing.md:768
+msgid "**Reasoning defaults.** Auto applies a candidate's effort only when the caller leaves reasoning unspecified. For example, setting `chat_template_kwargs.enable_thinking` to `false` in Chat or `reasoning.effort` to `none` in Responses prevents Auto from adding an effort. Messages requests with explicit reasoning controls also skip the small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking alongside `output_config.effort`, which Claude Code sends, is no conflict in Messages: a native Anthropic endpoint gets both as sent, and for any other endpoint the request counts as thinking off and its effort is left out."
+msgstr "**推理默认值**。只有调用方未指定推理行为时，Auto 才会应用候选模型的默认推理档位。例如，在 Chat 中将 `chat_template_kwargs.enable_thinking` 设为 `false`，或在 Responses 中将 `reasoning.effort` 设为 `none`，Auto 就不会再添加推理档位。显式指定推理行为的 Messages 请求也会跳过小预算重路由。相互冲突的推理参数会返回 HTTP 400。在 Messages 中，关闭思考的指令可以与 `output_config.effort` 同时出现（Claude Code 会这样发送），这不算冲突：原生 Anthropic 端点会原样收到两者；对于其他端点，该请求按关闭思考处理，其中的推理档位会被去掉。"
 
 #: ../operator/routing.md:581
 msgid ""

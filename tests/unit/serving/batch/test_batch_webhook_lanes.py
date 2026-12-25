@@ -9,12 +9,15 @@ contract; ``deliver`` is replaced by a stand-in that takes as long as told.
 from __future__ import annotations
 
 import asyncio
+import socket
+import threading
 import time
 from collections import Counter
 from typing import Any
 
 import pytest
 
+from serving.adapters import remote_media
 from serving.batch import webhooks
 
 
@@ -151,6 +154,27 @@ async def test_a_receiver_that_keeps_failing_slowly_is_held_back(monkeypatch):
     assert slow.held(time.monotonic()) == ["tarpit"]
     assert sum(event["status"] == "pending" for event in outbox.events) == 2
     assert outbox.claims[-1] == ["tarpit"]
+
+
+async def test_a_receiver_whose_name_nobody_answers_for_is_held_back(monkeypatch):
+    """Its lookup is given up on well before the request's timeout."""
+    monkeypatch.setattr(remote_media, "_DNS_TIMEOUT_S", 0.05)
+    answer = threading.Event()
+
+    def getaddrinfo(*_args: Any, **_kwargs: Any) -> Any:
+        answer.wait(10)
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    slow = webhooks._SlowReceivers()
+    outbox = Outbox()
+    outbox.add("silent", webhooks.SLOW_STREAK + 1)
+    try:
+        assert await _run(outbox, slow=slow) == webhooks.SLOW_STREAK
+    finally:
+        answer.set()
+
+    assert slow.held(time.monotonic()) == ["silent"]
 
 
 def test_a_hold_grows_with_each_slow_failure_and_any_other_outcome_ends_it():

@@ -260,6 +260,37 @@ async def test_wrong_passwords_count_against_the_sign_in_limits(client, console_
     assert limited.status_code == 429
 
 
+async def test_each_refused_confirmation_is_audited_without_the_password(
+    client, console_admin, refused_confirmations
+):
+    for password in ["guess"] * 5 + [PASSWORD]:
+        await client.patch(
+            "/admin/settings/log_full_payload", json={"value": True, "password": password}
+        )
+
+    assert [call.kwargs for call in refused_confirmations.await_args_list] == [
+        {
+            "action": "confirmation.refused",
+            "actor": AuditActor.admin("u-admin", "127.0.0.1"),
+            "target": None,
+            "details": {"action": "Changing log_full_payload", "status": status},
+            "success": False,
+        }
+        for status in [400] * 5 + [429]
+    ]
+
+
+async def test_the_admin_tokens_refused_confirmation_is_audited(client, refused_confirmations):
+    await client.patch(
+        "/admin/settings", headers=ADMIN_TOKEN, json={"values": {"signup_enabled": True}}
+    )
+
+    [refused] = [call.kwargs for call in refused_confirmations.await_args_list]
+    assert (refused["action"], refused["success"]) == ("confirmation.refused", False)
+    assert refused["actor"].type == "admin_token"
+    assert refused["details"] == {"action": "Changing signup_enabled", "status": 403}
+
+
 async def test_a_refused_value_spends_no_password_attempt(client, op_store, console_admin):
     for _ in range(10):
         response = await client.patch(
@@ -286,7 +317,7 @@ async def test_an_authenticator_code_confirms_and_the_password_is_not_asked(
 
 
 async def test_a_session_that_owes_a_code_is_asked_for_one(
-    client, op_store, console_admin, monkeypatch
+    client, op_store, console_admin, monkeypatch, refused_confirmations
 ):
     async def owes_code(request, store, *, action):
         raise TwoFactorRequiredError("stale", action)
@@ -300,6 +331,8 @@ async def test_a_session_that_owes_a_code_is_asked_for_one(
     assert response.status_code == 403
     assert response.json()["error_code"] == "TWO_FACTOR_REQUIRED"
     op_store.set_setting.assert_not_awaited()
+    # Asking is the console's ordinary way to a confirmation, not a refusal.
+    refused_confirmations.assert_not_awaited()
 
 
 async def test_a_single_sign_on_account_confirms_with_a_fresh_sign_in_of_this_session(
@@ -440,6 +473,20 @@ async def test_a_batch_stores_quotas_given_in_the_ledger_currency_in_usd(
     assert op_store.rows["analytics_growth_rate_enabled"]["value"] == "True"
     quota = response.json()["settings"][0]
     assert (quota["currency"], quota["amount"]) == ("CNY", 40.0)
+
+
+@pytest.mark.parametrize("stored", ["", "nan"])
+async def test_a_quota_that_does_not_read_is_listed_without_an_amount(
+    client, op_store, console_admin, cny_ledger, stored
+):
+    op_store.rows["user_daily_quota_free"] = {"value": stored, "value_type": "float"}
+
+    response = await client.get("/admin/settings")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["settings"]}
+    assert items["user_daily_quota_free"]["amount"] is None
+    assert items["user_daily_quota_pro"]["amount"] == 800.0
 
 
 async def test_a_batch_in_a_stale_currency_writes_nothing_and_spends_no_password(

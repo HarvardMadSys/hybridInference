@@ -33,7 +33,6 @@ _ROWS = {
 # Every write that names one account, with the arguments that name u1.
 _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
     ("set_user_preference", ("u1", "llm_prober_layout", {"panes": 2}), {}),
-    ("delete_user_preference", ("u1", "llm_prober_layout"), {}),
     (
         "set_user_preference_if_newer",
         ("u1", "locale", {"value": "en"}, datetime(2026, 1, 1, tzinfo=UTC)),

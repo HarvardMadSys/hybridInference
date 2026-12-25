@@ -571,6 +571,7 @@ async def test_a_referer_is_logged_without_its_query(caplog):
         ("null", "null"),
         ("/relative/path?q=1#f", "/relative/path"),
         ("http://[::1/broken?token=t", "http://[::1/broken"),
+        ("http://user:made-up@[::1/broken", "[::1/broken"),
     ],
 )
 def test_what_an_address_keeps(value, expected):

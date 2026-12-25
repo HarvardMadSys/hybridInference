@@ -130,11 +130,11 @@ msgstr ""
 #: ../operator/adding-models.md:45
 msgid ""
 "Use an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` doesn't reserve. A"
-" reserved id reaches that application's users regardless of role, and "
-"nobody else can call it, admins included."
+" reserved id reaches that application's users regardless of role, so they "
+"could call the model before it passes."
 msgstr ""
 "使用 `API_KEY_AUTHORIZATION_RESERVED_MODELS` 没有保留的 id。被保留的 id "
-"无论角色如何都会对该应用的用户开放，而其他人都无法调用它，管理员也不例外。"
+"无论角色如何都会对该应用的用户开放，所以模型还没通过测试，他们就能调用它。"
 
 #: ../operator/adding-models.md:48
 msgid ""
@@ -1088,15 +1088,16 @@ msgid ""
 "minute cache write, and no price depends on prompt length. So the native "
 "Anthropic adapter refuses anything Anthropic bills higher, such as a one-"
 "hour cache or fast mode ([What the Gateway Refuses](../user/claude-code-"
-"setup.md#what-the-gateway-refuses)). A provider that bills long prompts "
-"at a higher rate is still charged at these prices, so enter its long-"
-"prompt rate, or long prompts cost you more than the gateway charges for "
-"them."
+"setup.md#what-the-gateway-refuses)), and an OpenAI-compatible route "
+"refuses a one-hour cache marker in a chat request. A provider that bills "
+"long prompts at a higher rate is still charged at these prices, so enter "
+"its long-prompt rate, or long prompts cost you more than the gateway "
+"charges for them."
 msgstr ""
 "请求按其路由的 `pricing` 计费：每种 token 一个价格，与请求要求什么无关。`input_cache_writes` "
 "是五分钟缓存写入的价格，没有任何价格随提示词长度变化。因此原生 Anthropic adapter 会拒绝 Anthropic "
 "计费更高的任何内容，例如一小时缓存或 fast 模式（[网关会拒绝什么](../user/claude-code-setup.md#what-"
-"the-gateway-refuses)）。对长提示词收取更高费率的 provider "
+"the-gateway-refuses)），OpenAI 兼容路由也会拒绝聊天请求中的一小时缓存标记。对长提示词收取更高费率的 provider "
 "仍按这些价格计费，所以请填写它的长提示词费率，否则长提示词让你付出的成本会高于网关收取的费用。"
 
 #: ../operator/adding-models.md:323
@@ -1810,10 +1811,14 @@ msgstr ""
 
 #: ../operator/adding-models.md:647
 msgid ""
-"402 and 403 don't count by themselves, but in an `api_keys:` pool they "
-"rotate and then mute the key, so an account out of credit soon opens the "
-"circuit."
-msgstr "402 和 403 本身不计入熔断，但在 `api_keys:` 池中会轮换并随后停用该 key，所以余额耗尽的账户很快会让熔断器打开。"
+"402 and 403 don't count against the circuit. Providers also use them to "
+"refuse a single request, so in an `api_keys:` pool the request tries the "
+"other keys, and a key is muted for that caller alone until a second caller"
+" has been refused too. When the account is out of credit, the route answers"
+" 429 until a mute ends."
+msgstr ""
+"402 和 403 不计入熔断。provider 也会用它们拒绝单个请求，所以在 `api_keys:` 池中，请求会改试其他 "
+"key；在第二个调用方也被拒绝之前，该 key 只对这一个调用方暂时停用。账户余额耗尽时，路由会返回 429，直到停用结束。"
 
 #: ../operator/adding-models.md:649
 msgid "403 doesn't page, because providers also use it to refuse single requests."
@@ -1848,8 +1853,12 @@ msgid "`x-opencode-session`, which Go requires. It stays the same for a whole co
 msgstr "`x-opencode-session`，Go 要求提供它。它在整个对话中保持不变：由调用方和客户端声明的会话算出的摘要；客户端没有声明会话时，改用对话的开头。客户端自己的会话 id 不会被发送。"
 
 #: ../operator/adding-models.md
-msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves. A `User-Agent` in the route's `extra_headers` replaces it."
-msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。路由的 `extra_headers` 中的 `User-Agent` 会替换它。"
+msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves."
+msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。"
+
+#: ../operator/adding-models.md
+msgid "It sends both to any OpenAI-compatible route on `opencode.ai`, so Go also works as a custom provider added in **Admin → Routing → Providers**. A custom provider has no quota card."
+msgstr "网关会向 `opencode.ai` 上的任何 OpenAI 兼容路由发送这两者，因此 Go 也可以作为在 **Admin → Routing → Providers** 中添加的自定义 provider 使用。自定义 provider 没有配额卡片。"
 
 #: ../operator/adding-models.md
 msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that."

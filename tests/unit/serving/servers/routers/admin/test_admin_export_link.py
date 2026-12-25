@@ -78,6 +78,7 @@ class _Log:
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
         conn = MagicMock()
         conn.fetch = self._fetch
+        conn.execute = AsyncMock()
         acquired = MagicMock()
         acquired.__aenter__ = AsyncMock(return_value=conn)
         acquired.__aexit__ = AsyncMock(return_value=None)
@@ -86,6 +87,8 @@ class _Log:
 
     async def _fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.queries.append((sql, params))
+        if "FROM users WHERE" in sql:  # the accounts the user filter names
+            return [{"id": "user-1"}]
         if self.delay:
             await asyncio.sleep(self.delay)
         return next(self._pages, [])
@@ -134,7 +137,7 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 def _admin_session() -> dict[str, str]:
-    token, _jti = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
+    token = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
     return _bearer(token)
 
 

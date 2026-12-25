@@ -45,7 +45,19 @@ msgstr ""
 "把以下内容加入 `~/.claude/settings.json`（Windows 上是 "
 "`%USERPROFILE%\\.claude\\settings.json`）："
 
-#: ../user/claude-code-setup.md:22
+#: ../user/claude-code-setup.md:23
+msgid ""
+"Keep the blank `ANTHROPIC_API_KEY`. Without it, Claude Code also sends "
+"the gateway any Anthropic key that your shell exports. If this file "
+"already holds an Anthropic key, save a copy somewhere else first. If it "
+"sets `apiKeyHelper`, remove it: Claude Code would send the gateway that "
+"key too."
+msgstr ""
+"请保留空的 `ANTHROPIC_API_KEY`。没有它，Claude Code 还会把你的 shell 导出的 Anthropic key "
+"一并发送给网关。如果这个文件里已经有 Anthropic key，请先把它另存一份。如果文件设置了 "
+"`apiKeyHelper`，请删除它，否则 Claude Code 也会把它提供的 key 发送给网关。"
+
+#: ../user/claude-code-setup.md:28
 msgid ""
 "Claude Code then calls `/anthropic/v1/messages` and "
 "`/anthropic/v1/messages/count_tokens` (also served at `/v1/messages`). "
@@ -717,12 +729,15 @@ msgstr "先检查网关健康状况，再考虑调大超时"
 msgid "Uninstall"
 msgstr "卸载"
 
-#: ../user/claude-code-setup.md:240
+#: ../user/claude-code-setup.md:246
 msgid ""
-"Remove `model`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and any "
-"`ANTHROPIC_DEFAULT_*_MODEL` keys from `~/.claude/settings.json` to go "
-"back to Anthropic."
+"Remove `model`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, "
+"`ANTHROPIC_API_KEY` and any `ANTHROPIC_DEFAULT_*_MODEL` keys from "
+"`~/.claude/settings.json` to go back to Anthropic. A blank "
+"`ANTHROPIC_API_KEY` left behind would switch off an Anthropic key that "
+"your shell exports."
 msgstr ""
 "要切回 Anthropic，请从 `~/.claude/settings.json` 中删除 "
-"`model`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 以及所有 "
-"`ANTHROPIC_DEFAULT_*_MODEL` 键。"
+"`model`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY` 以及所有 "
+"`ANTHROPIC_DEFAULT_*_MODEL` 键。如果留下空的 `ANTHROPIC_API_KEY`，你的 shell 导出的 Anthropic "
+"key 就不会生效。"

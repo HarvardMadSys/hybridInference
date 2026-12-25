@@ -7,14 +7,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient, Response
 
+from migrations import COMPAT_TABLE, VERSION_TABLE
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config import app_config, live, nimbus_routes, revisions
-from serving.config.app_config_store import AppConfigStore
+from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.offload_routes import OffloadRouteResolver, offload_route_setting_key
 from serving.config.routing_sync import RoutingSynchronizer
@@ -26,8 +28,8 @@ from serving.routing_runtime import (
     specs as runtime_specs,
 )
 from serving.routing_runtime.errors import BaseUrlNotResolvedError
+from serving.routing_runtime.refresh import _reload_effective_route_state
 from serving.servers import bootstrap
-from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
     nimbus,
@@ -45,7 +47,11 @@ from tests.fixtures import migrations as mig, postgres
 from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
 
-pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.dbtest,
+    pytest.mark.asyncio(loop_scope="module"),
+]
 MODEL = "qwen3-8b"
 CLOUD = "http://127.0.0.1:9001/v1"
 ENGINE = "http://127.0.0.1:30000/v1"
@@ -106,8 +112,56 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     return services
 
 
-@pytest.fixture
-async def workers(monkeypatch, tmp_path):
+_PRESERVED_TABLES = frozenset(
+    {
+        "alembic_version",
+        VERSION_TABLE,
+        COMPAT_TABLE,
+        "admin_view_state",
+        "spend_accounting",
+    }
+)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def _nimbus_database():
+    """Create one migrated database per module; per-test isolation uses TRUNCATE."""
+    async with mig.migrated_database() as db:
+        pool = await postgres.create_pool(database=db, min_size=1, max_size=6)
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+                )
+            tables = sorted(
+                row["tablename"] for row in rows if row["tablename"] not in _PRESERVED_TABLES
+            )
+            truncate_sql = (
+                "TRUNCATE TABLE "
+                + ", ".join(f'"{name}"' for name in tables)
+                + " RESTART IDENTITY CASCADE"
+            )
+            yield pool, truncate_sql
+        finally:
+            await pool.close()
+
+
+async def _reset_database(pool, truncate_sql: str) -> None:
+    """Restore the shared module database to the exact post-migration empty state."""
+    async with pool.acquire() as conn:
+        await conn.execute(truncate_sql)
+        # app_config's BEFORE TRUNCATE trigger bumps config_source_revisions;
+        # reset and re-seed the two baseline counter rows cleanly afterwards.
+        await conn.execute("DELETE FROM config_source_revisions")
+        await conn.execute(
+            "INSERT INTO config_source_revisions (source, epoch, revision, contracts) VALUES "
+            "('app_config', substr(md5(random()::text || clock_timestamp()::text), 1, 16), 0, '{}'::jsonb), "
+            "('routing', substr(md5(random()::text || clock_timestamp()::text), 1, 16), 0, '{}'::jsonb)"
+        )
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def workers(_nimbus_database, monkeypatch, tmp_path):
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("JWT_SECRET_KEY", "test-nimbus-worker-jwt-secret" * 2)
     monkeypatch.setenv("NIMBUS_RUNTIME_DIR", str(tmp_path))
@@ -116,24 +170,23 @@ async def workers(monkeypatch, tmp_path):
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     get_settings.cache_clear()
     dynamic_keys.reset()
-    async with mig.migrated_database() as db:
-        pool = await postgres.create_pool(database=db, min_size=1, max_size=6)
-        monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
-        store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
-        processes = []
-        try:
-            await _seed(store)
-            for _ in range(2):
-                processes.append(await _worker(pool, store))
-            yield processes, store, pool
-        finally:
-            for worker in processes:
-                for owner in list(worker.managed_routers):
-                    await owner.stop()
-            dynamic_keys.reset()
-            provider_registry.unregister_provider_definition(PROVIDER)
-            get_settings.cache_clear()
-            await pool.close()
+    pool, truncate_sql = _nimbus_database
+    await _reset_database(pool, truncate_sql)
+    monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
+    store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
+    processes = []
+    try:
+        await _seed(store)
+        for _ in range(2):
+            processes.append(await _worker(pool, store))
+        yield processes, store, pool
+    finally:
+        for worker in processes:
+            for owner in list(worker.managed_routers):
+                await owner.stop()
+        dynamic_keys.reset()
+        provider_registry.unregister_provider_definition(PROVIDER)
+        get_settings.cache_clear()
 
 
 async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_params(workers):
@@ -616,16 +669,16 @@ CANARY = f"{MODEL}:canary"
 OFFLOAD = '{"route_id":"qwen3-8b:canary","wait_seconds":1}'
 
 
-async def _add_canary(store, weight=1 / 99, api_key_id=None):
+async def _add_canary(store, weight=1 / 99, api_key_id=None, model_id=MODEL):
     await store.upsert_provider_route_candidate(
-        MODEL,
-        CANARY,
+        model_id,
+        f"{model_id}:canary",
         "on_demand",
         PROVIDER,
         None,
         "https://canary.example/v1",
         api_key_id,
-        MODEL,
+        model_id,
         None,
         None,
         weight,
@@ -909,9 +962,9 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
     started, done = asyncio.Event(), asyncio.Event()
     poll = None
 
-    async def tick(action, **kwargs):
+    async def reload():
         started.set()
-        await action()
+        await resolver.load_all()
 
     async def load():
         nonlocal poll
@@ -921,7 +974,7 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
             await done.wait()
         elif not started.is_set():
             if overlap == "poll":
-                poll = asyncio.create_task(bootstrap._refresh_offload_route_snapshots(resolver))
+                poll = asyncio.create_task(reload())
                 await asyncio.wait_for(started.wait(), timeout=5)
             else:
                 # An unrelated write can fence the in-flight reload, even with a poll lock.
@@ -929,7 +982,6 @@ async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
                 started.set()
         return rows
 
-    monkeypatch.setattr(bootstrap, "_run_periodic_refresh", tick)
     monkeypatch.setattr(store, "list_settings", load)
     try:
         applied = await observer.routing_sync.refresh()
@@ -1302,12 +1354,14 @@ async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, mo
             default_base_url="",
             model_ids=frozenset(["catalog-model"]),
         )
-        remove = AsyncMock(return_value=(1, 1))
         monkeypatch.setattr(
             provider_definitions, "_configured_provider_specs", lambda: {"sglang": spec}
         )
         monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
-        monkeypatch.setattr(provider_definitions, "_remove_provider_from_catalog", remove)
+        remove = AsyncMock(return_value=(1, 1, []))
+        monkeypatch.setattr(
+            provider_definitions, "_remove_provider_from_catalog_with_models", remove
+        )
         refused = await client.delete("/admin/provider-definitions/sglang")
         assert refused.status_code == 409, refused.text
         remove.assert_not_awaited()
@@ -1448,6 +1502,63 @@ async def test_a_model_is_not_removed_with_a_route_another_worker_joined(
     assert refused.status_code == 409, refused.text
     assert MODEL in reader.router.routes
     assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+async def test_a_model_is_not_removed_with_a_stored_route_this_process_could_not_build(
+    workers, missing_hosts
+):
+    """The route left out for its unresolved host is only seen in the write's own read."""
+    (_, reader), store, _ = workers
+    missing_hosts.add("canary.example")
+    await _add_canary(store, weight=1)
+    await reader.routing_sync.refresh()
+    entries = reader.router.routes[MODEL].adapters
+    assert [adapter.config.endpoint_id for adapter, _ in entries] == [f"{MODEL}:local-9001"]
+    async with _client(reader, provider_routes.router) as client:
+        path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
+        refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+async def test_a_catalog_model_stays_with_a_stored_route_this_process_could_not_build(
+    workers, missing_hosts, monkeypatch
+):
+    """The catalog is edited in the same transaction, so the refusal keeps the model there too."""
+    (_, reader), store, pool = workers
+    monkeypatch.setattr(provider_routes, "ask_then_confirm_administrator", AsyncMock())
+    model_id, endpoint_id = "catalog-model", "catalog-model:one"
+    base_url = "https://one.example/v1"
+    catalog = json.dumps(
+        {
+            "models": [
+                {"id": listed, "provider": "openai_compat", "base_url": base_url}
+                for listed in (model_id, "another-model")
+            ]
+        }
+    )
+    config = AppConfigStore(pool)
+    await config.write([ConfigRow("MODEL_CATALOG", catalog)])
+    await app_config.load(config, bootstrap=False)
+    app_config.attach(config)
+    adapter = _compat_adapter(
+        model_id=model_id,
+        provider="chutes",
+        endpoint_id=endpoint_id,
+        base_url=base_url,
+        provider_model_id="example",
+    )
+    reader.router.register_route(model_id, [(adapter, 1.0)])
+    reader.route_state_resolver = await bootstrap._attach_route_states(reader.router, store)
+    missing_hosts.add("canary.example")
+    await _add_canary(store, model_id=model_id)
+    async with _client(reader, provider_routes.router) as client:
+        path = f"/admin/routing/provider-route-removals/{model_id}/{endpoint_id}"
+        refused = await client.post(path)
+    assert refused.status_code == 409, refused.text
+    assert "another persisted route" in refused.text
+    assert model_id in reader.router.routes
+    assert (await config.fetch_all())["MODEL_CATALOG"].value == catalog
 
 
 @pytest.mark.parametrize("concurrent", [False, True])

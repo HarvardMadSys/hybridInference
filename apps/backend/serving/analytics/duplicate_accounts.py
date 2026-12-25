@@ -426,13 +426,19 @@ class DuplicateAccountScan:
                 self._add(a, b, "same_browser", value=together_since.timestamp())
 
     def _link_mailboxes(self, mailboxes: Iterable[tuple[str, Iterable[str]]]) -> None:
-        """Link the accounts whose email addresses reach one mailbox."""
+        """Link the accounts whose email addresses reach one mailbox.
+
+        Each to those that registered next (ids sort by time), as many as an
+        ordinary group has: that keeps a mailbox one group however many
+        accounts it holds, and its links grow with them, not with their square.
+        """
         for mailbox, user_ids in mailboxes:
             members = sorted({u for u in user_ids if self._linkable(u)})
             if len(members) < 2 or self.seen.isdisjoint(members):
                 continue
-            for a, b in combinations(members, 2):
-                self._add(a, b, "email_alias", mailbox)
+            for index, a in enumerate(members, start=1):
+                for b in members[index : index + MAX_GROUP_SIZE - 1]:
+                    self._add(a, b, "email_alias", mailbox)
 
     @property
     def candidates(self) -> set[str]:
@@ -783,7 +789,8 @@ _REQUESTS_SQL = f"""
 
 #: The browsers holding more than one account, one of them active in the window
 #: (``$1``). Not bound to the window otherwise: a row exists while the account
-#: is signed in there.
+#: is signed in there, and goes about a day after the browser's session ended
+#: (:mod:`serving.storage.session_retention`).
 _BROWSERS_SQL = """
     SELECT browser_session_id, user_id, added_at
     FROM browser_session_accounts
