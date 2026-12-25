@@ -1825,10 +1825,9 @@ async def initialize() -> AppServices:
 
     completions_logger = CompletionsLogger(log_store=log_store)
 
-    # PricingLookup + CostTracker — encapsulate the four pricing-lookup
-    # blocks and the ``_schedule_cost_increment`` helper that previously
-    # lived in completions.py. Both tolerate ``op_store=None``, so this is
-    # always safe to construct even when the operational store is offline.
+    # PricingLookup + CostTracker — look up a chat request's price and charge
+    # it. Both tolerate ``op_store=None``, so this is always safe to construct
+    # even when the operational store is offline.
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 
     pricing_lookup = PricingLookup(router=router)

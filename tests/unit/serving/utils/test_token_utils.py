@@ -281,6 +281,7 @@ class TestNormalizeUsageCacheTokens:
         (-1, 0),
         (math.nan, 0),
         (math.inf, 0),
+        pytest.param(10**400, 0, id="beyond-a-float"),
         (True, 0),
         ([3], 0),
     ],

@@ -1764,8 +1764,8 @@ def test_a_logged_row_is_charged_by_its_status_unless_told_otherwise(
     """A cut-off stream is billed whatever status it is logged with (499, 504)."""
     increments: list[dict] = []
     monkeypatch.setattr(
-        anthropic_messages,
-        "_schedule_messages_cost_increment",
+        anthropic_messages.spend_ledger,
+        "charge",
         lambda op_store, user_id, usage, pricing, **kw: increments.append(usage),
     )
     anthropic_messages._schedule_log_store_task(

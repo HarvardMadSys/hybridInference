@@ -46,7 +46,10 @@ def _read_count(value: Any) -> int | None:
             return None
     else:
         return None
-    if not math.isfinite(number) or number < 0:
+    try:
+        if not math.isfinite(number) or number < 0:
+            return None
+    except OverflowError:  # an integer beyond the range of a float
         return None
     return int(number)
 
