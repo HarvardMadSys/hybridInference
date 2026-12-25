@@ -165,7 +165,7 @@ from serving.servers.routers.routing_refusal import (
     unsupported_modality_refusal,
 )
 from serving.servers.routewise_compat import RouteWiseRouter
-from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
+from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser, WholeEvents
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
@@ -3969,8 +3969,6 @@ async def execute_messages(
             usage_reported = False
             # Whether the upstream has said that its message is complete.
             message_ended = False
-            # Whether the bytes sent so far stop inside a line.
-            inside_line = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
@@ -3978,6 +3976,10 @@ async def execute_messages(
             ttft_buffer = b""
             response_acc: dict | None = None
             sse_parser = _MessagesSSEParser()
+            # The client is sent whole events, so that a heartbeat, or the error
+            # that ends the stream, always stands between two of them.
+            whole_events = WholeEvents()
+            last_sent = time.monotonic()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
                 AnthropicStreamModelRenamer(auto_selection.requested)
@@ -4180,6 +4182,7 @@ async def execute_messages(
                                     break
                                 # Heartbeat so a slow stream isn't dropped by the client.
                                 yield b": keepalive\n\n"
+                                last_sent = time.monotonic()
                                 continue
                         idle_seconds = 0.0
                         # Anything off the queue -- a frame, the sentinel, an
@@ -4201,37 +4204,38 @@ async def execute_messages(
                             #
                             # Scoped to the sentinel on purpose. The idle-timeout
                             # break above and the ``raise item`` below leave a
-                            # genuinely partial event unparsed, which is right --
-                            # there the stream really did stop early.
+                            # genuinely partial event unparsed and unsent, which
+                            # is right -- there the stream really did stop early.
                             #
-                            # When the residue was a whole event, send the
-                            # delimiter on as well. Per the SSE spec a consumer
-                            # discards a pending event once it reaches end of
-                            # file, so these two bytes are the difference
+                            # When the residue was a whole event, send it with
+                            # the delimiter that it lacks. Per the SSE spec a
+                            # consumer discards a pending event once it reaches
+                            # end of file, so these two bytes are the difference
                             # between the client dispatching that event and
                             # dropping it -- and without them this surface would
                             # credit the endpoint and log response content that
                             # a compliant client never observed. The delimiter
                             # carries no content, so completing the frame cannot
-                            # alter what the upstream said; a client that had
-                            # already dispatched the event just sees a trailing
-                            # blank line, which SSE ignores. A truncated residue
+                            # alter what the upstream said. A truncated residue
                             # gets neither the credit nor the delimiter, so it
-                            # is never dressed up as a complete answer.
-                            if _account_events(sse_parser.flush()):
-                                tail = renamer.feed(b"\n\n") if renamer is not None else b"\n\n"
-                                if tail:
-                                    inside_line = False
-                                    yield tail
-                            if not (message_ended or stream_failed or reader_task.cancelled()):
+                            # is never dressed up as a complete answer: after
+                            # the message has ended it goes out as it came,
+                            # before that not at all.
+                            complete = _account_events(sse_parser.flush())
+                            ended = message_ended or stream_failed or reader_task.cancelled()
+                            if complete or ended:
+                                residue = whole_events.flush() + (b"\n\n" if complete else b"")
+                                if renamer is not None:
+                                    residue = renamer.feed(residue)
+                                if residue:
+                                    yield residue
+                            if not ended:
                                 # A clean close is no proof that the message is
                                 # complete: a failure, as in the adapters that
                                 # translate their upstream's stream. A
                                 # cancellation from inside the upstream ends
                                 # here too (``pump_stream``), and is none.
                                 raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
-                            if renamer is not None and (held := renamer.flush()):
-                                yield held
                             break
                         if isinstance(item, Exception):
                             if (
@@ -4259,14 +4263,18 @@ async def execute_messages(
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
                         _account_events(sse_parser.feed(chunk))
+                        chunk = whole_events.feed(chunk)
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
-                            if stream_failed:
-                                chunk += renamer.flush()
                         if chunk:
                             sent_frames = True
-                            inside_line = not chunk.endswith(b"\n")
                             yield chunk
+                            last_sent = time.monotonic()
+                        elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                            # A long event is still arriving, and each read of
+                            # it has started the heartbeat's timer again.
+                            yield b": keepalive\n\n"
+                            last_sent = time.monotonic()
                         if stream_failed:
                             # The error event ends the message. Reading on could
                             # only fail a second time, as a dropped connection
@@ -4390,10 +4398,9 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                # A body cut inside a line: end the line, or the event is read
-                # as the rest of it.
-                line_end = b"\n" if inside_line else b""
-                yield line_end + _error_frame("api_error", stream_error_message)
+                # The line end is for a body that is no event stream: it was
+                # passed on as it came and may stop inside a line.
+                yield b"\n" + _error_frame("api_error", stream_error_message)
             except (asyncio.CancelledError, GeneratorExit):
                 if stream_failed:
                     # Failed before the client left: it keeps that status.
