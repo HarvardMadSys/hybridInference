@@ -455,8 +455,12 @@ msgid "a `provider_route_states` row that disables or removes the route"
 msgstr "一条禁用或移除该路由的 `provider_route_states` 记录"
 
 #: ../operator/routing.md
-msgid "admin console → routing (enable or restore the route)"
-msgstr "管理控制台 → 路由（启用或恢复该路由）"
+msgid ""
+"Enable a disabled route in Admin → Routing. For a removed catalog route, "
+"use the [provider-route-removals API](#api-endpoints)."
+msgstr ""
+"在 Admin → Routing 中重新启用已停用的路由。要恢复已删除的目录路由，"
+"请使用 [provider-route-removals API](#api-endpoints)。"
 
 #: ../operator/routing.md
 msgid "`routing_yaml`"
