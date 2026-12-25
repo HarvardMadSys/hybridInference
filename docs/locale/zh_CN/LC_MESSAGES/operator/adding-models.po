@@ -130,11 +130,11 @@ msgstr ""
 #: ../operator/adding-models.md:45
 msgid ""
 "Use an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` doesn't reserve. A"
-" reserved id reaches that application's users regardless of role, and "
-"nobody else can call it, admins included."
+" reserved id reaches that application's users regardless of role, so they "
+"could call the model before it passes."
 msgstr ""
 "使用 `API_KEY_AUTHORIZATION_RESERVED_MODELS` 没有保留的 id。被保留的 id "
-"无论角色如何都会对该应用的用户开放，而其他人都无法调用它，管理员也不例外。"
+"无论角色如何都会对该应用的用户开放，所以模型还没通过测试，他们就能调用它。"
 
 #: ../operator/adding-models.md:48
 msgid ""

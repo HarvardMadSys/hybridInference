@@ -204,7 +204,7 @@ def _parse(raw: str) -> dict[str, frozenset[str]]:
                 "reserved_model_without_application",
                 extra={
                     "reason": f"{ENV_RESERVED_MODELS} reserves {model!r} for no application; "
-                    "no caller can use it"
+                    "only administrators can use it"
                 },
             )
     return {model: frozenset(applications) for model, applications in reserved.items()}

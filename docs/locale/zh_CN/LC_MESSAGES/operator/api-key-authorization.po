@@ -105,11 +105,11 @@ msgid ""
 "isn't the scheme's default. The model is its canonical id, and aliases "
 "follow their model. To reserve a model for several applications, give it "
 "one entry each. An entry with no application, which only an environment "
-"value can contain, keeps the model from everyone."
+"value can contain, keeps the model from everyone but administrators."
 msgstr ""
 "应用以它回调的主机名表示，和授权确认页面显示的以及它的 key 的命名一致：`app.example.org`；如果端口不是该协议的默认端口，则为"
 " `localhost:3000` 这样的形式。模型用它的规范 "
-"id，别名跟随其模型。要把一个模型保留给多个应用，每个应用各写一项。没有写应用的一项（只有环境变量的值里才可能出现）会让所有人都用不了这个模型。"
+"id，别名跟随其模型。要把一个模型保留给多个应用，每个应用各写一项。没有写应用的一项（只有环境变量的值里才可能出现）会让管理员以外的所有人都用不了这个模型。"
 
 #: ../operator/api-key-authorization.md:50
 msgid ""

@@ -45,7 +45,7 @@ keys are named: `app.example.org`, or `localhost:3000` when the port isn't the
 scheme's default. The model is its canonical id, and aliases follow their
 model. To reserve a model for several applications, give it one entry each. An
 entry with no application, which only an environment value can contain, keeps
-the model from everyone.
+the model from everyone but administrators.
 
 Then give the application a secret in
 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, a comma-separated list of
