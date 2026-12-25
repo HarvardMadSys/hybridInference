@@ -8,7 +8,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from routing.routewise.candidates import QuotaPolicy, QuotaSource
-from routing.routewise.quota import ProviderQuotaSnapshotStore, QuotaPool
+from routing.routewise.quota import (
+    ProviderQuotaReport,
+    ProviderQuotaSnapshotStore,
+    QuotaPool,
+    QuotaUsageWindow,
+)
+from serving.admin import provider_quotas
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
 
 
@@ -263,3 +269,154 @@ async def test_exhausted_snapshot_cannot_be_consumed() -> None:
     assert store.consume(source) is True
     assert store.consume(source) is False
     assert store.get(source).remaining == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_refresh_with_provider_quota_report_and_resolver() -> None:
+    reset_at = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+    registered: dict[str, object] = {}
+
+    async def fetch_chutes() -> list[ProviderQuotaReport]:
+        return [
+            ProviderQuotaReport(
+                name="chutes",
+                ok=True,
+                usages=(
+                    QuotaUsageWindow(
+                        label="Daily requests",
+                        unit="requests",
+                        used=25.0,
+                        limit=200.0,
+                        reset_at=reset_at,
+                    ),
+                ),
+            )
+        ]
+
+    store = ProviderQuotaSnapshotStore(resolver=lambda provider: registered.get(provider))
+    source = _store_source()
+
+    await store.refresh_once([source])
+    assert store.get(source) is None
+
+    registered["chutes"] = fetch_chutes
+    await store.refresh_once([source])
+    snapshot = store.get(source)
+    assert snapshot is not None
+    assert snapshot.used == 25.0
+    assert snapshot.limit == 200.0
+    assert snapshot.remaining == 175
+    assert snapshot.reset_at == reset_at
+
+
+@pytest.mark.unit
+def test_store_without_resolver_or_fetchers_returns_no_fetcher() -> None:
+    store = ProviderQuotaSnapshotStore()
+    assert store._fetcher_for("chutes") is None
+
+
+@pytest.mark.unit
+def test_explicit_fetchers_take_precedence_over_resolver() -> None:
+    async def explicit() -> list[ProviderQuotaReport]:
+        return []
+
+    async def from_resolver() -> list[ProviderQuotaReport]:
+        return []
+
+    store = ProviderQuotaSnapshotStore(
+        fetchers={"chutes": explicit},
+        resolver=lambda _provider: from_resolver,
+    )
+    assert store._fetcher_for("chutes") is explicit
+    assert store._fetcher_for("other") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_resolve_serving_quota_fetcher_adapts_admin_results() -> None:
+    reset_at = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+    calls: list[tuple[object, object]] = []
+
+    async def admin_fetch(operational_store=None, services=None) -> list[ProviderQuotaResult]:
+        calls.append((operational_store, services))
+        return [
+            ProviderQuotaResult(
+                name="chutes",
+                display_name="Chutes",
+                key_configured=True,
+                key_masked="***",
+                fetched_at=datetime.now(UTC),
+                ok=True,
+                error=None,
+                usages=[
+                    ProviderQuotaUsage(
+                        label="Daily requests",
+                        used=12.0,
+                        limit=100.0,
+                        unit="requests",
+                        reset_at=reset_at,
+                    )
+                ],
+            )
+        ]
+
+    provider_quotas.reset_quota_fetchers()
+    try:
+        assert provider_quotas.resolve_serving_quota_fetcher("chutes") is None
+
+        provider_quotas.register_quota_fetcher("chutes", "Chutes", admin_fetch)
+        fetcher = provider_quotas.resolve_serving_quota_fetcher("chutes")
+        assert fetcher is not None
+
+        reports = await fetcher()
+        assert calls == [(None, None)]
+        assert reports == [
+            ProviderQuotaReport(
+                name="chutes",
+                ok=True,
+                usages=(
+                    QuotaUsageWindow(
+                        label="Daily requests",
+                        unit="requests",
+                        used=12.0,
+                        limit=100.0,
+                        reset_at=reset_at,
+                    ),
+                ),
+            )
+        ]
+
+        store = ProviderQuotaSnapshotStore(resolver=provider_quotas.resolve_serving_quota_fetcher)
+        await store.refresh_once([_store_source()])
+        snapshot = store.get(_store_source())
+        assert snapshot is not None
+        assert snapshot.used == 12.0
+        assert snapshot.limit == 100.0
+        assert snapshot.reset_at == reset_at
+    finally:
+        provider_quotas.reset_quota_fetchers()
+
+
+@pytest.mark.unit
+def test_quota_fetcher_resolver_threads_through_build_router() -> None:
+    from routing.dependencies import RouterBuildDependencies
+    from routing.endpoint_health import EndpointHealthRegistry
+    from routing.strategies import build_router
+
+    def resolver(_provider: str):
+        return None
+
+    deps = RouterBuildDependencies(
+        health_registry=EndpointHealthRegistry(),
+        quota_fetcher_resolver=resolver,
+    )
+    rw = build_router("routewise", {}, dependencies=deps)
+    assert rw.quota_snapshots._resolver is resolver
+
+    nimbus = build_router(
+        "nimbus",
+        {"cloud_ttft": {"fixed_ms": 100.0, "per_input_token_ms": 0.1}, "routewise": {}},
+        dependencies=deps,
+    )
+    assert nimbus._quota_fetcher_resolver is resolver

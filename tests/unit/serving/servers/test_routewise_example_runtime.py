@@ -230,7 +230,11 @@ class TestRouteWiseExampleQuotaSourceChain:
 
         # The router's own pools, not a hand-built stand-in: this is the object
         # that decides at route time whether the quota leg is eligible.
-        router = RouteWiseRouter(route_table=fixed, config=RouteWiseConfig())
+        router = RouteWiseRouter(
+            route_table=fixed,
+            config=RouteWiseConfig(),
+            quota_fetcher_resolver=provider_quotas.resolve_serving_quota_fetcher,
+        )
         pool_id = route["quota_pool"]
         assert pool_id in router.quota_pools, (
             f"the router built no quota pool for {pool_id!r}: {sorted(router.quota_pools)}"

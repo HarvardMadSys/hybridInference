@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
 
     from routing.routers import FixedRouter, RoutingObservation
+    from routing.routewise.quota import QuotaFetcherResolver
     from routing.routewise.router import RouteWiseRouter
     from routing.strategies.nimbus import CloudTtft, NimbusParams
 
@@ -393,11 +394,13 @@ class NimbusRouter:
         params: NimbusParams,
         health_registry: Any = None,
         dispatch_gate: Any = None,
+        quota_fetcher_resolver: QuotaFetcherResolver | None = None,
         runtime_state: Any = None,
         stage_runtime_state: bool = False,
     ) -> None:
         self._health_registry = health_registry
         self._dispatch_gate = dispatch_gate
+        self._quota_fetcher_resolver = quota_fetcher_resolver
         self._runtime_state = runtime_state
         self._stage_runtime_state = bool(stage_runtime_state)
         self._params = params
@@ -513,6 +516,7 @@ class NimbusRouter:
             RouterBuildDependencies(
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
+                quota_fetcher_resolver=self._quota_fetcher_resolver,
             )
             if self._health_registry is not None
             else None
@@ -529,6 +533,7 @@ class NimbusRouter:
                 params=validated_rw,
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
+                quota_fetcher_resolver=self._quota_fetcher_resolver,
                 runtime_state=self._runtime_state,
                 stage_runtime_state=self._stage_runtime_state,
             )
@@ -539,6 +544,13 @@ class NimbusRouter:
             )
             if self._dispatch_gate is not None and getattr(router, "dispatch_gate", None) is None:
                 router.dispatch_gate = self._dispatch_gate
+            if (
+                self._quota_fetcher_resolver is not None
+                and getattr(router, "_quota_fetcher_resolver", None) is None
+            ):
+                router._quota_fetcher_resolver = self._quota_fetcher_resolver
+                if getattr(router.quota_snapshots, "_resolver", None) is None:
+                    router.quota_snapshots._resolver = self._quota_fetcher_resolver
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,

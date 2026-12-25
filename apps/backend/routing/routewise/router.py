@@ -108,7 +108,7 @@ from .hedging import HedgedAdapter
 from .latency import ProviderProfile
 from .lp import LPCandidate, LPSolution, solve_cost_budgeted_mean_ttft
 from .predictor import BucketMeanOutputPredictor, BucketMeanPrediction
-from .quota import ProviderQuotaSnapshotStore, QuotaPool
+from .quota import ProviderQuotaSnapshotStore, QuotaFetcherResolver, QuotaPool
 
 logger = get_logger(__name__)
 
@@ -597,6 +597,7 @@ class RouteWiseRouter:
         health_registry: EndpointHealthRegistry | None = None,
         *,
         dispatch_gate: Any | None = None,
+        quota_fetcher_resolver: QuotaFetcherResolver | None = None,
         runtime_state: RouteWiseRuntimeState | None = None,
         stage_runtime_state: bool = False,
     ) -> None:
@@ -604,6 +605,7 @@ class RouteWiseRouter:
             health_registry if health_registry is not None else EndpointHealthRegistry()
         )
         self._dispatch_gate = dispatch_gate
+        self._quota_fetcher_resolver = quota_fetcher_resolver
         self._staged_runtime_state = bool(stage_runtime_state)
         self._staged_concurrency_limits: dict[str, int] = {}
         self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
@@ -659,7 +661,7 @@ class RouteWiseRouter:
             runtime_state = RouteWiseRuntimeState(
                 predictor=predictor,
                 envelope=envelope,
-                quota_snapshots=ProviderQuotaSnapshotStore(),
+                quota_snapshots=ProviderQuotaSnapshotStore(resolver=quota_fetcher_resolver),
                 active_owner=None if self._staged_runtime_state else self,
             )
         elif not self._staged_runtime_state:
