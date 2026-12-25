@@ -14,7 +14,7 @@ rejection logs stay coherent across role changes.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
@@ -262,9 +262,9 @@ class UserConcurrencyLimiter:
 # Dependency lives at the bottom of the module so it can reference the
 # limiter class defined above.
 
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from fastapi import Depends, HTTPException, Request
 from starlette.requests import ClientDisconnect
@@ -293,11 +293,20 @@ from .deps import (
 from .request_body import decode_json_body
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
 
     from serving.routing_runtime.view import PublishedModelView, ReadOnlyRoutingSnapshot
+    from serving.spend_ledger import SpendCheck
 
 _ModelViewLookup = Callable[[str], "PublishedModelView | None"]
+
+
+def _request_services(request: Any) -> Any | None:
+    """Return ``request.app.state.services`` when present without failing on bare scopes."""
+    scope = getattr(request, "scope", None)
+    app = scope.get("app") if isinstance(scope, Mapping) else None
+    state = getattr(app, "state", None)
+    return getattr(state, "services", None)
 
 
 def _make_model_view_lookup(
@@ -512,7 +521,7 @@ async def _admit_spend(
     view_lookup = (
         model_view_lookup
         if (routing_snapshot is not None or model_view_lookup is not None)
-        else _make_model_view_lookup(getattr(request.app.state, "services", None), router)
+        else _make_model_view_lookup(_request_services(request), router)
     )
     resolved_candidates = (
         candidates
@@ -555,6 +564,18 @@ async def _admit_spend(
         raise HTTPException(
             status_code=401, detail="This account is no longer available."
         ) from None
+    if (
+        existing_reservation is not None
+        and reservation is not None
+        and reservation is not existing_reservation
+    ):
+        if getattr(reservation, "charge", None) is None:
+            current_ctx = req_ctx.get()
+            if current_ctx.get(req_ctx.SPEND_RESERVATION) is existing_reservation:
+                updated_ctx = dict(current_ctx)
+                updated_ctx.pop(req_ctx.SPEND_RESERVATION, None)
+                req_ctx.set(updated_ctx)
+        existing_reservation.release()
     if reservation is not None and getattr(reservation, "charge", None) is not None:
         req_ctx.update({req_ctx.SPEND_RESERVATION: reservation})
     if refusal is not None:
@@ -606,7 +627,7 @@ async def _auto_candidates_with_scope(
     is detected before the spend reservation is finalized.
     """
     try:
-        services = getattr(request.app.state, "services", None)
+        services = _request_services(request)
         auto_mode = await auto_mode_for(model, services)
         if auto_mode is None or (
             router is None and routing_snapshot is None and model_view_lookup is None
@@ -712,7 +733,7 @@ async def _stored_conversation_size(request: Request, user: dict[str, Any]) -> i
     if not isinstance(response_id, str) or not response_id:
         return 0
     try:
-        store = getattr(getattr(request.app.state, "services", None), "responses_store", None)
+        store = getattr(_request_services(request), "responses_store", None)
         if store is None:
             return 0
         async with asyncio.timeout(STORED_SIZE_TIMEOUT_SEC):
@@ -1181,54 +1202,29 @@ def _rejection_prompt(request: Request) -> list[dict[str, Any]] | str:
         return ""
 
 
-async def enforce_user_concurrency(
+@asynccontextmanager
+async def admit_interactive_request(
     request: Request,
-    user: dict[str, Any] = Depends(verify_api_key),
-    limiter: UserConcurrencyLimiter | None = Depends(get_user_concurrency_limiter),
-    router: Any = Depends(get_router),
-    concurrency_resolver: Any = Depends(get_model_concurrency_resolver),
-    embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
-) -> AsyncGenerator[InteractiveAdmission, None]:
-    """Acquire a per-user concurrency slot or raise 429.
+    user: dict[str, Any],
+    *,
+    limiter: UserConcurrencyLimiter | None,
+    router: Any,
+    concurrency_resolver: Any,
+    embedding_adapters: dict[str, Any] | None,
+    operation: str = "request",
+    include_scoped_limits: bool = True,
+    warn_if_unconfigured_limiter: bool = True,
+    prepare_spend_check: Callable[[], Awaitable[SpendCheck | None]] | None = None,
+    reject_concurrency: Callable[[int, str, str | None], NoReturn] | None = None,
+) -> AsyncIterator[InteractiveAdmission]:
+    """Acquire interactive concurrency slots, interactive load, and converged spend reservation.
 
-    Models flagged as concurrency-exempt ("not limited by concurrency") do not
-    consume the user's normal role-based in-flight budget. Instead they draw on
-    a separate per-user budget capped at ``EXEMPT_MODEL_USER_CONCURRENCY_LIMIT``,
-    so a single user still cannot open unbounded concurrent requests against an
-    exempt model.
-
-    Uses ``yield`` so FastAPI runs the cleanup ``finally`` block after the
-    response (including streaming body) is fully sent, on exception, or
-    on client disconnect. For as long as the slot is held, the request is also
-    counted as interactive load on its model (:data:`INTERACTIVE_LOAD`), which
-    batch work on the model yields to, and its estimated cost is reserved
-    against the caller's quotas and key budgets (:func:`_admit_spend`). The
-    request's real cost is recorded before the response ends, so releasing
-    the reservation here leaves no moment in which it counts nowhere.
-
-    Yields the request's :class:`~serving.surfaces.context.InteractiveAdmission`,
-    through which the route's execution moves that count to the concrete model
-    once an auto model has been resolved. Acquiring and releasing stay here.
+    Shared by public API admission (:func:`enforce_user_concurrency`) and
+    console playground admission so both surfaces obey the same intake slot,
+    per-model exemption, bounded routing-version convergence loop, in-place
+    reservation replacement, and failure/cancellation cleanup semantics.
     """
-    # An exemption resolver needs the model before admission to choose its slot.
-    # Without one, acquire the normal slot first so a slow POST body is counted.
-    # FastAPI caches the parsed body for the handler later.
-    #
-    # Reading first is bounded: RequestBodyLimitMiddleware refuses a body over
-    # REQUEST_MAX_BODY_MB as its bytes arrive, before anything here parses it,
-    # and verify_api_key has already authenticated the caller. So a request
-    # costs at most one capped parse before admission -- no more than an
-    # admitted one may cost, with the exempt budget admitting 64 at once.
-    # Acquiring first would mean choosing the budget before the model is known:
-    # taking the normal slot would refuse an exempt-model request whenever the
-    # normal budget is full, which the exemption exists to allow, and taking
-    # an exempt slot would hold one for every request that turns out to be
-    # normal. Either changes who is admitted, so the order stays. What a caller
-    # may have read this way at once is its intake budget (_take_intake_slot),
-    # held until the request has its slot or its 429.
-    model_view_lookup = _make_model_view_lookup(
-        getattr(request.app.state, "services", None), router
-    )
+    model_view_lookup = _make_model_view_lookup(_request_services(request), router)
     parse_before_acquire = limiter is None or concurrency_resolver is not None
     model: str | None = None
     canonical: str | None = None
@@ -1237,6 +1233,12 @@ async def enforce_user_concurrency(
     held_user_max: int | None = None
     scoped_slots: list[str] = []
     reservation: Reservation | None = None
+
+    def _reject_429(limit: int, role_label: str, scope: str | None = None) -> NoReturn:
+        if reject_concurrency is not None:
+            reject_concurrency(limit, role_label, scope)
+        _reject_concurrency_429(request, user, limit=limit, role_label=role_label, scope=scope)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def _release_intake() -> None:
         nonlocal intake_key
@@ -1266,19 +1268,21 @@ async def enforce_user_concurrency(
             res.release()
 
     try:
-        role = user.get("role", "free") or "free"
+        role = str(user.get("role", "free") or "free")
         is_admin = bool(user.get("is_admin", False))
         tag_cap = tag_concurrency_cap(user)
-        scoped_acquired = False
+        scoped_acquired = not include_scoped_limits
         stored_bytes: int | None = None
-        check = spend_check_of(user)
 
         if limiter is None:
             # If the limiter isn't configured (e.g., misconfigured deployment),
             # fail open for per-user admission. Interactive load is independent and
             # remains visible to the batch worker, including a later auto retarget;
             # so is the cost reservation.
-            logger.warning("user_concurrency: limiter is None; passing request through unguarded")
+            if warn_if_unconfigured_limiter:
+                logger.warning(
+                    "user_concurrency: limiter is None; passing request through unguarded"
+                )
             model, canonical = await _request_model(
                 request,
                 router=router,
@@ -1297,31 +1301,33 @@ async def enforce_user_concurrency(
         else:
             # Without an exempt resolver, acquire the normal user and project slots
             # before reading the POST body so a slow body is still bounded by the cap.
-            normal_slot_key = user["user_id"]
+            normal_slot_key = str(user["user_id"])
             normal_max = user.get("max_concurrent_requests")
             granted, limit, role_label = await limiter.try_acquire(
                 normal_slot_key, role, is_admin, normal_max, tag_cap=tag_cap
             )
             if not granted:
-                _reject_concurrency_429(request, user, limit=limit, role_label=role_label)
+                _reject_429(limit, role_label)
             held_user_slot = normal_slot_key
             held_user_max = normal_max
-            for scope, scoped_key, capacity in scope_concurrency_limits(user):
-                s_granted, s_limit, _ = await limiter.try_acquire(
-                    scoped_key, role, is_admin, capacity
-                )
-                if not s_granted:
-                    _reject_concurrency_429(
-                        request, user, limit=s_limit, role_label=role, scope=scope
+            if include_scoped_limits:
+                for scope, scoped_key, capacity in scope_concurrency_limits(user):
+                    s_granted, s_limit, _ = await limiter.try_acquire(
+                        scoped_key, role, is_admin, capacity
                     )
-                scoped_slots.append(scoped_key)
-            scoped_acquired = True
+                    if not s_granted:
+                        _reject_429(s_limit, role, scope)
+                    scoped_slots.append(scoped_key)
+                scoped_acquired = True
             model, canonical = await _request_model(
                 request,
                 router=router,
                 embedding_adapters=embedding_adapters,
                 model_view_lookup=model_view_lookup,
             )
+
+        spend_check_prepared = prepare_spend_check is None
+        check: SpendCheck | None = spend_check_of(user) if spend_check_prepared else None
 
         converged = False
         for _pass in range(_MAX_ADMISSION_CONVERGENCE_PASSES):
@@ -1352,7 +1358,7 @@ async def enforce_user_concurrency(
                             )
                             if now_token != pass_token:
                                 continue
-                        _reject_concurrency_429(request, user, limit=limit, role_label=role_label)
+                        _reject_429(limit, role_label)
                     held_user_slot = target_slot_key
                     held_user_max = target_max
                 else:
@@ -1364,9 +1370,7 @@ async def enforce_user_concurrency(
                             scoped_key, role, is_admin, capacity
                         )
                         if not s_granted:
-                            _reject_concurrency_429(
-                                request, user, limit=s_limit, role_label=role, scope=scope
-                            )
+                            _reject_429(s_limit, role, scope)
                         scoped_slots.append(scoped_key)
                     scoped_acquired = True
 
@@ -1378,6 +1382,20 @@ async def enforce_user_concurrency(
                         model_view_lookup=model_view_lookup,
                     )
                     if mid_token != pass_token:
+                        continue
+
+            if not spend_check_prepared:
+                assert prepare_spend_check is not None
+                check = await prepare_spend_check()
+                spend_check_prepared = True
+                if model is not None:
+                    _, post_prepare_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if post_prepare_token != pass_token:
                         continue
 
             auto_candidates: list[str] | None = None
@@ -1430,6 +1448,7 @@ async def enforce_user_concurrency(
                     model=model,
                     router=router,
                     embedding_adapters=embedding_adapters,
+                    operation=operation,
                     model_view_lookup=model_view_lookup,
                     existing_reservation=reservation,
                     stored_bytes=stored_bytes,
@@ -1484,6 +1503,62 @@ async def enforce_user_concurrency(
                 "user_concurrency: release failed",
                 extra={"user_id": user.get("user_id")},
             )
+
+
+async def enforce_user_concurrency(
+    request: Request,
+    user: dict[str, Any] = Depends(verify_api_key),
+    limiter: UserConcurrencyLimiter | None = Depends(get_user_concurrency_limiter),
+    router: Any = Depends(get_router),
+    concurrency_resolver: Any = Depends(get_model_concurrency_resolver),
+    embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
+) -> AsyncGenerator[InteractiveAdmission, None]:
+    """Acquire a per-user concurrency slot or raise 429.
+
+    Models flagged as concurrency-exempt ("not limited by concurrency") do not
+    consume the user's normal role-based in-flight budget. Instead they draw on
+    a separate per-user budget capped at ``EXEMPT_MODEL_USER_CONCURRENCY_LIMIT``,
+    so a single user still cannot open unbounded concurrent requests against an
+    exempt model.
+
+    Uses ``yield`` so FastAPI runs the cleanup ``finally`` block after the
+    response (including streaming body) is fully sent, on exception, or
+    on client disconnect. For as long as the slot is held, the request is also
+    counted as interactive load on its model (:data:`INTERACTIVE_LOAD`), which
+    batch work on the model yields to, and its estimated cost is reserved
+    against the caller's quotas and key budgets (:func:`_admit_spend`). The
+    request's real cost is recorded before the response ends, so releasing
+    the reservation here leaves no moment in which it counts nowhere.
+
+    Yields the request's :class:`~serving.surfaces.context.InteractiveAdmission`,
+    through which the route's execution moves that count to the concrete model
+    once an auto model has been resolved. Acquiring and releasing stay here.
+    """
+    # An exemption resolver needs the model before admission to choose its slot.
+    # Without one, acquire the normal slot first so a slow POST body is counted.
+    # FastAPI caches the parsed body for the handler later.
+    #
+    # Reading first is bounded: RequestBodyLimitMiddleware refuses a body over
+    # REQUEST_MAX_BODY_MB as its bytes arrive, before anything here parses it,
+    # and verify_api_key has already authenticated the caller. So a request
+    # costs at most one capped parse before admission -- no more than an
+    # admitted one may cost, with the exempt budget admitting 64 at once.
+    # Acquiring first would mean choosing the budget before the model is known:
+    # taking the normal slot would refuse an exempt-model request whenever the
+    # normal budget is full, which the exemption exists to allow, and taking
+    # an exempt slot would hold one for every request that turns out to be
+    # normal. Either changes who is admitted, so the order stays. What a caller
+    # may have read this way at once is its intake budget (_take_intake_slot),
+    # held until the request has its slot or its 429.
+    async with admit_interactive_request(
+        request,
+        user,
+        limiter=limiter,
+        router=router,
+        concurrency_resolver=concurrency_resolver,
+        embedding_adapters=embedding_adapters,
+    ) as admission:
+        yield admission
 
 
 async def enforce_count_tokens_concurrency(

@@ -493,12 +493,17 @@ def _project_bundle(
             and callable(getattr(weight_res, "get_snapshot_for_model", None))
             else {}
         )
+        disabled_routes = policy.disabled_route_ids if policy is not None else frozenset()
+        allowed_routes = policy.allowed_route_ids if policy is not None else None
         zero_fenced = policy.zero_weight_endpoint_ids if policy is not None else frozenset()
         for ep in bundle.endpoints:
             eff_w = float(weight_snap.get(ep.spec.endpoint_id, ep.spec.weight))
+            route_id = ep.spec.route_id
             if (
                 ep.spec.disabled
                 or ep.adapter.config.provider in disabled_providers
+                or (disabled_routes and route_id in disabled_routes)
+                or (allowed_routes is not None and route_id and route_id not in allowed_routes)
                 or ep.spec.endpoint_id in zero_fenced
                 or eff_w <= 0.0
             ):
