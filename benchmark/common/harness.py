@@ -230,10 +230,11 @@ async def _seed_db(
     api_key_secret: str,
     jwt_secret: str,
     keys_path: Path,
-    price_per_million: str = "0.000001",
+    price_per_million: str = "1",
     fault_models: bool = False,
     stream_usage: bool = False,
     single_project: bool = False,
+    secondary_mock_url: str | None = None,
     db_host: str | None = None,
     db_port: int | None = None,
     db_user: str | None = None,
@@ -325,7 +326,7 @@ async def _seed_db(
                         {**route, "provider_model_id": "bench-primary", "weight": 0.999999},
                         {
                             **route,
-                            "base_url": mock_url + "/secondary",
+                            "base_url": secondary_mock_url or (mock_url + "/secondary"),
                             "provider_model_id": "bench-secondary",
                             "weight": 0.000001,
                         },
@@ -408,23 +409,34 @@ def _start_mock(
     engine_bin: Path, tmpdir: Path, args: argparse.Namespace
 ) -> tuple[subprocess.Popen[Any], str]:
     addr_file = tmpdir / "mock.addr"
+    sec_addr_file = tmpdir / "mock_secondary.addr"
+    cmd = [
+        str(engine_bin),
+        "mock",
+        "--addr",
+        "127.0.0.1:0",
+        "--addr-file",
+        str(addr_file),
+        "--ttft-ms",
+        str(args.ttft_ms),
+        "--frame-interval-ms",
+        str(args.frame_interval_ms),
+        "--frames",
+        str(args.frames),
+        "--expected-model",
+        BENCH_UPSTREAM_MODEL,
+    ]
+    if getattr(args, "cases", False):
+        cmd.extend(
+            [
+                "--secondary-addr",
+                "127.0.0.1:0",
+                "--secondary-addr-file",
+                str(sec_addr_file),
+            ]
+        )
     proc = subprocess.Popen(
-        [
-            str(engine_bin),
-            "mock",
-            "--addr",
-            "127.0.0.1:0",
-            "--addr-file",
-            str(addr_file),
-            "--ttft-ms",
-            str(args.ttft_ms),
-            "--frame-interval-ms",
-            str(args.frame_interval_ms),
-            "--frames",
-            str(args.frames),
-            "--expected-model",
-            BENCH_UPSTREAM_MODEL,
-        ],
+        cmd,
         stdout=subprocess.DEVNULL,
         stderr=sys.stderr,
     )
@@ -438,6 +450,18 @@ def _start_mock(
             time.sleep(0.05)
         url = f"http://{addr_file.read_text(encoding='utf-8').strip()}"
         _wait_http_ok(f"{url}/health", proc=proc)
+        if getattr(args, "cases", False):
+            while (
+                not sec_addr_file.exists() or not sec_addr_file.read_text(encoding="utf-8").strip()
+            ):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"mock provider exited early ({proc.returncode})")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("mock provider did not write secondary-addr-file")
+                time.sleep(0.05)
+            sec_url = f"http://{sec_addr_file.read_text(encoding='utf-8').strip()}"
+            _wait_http_ok(f"{sec_url}/health", proc=proc)
+            args._mock_secondary_url = sec_url
     except BaseException:
         _terminate(proc)
         raise

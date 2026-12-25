@@ -65,14 +65,46 @@ Each run directory contains:
   calibration summary, and copyable sanitized reproduction command.
 - `trial.json` (plus `trials/<trial_id>/trial.json`) — delivery metrics,
   per-worker stats, warmup idle RSS, steady-state RSS, incremental memory per
-  active stream (`null` when sampling conditions are insufficient), and layered
-  verdict (`valid`, `delivery_pass`, `accounted`, `target_pass`).
-- `timeline.ndjson` — timestamped RSS and probe samples.
+  active stream (`null` when sampling conditions are insufficient), separate
+  measurement/network-drain/backend-drain timings, per-request reconciliation
+  audit, streaming disconnect check (`passed` / `failed` / `skipped` /
+  `not_applicable`), and layered verdict (`valid`, `delivery_pass`, `accounted`,
+  `legacy_pass`, `target_pass`).
+- `timeline.ndjson` — timestamped RSS, load, and probe samples.
 - `histograms.json` — histogram bucket specification and summaries.
-- `summary.md` — human-readable summary table linked to each trial.
+- `summary.md` — human-readable summary table, reconciliation audit totals,
+  disconnect-check status, and failure reasons linked to each trial.
 
-`accounted` is `true` only when full reconciliation passes; unverified runs
-(including streaming runs without per-request reconciliation and throughput `no-log` mode) record `null`.
+### Request tracing, Mock attempts, pricing, and reconciliation
+
+Both streaming (`load`) and throughput (`requests` — short JSON and short
+streaming) emit a short, unique ASCII `bench_id` in the synthetic message tag,
+`X-Request-ID`, and `User-Agent`. The Go mock records every upstream arrival as
+an independent attempt event `(bench_id, endpoint_alias, attempt_seq)` readable
+non-destructively via `GET /__mock__/events?after=<cursor>` (while preserving
+`/__mock__/timings`, `/__mock__/drain`, and `/__mock__/stats` for compatibility).
+Single-attempt `Added TTFT` pairs client and mock timings per request, flags
+negative deltas and missing pairs instead of clamping silently, and excludes
+multi-attempt retries from single-attempt latency distributions.
+
+The standard synthetic fixture uses `prompt_tokens=16`,
+`completion_tokens=max(1, frames)` (1 for JSON, `N` for `N`-frame streams),
+`price_per_million="1"` ($1 / 1M prompt and completion tokens), and
+`include_usage_in_stream=true`, so a complete 400-frame stream costs
+416 micro-USD and a short JSON request costs 17 micro-USD. Per-request
+reconciliation (`benchmark/common/reconcile.py`) audits every logical request
+from ramp/warm through drain across `api_logs`, in-process charges,
+period-bucketed `user_daily_cost` / `api_key_daily_cost` / `spend_counters`
+deltas, `spend_reservations`, ledger confirmation, and mock active streams.
+
+`accounted` is `true` only when all required evidence is present and zero
+discrepancies exist; missing evidence or `no-log` mode records `null` (never
+`true`), while concrete discrepancies record `false`. `legacy_pass` preserves
+the historical 95%/98% slot-tolerance check alongside the strict `#2118`
+`target_pass` gate (`>=1,000` average active streams, `>=40,000` frames/s,
+`<50 ms` added TTFT P99, strictly `<0.1%` error rate, `>=3,600 s` measured
+duration, and `accounted=true` for streaming; `>=1,000` complete RPS with
+`accounted=true` and zero reservations for short requests).
 
 ## Streaming capacity (legacy entrypoint)
 

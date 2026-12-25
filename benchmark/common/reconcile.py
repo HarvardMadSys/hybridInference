@@ -1,0 +1,1233 @@
+"""Shared per-request billing, log, counter, upstream, and resource reconciliation for benchmarks.
+
+Covers single-worker long streaming, short JSON, and short streaming workloads without
+assuming ``frames == completion_tokens`` globally, without treating client timeouts as free,
+and without returning ``accounted=True`` when required per-request or drain evidence is missing.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any, Literal
+
+_CLIENT_REQUEST_ID_RE = re.compile(r"[\x21-\x7e]{1,128}")
+_INTERRUPTED_RESULTS = frozenset(
+    {"timeout", "read", "transport", "truncated", "corrupt", "drain_timeout", "stream_err"}
+)
+_INVALID_RESPONSE_RESULTS = frozenset(
+    {"invalid_body", "missing_usage", "usage_mismatch", "invalid_usage"}
+)
+_REQUIRED_LOG_QUEUE_FIELDS = (
+    "qsize",
+    "dropped_window",
+    "failed_window",
+    "post_drain_dropped_window",
+    "post_drain_failed_window",
+)
+
+
+@dataclass(frozen=True)
+class UsageContract:
+    """Fixture-specific token and pricing contract for deterministic reconciliation."""
+
+    prompt_tokens: int = 16
+    completion_tokens: int = 1
+    price_per_million_prompt: Decimal = Decimal("1")
+    price_per_million_completion: Decimal = Decimal("1")
+    store_full_content: bool = False
+    frames: int = 0
+    prompt_bytes: int = 1024
+    frame_interval_ms: float = 0.0
+    padding_style: Literal["throughput", "streaming"] = "throughput"
+    require_usage: bool = True
+
+    @classmethod
+    def standard_synthetic(
+        cls,
+        *,
+        frames: int,
+        price_per_million: str | Decimal = "1",
+        store_full_content: bool = False,
+        prompt_bytes: int = 1024,
+        frame_interval_ms: float = 0.0,
+        padding_style: Literal["throughput", "streaming"] = "throughput",
+        prompt_tokens: int = 16,
+        completion_tokens: int | None = None,
+        require_usage: bool = True,
+    ) -> UsageContract:
+        """Build the standard synthetic fixture contract (16 prompt, max(1, frames) completion)."""
+        price = Decimal(str(price_per_million))
+        comp = max(1, frames) if completion_tokens is None else completion_tokens
+        return cls(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=comp,
+            price_per_million_prompt=price,
+            price_per_million_completion=price,
+            store_full_content=store_full_content,
+            frames=frames,
+            prompt_bytes=prompt_bytes,
+            frame_interval_ms=frame_interval_ms,
+            padding_style=padding_style,
+            require_usage=require_usage,
+        )
+
+    def expected_micro_usd(self, prompt_tokens: int, completion_tokens: int) -> int:
+        """Compute expected integer micro-USD cost from token counts and configured prices."""
+        micro_usd = (
+            Decimal(prompt_tokens) * self.price_per_million_prompt
+            + Decimal(completion_tokens) * self.price_per_million_completion
+        )
+        return int(micro_usd.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def distribution_ms(values_us: Iterable[int | float]) -> dict[str, float | int | None]:
+    """Nearest-rank percentiles in milliseconds from microsecond samples."""
+    ordered = sorted(values_us)
+    return {
+        "n": len(ordered),
+        **{
+            k: round(ordered[math.ceil(q * len(ordered)) - 1] / 1000, 4) if ordered else None
+            for k, q in [("p50", 0.5), ("p95", 0.95), ("p99", 0.99), ("p999", 0.999), ("max", 1)]
+        },
+    }
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _bool_or_none(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _is_iso_day(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _parse_spend_charged_days(
+    raw: Any, expected_amount: int
+) -> tuple[list[tuple[str, int, int]] | None, bool]:
+    """Parse ``metadata.spend_charged_days`` matching ``serving.shared_spend.reconcile``.
+
+    Returns ``(days, invalid)`` where *days* is ``[(day, micro_usd, requests), ...]`` or
+    ``None`` if absent/invalid, and *invalid* is True when the field is present but malformed
+    or disagrees with *expected_amount*.
+    """
+    if raw is None:
+        return None, False
+    parsed = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None, True
+    if not isinstance(parsed, list) or not parsed:
+        return None, True
+    days: list[tuple[str, int, int]] = []
+    seen_days: set[str] = set()
+    total_micro = 0
+    for entry in parsed:
+        if not isinstance(entry, Mapping):
+            return None, True
+        day = entry.get("day")
+        reqs = entry.get("requests")
+        amt_raw = entry.get("amount") if entry.get("amount") is not None else entry.get("usd")
+        if not _is_iso_day(day) or day in seen_days or type(reqs) is not int or reqs < 0:
+            return None, True
+        try:
+            micro = int(
+                (Decimal(str(amt_raw)) * Decimal("1000000")).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
+        except (InvalidOperation, ValueError):
+            return None, True
+        if micro <= 0:
+            return None, True
+        seen_days.add(str(day))
+        days.append((str(day), micro, reqs))
+        total_micro += micro
+    if total_micro != expected_amount:
+        return None, True
+    return days, False
+
+
+def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
+    """Normalize a probe charge entry (rich dict or legacy ``[api_key_id, amount]`` pair)."""
+    if isinstance(entry, Mapping):
+        amt = _int_or_none(entry.get("amount"))
+        if amt is None:
+            return None
+        return {
+            "rich": True,
+            "user_id": entry.get("user_id"),
+            "api_key_id": entry.get("api_key_id"),
+            "project_id": entry.get("project_id"),
+            "day": entry.get("day"),
+            "day_ambiguous": bool(entry.get("day_ambiguous")),
+            "amount": amt,
+            "request_id": entry.get("request_id"),
+        }
+    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+        amt = _int_or_none(entry[1])
+        if amt is None:
+            return None
+        return {
+            "rich": False,
+            "user_id": None,
+            "api_key_id": entry[0],
+            "project_id": None,
+            "day": None,
+            "amount": amt,
+            "request_id": None,
+        }
+    return None
+
+
+def build_drain_state(
+    *,
+    window_telemetry: Mapping[str, Any] | None,
+    post_drain_telemetry: Mapping[str, Any] | None,
+    progress: Mapping[str, Any] | None,
+    mock_stats: Mapping[str, Any] | None,
+    reservations_after: int | None,
+    backend_drain_timed_out: bool = False,
+    mock_dropped_timings: int | None = None,
+    mock_dropped_events: int | None = None,
+    mock_total_requests: int | None = None,
+) -> dict[str, Any]:
+    """Assemble a uniform post-drain state dict without silently filling missing fields with 0."""
+    win_lq = (
+        window_telemetry.get("log_queue")
+        if isinstance(window_telemetry, Mapping)
+        and isinstance(window_telemetry.get("log_queue"), Mapping)
+        else None
+    )
+    post_lq = (
+        post_drain_telemetry.get("log_queue")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("log_queue"), Mapping)
+        else None
+    )
+    if win_lq is None and post_lq is None:
+        log_queue: dict[str, Any] | None = None
+    else:
+        log_queue = {
+            "qsize": _int_or_none(post_lq.get("qsize")) if post_lq is not None else None,
+            "dropped_window": (
+                _int_or_none(win_lq.get("dropped_window")) if win_lq is not None else None
+            ),
+            "failed_window": (
+                _int_or_none(win_lq.get("failed_window")) if win_lq is not None else None
+            ),
+            "post_drain_dropped_window": (
+                _int_or_none(post_lq.get("dropped_window")) if post_lq is not None else None
+            ),
+            "post_drain_failed_window": (
+                _int_or_none(post_lq.get("failed_window")) if post_lq is not None else None
+            ),
+        }
+
+    upstream_http = (
+        post_drain_telemetry.get("upstream_http")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("upstream_http"), Mapping)
+        else None
+    )
+    db_pools = (
+        post_drain_telemetry.get("db_pools")
+        if isinstance(post_drain_telemetry, Mapping)
+        and isinstance(post_drain_telemetry.get("db_pools"), Mapping)
+        else None
+    )
+    req_pool = (
+        db_pools.get("request_pool")
+        if db_pools is not None and isinstance(db_pools.get("request_pool"), Mapping)
+        else None
+    )
+    prog_logs = (
+        progress.get("logs")
+        if isinstance(progress, Mapping) and isinstance(progress.get("logs"), Mapping)
+        else None
+    )
+    ledgers_raw = progress.get("ledgers") if isinstance(progress, Mapping) else None
+
+    return {
+        "reservations_after": _int_or_none(reservations_after),
+        "progress_reserved": (
+            _int_or_none(progress.get("reserved")) if isinstance(progress, Mapping) else None
+        ),
+        "ledgers": list(ledgers_raw) if isinstance(ledgers_raw, list) else None,
+        "log_queue": log_queue,
+        "logs_finished": (
+            _bool_or_none(prog_logs.get("finished")) if prog_logs is not None else None
+        ),
+        "upstream_http_acquired": (
+            _int_or_none(upstream_http.get("acquired")) if upstream_http is not None else None
+        ),
+        "request_pool_in_use": (
+            _int_or_none(req_pool.get("in_use")) if req_pool is not None else None
+        ),
+        "mock_active_streams": (
+            _int_or_none(mock_stats.get("active_streams"))
+            if isinstance(mock_stats, Mapping)
+            else None
+        ),
+        "mock_total_requests": (
+            _int_or_none(mock_total_requests)
+            if mock_total_requests is not None
+            else (
+                _int_or_none(mock_stats.get("total_requests"))
+                if isinstance(mock_stats, Mapping)
+                else None
+            )
+        ),
+        "mock_dropped_timings": _int_or_none(mock_dropped_timings),
+        "mock_dropped_events": _int_or_none(mock_dropped_events),
+        "backend_drain_timed_out": bool(backend_drain_timed_out),
+    }
+
+
+def _build_streaming_padding(target_bytes: int) -> str:
+    if target_bytes <= 64:
+        return ""
+    unit = "HybridInference高并发流式压测上下文填充数据 benchmark padding text. "
+    chunks: list[str] = []
+    byte_len = 0
+    limit = target_bytes - 64
+    unit_bytes = len(unit.encode("utf-8"))
+    while byte_len < limit:
+        chunks.append(unit)
+        byte_len += unit_bytes
+    raw = "".join(chunks).encode("utf-8")
+    if len(raw) > limit:
+        raw = raw[:limit]
+        while raw and (raw[-1] & 0xC0) == 0x80:
+            raw = raw[:-1]
+        if raw and raw[-1] >= 0x80:
+            raw = raw[:-1]
+    return raw.decode("utf-8", errors="ignore")
+
+
+def estimate_cancelled_usage(bench_id: str, contract: UsageContract, chars: int) -> tuple[int, int]:
+    """Recompute gateway estimated usage independently of observed database charges."""
+    from serving.utils.tokens import (
+        INLINE_ESTIMATE_MAX_CHARS,
+        estimate_prompt_tokens_bounded,
+        estimate_texts_tokens_bounded,
+    )
+
+    if contract.padding_style == "streaming":
+        padding = _build_streaming_padding(contract.prompt_bytes)
+        content = (
+            f"[bench_id:{bench_id}][frames:{contract.frames}]"
+            f"[interval_ms:{contract.frame_interval_ms:.3f}] {padding}"
+        )
+    else:
+        tag = f"[bench_id:{bench_id}]"
+        pad_len = max(0, contract.prompt_bytes - len(tag))
+        content = tag + ("bench text " * (contract.prompt_bytes // 11 + 1))[:pad_len]
+    prompt = estimate_prompt_tokens_bounded([{"role": "user", "content": content}])
+    frames_text = "".join(f"[{i:06d}]" for i in range(contract.frames))
+    output = estimate_texts_tokens_bounded(
+        [frames_text[:chars]], max_chars=INLINE_ESTIMATE_MAX_CHARS
+    )
+    return prompt, output
+
+
+async def snapshot_counters(
+    db: Any, *, bucketed: bool = True
+) -> dict[tuple[str, ...], tuple[int, int]]:
+    """Read per-user, per-key, and per-scope billing counters from PostgreSQL.
+
+    When *bucketed* is True (default), keys include the accounting period/day
+    ``(kind, entity_id, period)`` so runs crossing UTC day or month boundaries
+    never subtract counters across different accounting periods.
+    """
+    if bucketed:
+        rows = await db.fetch(
+            """
+            SELECT 'user' AS kind, user_id AS entity, day AS bucket,
+                   requests::bigint AS reqs, round(cost_usd * 1000000)::bigint AS micro
+            FROM user_daily_cost
+            UNION ALL
+            SELECT 'key' AS kind, key_id::text AS entity, day AS bucket,
+                   requests::bigint AS reqs, round(cost_usd * 1000000)::bigint AS micro
+            FROM api_key_daily_cost
+            UNION ALL
+            SELECT 'scope' AS kind, scope_id AS entity, period AS bucket,
+                   requests::bigint AS reqs, round(cost_usd * 1000000)::bigint AS micro
+            FROM spend_counters
+            """
+        )
+        return {(r[0], r[1], r[2]): (int(r[3]), int(r[4])) for r in rows}
+    rows = await db.fetch(
+        """
+        SELECT 'user', user_id, sum(requests), round(sum(cost_usd) * 1000000)::bigint
+        FROM user_daily_cost GROUP BY 2
+        UNION ALL
+        SELECT 'key', key_id::text, sum(requests), round(sum(cost_usd) * 1000000)::bigint
+        FROM api_key_daily_cost GROUP BY 2
+        UNION ALL
+        SELECT 'scope', scope_id || left(period, 2), sum(requests),
+               round(sum(cost_usd) * 1000000)::bigint
+        FROM spend_counters GROUP BY 2
+        """
+    )
+    return {(r[0], r[1]): (int(r[2]), int(r[3])) for r in rows}
+
+
+def _normalize_upstream(
+    upstream: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> tuple[dict[str, list[dict[str, Any]]], int, int, int, bool]:
+    """Normalize mock upstream records (per-attempt event list or legacy timings dict)."""
+    by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    invalid_events = 0
+    if upstream is None:
+        return by_id, 0, 0, 0, False
+    if isinstance(upstream, Mapping):
+        for bench_id, timing_us in upstream.items():
+            if not bench_id:
+                invalid_events += 1
+                continue
+            by_id[str(bench_id)].append(
+                {
+                    "bench_id": str(bench_id),
+                    "endpoint_alias": "primary",
+                    "attempt_seq": 1,
+                    "first_content_us": (
+                        int(timing_us) if isinstance(timing_us, (int, float)) else -1
+                    ),
+                    "status": 200,
+                    "outcome": "ok",
+                }
+            )
+        total_attempts = sum(len(evs) for evs in by_id.values())
+        return by_id, total_attempts, 0, invalid_events, False
+
+    for ev in upstream:
+        if not isinstance(ev, Mapping):
+            invalid_events += 1
+            continue
+        bench_id = str(ev.get("bench_id") or "")
+        alias = str(ev.get("endpoint_alias") or "")
+        attempt_seq = _int_or_none(ev.get("attempt_seq"))
+        status_val = _int_or_none(ev.get("status"))
+        outcome = str(ev.get("outcome") or "")
+        if (
+            not bench_id
+            or not alias
+            or attempt_seq is None
+            or attempt_seq < 1
+            or status_val is None
+            or not outcome
+        ):
+            invalid_events += 1
+            continue
+        by_id[bench_id].append(dict(ev))
+    total_attempts = sum(len(evs) for evs in by_id.values())
+    multi_attempt = sum(1 for evs in by_id.values() if len(evs) > 1)
+    return by_id, total_attempts, multi_attempt, invalid_events, True
+
+
+def _validate_attempt_sequence(
+    attempts: list[dict[str, Any]], issues: Counter[str]
+) -> list[dict[str, Any]]:
+    """Validate attempt_seq uniqueness and contiguity (1..N) for one logical request."""
+    seqs = [int(ev["attempt_seq"]) for ev in attempts]
+    if len(set(seqs)) != len(seqs):
+        issues["duplicate_upstream_attempt"] += len(seqs) - len(set(seqs))
+    ordered = sorted(attempts, key=lambda ev: int(ev["attempt_seq"]))
+    expected_seqs = list(range(1, len(ordered) + 1))
+    if [int(ev["attempt_seq"]) for ev in ordered] != expected_seqs and len(set(seqs)) == len(seqs):
+        issues["upstream_attempt_sequence"] += 1
+    return ordered
+
+
+def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize Go ``requests`` arrival rows and Go ``load`` streamRecord rows."""
+    bench_id = str(row.get("ID") if "ID" in row else row.get("id", ""))
+    account = int(row.get("Account") if "Account" in row else row.get("account", 0))
+    result = str(row.get("Result") if "Result" in row else row.get("result", ""))
+    status = int(row.get("Status") if "Status" in row else row.get("status", 0))
+    finish = int(row.get("Finish") if "Finish" in row else row.get("finish_unix_us", 0))
+    phase = str(row.get("phase") or row.get("Phase") or "window")
+    frames_seen = row.get("frames_seen") if "frames_seen" in row else row.get("FramesSeen")
+    expected_frames = (
+        row.get("expected_frames") if "expected_frames" in row else row.get("ExpectedFrames")
+    )
+    saw_done = row.get("saw_done") if "saw_done" in row else row.get("SawDone")
+    saw_usage = row.get("saw_usage") if "saw_usage" in row else row.get("SawUsage")
+    usage_prompt = row.get("usage_prompt") if "usage_prompt" in row else row.get("UsagePrompt")
+    usage_completion = (
+        row.get("usage_completion") if "usage_completion" in row else row.get("UsageCompletion")
+    )
+    return {
+        "bench_id": bench_id,
+        "account": account,
+        "result": result,
+        "status": status,
+        "finish_unix_us": finish,
+        "phase": phase,
+        "frames_seen": int(frames_seen) if isinstance(frames_seen, int) else None,
+        "expected_frames": int(expected_frames) if isinstance(expected_frames, int) else None,
+        "saw_done": bool(saw_done) if isinstance(saw_done, bool) else None,
+        "saw_usage": bool(saw_usage) if isinstance(saw_usage, bool) else None,
+        "usage_prompt": _int_or_none(usage_prompt),
+        "usage_completion": _int_or_none(usage_completion),
+    }
+
+
+def _is_bucketed_counters(
+    before: Mapping[tuple[str, ...], tuple[int, int]],
+    after: Mapping[tuple[str, ...], tuple[int, int]],
+) -> bool:
+    for key in before:
+        return len(key) == 3
+    for key in after:
+        return len(key) == 3
+    return False
+
+
+def _counter_summary_by_kind(
+    before: Mapping[tuple[str, ...], tuple[int, int]],
+    after: Mapping[tuple[str, ...], tuple[int, int]],
+    *,
+    bucketed: bool,
+) -> tuple[dict[tuple[str, str], tuple[int, int]], int]:
+    """Collapse period-bucketed deltas to ``(kind, entity_scope)`` while checking negative buckets."""
+    collapsed: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
+    negative_buckets = 0
+    for key in before.keys() | after.keys():
+        n1, c1 = after.get(key, (0, 0))
+        n0, c0 = before.get(key, (0, 0))
+        dn, dc = n1 - n0, c1 - c0
+        if dn < 0 or dc < 0:
+            negative_buckets += 1
+        if bucketed:
+            kind, entity, bucket = key[0], key[1], key[2]
+            target = ("scope", entity + bucket[:2]) if kind == "scope" else (kind, entity)
+        else:
+            target = (key[0], key[1])
+        collapsed[target][0] += dn
+        collapsed[target][1] += dc
+    return {k: (v[0], v[1]) for k, v in collapsed.items()}, negative_buckets
+
+
+def reconcile_trial(
+    *,
+    requests: Sequence[Mapping[str, Any]] | None,
+    logs: Sequence[Mapping[str, Any]] | None,
+    samples: Mapping[str, Any] | None,
+    owners: Sequence[tuple[str, int, str]] | None,
+    before_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
+    after_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
+    contract: UsageContract,
+    request_probe: str | None = "detail",
+    upstream: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    drain_state: Mapping[str, Any] | None = None,
+    require_drain_evidence: bool = True,
+    require_upstream_evidence: bool = True,
+    require_probe_evidence: bool = True,
+) -> dict[str, Any]:
+    """Audit per-request delivery, upstream attempts, logs, charges, counters, and resource release.
+
+    ``accounted`` is ``True`` only when all required evidence is present and zero
+    discrepancies exist. Missing or degraded evidence (e.g. ``light`` or ``no-log`` probe,
+    deleted ``writes``/``request_id_map``, missing upstream events, or missing drain fields)
+    yields ``accounted=None`` (never ``True``); concrete discrepancies yield ``accounted=False``.
+    """
+    issues: Counter[str] = Counter()
+    missing_evidence: list[str] = []
+
+    if request_probe is None:
+        missing_evidence.append("missing_request_probe")
+    elif request_probe == "no-log":
+        missing_evidence.append("no_log_mode_unaccounted")
+    elif request_probe == "light" and require_probe_evidence:
+        missing_evidence.extend(
+            [
+                "light_probe_missing_per_request_charges",
+                "light_probe_missing_request_id_map",
+                "light_probe_missing_write_acks",
+            ]
+        )
+
+    if requests is None:
+        missing_evidence.append("missing_client_requests")
+    if logs is None:
+        missing_evidence.append("missing_api_logs")
+    if owners is None or len(owners) == 0:
+        missing_evidence.append("missing_account_owners")
+    if before_counters is None or after_counters is None:
+        missing_evidence.append("missing_account_counters")
+    if samples is None:
+        missing_evidence.append("missing_probe_samples")
+
+    if require_upstream_evidence and upstream is None:
+        missing_evidence.append("missing_upstream_events")
+
+    sample_map = dict(samples or {})
+    has_charges_map = isinstance(sample_map.get("charges"), Mapping)
+    has_writes_map = isinstance(sample_map.get("writes"), Mapping)
+    has_req_id_map = isinstance(sample_map.get("request_id_map"), Mapping)
+
+    if require_probe_evidence and samples is not None:
+        if sample_map.get("detail_enabled") is False and request_probe == "detail":
+            missing_evidence.append("probe_detail_disabled")
+        if request_probe == "detail":
+            if not has_charges_map:
+                missing_evidence.append("missing_probe_charges")
+            if not has_writes_map:
+                missing_evidence.append("missing_probe_writes")
+            if not has_req_id_map:
+                missing_evidence.append("missing_probe_request_id_map")
+
+    if require_drain_evidence:
+        if drain_state is None:
+            missing_evidence.append("missing_drain_state")
+        else:
+            if _int_or_none(drain_state.get("reservations_after")) is None:
+                missing_evidence.append("missing_reservations_count")
+            if _int_or_none(drain_state.get("progress_reserved")) is None:
+                missing_evidence.append("missing_progress_reserved")
+            if not isinstance(drain_state.get("ledgers"), list):
+                missing_evidence.append("missing_ledger_handoff_state")
+            if _int_or_none(drain_state.get("mock_active_streams")) is None:
+                missing_evidence.append("missing_mock_active_streams")
+            if _int_or_none(drain_state.get("upstream_http_acquired")) is None:
+                missing_evidence.append("missing_upstream_http_acquired")
+            if _int_or_none(drain_state.get("request_pool_in_use")) is None:
+                missing_evidence.append("missing_request_pool_in_use")
+            if request_probe != "no-log":
+                if _bool_or_none(drain_state.get("logs_finished")) is None:
+                    missing_evidence.append("missing_logs_finished_state")
+                lq = drain_state.get("log_queue")
+                if not isinstance(lq, Mapping):
+                    missing_evidence.append("missing_log_queue_state")
+                else:
+                    for field_name in _REQUIRED_LOG_QUEUE_FIELDS:
+                        if _int_or_none(lq.get(field_name)) is None:
+                            missing_evidence.append(f"missing_log_queue_{field_name}")
+
+    norm_requests = [_normalize_request_row(r) for r in (requests or ())]
+    raw_logs = list(logs or ())
+    owner_list = list(owners or ())
+    before_map = dict(before_counters or {})
+    after_map = dict(after_counters or {})
+
+    (
+        upstream_by_id,
+        upstream_attempts,
+        multi_attempt,
+        invalid_upstream,
+        is_full_upstream_events,
+    ) = _normalize_upstream(upstream)
+    upstream_keys = set(upstream_by_id.keys())
+    if require_upstream_evidence and upstream is not None and not is_full_upstream_events:
+        missing_evidence.append("missing_full_upstream_attempt_events")
+    if invalid_upstream > 0:
+        issues["invalid_upstream_attempt"] += invalid_upstream
+
+    busy_ids = set(sample_map.get("busy") or ())
+    cancelled_map = sample_map.get("cancelled") or {}
+    charges_map = sample_map.get("charges") if has_charges_map else {}
+    writes_map = sample_map.get("writes") if has_writes_map else {}
+    req_id_map = sample_map.get("request_id_map") if has_req_id_map else {}
+    unattr_charges = _int_or_none(sample_map.get("unattributed_charges")) or 0
+    if unattr_charges > 0:
+        issues["unattributed_charge"] += unattr_charges
+
+    persisted: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    seen_server_req_ids: set[str] = set()
+    for log in raw_logs:
+        uid = str(log.get("client") or "")
+        if uid in persisted:
+            issues["duplicate"] += 1
+        persisted[uid].append(log)
+        srv_id = str(log.get("request_id") or "")
+        if require_probe_evidence:
+            if not srv_id:
+                issues["missing_server_request_id"] += 1
+            elif srv_id in seen_server_req_ids:
+                issues["duplicate_server_request_id"] += 1
+            else:
+                seen_server_req_ids.add(srv_id)
+
+    seen_bench_ids: set[str] = set()
+    expected_counts: Counter[tuple[str, str]] = Counter()
+    expected_amounts: Counter[tuple[str, str]] = Counter()
+    expected_bucket_counts: Counter[tuple[str, str, str]] = Counter()
+    expected_bucket_amounts: Counter[tuple[str, str, str]] = Counter()
+    bucketed = _is_bucketed_counters(before_map, after_map)
+    all_charges_have_day = True
+    missing_charge_attribution = False
+    missing_charge_day = False
+    ambiguous_charge_day = False
+
+    phase_counts: Counter[str] = Counter()
+    commit_lags_us: list[int] = []
+    client_ok = 0
+    routed_requests = 0
+    expected_logs = 0
+    logged_micro_usd = sum(int(log.get("amount") or 0) for log in raw_logs)
+
+    for req in norm_requests:
+        uid = req["bench_id"]
+        phase_counts[req["phase"]] += 1
+        if not uid or not _CLIENT_REQUEST_ID_RE.fullmatch(uid):
+            issues["invalid_bench_id"] += 1
+        elif uid in seen_bench_ids:
+            issues["duplicate_bench_id"] += 1
+        else:
+            seen_bench_ids.add(uid)
+
+        matches = persisted.pop(uid, [])
+        raw_attempts = upstream_by_id.pop(uid, [])
+        attempts = (
+            _validate_attempt_sequence(raw_attempts, issues)
+            if is_full_upstream_events and raw_attempts
+            else raw_attempts
+        )
+        has_upstream = bool(attempts)
+
+        if not owner_list or req["account"] < 0 or req["account"] >= len(owner_list):
+            issues["invalid_account_index"] += 1
+            continue
+        owner, key, project = owner_list[req["account"]]
+        cancellation = cancelled_map.get(uid)
+        observed_charges = charges_map.get(uid, [])
+        mapped_server_ids = req_id_map.get(uid)
+
+        result = req["result"]
+        status = req["status"]
+        if result != "dropped":
+            routed_requests += 1
+
+        if result == "dropped":
+            if has_upstream or matches or observed_charges:
+                issues["dropped_request_activity"] += 1
+            continue
+
+        success = result == "ok"
+        # HTTP 4xx/5xx responses (e.g. 504 with "timeout" in body) already carry an observed
+        # server status and must never be reclassified as client transport interruptions.
+        interrupted = result in _INTERRUPTED_RESULTS and status in (0, 200)
+        invalid_response = result in _INVALID_RESPONSE_RESULTS
+        usage: tuple[int, int] | None = None
+        estimated = False
+
+        if success:
+            client_ok += 1
+            if cancellation:
+                issues["unexpected_cancellation"] += 1
+            if contract.frames > 0:
+                if req["frames_seen"] is not None and req["frames_seen"] != contract.frames:
+                    issues["incomplete_stream_delivery"] += 1
+                if req["saw_done"] is False:
+                    issues["missing_stream_done"] += 1
+            usage = (contract.prompt_tokens, contract.completion_tokens)
+            if contract.require_usage:
+                if req["saw_usage"] is False:
+                    issues["missing_stream_usage"] += 1
+                elif (req["usage_prompt"] is not None or req["usage_completion"] is not None) and (
+                    req["usage_prompt"],
+                    req["usage_completion"],
+                ) != usage:
+                    issues["client_usage_mismatch"] += 1
+            if require_upstream_evidence and upstream is not None:
+                if not has_upstream:
+                    issues["missing_upstream"] += 1
+                elif is_full_upstream_events:
+                    final_ev = attempts[-1]
+                    if (
+                        _int_or_none(final_ev.get("status")) != 200
+                        or final_ev.get("outcome") != "ok"
+                    ):
+                        issues["upstream_attempt_status"] += 1
+                    if (
+                        final_ev.get("usage_reported") is not True
+                        or (
+                            _int_or_none(final_ev.get("prompt_tokens")),
+                            _int_or_none(final_ev.get("completion_tokens")),
+                        )
+                        != usage
+                    ):
+                        issues["upstream_attempt_usage"] += 1
+                    if (
+                        contract.frames > 0
+                        and "frames_sent" in final_ev
+                        and _int_or_none(final_ev.get("frames_sent")) != contract.frames
+                    ):
+                        issues["upstream_attempt_frames"] += 1
+        elif invalid_response:
+            expected_usage = (contract.prompt_tokens, contract.completion_tokens)
+            if result == "missing_usage" or (
+                contract.require_usage and status == 200 and req["saw_usage"] is False
+            ):
+                issues["missing_stream_usage"] += 1
+            elif result in ("usage_mismatch", "invalid_usage") or (
+                contract.require_usage
+                and status == 200
+                and req["saw_usage"] is True
+                and (req["usage_prompt"], req["usage_completion"]) != expected_usage
+            ):
+                issues["client_usage_mismatch"] += 1
+            else:
+                issues["invalid_client_response"] += 1
+
+            if cancellation:
+                status = cancellation["status"]
+                estimated = bool(cancellation["estimated"])
+                if estimated:
+                    chars = int(cancellation["chars"])
+                    if chars > contract.frames * 8 or chars % 8:
+                        issues["invalid_prefix"] += 1
+                    if not cancellation["usage"]:
+                        issues["missing_usage"] += 1
+                    if chars > 0 and require_upstream_evidence and upstream is not None:
+                        required_frames = max(1, (chars + 7) // 8)
+                        if not has_upstream:
+                            issues["missing_upstream"] += 1
+                        elif is_full_upstream_events and not any(
+                            (_int_or_none(ev.get("frames_sent")) or 0) >= required_frames
+                            and (_int_or_none(ev.get("first_content_us")) or -1) >= 0
+                            for ev in attempts
+                        ):
+                            issues["upstream_attempt_frames"] += 1
+                    usage = estimate_cancelled_usage(uid, contract, chars)
+                elif cancellation["usage"]:
+                    usage = expected_usage
+                    if not has_upstream:
+                        issues["missing_upstream"] += 1
+                elif has_upstream:
+                    issues["missing_usage"] += 1
+            elif status == 200:
+                upstream_completed_ok = has_upstream and (
+                    not is_full_upstream_events
+                    or (
+                        _int_or_none(attempts[-1].get("status")) == 200
+                        and attempts[-1].get("outcome") == "ok"
+                    )
+                )
+                logged_200 = bool(matches) and int(matches[0].get("status_code") or 0) == 200
+                if upstream_completed_ok or logged_200 or observed_charges:
+                    usage = expected_usage
+                    if require_upstream_evidence and upstream is not None and not has_upstream:
+                        issues["missing_upstream"] += 1
+        elif cancellation and (interrupted or status in (499, 504)):
+            if not interrupted and status != cancellation["status"]:
+                issues["status"] += 1
+            status = cancellation["status"]
+            estimated = bool(cancellation["estimated"])
+            if estimated:
+                chars = int(cancellation["chars"])
+                if chars > contract.frames * 8 or chars % 8:
+                    issues["invalid_prefix"] += 1
+                if not cancellation["usage"]:
+                    issues["missing_usage"] += 1
+                if chars > 0 and require_upstream_evidence and upstream is not None:
+                    required_frames = max(1, (chars + 7) // 8)
+                    if not has_upstream:
+                        issues["missing_upstream"] += 1
+                    elif is_full_upstream_events and not any(
+                        (_int_or_none(ev.get("frames_sent")) or 0) >= required_frames
+                        and (_int_or_none(ev.get("first_content_us")) or -1) >= 0
+                        for ev in attempts
+                    ):
+                        issues["upstream_attempt_frames"] += 1
+                usage = estimate_cancelled_usage(uid, contract, chars)
+            elif cancellation["usage"]:
+                usage = (contract.prompt_tokens, contract.completion_tokens)
+                if not has_upstream:
+                    issues["missing_upstream"] += 1
+            elif has_upstream:
+                issues["missing_usage"] += 1
+        elif interrupted:
+            status = int(matches[0]["status_code"]) if matches else 0
+            if status == 200 or (status == 0 and has_upstream):
+                usage = (contract.prompt_tokens, contract.completion_tokens)
+                if not has_upstream:
+                    issues["missing_upstream"] += 1
+            elif status in (499, 504):
+                issues["missing_cancellation"] += 1
+
+        amount = contract.expected_micro_usd(*usage) if usage else 0
+        server_completed_200 = bool(usage) and not estimated
+        persisted_billed = bool(usage) or bool(cancellation)
+
+        # Verify terminal upstream attempt for ANY request the server completed 200 and billed
+        # (including client timeout / read interruption after server completion; estimated
+        # cancellations are verified above without treating them as successful 200/ok legs).
+        if (
+            not success
+            and server_completed_200
+            and require_upstream_evidence
+            and upstream is not None
+        ):
+            if not has_upstream:
+                issues["missing_upstream"] += 1
+            elif is_full_upstream_events:
+                final_ev = attempts[-1]
+                if _int_or_none(final_ev.get("status")) != 200 or final_ev.get("outcome") != "ok":
+                    issues["upstream_attempt_status"] += 1
+                if (
+                    final_ev.get("usage_reported") is not True
+                    or (
+                        _int_or_none(final_ev.get("prompt_tokens")),
+                        _int_or_none(final_ev.get("completion_tokens")),
+                    )
+                    != usage
+                ):
+                    issues["upstream_attempt_usage"] += 1
+                if (
+                    contract.frames > 0
+                    and "frames_sent" in final_ev
+                    and _int_or_none(final_ev.get("frames_sent")) != contract.frames
+                ):
+                    issues["upstream_attempt_frames"] += 1
+
+        if (
+            (success or persisted_billed)
+            and require_probe_evidence
+            and request_probe == "detail"
+            and has_req_id_map
+        ):
+            if not mapped_server_ids:
+                issues["missing_request_id_map"] += 1
+            elif len(mapped_server_ids) != 1:
+                issues["duplicate_request_id_map"] += 1
+
+        for log in matches:
+            log_project = log.get("project_id")
+            col_key_mismatch = "col_key_id" in log and str(log.get("col_key_id")) != str(key)
+            col_proj_mismatch = (
+                "col_project_id" in log and bool(project) and log.get("col_project_id") != project
+            )
+            if (
+                log.get("user_id") != owner
+                or str(log.get("kid")) != str(key)
+                or col_key_mismatch
+                or ("project_id" in log and bool(project) and log_project != project)
+                or col_proj_mismatch
+            ):
+                issues["identity"] += 1
+            if int(log.get("status_code") or 0) != status:
+                issues["status"] += 1
+            if mapped_server_ids and log.get("request_id") not in mapped_server_ids:
+                issues["request_id_mismatch"] += 1
+            if usage:
+                if (
+                    int(log.get("amount") or 0) != amount
+                    or (
+                        int(log.get("prompt_tokens") or 0),
+                        int(log.get("completion_tokens") or 0),
+                    )
+                    != usage
+                    or bool(log.get("estimated")) != estimated
+                ):
+                    issues["usage_or_cost"] += 1
+            elif int(log.get("amount") or 0) != 0:
+                issues["error_cost"] += 1
+            if (success or server_completed_200) and (
+                bool(log.get("has_content")) != contract.store_full_content
+            ):
+                issues["content_mode"] += 1
+            if success or persisted_billed:
+                req_id = log.get("request_id")
+                if has_writes_map:
+                    if req_id in writes_map:
+                        if req["finish_unix_us"] > 0:
+                            commit_lags_us.append(int(writes_map[req_id]) - req["finish_unix_us"])
+                    elif require_probe_evidence and request_probe == "detail":
+                        issues["missing_write_ack"] += 1
+
+        is_pre_upstream_refusal = (
+            upstream is not None
+            and not has_upstream
+            and ((status == 503 and uid in busy_ids) or status in (401, 429))
+        )
+        if status in (401, 429) and has_upstream:
+            issues["unexpected_upstream_attempt"] += len(attempts)
+
+        should_be_logged = request_probe != "no-log" and (
+            bool(usage)
+            or bool(cancellation)
+            or bool(observed_charges)
+            or (status >= 500 and not is_pre_upstream_refusal)
+            or (has_upstream and not is_pre_upstream_refusal)
+        )
+        if should_be_logged:
+            expected_logs += 1
+        if not matches and request_probe != "no-log":
+            if usage or cancellation or observed_charges:
+                issues["missing"] += 1
+            elif status >= 500 and not is_pre_upstream_refusal:
+                issues["unlogged_5xx"] += 1
+            elif has_upstream and not is_pre_upstream_refusal:
+                issues["unlogged_upstream_attempt"] += 1
+
+        # Validate per-request ledger charge attribution (user, key, project, day, amount).
+        parsed_charges: list[dict[str, Any]] = []
+        if request_probe not in ("light", None) and has_charges_map:
+            if not usage:
+                if observed_charges:
+                    issues["charge"] += 1
+            else:
+                if len(observed_charges) != 1:
+                    issues["charge"] += 1
+                else:
+                    parsed = _parse_charge_entry(observed_charges[0])
+                    if parsed is None:
+                        issues["charge"] += 1
+                    else:
+                        parsed_charges.append(parsed)
+                        if parsed["amount"] != amount or str(parsed["api_key_id"]) != str(key):
+                            issues["charge"] += 1
+                        if parsed["rich"]:
+                            if parsed["user_id"] != owner:
+                                issues["charge_attribution"] += 1
+                            if bool(project) and parsed["project_id"] != project:
+                                issues["charge_attribution"] += 1
+                            if parsed.get("day_ambiguous"):
+                                ambiguous_charge_day = True
+                            elif not _is_iso_day(parsed["day"]):
+                                issues["charge_attribution"] += 1
+                            if (
+                                parsed["request_id"]
+                                and mapped_server_ids
+                                and parsed["request_id"] not in mapped_server_ids
+                            ):
+                                issues["request_id_mismatch"] += 1
+                        elif require_probe_evidence:
+                            missing_charge_attribution = True
+
+        if usage:
+            for scope_key in (
+                ("user", owner),
+                ("key", str(key)),
+                ("scope", project + "d:"),
+                ("scope", project + "m:"),
+            ):
+                expected_counts[scope_key] += 1
+                expected_amounts[scope_key] += amount
+            if bucketed:
+                # Resolve actual ledger charge day(s) without guessing from api_logs.timestamp:
+                # 1) metadata.spend_charged_days (shared mode authoritative record)
+                # 2) rich ledger charge probe day (SpendLedger.record / SharedSpendLedger.record)
+                # 3) legacy explicit billing_day only when require_probe_evidence is False.
+                spend_days, spend_days_invalid = (
+                    _parse_spend_charged_days(matches[0].get("spend_charged_days"), amount)
+                    if matches
+                    else (None, False)
+                )
+                if spend_days_invalid:
+                    issues["invalid_spend_charged_days"] += 1
+                probe_days: list[tuple[str, int, int]] | None = None
+                if (
+                    parsed_charges
+                    and parsed_charges[0]["rich"]
+                    and _is_iso_day(parsed_charges[0]["day"])
+                ):
+                    probe_days = [(str(parsed_charges[0]["day"]), parsed_charges[0]["amount"], 1)]
+                if spend_days is not None and probe_days is not None:
+                    spend_by_day = Counter({d: amt for d, amt, _ in spend_days})
+                    probe_by_day = Counter({d: amt for d, amt, _ in probe_days})
+                    if spend_by_day != probe_by_day:
+                        issues["charge_day_mismatch"] += 1
+                resolved_days = spend_days or probe_days
+                if (
+                    resolved_days is None
+                    and not require_probe_evidence
+                    and matches
+                    and _is_iso_day(matches[0].get("billing_day"))
+                ):
+                    resolved_days = [(str(matches[0]["billing_day"]), amount, 1)]
+                if resolved_days is not None:
+                    for bday, day_amt, day_reqs in resolved_days:
+                        bmonth = bday[:7]
+                        for bkey in (
+                            ("user", owner, bday),
+                            ("key", str(key), bday),
+                            ("scope", project, f"d:{bday}"),
+                            ("scope", project, f"m:{bmonth}"),
+                        ):
+                            expected_bucket_counts[bkey] += day_reqs
+                            expected_bucket_amounts[bkey] += day_amt
+                else:
+                    all_charges_have_day = False
+                    if require_probe_evidence and not spend_days_invalid:
+                        missing_charge_day = True
+
+    if missing_charge_attribution:
+        missing_evidence.append("missing_charge_attribution")
+    if ambiguous_charge_day:
+        missing_evidence.append("ambiguous_charge_day_boundary")
+    elif missing_charge_day:
+        missing_evidence.append("missing_charge_day")
+
+    if persisted:
+        issues["unexpected"] += sum(len(v) for v in persisted.values())
+    if upstream_by_id:
+        issues["unexpected_upstream_attempt"] += sum(len(v) for v in upstream_by_id.values())
+
+    # Compare account / key / project counter deltas.
+    collapsed_deltas, neg_buckets = _counter_summary_by_kind(
+        before_map, after_map, bucketed=bucketed
+    )
+    if neg_buckets > 0:
+        issues["negative_counter_delta"] += neg_buckets
+
+    if bucketed and all_charges_have_day and not issues["missing"]:
+        for bkey in before_map.keys() | after_map.keys() | expected_bucket_counts.keys():
+            n1, c1 = after_map.get(bkey, (0, 0))
+            n0, c0 = before_map.get(bkey, (0, 0))
+            if (n1 - n0, c1 - c0) != (
+                expected_bucket_counts[bkey],
+                expected_bucket_amounts[bkey],
+            ):
+                issues[bkey[0] + "_counter"] += 1
+    else:
+        for key in collapsed_deltas.keys() | expected_counts.keys():
+            dn, dc = collapsed_deltas.get(key, (0, 0))
+            if (dn, dc) != (expected_counts[key], expected_amounts[key]):
+                issues[key[0] + "_counter"] += 1
+
+    expected_micro_usd_total = sum(v for k, v in expected_amounts.items() if k[0] == "user")
+    charged_micro_usd_total = sum(c for k, (_, c) in collapsed_deltas.items() if k[0] == "user")
+
+    # Check post-drain resource release and queue/ledger health (never default missing fields to 0).
+    reservations_after: int | None = None
+    mock_active_after: int | None = None
+    upstream_http_acquired: int | None = None
+    request_pool_in_use: int | None = None
+    if drain_state is not None:
+        reservations_after = _int_or_none(drain_state.get("reservations_after"))
+        if reservations_after is not None and reservations_after != 0:
+            issues["unsettled_reservations"] += reservations_after
+
+        progress_reserved = _int_or_none(drain_state.get("progress_reserved"))
+        if progress_reserved is not None and progress_reserved != 0:
+            issues["unsettled_in_memory_reservations"] += progress_reserved
+
+        mock_active_after = _int_or_none(drain_state.get("mock_active_streams"))
+        if mock_active_after is not None and mock_active_after != 0:
+            issues["leaked_upstream_streams"] += mock_active_after
+
+        mock_total_reqs = _int_or_none(drain_state.get("mock_total_requests"))
+        if require_upstream_evidence and upstream is not None and is_full_upstream_events:
+            if mock_total_reqs is None:
+                missing_evidence.append("missing_mock_total_requests")
+            elif mock_total_reqs != upstream_attempts:
+                issues["mock_request_count_mismatch"] += abs(mock_total_reqs - upstream_attempts)
+
+        upstream_http_acquired = _int_or_none(drain_state.get("upstream_http_acquired"))
+        if upstream_http_acquired is not None and upstream_http_acquired != 0:
+            issues["leaked_upstream_http_connections"] += upstream_http_acquired
+
+        request_pool_in_use = _int_or_none(drain_state.get("request_pool_in_use"))
+        if request_pool_in_use is not None and request_pool_in_use != 0:
+            issues["leaked_db_pool_connections"] += request_pool_in_use
+
+        dropped_t = _int_or_none(drain_state.get("mock_dropped_timings"))
+        if dropped_t is not None and dropped_t > 0:
+            issues["mock_dropped_events"] += dropped_t
+        dropped_e = _int_or_none(drain_state.get("mock_dropped_events"))
+        if dropped_e is not None and dropped_e > 0:
+            issues["mock_dropped_events"] += dropped_e
+
+        if drain_state.get("backend_drain_timed_out"):
+            issues["drain_timeout"] += 1
+        if drain_state.get("logs_finished") is False and request_probe != "no-log":
+            issues["unflushed_logs"] += 1
+        ledgers = drain_state.get("ledgers")
+        if isinstance(ledgers, list):
+            if not ledgers and (
+                expected_micro_usd_total > 0
+                or charged_micro_usd_total > 0
+                or any(bool(v) for v in charges_map.values())
+            ):
+                issues["missing_active_ledger"] += 1
+            for ledger in ledgers:
+                if not (
+                    isinstance(ledger, Mapping)
+                    and ledger.get("confirmed") is True
+                    and ledger.get("finished") is True
+                ):
+                    issues["unconfirmed_ledger"] += 1
+        log_q = drain_state.get("log_queue")
+        if isinstance(log_q, Mapping) and request_probe != "no-log":
+            win_drop = _int_or_none(log_q.get("dropped_window"))
+            post_drop = _int_or_none(log_q.get("post_drain_dropped_window"))
+            if (win_drop is not None and win_drop > 0) or (post_drop is not None and post_drop > 0):
+                issues["log_queue_dropped"] += max(win_drop or 0, post_drop or 0)
+            win_fail = _int_or_none(log_q.get("failed_window"))
+            post_fail = _int_or_none(log_q.get("post_drain_failed_window"))
+            if (win_fail is not None and win_fail > 0) or (post_fail is not None and post_fail > 0):
+                issues["log_queue_failed"] += max(win_fail or 0, post_fail or 0)
+            qsize = _int_or_none(log_q.get("qsize"))
+            if qsize is not None and qsize > 0:
+                issues["unflushed_logs"] += qsize
+
+    def _delta_sum(kind: str, suffix: str | None = None) -> int:
+        return sum(
+            dc
+            for (k, entity), (_, dc) in collapsed_deltas.items()
+            if k == kind and (suffix is None or entity.endswith(suffix))
+        )
+
+    expected_micro_usd = sum(expected_amounts.values()) // 4
+    charged_micro_usd = _delta_sum("user")
+
+    if issues:
+        accounted: bool | None = False
+    elif missing_evidence:
+        accounted = None
+    else:
+        accounted = True
+
+    return {
+        "accounted": accounted,
+        "missing_evidence": list(dict.fromkeys(missing_evidence)),
+        "issues": dict(issues),
+        "rows": len(raw_logs),
+        "expected_logs": expected_logs,
+        "client_requests": len(norm_requests),
+        "client_ok": client_ok,
+        "phase_counts": dict(phase_counts),
+        "upstream_attempts": upstream_attempts,
+        "upstream_unique_requests": len(
+            {r["bench_id"] for r in norm_requests if r["result"] != "dropped"} & upstream_keys
+        )
+        if upstream is not None
+        else 0,
+        "multi_attempt_requests": multi_attempt,
+        "upstream_amplification": (
+            round(upstream_attempts / routed_requests, 4) if routed_requests > 0 else None
+        ),
+        "expected_micro_usd": expected_micro_usd,
+        "logged_micro_usd": logged_micro_usd,
+        "charged_micro_usd": charged_micro_usd,
+        "key_delta_micro_usd": _delta_sum("key"),
+        "scope_daily_delta_micro_usd": _delta_sum("scope", "d:"),
+        "scope_monthly_delta_micro_usd": _delta_sum("scope", "m:"),
+        "reservations_after": reservations_after,
+        "mock_active_after": mock_active_after,
+        "upstream_http_acquired_after": upstream_http_acquired,
+        "request_pool_in_use_after": request_pool_in_use,
+        "client_end_to_commit_ack_ms": distribution_ms(commit_lags_us),
+    }
