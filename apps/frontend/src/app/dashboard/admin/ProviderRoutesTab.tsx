@@ -2364,6 +2364,20 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     void loadOffloadRoutes();
   };
 
+  // Weight writes return a weight row without the updated reasoning coverage.
+  // Refresh only this model, including after a partially successful bulk save.
+  const refreshCoverage = async (model: string) => {
+    try {
+      const { routes } = await listProviderRoutes();
+      replaceModelRoutes(
+        model,
+        routes.filter((route) => route.model_id === model),
+      );
+    } catch {
+      toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
+    }
+  };
+
   const confirmDeleteRoute = (route: ProviderRoute) => {
     if (selectedOffload?.route_id === route.route_id) {
       toast.error(
@@ -2556,20 +2570,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       },
     });
     if (failure) toast.error(`Restore failed: ${failure}`);
-  };
-
-  // Weight writes return a weight row without the updated reasoning coverage.
-  // Refresh only this model, including after a partially successful bulk save.
-  const refreshCoverage = async (model: string) => {
-    try {
-      const { routes } = await listProviderRoutes();
-      replaceModelRoutes(
-        model,
-        routes.filter((route) => route.model_id === model),
-      );
-    } catch {
-      toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
-    }
   };
 
   // The runtime override goes, and the route is back on its configured weight.
