@@ -60,6 +60,9 @@ _FORBIDDEN_HEADERS = frozenset(
         "connection",
     }
 )
+# RFC 9110: a token, and a value without line breaks or spaces around it.
+_HEADER_NAME = re.compile(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+")
+_HEADER_VALUE = re.compile(r"(?:[^\0\s]+(?:[ \t]+[^\0\s]+)*)?", re.ASCII)
 
 
 class McpError(Exception):
@@ -156,6 +159,13 @@ def _clean_headers(headers: dict[str, str] | None) -> dict[str, str]:
     }
     if not all(name.isascii() and value.isascii() for name, value in clean.items()):
         raise McpError("The MCP server headers must contain ASCII characters only.")
+    # The HTTP client refuses these too, but its error quotes the header, and with
+    # it a key, into the log.
+    if not all(
+        _HEADER_NAME.fullmatch(name) and _HEADER_VALUE.fullmatch(value)
+        for name, value in clean.items()
+    ):
+        raise McpError("The MCP server headers hold a name or a value that HTTP does not allow.")
     return clean
 
 

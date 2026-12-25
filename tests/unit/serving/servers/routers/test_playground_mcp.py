@@ -744,6 +744,39 @@ async def test_an_unreachable_server_is_a_bad_gateway() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({"Authorization": "Bearer made-up\n"}, id="line-break-at-the-end"),
+        pytest.param({"Authorization": "Bearer\r\nmade-up"}, id="line-break-inside"),
+        pytest.param({"Authorization": "Bearer made-up "}, id="space-at-the-end"),
+        pytest.param({"X-Key": "made-up\0"}, id="null-character"),
+        pytest.param({"Authorization: Bearer made-up": "x"}, id="whole-line-as-the-name"),
+    ],
+)
+async def test_the_log_never_quotes_a_header_http_does_not_allow(
+    monkeypatch: pytest.MonkeyPatch, caplog, headers: dict[str, str]
+) -> None:
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"127.0.0.1"})
+    server = await asyncio.start_server(lambda _reader, writer: writer.close(), "127.0.0.1", 0)
+    async with server, _client(INTERNAL) as client:
+        port = server.sockets[0].getsockname()[1]
+        with caplog.at_level(logging.INFO):
+            response = await client.post(
+                "/internal/playground/mcp/tools",
+                json={
+                    "url": f"http://127.0.0.1:{port}/rpc",
+                    "connection_id": "conn-1",
+                    "headers": headers,
+                },
+            )
+
+    assert response.status_code == 502
+    assert "Playground MCP request failed" in caplog.text
+    assert "made-up" not in caplog.text + response.text
+
+
+@pytest.mark.asyncio
 async def test_chat_forwards_tools_and_tool_choice() -> None:
     from serving.servers.routers.playground import PlaygroundChatRequest, _public_chat_request
 
