@@ -918,15 +918,36 @@ def audit_disconnect_wave(
         "hold_log_amount_mismatch",
         "hold_log_prompt_tokens_mismatch",
         "hold_log_completion_tokens_mismatch",
+        "hold_log_nonpositive_amount",
         "hold_charge_amount_mismatch",
         "user_counter_mismatch",
         "key_counter_mismatch",
         "scope_counter_mismatch",
+        "negative_counter_delta",
+        "blocked_charged",
+        "unexpected_charge",
     }
-    if expected_amount is None:
-        billing_verification_status = "unknown"
-    elif any(k in issues for k in billing_mismatch_keys):
+    billing_unknown_keys = {
+        "billing_expected_amount_unknown",
+        "missing_cancel_evidence",
+        "missing_cancel_chars",
+        "cancel_missing_usage_flag",
+        "cancel_chars_exceed_mock_frames",
+        "hold_missing_or_dup_log",
+        "hold_log_identity_mismatch",
+        "hold_missing_or_dup_charge",
+        "hold_charge_invalid",
+        "hold_charge_identity_mismatch",
+        "hold_charge_worker_mismatch",
+        "hold_charge_pid_mismatch",
+        "hold_charge_request_id_mismatch",
+        "hold_charge_attr_worker_mismatch",
+        "unattributed_charges",
+    }
+    if any(k in issues for k in billing_mismatch_keys):
         billing_verification_status = "mismatch"
+    elif expected_amount is None or any(k in issues for k in billing_unknown_keys):
+        billing_verification_status = "unknown"
     else:
         billing_verification_status = "verified"
 

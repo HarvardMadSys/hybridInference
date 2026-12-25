@@ -4050,7 +4050,7 @@ def test_review3_disconnect_strict_mock_protocol_and_independent_billing_audit()
     assert "missing_cancel_chars" in no_chars["issues"]
     assert "billing_expected_amount_unknown" in no_chars["issues"]
 
-    # 6. chars exceeding mock frames_sent * 8 -> FAILS!
+    # 6. chars exceeding mock frames_sent * 8 -> FAILS and billing is unknown!
     too_many_chars = _run(
         cancel_override={
             "status": 499,
@@ -4063,6 +4063,222 @@ def test_review3_disconnect_strict_mock_protocol_and_independent_billing_audit()
     )
     assert too_many_chars["passed"] is False
     assert "cancel_chars_exceed_mock_frames" in too_many_chars["issues"]
+
+    # 7. Missing / duplicate / unattributable billing evidence MUST NOT show verified (must be unknown),
+    #    while unrelated non-billing failures MUST NOT pollute billing_verification_status.
+    base_samples_full = {
+        "writes": {rid: 1500},
+        "request_id_map": {hold_bid: [rid]},
+        "cancelled": {
+            hold_bid: {
+                "status": 499,
+                "estimated": True,
+                "usage": True,
+                "chars": chars_n,
+                "worker_id": "w0",
+                "worker_pid": 1001,
+            }
+        },
+        "charges": {
+            hold_bid: [
+                {
+                    "user_id": "u0",
+                    "api_key_id": 1,
+                    "project_id": "p0",
+                    "request_id": rid,
+                    "amount": exp_amt,
+                    "worker_id": "w0",
+                    "worker_pid": 1001,
+                }
+            ]
+        },
+        "unattributed_charges": 0,
+        "worker_attribution": {
+            "write_worker_by_rid": {rid: "w0"},
+            "map_workers_by_cid": {hold_bid: ["w0"]},
+            "charge_workers_by_cid": {hold_bid: ["w0"]},
+            "cancel_workers_by_cid": {hold_bid: ["w0"]},
+            "duplicate_worker_writes": [],
+            "duplicate_worker_cancels": [],
+        },
+    }
+    base_logs_full = [
+        {
+            "request_id": rid,
+            "user_id": "u0",
+            "col_key_id": 1,
+            "col_project_id": "p0",
+            "kid": "1",
+            "project_id": "p0",
+            "client": hold_bid,
+            "status_code": 499,
+            "prompt_tokens": exp_pt,
+            "completion_tokens": exp_ct,
+            "amount": exp_amt,
+            "estimated": True,
+        }
+    ]
+    base_after_full = {
+        ("user", "u0"): (1, exp_amt),
+        ("key", "1"): (1, exp_amt),
+        ("scope", "p0d:"): (1, exp_amt),
+        ("scope", "p0m:"): (1, exp_amt),
+    }
+    base_mock_full = {
+        "active_streams": 0,
+        "client_disconnects": 1,
+        "events": [
+            {
+                "bench_id": hold_bid,
+                "stream": True,
+                "status": 200,
+                "outcome": "cancelled",
+                "frames_sent": 3,
+                "first_content_us": 4100,
+            }
+        ],
+    }
+
+    # 7a. Remove ONLY hold charge while log and counters still match -> passed=False & status="unknown".
+    missing_charge = audit_disconnect_wave(
+        worker_id="w0",
+        worker_pid=1001,
+        hold_bench_id=hold_bid,
+        blocked_bench_id=blk_bid,
+        entity=("u0", 1, "p0"),
+        inflight_block_reply={
+            "worker_id": "w0",
+            "worker_pid": 1001,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
+        frames_before_cancel=2,
+        mock_drained=base_mock_full,
+        logs=base_logs_full,
+        samples={
+            **base_samples_full,
+            "charges": {},
+            "worker_attribution": {
+                **base_samples_full["worker_attribution"],
+                "charge_workers_by_cid": {},
+            },
+        },
+        before_counters={},
+        after_counters=base_after_full,
+        reservations_after=0,
+        settled_ok=True,
+        hold_prompt_content=prompt_text,
+    )
+    assert missing_charge["passed"] is False
+    assert "hold_missing_or_dup_charge" in missing_charge["issues"]
+    assert missing_charge["billing_verification_status"] == "unknown"
+
+    # 7b. Duplicate hold charge -> passed=False & status="unknown".
+    dup_charge = audit_disconnect_wave(
+        worker_id="w0",
+        worker_pid=1001,
+        hold_bench_id=hold_bid,
+        blocked_bench_id=blk_bid,
+        entity=("u0", 1, "p0"),
+        inflight_block_reply={
+            "worker_id": "w0",
+            "worker_pid": 1001,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
+        frames_before_cancel=2,
+        mock_drained=base_mock_full,
+        logs=base_logs_full,
+        samples={
+            **base_samples_full,
+            "charges": {hold_bid: base_samples_full["charges"][hold_bid] * 2},
+        },
+        before_counters={},
+        after_counters=base_after_full,
+        reservations_after=0,
+        settled_ok=True,
+        hold_prompt_content=prompt_text,
+    )
+    assert dup_charge["passed"] is False
+    assert "hold_missing_or_dup_charge" in dup_charge["issues"]
+    assert dup_charge["billing_verification_status"] == "unknown"
+
+    # 7c. Missing hold log while charge and counters remain -> passed=False & status="unknown".
+    missing_log = audit_disconnect_wave(
+        worker_id="w0",
+        worker_pid=1001,
+        hold_bench_id=hold_bid,
+        blocked_bench_id=blk_bid,
+        entity=("u0", 1, "p0"),
+        inflight_block_reply={
+            "worker_id": "w0",
+            "worker_pid": 1001,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
+        frames_before_cancel=2,
+        mock_drained=base_mock_full,
+        logs=[],
+        samples=base_samples_full,
+        before_counters={},
+        after_counters=base_after_full,
+        reservations_after=0,
+        settled_ok=True,
+        hold_prompt_content=prompt_text,
+    )
+    assert missing_log["passed"] is False
+    assert "hold_missing_or_dup_log" in missing_log["issues"]
+    assert missing_log["billing_verification_status"] == "unknown"
+
+    # 7d. Unattributed charge -> passed=False & status="unknown".
+    unattr_charge = audit_disconnect_wave(
+        worker_id="w0",
+        worker_pid=1001,
+        hold_bench_id=hold_bid,
+        blocked_bench_id=blk_bid,
+        entity=("u0", 1, "p0"),
+        inflight_block_reply={
+            "worker_id": "w0",
+            "worker_pid": 1001,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
+        frames_before_cancel=2,
+        mock_drained=base_mock_full,
+        logs=base_logs_full,
+        samples={**base_samples_full, "unattributed_charges": 1},
+        before_counters={},
+        after_counters=base_after_full,
+        reservations_after=0,
+        settled_ok=True,
+        hold_prompt_content=prompt_text,
+    )
+    assert unattr_charge["passed"] is False
+    assert "unattributed_charges" in unattr_charge["issues"]
+    assert unattr_charge["billing_verification_status"] == "unknown"
+
+    # 7e. Unrelated non-billing failure (leaked reservation / missed 429 block) does NOT pollute verified billing.
+    non_billing_fail = audit_disconnect_wave(
+        worker_id="w0",
+        worker_pid=1001,
+        hold_bench_id=hold_bid,
+        blocked_bench_id=blk_bid,
+        entity=("u0", 1, "p0"),
+        inflight_block_reply={"worker_id": "w0", "worker_pid": 1001, "status": 200},
+        frames_before_cancel=2,
+        mock_drained=base_mock_full,
+        logs=base_logs_full,
+        samples=base_samples_full,
+        before_counters={},
+        after_counters=base_after_full,
+        reservations_after=1,
+        settled_ok=True,
+        hold_prompt_content=prompt_text,
+    )
+    assert non_billing_fail["passed"] is False
+    assert "inflight_cap1_not_enforced" in non_billing_fail["issues"]
+    assert "disconnect_leaked_reservations" in non_billing_fail["issues"]
+    assert non_billing_fail["billing_verification_status"] == "verified"
 
 
 @pytest.mark.unit
