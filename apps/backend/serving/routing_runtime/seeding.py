@@ -319,7 +319,9 @@ def _capture_chat_model_input(
     )
     baseline_entries = () if is_runtime_only else live_entries
     model_type: Literal["chat", "completion"] = (
-        "completion" if is_completion_model(a.config for a, _, _ in baseline_entries) else "chat"
+        "completion"
+        if is_completion_model(a.config for a, _, _ in (baseline_entries or live_entries))
+        else "chat"
     )
     role_for_route = route.required_role or ("admin" if route.admin_only else "free")
     route_cap_overrides: dict[str, Any] = {}

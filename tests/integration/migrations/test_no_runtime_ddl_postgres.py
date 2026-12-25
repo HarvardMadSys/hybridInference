@@ -22,6 +22,7 @@ from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
+from tests.fixtures.site_reports import install_stats
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -62,8 +63,9 @@ async def test_the_tripwire_trips(ddl_forbidden):
 
 
 async def test_startup_and_the_paths_that_used_to_build_tables_issue_no_ddl(
-    ddl_forbidden, config_env
+    ddl_forbidden, config_env, monkeypatch
 ):
+    install_stats(monkeypatch)
     db_pools = DatabasePools(
         postgres.target().connect_kwargs(ddl_forbidden),
         fence_secret=postgres.FENCE_SECRET,

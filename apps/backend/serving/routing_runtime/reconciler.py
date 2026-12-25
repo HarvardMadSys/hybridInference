@@ -159,12 +159,15 @@ class RoutingReconciler:
 
     def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
         """Return an adapter-free immutable snapshot of live bundles and catalog baselines."""
-        return self.live_table.readonly_snapshot(catalog_seeds=self._catalog_seeds)
+        return self.live_table.readonly_snapshot(catalog_seeds=dict(self._catalog_seeds))
 
     def catalog_baseline_views(self) -> Mapping[str, CatalogModelBaselineView]:
         """Return adapter-free immutable catalog baseline views keyed by canonical model id."""
         return MappingProxyType(
-            {mid: build_catalog_baseline_view(seed) for mid, seed in self._catalog_seeds.items()}
+            {
+                mid: build_catalog_baseline_view(seed)
+                for mid, seed in list(self._catalog_seeds.items())
+            }
         )
 
     def release_catalog_seeds_for_shutdown(self) -> None:

@@ -1,0 +1,807 @@
+"""Frozen benchmark RunSpec, presets, CPU topology plan, and preflight validation."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+ScenarioName = Literal["streaming", "throughput", "mixed"]
+CheckMode = Literal["regression", "acceptance"]
+AccountingMode = Literal["local", "shared"]
+DbMode = Literal["shared-local", "private-tmpfs", "private-disk"]
+TopologyMode = Literal["single", "ports", "proxy"]
+RequestProbeMode = Literal["detail", "light", "no-log"]
+
+CPU_PLAN_VERSION = 1
+_CPU_PLAN_ALLOWED_KEYS = frozenset(
+    {"version", "gateway", "load", "mock", "postgres", "proxy", "nimbus"}
+)
+_VALID_SCENARIOS = frozenset({"streaming", "throughput", "mixed"})
+_VALID_DB_MODES = frozenset({"shared-local", "private-tmpfs", "private-disk"})
+_VALID_CHECK_MODES = frozenset({"regression", "acceptance"})
+_VALID_ACCOUNTING_MODES = frozenset({"local", "shared"})
+_VALID_TOPOLOGIES = frozenset({"single", "ports", "proxy"})
+_VALID_LOOPS = frozenset({"uvloop", "asyncio", "auto"})
+_VALID_HTTPS = frozenset({"httptools", "h11", "auto"})
+_VALID_PROBES = frozenset({"detail", "light", "no-log"})
+_VALID_PREFILL = frozenset({0, 1_000_000, 10_000_000})
+
+
+class ConfigError(ValueError):
+    """Raised when benchmark configuration, CPU topology, or preflight checks fail."""
+
+
+@dataclass(frozen=True)
+class CpuPlan:
+    """Role-partitioned CPU assignment for benchmark processes."""
+
+    version: int = CPU_PLAN_VERSION
+    gateway: tuple[int, ...] = ()
+    load: tuple[int, ...] = ()
+    mock: tuple[int, ...] = ()
+    postgres: tuple[int, ...] = ()
+    proxy: tuple[int, ...] = ()
+    nimbus: tuple[int, ...] = ()
+    shared: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the CPU plan into a JSON-safe mapping."""
+        return {
+            "version": self.version,
+            "gateway": list(self.gateway),
+            "load": list(self.load),
+            "mock": list(self.mock),
+            "postgres": list(self.postgres),
+            "proxy": list(self.proxy),
+            "nimbus": list(self.nimbus),
+            "shared": self.shared,
+        }
+
+
+@dataclass(frozen=True)
+class CpuAllocation:
+    """Validated per-role CPU allocation for a concrete run."""
+
+    active_roles: dict[str, tuple[int, ...]]
+    unused_gateway_cpus: tuple[int, ...]
+    shared: bool
+    topology_checked: bool
+    allowed_cpus: tuple[int, ...] | None
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the resolved CPU allocation."""
+        return {
+            "active_roles": {role: list(cpus) for role, cpus in self.active_roles.items()},
+            "unused_gateway_cpus": list(self.unused_gateway_cpus),
+            "shared": self.shared,
+            "topology_checked": self.topology_checked,
+            "allowed_cpus": list(self.allowed_cpus) if self.allowed_cpus is not None else None,
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True)
+class ExperimentSpec:
+    """Experiment identity, timing windows, and acceptance thresholds."""
+
+    scenario: ScenarioName = "streaming"
+    suite: str | None = None
+    seed: int = 1
+    profile: str = "custom"
+    check_mode: CheckMode = "regression"
+    repeats: int = 1
+    warm_sec: float = 15.0
+    ramp_sec: float = 15.0
+    duration_sec: float = 60.0
+    drain_timeout_sec: float = 0.0
+    window_tolerance_pct: float = 1.0
+    ttft_p99_budget_ms: float = 50.0
+    error_rate_budget: float = 0.001
+    interference_tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DeploymentSpec:
+    """Gateway process topology, runtime, CPU plan, and Go engine settings."""
+
+    workers: int = 1
+    topology: TopologyMode = "single"
+    cpu_plan: CpuPlan | None = None
+    loop: str = "uvloop"
+    http: str = "httptools"
+    disable_gc: bool = False
+    request_pool: int = 4
+    nofile_target: int = 65536
+    engine_bin: Path | None = None
+    allow_stale_engine: bool = False
+
+
+@dataclass(frozen=True)
+class TrafficSpec:
+    """Streaming and short-request workload shape."""
+
+    concurrencies: tuple[int, ...] = (64,)
+    rates: tuple[int, ...] = (10, 25)
+    in_flight_limit: int = 1024
+    prompt_bytes: int = 256
+    frames: int = 400
+    ttft_ms: float = 200.0
+    frame_interval_ms: float = 25.0
+    slo_ms: int = 250
+    direct_rate: int = 2500
+    direct_seconds: int = 60
+    skip_direct: bool = False
+    skip_disconnect: bool = False
+    protocol: str = "chat"
+
+
+@dataclass(frozen=True)
+class DataSpec:
+    """Database isolation, durability, accounting, and synthetic account setup."""
+
+    db_mode: DbMode = "private-tmpfs"
+    db_name: str | None = None
+    block_device: Path | None = None
+    prefill_rows: int = 0
+    store_full_content: bool = False
+    accounting_mode: AccountingMode = "local"
+    accounts: int = 512
+    single_project: bool = False
+    analytics: bool = False
+    cases: bool = False
+    price_per_million: str = "0.000001"
+
+
+@dataclass(frozen=True)
+class RoutingSpec:
+    """Router strategy selection (currently supports fixed routing)."""
+
+    router: str = "fixed"
+    config_version: str = "v1"
+
+
+@dataclass(frozen=True)
+class ObservabilitySpec:
+    """Probe level, sampling interval, histogram schema, and output path."""
+
+    request_probe: RequestProbeMode | None = None
+    sample_interval_sec: float = 0.5
+    histogram_version: str = "piecewise-v1"
+    output_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """Frozen, validated specification for one benchmark invocation."""
+
+    experiment: ExperimentSpec = field(default_factory=ExperimentSpec)
+    deployment: DeploymentSpec = field(default_factory=DeploymentSpec)
+    traffic: TrafficSpec = field(default_factory=TrafficSpec)
+    data: DataSpec = field(default_factory=DataSpec)
+    routing: RoutingSpec = field(default_factory=RoutingSpec)
+    observability: ObservabilitySpec = field(default_factory=ObservabilitySpec)
+
+    def to_sanitized_dict(self) -> dict[str, Any]:
+        """Serialize RunSpec with host-specific paths redacted."""
+        raw = asdict(self)
+        dep = raw["deployment"]
+        if dep.get("engine_bin") is not None:
+            dep["engine_bin"] = Path(dep["engine_bin"]).name
+        data = raw["data"]
+        if data.get("block_device") is not None:
+            data["block_device"] = Path(data["block_device"]).name
+        obs = raw["observability"]
+        if obs.get("output_dir") is not None:
+            obs["output_dir"] = Path(obs["output_dir"]).name
+        return raw
+
+
+def _parse_cpu_list_field(name: str, value: Any) -> tuple[int, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) and item >= 0 for item in value
+    ):
+        raise ConfigError(f"cpu plan field {name!r} must be a list of non-negative integers")
+    if len(set(value)) != len(value):
+        raise ConfigError(f"cpu plan field {name!r} contains duplicate CPU IDs: {value}")
+    return tuple(value)
+
+
+def load_cpu_plan(path: Path) -> CpuPlan:
+    """Load and validate the structure of a JSON CPU plan file."""
+    if not path.is_file():
+        raise ConfigError(f"CPU plan file does not exist: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"failed to parse CPU plan {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ConfigError("CPU plan JSON must be an object")
+    unknown = sorted(set(payload) - _CPU_PLAN_ALLOWED_KEYS)
+    if unknown:
+        raise ConfigError(f"unknown keys in CPU plan: {', '.join(unknown)}")
+    version = payload.get("version")
+    if version != CPU_PLAN_VERSION:
+        raise ConfigError(f"unsupported CPU plan version {version!r} (expected {CPU_PLAN_VERSION})")
+    return CpuPlan(
+        version=version,
+        gateway=_parse_cpu_list_field("gateway", payload.get("gateway")),
+        load=_parse_cpu_list_field("load", payload.get("load")),
+        mock=_parse_cpu_list_field("mock", payload.get("mock")),
+        postgres=_parse_cpu_list_field("postgres", payload.get("postgres")),
+        proxy=_parse_cpu_list_field("proxy", payload.get("proxy")),
+        nimbus=_parse_cpu_list_field("nimbus", payload.get("nimbus")),
+        shared=False,
+    )
+
+
+def cpu_plan_from_legacy_seven(cpus_csv: str) -> CpuPlan:
+    """Build a CpuPlan from throughput's legacy 7-CPU comma list."""
+    parts = [p.strip() for p in cpus_csv.split(",") if p.strip()]
+    if len(parts) != 7:
+        raise ConfigError(f"legacy --cpus expects 7 distinct CPU IDs, got {len(parts)}")
+    try:
+        cores = [int(p) for p in parts]
+    except ValueError as exc:
+        raise ConfigError(f"legacy --cpus must contain integers: {cpus_csv!r}") from exc
+    if any(c < 0 for c in cores) or len(set(cores)) != 7:
+        raise ConfigError("legacy --cpus requires 7 distinct non-negative CPU IDs")
+    return CpuPlan(
+        version=CPU_PLAN_VERSION,
+        gateway=(cores[0],),
+        mock=(cores[1], cores[2]),
+        load=(cores[3], cores[4]),
+        postgres=(cores[5], cores[6]),
+        shared=False,
+    )
+
+
+def auto_shared_cpu_plan() -> CpuPlan:
+    """Create a shared (unpinned) CPU plan for smoke runs on the allowed cpuset."""
+    allowed = detect_allowed_cpus()
+    cpus = allowed if allowed else tuple(range(max(1, os.cpu_count() or 1)))
+    return CpuPlan(
+        version=CPU_PLAN_VERSION,
+        gateway=(cpus[0],),
+        load=cpus,
+        mock=cpus,
+        postgres=cpus,
+        shared=True,
+    )
+
+
+def detect_allowed_cpus() -> tuple[int, ...] | None:
+    """Return the process's currently allowed logical CPU IDs when supported."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return tuple(sorted(os.sched_getaffinity(0)))
+        except OSError:
+            return None
+    return None
+
+
+def _default_sibling_reader(cpu_id: int) -> str | None:
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu_id}/topology/thread_siblings_list")
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def validate_cpu_plan(
+    plan: CpuPlan | None,
+    *,
+    workers: int,
+    db_mode: DbMode,
+    topology: TopologyMode = "single",
+    use_nimbus: bool = False,
+    allowed_cpus: tuple[int, ...] | None = None,
+    sibling_reader: Callable[[int], str | None] | None = None,
+) -> CpuAllocation:
+    """Validate role budgets, overlap, allowed cpuset, and SMT sibling isolation."""
+    if allowed_cpus is None:
+        allowed_cpus = detect_allowed_cpus()
+    if sibling_reader is None:
+        sibling_reader = _default_sibling_reader
+
+    if plan is None:
+        return CpuAllocation(
+            active_roles={},
+            unused_gateway_cpus=(),
+            shared=True,
+            topology_checked=False,
+            allowed_cpus=allowed_cpus,
+            warnings=("no_cpu_plan_unpinned",),
+        )
+
+    if plan.version != CPU_PLAN_VERSION:
+        raise ConfigError(f"unsupported CPU plan version {plan.version}")
+
+    if plan.shared:
+        active = {
+            "gateway": plan.gateway[:workers] if plan.gateway else (),
+            "load": plan.load,
+            "mock": plan.mock,
+        }
+        if db_mode != "shared-local":
+            active["postgres"] = plan.postgres
+        return CpuAllocation(
+            active_roles=active,
+            unused_gateway_cpus=plan.gateway[workers:] if len(plan.gateway) > workers else (),
+            shared=True,
+            topology_checked=False,
+            allowed_cpus=allowed_cpus,
+            warnings=("shared_cpu_mode_smoke_only",),
+        )
+
+    if len(plan.gateway) < workers:
+        raise ConfigError(
+            f"CPU plan provides {len(plan.gateway)} gateway core(s), fewer than workers={workers}"
+        )
+    if not plan.load:
+        raise ConfigError("CPU plan must assign at least one CPU to 'load'")
+    if not plan.mock:
+        raise ConfigError("CPU plan must assign at least one CPU to 'mock'")
+    if db_mode != "shared-local" and not plan.postgres:
+        raise ConfigError(
+            f"CPU plan must assign at least one CPU to 'postgres' for db_mode={db_mode!r}"
+        )
+    if topology == "proxy" and not plan.proxy:
+        raise ConfigError("CPU plan must assign at least one CPU to 'proxy' for proxy topology")
+    if use_nimbus and not plan.nimbus:
+        raise ConfigError("CPU plan must assign at least one CPU to 'nimbus'")
+
+    active_roles: dict[str, tuple[int, ...]] = {
+        "gateway": plan.gateway[:workers],
+        "load": plan.load,
+        "mock": plan.mock,
+    }
+    if db_mode != "shared-local":
+        active_roles["postgres"] = plan.postgres
+    if topology == "proxy":
+        active_roles["proxy"] = plan.proxy
+    if use_nimbus:
+        active_roles["nimbus"] = plan.nimbus
+
+    unused_gateway = plan.gateway[workers:]
+
+    seen_cpu: dict[int, str] = {}
+    for role, cpus in active_roles.items():
+        for cpu in cpus:
+            if cpu in seen_cpu:
+                raise ConfigError(
+                    f"CPU {cpu} overlaps between roles {seen_cpu[cpu]!r} and {role!r}"
+                )
+            seen_cpu[cpu] = role
+
+    if allowed_cpus is not None:
+        allowed_set = set(allowed_cpus)
+        disallowed = sorted(cpu for cpu in seen_cpu if cpu not in allowed_set)
+        if disallowed:
+            raise ConfigError(
+                f"CPU plan references CPUs outside allowed cpuset: {disallowed} "
+                f"(allowed={list(allowed_cpus)})"
+            )
+
+    seen_siblings: dict[str, tuple[int, str]] = {}
+    topology_checked = False
+    warnings: list[str] = []
+    for role, cpus in active_roles.items():
+        for cpu in cpus:
+            sig = sibling_reader(cpu)
+            if sig is None:
+                continue
+            topology_checked = True
+            if sig in seen_siblings:
+                prev_cpu, prev_role = seen_siblings[sig]
+                raise ConfigError(
+                    f"CPUs {prev_cpu} ({prev_role}) and {cpu} ({role}) share SMT siblings ({sig}); "
+                    "assign distinct physical cores"
+                )
+            seen_siblings[sig] = (cpu, role)
+
+    if not topology_checked and platform.system() != "Linux":
+        warnings.append("smt_topology_unavailable_non_linux")
+
+    return CpuAllocation(
+        active_roles=active_roles,
+        unused_gateway_cpus=unused_gateway,
+        shared=False,
+        topology_checked=topology_checked,
+        allowed_cpus=allowed_cpus,
+        warnings=tuple(warnings),
+    )
+
+
+def validate_db_name(db_name: str) -> str:
+    """Validate a disposable benchmark PostgreSQL database name."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", db_name) or "_test_" not in db_name:
+        raise ConfigError(
+            f"benchmark DB name {db_name!r} must use [A-Za-z0-9_] and contain '_test_'"
+        )
+    return db_name
+
+
+def validate_run_spec(
+    spec: RunSpec,
+    *,
+    allow_existing_output: bool = False,
+    allowed_cpus: tuple[int, ...] | None = None,
+    sibling_reader: Callable[[int], str | None] | None = None,
+) -> CpuAllocation:
+    """Validate all RunSpec fields before starting any external resources."""
+    exp, dep, traf, data, rout, obs = (
+        spec.experiment,
+        spec.deployment,
+        spec.traffic,
+        spec.data,
+        spec.routing,
+        spec.observability,
+    )
+
+    if exp.scenario not in _VALID_SCENARIOS:
+        raise ConfigError(f"unsupported scenario {exp.scenario!r}")
+    if exp.scenario == "mixed":
+        raise ConfigError("scenario 'mixed' is not supported yet")
+    if exp.check_mode not in _VALID_CHECK_MODES:
+        raise ConfigError(f"unsupported check mode {exp.check_mode!r}")
+    if exp.repeats < 1:
+        raise ConfigError("repeats must be >= 1")
+    if exp.duration_sec <= 0:
+        raise ConfigError("duration_sec must be > 0")
+    if exp.ramp_sec < 0 or exp.warm_sec < 0 or exp.drain_timeout_sec < 0:
+        raise ConfigError("ramp_sec, warm_sec, and drain_timeout_sec must be >= 0")
+    if exp.scenario == "throughput" and exp.warm_sec < 1:
+        raise ConfigError("throughput warm_sec must be >= 1")
+
+    if dep.workers < 1:
+        raise ConfigError("workers must be >= 1")
+    if dep.workers > 1:
+        raise ConfigError(
+            f"multi-worker execution (workers={dep.workers}) is not supported yet; "
+            "only workers=1 is currently supported"
+        )
+    if dep.topology not in _VALID_TOPOLOGIES:
+        raise ConfigError(f"unsupported topology {dep.topology!r}")
+    if dep.topology != "single":
+        raise ConfigError(
+            f"topology {dep.topology!r} is not supported yet; only topology='single' is supported"
+        )
+    if dep.loop not in _VALID_LOOPS:
+        raise ConfigError(f"unsupported loop {dep.loop!r}")
+    if dep.http not in _VALID_HTTPS:
+        raise ConfigError(f"unsupported http {dep.http!r}")
+    if dep.request_pool < 2:
+        raise ConfigError("request_pool must be >= 2")
+    if dep.engine_bin is not None and not dep.engine_bin.is_file():
+        raise ConfigError(f"prebuilt Go engine binary does not exist: {dep.engine_bin}")
+
+    if rout.router != "fixed":
+        raise ConfigError(
+            f"router {rout.router!r} is not supported yet; only router='fixed' is supported"
+        )
+    if traf.protocol != "chat":
+        raise ConfigError(
+            f"protocol {traf.protocol!r} is not supported yet; only protocol='chat' is supported"
+        )
+
+    if data.db_mode not in _VALID_DB_MODES:
+        raise ConfigError(f"unsupported db_mode {data.db_mode!r}")
+    if data.accounting_mode not in _VALID_ACCOUNTING_MODES:
+        raise ConfigError(f"unsupported accounting_mode {data.accounting_mode!r}")
+    if data.prefill_rows not in _VALID_PREFILL:
+        raise ConfigError(f"prefill_rows must be one of {sorted(_VALID_PREFILL)}")
+    if data.prefill_rows == 10_000_000 and data.db_mode != "private-disk":
+        raise ConfigError("10M prefill rows require db_mode='private-disk'")
+    if data.accounts < 1:
+        raise ConfigError("accounts must be >= 1")
+    if data.db_name is not None:
+        validate_db_name(data.db_name)
+    if data.block_device is not None and not data.block_device.is_file():
+        raise ConfigError(f"block device stat file is not readable: {data.block_device}")
+
+    if obs.request_probe is not None and obs.request_probe not in _VALID_PROBES:
+        raise ConfigError(f"unsupported request_probe {obs.request_probe!r}")
+    if obs.sample_interval_sec <= 0:
+        raise ConfigError("sample_interval_sec must be > 0")
+    if (
+        obs.output_dir is not None
+        and not allow_existing_output
+        and obs.output_dir.exists()
+        and (obs.output_dir.is_file() or any(obs.output_dir.iterdir()))
+    ):
+        raise ConfigError(
+            f"output directory already exists and must not be reused: {obs.output_dir}"
+        )
+
+    if exp.scenario == "streaming":
+        if not traf.concurrencies or any(c <= 0 for c in traf.concurrencies):
+            raise ConfigError("concurrencies must be non-empty positive integers")
+        if len(set(traf.concurrencies)) != len(traf.concurrencies):
+            raise ConfigError(
+                "duplicate values in concurrencies are not allowed; use --repeats for repeated trials"
+            )
+        if traf.frames < 1 or traf.ttft_ms < 0 or traf.frame_interval_ms < 0:
+            raise ConfigError("streaming frames must be >= 1 and latencies >= 0")
+        if traf.prompt_bytes < 1:
+            raise ConfigError("prompt_bytes must be >= 1")
+        if data.accounting_mode != "local":
+            raise ConfigError(
+                "streaming shared accounting is not supported yet; use --accounting local"
+            )
+        if data.prefill_rows != 0:
+            raise ConfigError("streaming does not support --prefill yet")
+        if data.analytics:
+            raise ConfigError("streaming does not support --analytics yet")
+        if data.cases:
+            raise ConfigError("streaming does not support --cases yet")
+        if obs.request_probe is not None:
+            raise ConfigError("streaming does not support --request-probe yet")
+    elif exp.scenario == "throughput":
+        if not traf.rates or any(r <= 0 for r in traf.rates):
+            raise ConfigError("rates must be non-empty positive integers")
+        if len(set(traf.rates)) != len(traf.rates):
+            raise ConfigError(
+                "duplicate values in rates are not allowed; use --repeats for repeated trials"
+            )
+        if min(traf.direct_rate, traf.direct_seconds, traf.in_flight_limit, traf.slo_ms) < 1:
+            raise ConfigError("direct_rate, direct_seconds, in_flight_limit, slo_ms must be >= 1")
+        if not float(exp.duration_sec).is_integer() or not float(exp.warm_sec).is_integer():
+            raise ConfigError(
+                "throughput warm_sec and duration_sec must be whole integers (no fractional seconds)"
+            )
+        warm_i, dur_i = int(exp.warm_sec), int(exp.duration_sec)
+        if warm_i > 3600 or dur_i > 3600 or traf.direct_seconds > 3600:
+            raise ConfigError("throughput window durations must be <= 3600 seconds")
+        if traf.frames < 0 or traf.frames > 4:
+            raise ConfigError(
+                f"throughput frames must be in 0..4 (got {traf.frames}); Go engine rejects frames > 4"
+            )
+        if traf.prompt_bytes < 64 or traf.prompt_bytes > 1_048_576:
+            raise ConfigError("throughput prompt_bytes must be in 64..1048576")
+        if any(r > 100_000 for r in traf.rates) or traf.direct_rate > 100_000:
+            raise ConfigError("throughput rates and direct_rate must be <= 100000 RPS")
+        for r in traf.rates:
+            if r * dur_i > 2_000_000 or r * warm_i > 2_000_000:
+                raise ConfigError(
+                    f"throughput planned requests (rate={r} * seconds) exceed Go engine cap of 2,000,000"
+                )
+        eff_direct_rate = max(traf.direct_rate, math.ceil(max(traf.rates) * 1.25))
+        if eff_direct_rate > 100_000:
+            raise ConfigError(f"effective direct calibration rate {eff_direct_rate} exceeds 100000")
+        if (
+            eff_direct_rate * min(dur_i, traf.direct_seconds) > 2_000_000
+            or eff_direct_rate * min(warm_i, traf.direct_seconds) > 2_000_000
+        ):
+            raise ConfigError(
+                "direct calibration planned requests exceed Go engine cap of 2,000,000"
+            )
+        if data.cases and (
+            data.accounts < 24 or data.single_project or obs.request_probe != "detail"
+        ):
+            raise ConfigError("cases requires >=24 independent accounts with detail probe")
+        if data.db_mode == "shared-local":
+            raise ConfigError(
+                "throughput requires an isolated private PostgreSQL database "
+                "(private-tmpfs or private-disk)"
+            )
+        if traf.skip_direct:
+            raise ConfigError(
+                "throughput does not support --skip-direct; direct headroom calibration is required"
+            )
+        if traf.skip_disconnect:
+            raise ConfigError(
+                "throughput does not support --skip-disconnect (streaming-only option)"
+            )
+
+    return validate_cpu_plan(
+        dep.cpu_plan,
+        workers=dep.workers,
+        db_mode=data.db_mode,
+        topology=dep.topology,
+        use_nimbus=rout.router == "nimbus",
+        allowed_cpus=allowed_cpus,
+        sibling_reader=sibling_reader,
+    )
+
+
+def preset_run_spec(
+    suite: str,
+    *,
+    output_dir: Path | None = None,
+    cpu_plan: CpuPlan | None = None,
+    db_mode: DbMode | None = None,
+    engine_bin: Path | None = None,
+    allow_stale_engine: bool = False,
+) -> RunSpec:
+    """Build a versioned preset RunSpec by suite name."""
+    if suite == "smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="streaming",
+                suite="smoke",
+                profile="smoke",
+                check_mode="regression",
+                repeats=1,
+                ramp_sec=1.0,
+                duration_sec=6.0,
+                drain_timeout_sec=10.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                prompt_bytes=256,
+                frames=100,
+                ttft_ms=10.0,
+                frame_interval_ms=20.0,
+                skip_direct=False,
+                skip_disconnect=False,
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=16,
+                accounting_mode="local",
+            ),
+            observability=ObservabilitySpec(output_dir=output_dir),
+        )
+    if suite == "throughput-smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="throughput",
+                suite="throughput-smoke",
+                profile="throughput-smoke",
+                repeats=1,
+                warm_sec=1.0,
+                duration_sec=3.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                request_pool=4,
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                rates=(10, 25),
+                prompt_bytes=1024,
+                frames=0,
+                ttft_ms=10.0,
+                frame_interval_ms=0.0,
+                direct_rate=50,
+                direct_seconds=2,
+                in_flight_limit=128,
+                slo_ms=250,
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=24,
+                accounting_mode="local",
+                price_per_million="1",
+            ),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
+        )
+    raise ConfigError(f"unknown benchmark suite {suite!r} (available: smoke, throughput-smoke)")
+
+
+def build_execution_plan(
+    spec: RunSpec,
+    allocation: CpuAllocation,
+    *,
+    engine_plan: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a read-only execution plan for ``--plan-only`` without starting services."""
+    exp, dep, traf, data = spec.experiment, spec.deployment, spec.traffic, spec.data
+    combinations: list[dict[str, Any]] = []
+    skipped_reasons: list[str] = []
+
+    if exp.scenario == "streaming":
+        if not traf.skip_direct:
+            combinations.append(
+                {
+                    "phase": "calibration_direct",
+                    "concurrency": max(traf.concurrencies),
+                    "duration_sec": exp.ramp_sec + exp.duration_sec,
+                }
+            )
+        else:
+            skipped_reasons.append("direct_calibration_skipped_by_flag")
+        for conc in traf.concurrencies:
+            for rep in range(1, exp.repeats + 1):
+                combinations.append(
+                    {
+                        "phase": "gateway_streaming",
+                        "concurrency": conc,
+                        "repeat": rep,
+                        "ramp_sec": exp.ramp_sec,
+                        "duration_sec": exp.duration_sec,
+                    }
+                )
+        if not traf.skip_disconnect:
+            combinations.append({"phase": "disconnect_check", "concurrency": 16, "duration_sec": 5})
+        else:
+            skipped_reasons.append("disconnect_check_skipped_by_flag")
+        est_sec = (
+            sum(
+                float(c.get("duration_sec", 0.0)) + float(c.get("ramp_sec", 0.0))
+                for c in combinations
+            )
+            + 15.0
+        )
+        est_fd = max(256, max(traf.concurrencies) * 2 + 256)
+    else:
+        combinations.append(
+            {
+                "phase": "calibration_direct",
+                "rate": max(traf.direct_rate, int(max(traf.rates) * 1.25 + 0.9999)),
+                "duration_sec": min(exp.duration_sec, traf.direct_seconds)
+                + min(exp.warm_sec, traf.direct_seconds),
+            }
+        )
+        if data.cases:
+            combinations.append({"phase": "fault_cases", "duration_sec": 15.0})
+        for rate in traf.rates:
+            for rep in range(1, exp.repeats + 1):
+                combinations.append(
+                    {
+                        "phase": "gateway_throughput",
+                        "rate": rate,
+                        "repeat": rep,
+                        "warm_sec": exp.warm_sec,
+                        "duration_sec": exp.duration_sec,
+                    }
+                )
+        est_sec = (
+            sum(
+                float(c.get("duration_sec", 0.0)) + float(c.get("warm_sec", 0.0))
+                for c in combinations
+            )
+            + 20.0
+        )
+        est_fd = max(256, traf.in_flight_limit * 2 + 256)
+
+    return {
+        "schema_version": 1,
+        "plan_only": True,
+        "run_spec": spec.to_sanitized_dict(),
+        "cpu_allocation": allocation.to_dict(),
+        "combinations": combinations,
+        "trial_count": len(combinations),
+        "estimated_duration_sec": round(est_sec, 1),
+        "resource_budget": {
+            "workers": dep.workers,
+            "db_mode": data.db_mode,
+            "min_nofile": est_fd,
+            "pg_request_pool_per_worker": dep.request_pool,
+            "pg_request_pool_total": dep.request_pool * dep.workers,
+            "accounts": data.accounts,
+        },
+        "engine": dict(engine_plan)
+        if engine_plan is not None
+        else {
+            "mode": "prebuilt" if dep.engine_bin is not None else "source",
+            "binary_name": dep.engine_bin.name
+            if dep.engine_bin is not None
+            else "gateway_bench_engine",
+        },
+        "skipped_reasons": skipped_reasons,
+    }

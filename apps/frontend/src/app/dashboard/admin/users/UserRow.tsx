@@ -5,18 +5,15 @@ import { useMoney } from '@/lib/hooks/useMoney';
 import { SpendCells } from '@/components/features/console-shared/SpendCells';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
 import { isAnomalous } from './lib/anomaly';
-import { bandStyle } from './lib/automation';
+import type { RowScore } from '@/report-ui/contract';
+import { useReports } from '@/report-ui/useReports';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { trendCosts } from './lib/costHistory';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
 import { LabelChip } from '@/components/features/admin/LabelChip';
 import { TagChip } from './TagChip';
-import type {
-  UserAskQuestionFraction,
-  UserAutomationScore,
-  UserTurnAverages,
-} from '@/lib/api/admin';
+import type { UserAskQuestionFraction, UserTurnAverages } from '@/lib/api/admin';
 import type { CostHistoryPoint, Density, UserRow as User } from './types';
 import type { ColumnId } from './lib/columns';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -26,7 +23,7 @@ interface UserRowProps {
   history: CostHistoryPoint[] | undefined; // today and the 7 days before
   turns: UserTurnAverages | undefined;
   askQuestion: UserAskQuestionFraction | undefined;
-  automation: UserAutomationScore | undefined;
+  automation: RowScore | undefined;
   /** The model-written labels (Users → Portraits); not tags. */
   labels?: string[];
   scoreState: 'idle' | 'loading' | 'loaded';
@@ -103,6 +100,7 @@ export function UserRow({
   showOrganization = false,
 }: UserRowProps) {
   const money = useMoney();
+  const { automation: scoreUI } = useReports();
   const status = STATUS_STYLE[user.status] ?? STATUS_STYLE.active;
   const today = money.amount(user, 'usage_today') ?? 0;
   const month = money.amount(user, 'usage_month') ?? 0;
@@ -400,15 +398,10 @@ export function UserRow({
           )}
         </td>
       )}
-      {visible.has('automation') && (
+      {scoreUI && visible.has('automation') && (
         <td className={`whitespace-nowrap px-2.5 pr-3 text-right text-sm ${edge('automation')}`}>
           {automation ? (
-            <span
-              className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium tabular-nums ring-1 ring-inset ${bandStyle(automation.band).chip}`}
-              title={`${bandStyle(automation.band).label} · score ${automation.score.toFixed(2)} · confidence ${automation.confidence.toFixed(2)}${automation.insufficient_data ? ' · insufficient data' : ''}`}
-            >
-              {automation.score.toFixed(2)}
-            </span>
+            <scoreUI.Badge value={automation} />
           ) : scoreState === 'loading' ? (
             <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           ) : scoreState === 'loaded' ? (

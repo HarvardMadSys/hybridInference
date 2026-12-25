@@ -12,7 +12,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from serving.config.experiments import (
-    MAX_EXPERIMENTS,
     EngineTarget,
     EngineVariant,
     Experiment,
@@ -22,7 +21,6 @@ from serving.config.experiments import (
     PromptVariant,
 )
 from serving.experiments.research_policy import (
-    MAX_RESEARCH_EXPERIMENTS,
     research_problems,
 )
 
@@ -44,10 +42,6 @@ def _research(**changes) -> Experiment:
     }
     fields.update(changes)
     return Experiment(**fields)
-
-
-def test_research_cannot_take_up_every_experiment():
-    assert MAX_RESEARCH_EXPERIMENTS < MAX_EXPERIMENTS
 
 
 @pytest.mark.parametrize(

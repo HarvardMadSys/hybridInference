@@ -102,6 +102,10 @@ class PairRegistry:
         self._pending[key] = _Pending(sample=sample, deadline=self._clock() + wait_s)
         return True
 
+    def discard(self, key: str) -> None:
+        """Drop an uncommitted open sample without emitting a row."""
+        self._pending.pop(key, None)
+
     def open_declined(self, key: str, sample: ExperimentResult, *, wait_s: float) -> bool:
         """Open a sample no shadow runs for: its row waits only for the user's arm.
 

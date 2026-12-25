@@ -28,6 +28,32 @@ from pathlib import Path
 from typing import Any, Literal
 
 from benchmark.common import harness
+from benchmark.common.cluster import (
+    ResourceScope,
+    apply_cpu_affinity,
+    resolve_go_engine,
+    sample_idle_rss_mb,
+)
+from benchmark.common.config import (
+    ConfigError,
+    CpuAllocation,
+    DataSpec,
+    DeploymentSpec,
+    ExperimentSpec,
+    ObservabilitySpec,
+    RoutingSpec,
+    RunSpec,
+    TrafficSpec,
+    auto_shared_cpu_plan,
+    load_cpu_plan,
+    validate_run_spec,
+)
+from benchmark.common.database import managed_database
+from benchmark.common.report import (
+    build_manifest,
+    build_streaming_trial_record,
+    write_run_bundle,
+)
 
 
 def _wait_idle(mock_url: str, gw_url: str | None = None, timeout_sec: float = 15.0) -> None:
@@ -58,15 +84,31 @@ def _wait_idle(mock_url: str, gw_url: str | None = None, timeout_sec: float = 15
         time.sleep(0.15)
 
 
+_OMIT_ZERO_LOAD_FLAGS = frozenset({"drain_timeout_sec", "disconnect_count"})
+
+
 def _run_load(
-    engine_bin: Path, target_url: str, mock_url: str, model: str, **flags: Any
+    engine_bin: Path,
+    target_url: str,
+    mock_url: str,
+    model: str,
+    *,
+    load_cpus: tuple[int, ...] = (),
+    shared_cpus: bool = True,
+    **flags: Any,
 ) -> dict[str, Any]:
-    cmd = [str(engine_bin), "load", "--url", target_url, "--mock-url", mock_url, "--model", model]
+    cmd: list[str] = []
+    if load_cpus and not shared_cpus and platform.system() == "Linux":
+        cmd.extend(["taskset", "-c", ",".join(str(c) for c in load_cpus)])
+    cmd.extend(
+        [str(engine_bin), "load", "--url", target_url, "--mock-url", mock_url, "--model", model]
+    )
     for key, val in flags.items():
-        if val is not None and val != 0 and val != "":
-            cmd.extend([f"--{key.replace('_', '-')}", str(val)])
-        elif key in ("ramp_sec",) and val == 0:
-            cmd.extend(["--ramp-sec", "0"])
+        if val is None or val == "":
+            continue
+        if key in _OMIT_ZERO_LOAD_FLAGS and val == 0:
+            continue
+        cmd.extend([f"--{key.replace('_', '-')}", str(val)])
     return json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
 
 
@@ -457,86 +499,122 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    """Orchestrate the end-to-end streaming capacity benchmark."""
-    p = argparse.ArgumentParser(
-        description="Issue #2118 Phase 1 single-worker streaming capacity benchmark"
+def run_from_spec(
+    spec: RunSpec,
+    allocation: CpuAllocation,
+    *,
+    legacy_output: Path | None = None,
+) -> dict[str, Any]:
+    """Execute a validated streaming ``RunSpec`` with isolated resources and unified reporting."""
+    exp, dep, traf, data, obs = (
+        spec.experiment,
+        spec.deployment,
+        spec.traffic,
+        spec.data,
+        spec.observability,
     )
-    p.add_argument("--mode", choices=("regression", "acceptance"), default="regression")
-    p.add_argument("--concurrencies", default="64,96,128,192,256")
-    p.add_argument("--ttft-ms", type=float, default=200.0)
-    p.add_argument("--frame-interval-ms", type=float, default=25.0)
-    p.add_argument("--frames", type=int, default=400)
-    p.add_argument("--ramp-sec", type=float, default=15.0)
-    p.add_argument("--duration-sec", type=float, default=60.0)
-    p.add_argument("--drain-timeout-sec", type=float, default=0.0)
-    p.add_argument("--repeats", type=int, default=1)
-    p.add_argument("--accounts", type=int, default=512)
-    p.add_argument("--prompt-bytes", type=int, default=256)
-    p.add_argument("--loop", choices=("uvloop", "asyncio", "auto"), default="uvloop")
-    p.add_argument("--http", choices=("httptools", "h11", "auto"), default="httptools")
-    p.add_argument("--disable-gc", action="store_true")
-    p.add_argument("--db-name", default=None)
-    p.add_argument("--store-full-content", action="store_true")
-    p.add_argument("--skip-direct", action="store_true")
-    p.add_argument("--skip-disconnect", action="store_true")
-    p.add_argument("--output", type=Path)
-    args = p.parse_args()
-
-    concurrencies = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
-    if not concurrencies or any(c <= 0 for c in concurrencies) or args.repeats < 1:
-        raise SystemExit("--concurrencies must be positive ints and --repeats >= 1")
-    db_name = harness._validate_db_name(args.db_name or harness.default_bench_db_name())
-    soft_fd, hard_fd = harness.raise_nofile_limit(65536)
+    concurrencies = list(traf.concurrencies)
+    soft_fd, hard_fd = harness.raise_nofile_limit(dep.nofile_target)
     max_c = max(concurrencies)
     if soft_fd < max(256, max_c * 2 + 256):
         raise SystemExit(f"RLIMIT_NOFILE soft={soft_fd} hard={hard_fd} too low for C={max_c}")
 
-    num_accounts = max(args.accounts, (max_c // 2) + 32)
+    num_accounts = data.accounts
     api_key_secret, jwt_secret = secrets.token_hex(24), secrets.token_hex(24)
     common = {
-        "frames": args.frames,
-        "frame_interval_ms": args.frame_interval_ms,
-        "ramp_sec": args.ramp_sec,
-        "duration_sec": args.duration_sec,
-        "drain_timeout_sec": args.drain_timeout_sec,
-        "prompt_bytes": args.prompt_bytes,
+        "frames": traf.frames,
+        "frame_interval_ms": traf.frame_interval_ms,
+        "ramp_sec": exp.ramp_sec,
+        "duration_sec": exp.duration_sec,
+        "drain_timeout_sec": exp.drain_timeout_sec,
+        "prompt_bytes": traf.prompt_bytes,
     }
+    mock_ns = argparse.Namespace(
+        ttft_ms=traf.ttft_ms,
+        frame_interval_ms=traf.frame_interval_ms,
+        frames=traf.frames,
+    )
+    gw_ns = argparse.Namespace(
+        store_full_content=data.store_full_content,
+        loop=dep.loop,
+        http=dep.http,
+        disable_gc=dep.disable_gc,
+        request_probe=obs.request_probe,
+        request_pool=dep.request_pool,
+    )
+    load_cpus = allocation.active_roles.get("load", ())
+    mock_cpus = allocation.active_roles.get("mock", ())
+    gw_cpus = allocation.active_roles.get("gateway", ())
+    pg_cpus = allocation.active_roles.get("postgres", ())
 
     with tempfile.TemporaryDirectory(prefix="hi-stream-bench-") as tmp_str:
         tmpdir = Path(tmp_str)
-        engine_bin = harness.compile_go_engine(tmpdir)
-        harness.prepare_benchmark_database(db_name)
-        mock_proc = gw_proc = None
-        try:
-            mock_proc, mock_url = harness._start_mock(engine_bin, tmpdir, args)
+        engine_info = resolve_go_engine(
+            tmpdir,
+            engine_bin=dep.engine_bin,
+            allow_stale=dep.allow_stale_engine,
+        )
+        engine_bin = engine_info.binary_path
+
+        with (
+            managed_database(
+                data.db_mode,
+                db_name=data.db_name,
+                pg_cpus=pg_cpus,
+                block_device=data.block_device,
+                shared_cpus=allocation.shared,
+            ) as db_handle,
+            ResourceScope() as scope,
+        ):
+            mock_proc, mock_url = harness._start_mock(engine_bin, tmpdir, mock_ns)
+            scope.register("mock", mock_proc)
+            apply_cpu_affinity(mock_proc.pid, mock_cpus, shared=allocation.shared)
+
             keys_file = tmpdir / "keys.txt"
             asyncio.run(
                 harness._seed_db(
-                    db_name=db_name,
+                    db_name=db_handle.db_name,
                     mock_url=mock_url,
                     num_accounts=num_accounts,
                     api_key_secret=api_key_secret,
                     jwt_secret=jwt_secret,
                     keys_path=keys_file,
+                    price_per_million=data.price_per_million,
+                    single_project=data.single_project,
+                    db_host=db_handle.host,
+                    db_port=db_handle.port,
+                    db_user=db_handle.user,
+                    db_password=db_handle.password,
                 )
             )
 
             direct = None
-            if not args.skip_direct:
+            if not traf.skip_direct:
                 direct = _run_load(
                     engine_bin,
                     mock_url,
                     mock_url,
                     harness.BENCH_UPSTREAM_MODEL,
+                    load_cpus=load_cpus,
+                    shared_cpus=allocation.shared,
                     concurrency=max_c,
                     **common,
                 )
                 _wait_idle(mock_url)
 
             gw_proc, gw_url, gw_rt = harness._start_gateway(
-                tmpdir, db_name, api_key_secret, jwt_secret, args
+                tmpdir,
+                db_handle.db_name,
+                api_key_secret,
+                jwt_secret,
+                gw_ns,
+                db_host=db_handle.host,
+                db_port=db_handle.port,
+                db_user=db_handle.user,
+                db_password=db_handle.password,
             )
+            scope.register("gateway", gw_proc)
+            apply_cpu_affinity(gw_proc.pid, gw_cpus, shared=allocation.shared)
             print(
                 f"[bench] gateway ready at {gw_url} (loop={gw_rt.get('event_loop_class')}, gc={gw_rt.get('gc_enabled')})",
                 file=sys.stderr,
@@ -546,6 +624,8 @@ def main() -> None:
                 gw_url,
                 mock_url,
                 harness.BENCH_MODEL_ID,
+                load_cpus=load_cpus,
+                shared_cpus=allocation.shared,
                 keys_file=keys_file,
                 concurrency=4,
                 frames=20,
@@ -553,30 +633,35 @@ def main() -> None:
                 ramp_sec=0,
                 duration_sec=2.0,
                 drain_timeout_sec=10.0,
-                prompt_bytes=args.prompt_bytes,
+                prompt_bytes=traf.prompt_bytes,
             )
             _wait_idle(mock_url, gw_url)
+            warmup_idle_rss_mb = sample_idle_rss_mb(gw_proc.pid)
 
             rungs: list[dict[str, Any]] = []
+            unified_trials: list[dict[str, Any]] = []
+            timelines: dict[str, list[dict[str, Any]]] = {}
             for conc in concurrencies:
                 trials: list[dict[str, Any]] = []
-                for rep in range(args.repeats):
+                for rep in range(exp.repeats):
                     _wait_idle(mock_url, gw_url)
-                    tag = f" [{rep + 1}/{args.repeats}]" if args.repeats > 1 else ""
-                    poller = harness._RssPoller(gw_proc.pid)
+                    tag = f" [{rep + 1}/{exp.repeats}]" if exp.repeats > 1 else ""
+                    poller = harness._RssPoller(gw_proc.pid, interval_sec=obs.sample_interval_sec)
                     poller.start()
                     ld = _run_load(
                         engine_bin,
                         gw_url,
                         mock_url,
                         harness.BENCH_MODEL_ID,
+                        load_cpus=load_cpus,
+                        shared_cpus=allocation.shared,
                         keys_file=keys_file,
                         concurrency=conc,
                         telemetry_url=gw_url,
                         **common,
                     )
                     rss = poller.stop(
-                        win_start=args.ramp_sec, win_end=args.ramp_sec + args.duration_sec
+                        win_start=exp.ramp_sec, win_end=exp.ramp_sec + exp.duration_sec
                     )
                     tel = ld.pop("window_telemetry", None)
                     post_tel = ld.pop("post_drain_telemetry", None)
@@ -590,27 +675,45 @@ def main() -> None:
                     trials.append(
                         {"load": ld, "telemetry": tel, "post_drain_telemetry": post_tel, "rss": rss}
                     )
+                    trial_id = f"c{conc}-r{rep + 1}"
+                    unified_trials.append(
+                        build_streaming_trial_record(
+                            trial_id=trial_id,
+                            repeat_index=rep + 1,
+                            load=ld,
+                            telemetry=tel,
+                            rss=rss,
+                            warmup_idle_rss_mb=warmup_idle_rss_mb,
+                            worker_pid=gw_proc.pid,
+                            check_mode=exp.check_mode,
+                            configured_window_s=exp.duration_sec,
+                            window_tolerance_pct=exp.window_tolerance_pct,
+                        )
+                    )
+                    timelines[trial_id] = [{"stage": "streaming", **pt} for pt in poller.timeline()]
                     print(
                         f"[bench] C={conc}{tag}: done={ld['streams_completed']}/{ld['requests_started']}, fps={ld['delivered_frames_per_sec']:.1f}, ttft_p99={ld['added_ttft_ms']['p99']:.2f}ms, cpu={tel['rusage']['cpu_percent']:.1f}%, err={ld['error_count']}, valid={ld['valid_run']}",
                         file=sys.stderr,
                     )
-                rungs.append(_aggregate_trials(trials, mode=args.mode))
+                rungs.append(_aggregate_trials(trials, mode=exp.check_mode))
 
             disc = None
-            if not args.skip_disconnect:
+            if not traf.skip_disconnect:
                 _wait_idle(mock_url, gw_url)
                 disc = _run_load(
                     engine_bin,
                     gw_url,
                     mock_url,
                     harness.BENCH_MODEL_ID,
+                    load_cpus=load_cpus,
+                    shared_cpus=allocation.shared,
                     keys_file=keys_file,
                     concurrency=16,
-                    frames=max(args.frames, 200),
-                    frame_interval_ms=args.frame_interval_ms,
+                    frames=max(traf.frames, 200),
+                    frame_interval_ms=traf.frame_interval_ms,
                     ramp_sec=0,
                     duration_sec=5.0,
-                    prompt_bytes=args.prompt_bytes,
+                    prompt_bytes=traf.prompt_bytes,
                     disconnect_count=16,
                 )
 
@@ -627,32 +730,162 @@ def main() -> None:
                     "python_version": platform.python_version(),
                     "cpu_count": os.cpu_count() or 1,
                     "rlimit_nofile": {"soft": soft_fd, "hard": hard_fd},
-                    "db_name": db_name,
+                    "db_name": db_handle.db_name,
+                    "db_mode": db_handle.mode,
+                    "engine": engine_info.to_sanitized_dict(),
+                    "warmup_idle_rss_mb": warmup_idle_rss_mb,
                     "runtime": gw_rt,
                     "config": {
-                        **{
-                            k: v
-                            for k, v in vars(args).items()
-                            if k not in ("output", "concurrencies")
-                        },
+                        "mode": exp.check_mode,
                         "concurrencies": concurrencies,
+                        "ttft_ms": traf.ttft_ms,
+                        "frame_interval_ms": traf.frame_interval_ms,
+                        "frames": traf.frames,
+                        "ramp_sec": exp.ramp_sec,
+                        "duration_sec": exp.duration_sec,
+                        "drain_timeout_sec": exp.drain_timeout_sec,
+                        "repeats": exp.repeats,
                         "accounts": num_accounts,
-                        "router": "fixed",
-                        "workers": 1,
+                        "prompt_bytes": traf.prompt_bytes,
+                        "loop": dep.loop,
+                        "http": dep.http,
+                        "disable_gc": dep.disable_gc,
+                        "db_name": db_handle.db_name,
+                        "db_mode": db_handle.mode,
+                        "store_full_content": data.store_full_content,
+                        "skip_direct": traf.skip_direct,
+                        "skip_disconnect": traf.skip_disconnect,
+                        "router": spec.routing.router,
+                        "workers": dep.workers,
                     },
                 },
                 "direct_baseline": direct,
                 "rungs": rungs,
                 "disconnect_check": disc,
-                "diagnosis": diagnose_first_bottleneck(rungs, mode=args.mode),
+                "diagnosis": diagnose_first_bottleneck(rungs, mode=exp.check_mode),
             }
-            if args.output is not None:
-                args.output.parent.mkdir(parents=True, exist_ok=True)
-                args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            if obs.output_dir is not None:
+                manifest = build_manifest(
+                    spec=spec,
+                    allocation=allocation,
+                    engine=engine_info,
+                    database=db_handle,
+                    runtime=gw_rt,
+                    calibration=direct,
+                    disconnect_check=disc,
+                    rlimit_nofile=(soft_fd, hard_fd),
+                )
+                write_run_bundle(
+                    obs.output_dir,
+                    manifest,
+                    unified_trials,
+                    timelines=timelines,
+                )
+                (obs.output_dir / "legacy_streaming_report.json").write_text(
+                    json.dumps(report, indent=2) + "\n", encoding="utf-8"
+                )
+            if legacy_output is not None:
+                legacy_output.parent.mkdir(parents=True, exist_ok=True)
+                legacy_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(format_markdown_report(report))
-        finally:
-            harness._terminate(gw_proc)
-            harness._terminate(mock_proc)
+            return report
+
+
+def main() -> None:
+    """Orchestrate the end-to-end streaming capacity benchmark."""
+    p = argparse.ArgumentParser(
+        description="Issue #2118 Phase 1 single-worker streaming capacity benchmark"
+    )
+    p.add_argument("--mode", choices=("regression", "acceptance"), default="regression")
+    p.add_argument("--concurrencies", default="64,96,128,192,256")
+    p.add_argument("--ttft-ms", type=float, default=200.0)
+    p.add_argument("--frame-interval-ms", type=float, default=25.0)
+    p.add_argument("--frames", type=int, default=400)
+    p.add_argument("--ramp-sec", type=float, default=15.0)
+    p.add_argument("--duration-sec", type=float, default=60.0)
+    p.add_argument("--drain-timeout-sec", type=float, default=0.0)
+    p.add_argument("--repeats", type=int, default=1)
+    p.add_argument("--accounts", type=int, default=None)
+    p.add_argument("--prompt-bytes", type=int, default=256)
+    p.add_argument("--loop", choices=("uvloop", "asyncio", "auto"), default="uvloop")
+    p.add_argument("--http", choices=("httptools", "h11", "auto"), default="httptools")
+    p.add_argument("--disable-gc", action="store_true")
+    p.add_argument("--db-name", default=None)
+    p.add_argument(
+        "--db-mode",
+        choices=("shared-local", "private-tmpfs", "private-disk"),
+        default="shared-local",
+    )
+    p.add_argument("--cpu-plan", type=Path, default=None)
+    p.add_argument("--engine-bin", type=Path, default=None)
+    p.add_argument("--allow-stale-engine", action="store_true")
+    p.add_argument("--store-full-content", action="store_true")
+    p.add_argument("--skip-direct", action="store_true")
+    p.add_argument("--skip-disconnect", action="store_true")
+    p.add_argument("--output", type=Path)
+    p.add_argument(
+        "--report-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to also emit the unified versioned report bundle",
+    )
+    args = p.parse_args()
+
+    concurrencies = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
+    if not concurrencies or any(c <= 0 for c in concurrencies) or args.repeats < 1:
+        raise SystemExit("--concurrencies must be positive ints and --repeats >= 1")
+    effective_accounts = (
+        args.accounts if args.accounts is not None else max(512, (max(concurrencies) // 2) + 32)
+    )
+    try:
+        cpu_plan = (
+            load_cpu_plan(args.cpu_plan) if args.cpu_plan is not None else auto_shared_cpu_plan()
+        )
+        resolved_engine_bin = (
+            args.engine_bin.expanduser().resolve() if args.engine_bin is not None else None
+        )
+        spec = RunSpec(
+            experiment=ExperimentSpec(
+                scenario="streaming",
+                check_mode=args.mode,
+                repeats=args.repeats,
+                ramp_sec=args.ramp_sec,
+                duration_sec=args.duration_sec,
+                drain_timeout_sec=args.drain_timeout_sec,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=cpu_plan,
+                loop=args.loop,
+                http=args.http,
+                disable_gc=args.disable_gc,
+                engine_bin=resolved_engine_bin,
+                allow_stale_engine=args.allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=tuple(concurrencies),
+                prompt_bytes=args.prompt_bytes,
+                frames=args.frames,
+                ttft_ms=args.ttft_ms,
+                frame_interval_ms=args.frame_interval_ms,
+                skip_direct=args.skip_direct,
+                skip_disconnect=args.skip_disconnect,
+            ),
+            data=DataSpec(
+                db_mode=args.db_mode,
+                db_name=args.db_name,
+                store_full_content=args.store_full_content,
+                accounts=effective_accounts,
+            ),
+            routing=RoutingSpec(router="fixed"),
+            observability=ObservabilitySpec(output_dir=args.report_dir),
+        )
+        allocation = validate_run_spec(spec)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    run_from_spec(spec, allocation, legacy_output=args.output)
 
 
 if __name__ == "__main__":

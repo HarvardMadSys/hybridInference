@@ -54,7 +54,7 @@ export function FinishStep({ config }: { config: ConfigResponse }) {
           </h2>
           <p className="mt-1 text-[13px] text-gray-600">
             {config.pending_restart.length === 1 ? 'This setting applies' : 'These settings apply'}{' '}
-            after the backend restarts: <KeyList keys={config.pending_restart} />.
+            after the gateway restarts: <KeyList keys={config.pending_restart} />.
           </p>
           <div className="mt-3">
             {config.restart_supported ? (

@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { UsersSectionNav } from './UsersSectionNav';
 
+const selected = vi.hoisted(() => ({ portraits: true, portraitTitle: 'Portraits' }));
+vi.mock('@/report-ui/useReports', () => ({ useReports: () => selected }));
+
 let pathname = '/dashboard/admin/users';
 
 vi.mock('next/navigation', () => ({
@@ -33,4 +36,15 @@ describe('UsersSectionNav', () => {
     render(<UsersSectionNav />);
     expect(current()).toEqual(['Portraits']);
   });
+});
+
+it('has no extra navigation without a portraits panel', () => {
+  selected.portraits = false;
+  try {
+    render(<UsersSectionNav />);
+    expect(screen.queryByRole('navigation')).not.toBeInTheDocument();
+  } finally {
+    selected.portraits = true;
+    cleanup();
+  }
 });
