@@ -179,7 +179,10 @@ def load_stats(rows, mock, seconds, deadline, *, meta=None):
         "mock_dropped_events": mock.get("dropped_events"),
         "mock_dropped_timings": mock.get("dropped_timings"),
         "tail_ms": max(0, max((r["End"] for r in rows), default=0) - window) / 1000,
-        "mock": {k: v for k, v in mock.items() if k != "timings_us"},
+        "mock": {
+            **{k: v for k, v in mock.items() if k not in ("timings_us", "events")},
+            "events_count": len(events_list) if events_list is not None else None,
+        },
     }
 
 
@@ -522,42 +525,48 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 t_load_done = time.monotonic()
                 # Capture steady-state CPU/LoopLag/RSS before background log/ledger drain so
                 # slow draining never dilutes steady-state CPU% or RSS averages.
-                if window_gateway is None:
-                    window_gateway = await get(probe + "telemetry")
-                    rss_win_end = t_load_done - start
-                until = time.monotonic() + 45
+                drain_error: str | None = None
                 backend_drain_timed_out = False
                 post_drain_gateway = None
-                while True:
-                    progress = await get(probe + "progress")
-                    logs_obj = progress.get("logs")
-                    logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
-                    ledgers = progress.get("ledgers")
-                    ledgers_done = isinstance(ledgers, list) and all(
-                        isinstance(ledger, dict) and ledger.get("finished") is True
-                        for ledger in ledgers
-                    )
-                    if logs_done and progress.get("reserved") == 0 and ledgers_done:
-                        post_drain_gateway = await get(probe + "telemetry")
-                        upstream_acq = (post_drain_gateway.get("upstream_http") or {}).get(
-                            "acquired"
+                progress: dict = {}
+                try:
+                    if window_gateway is None:
+                        window_gateway = await get(probe + "telemetry")
+                        rss_win_end = t_load_done - start
+                    until = time.monotonic() + 45
+                    while True:
+                        progress = await get(probe + "progress")
+                        logs_obj = progress.get("logs")
+                        logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
+                        ledgers = progress.get("ledgers")
+                        ledgers_done = isinstance(ledgers, list) and all(
+                            isinstance(ledger, dict) and ledger.get("finished") is True
+                            for ledger in ledgers
                         )
-                        req_pool_in_use = (
-                            (post_drain_gateway.get("db_pools") or {}).get("request_pool") or {}
-                        ).get("in_use")
-                        log_qsize = (post_drain_gateway.get("log_queue") or {}).get("qsize")
-                        if (
-                            upstream_acq in (0, None)
-                            and req_pool_in_use in (0, None)
-                            and log_qsize in (0, None)
-                        ):
-                            break
-                    if time.monotonic() > until:
-                        backend_drain_timed_out = True
-                        if post_drain_gateway is None:
+                        if logs_done and progress.get("reserved") == 0 and ledgers_done:
                             post_drain_gateway = await get(probe + "telemetry")
-                        break
-                    await asyncio.sleep(0.05)
+                            upstream_acq = (post_drain_gateway.get("upstream_http") or {}).get(
+                                "acquired"
+                            )
+                            req_pool_in_use = (
+                                (post_drain_gateway.get("db_pools") or {}).get("request_pool") or {}
+                            ).get("in_use")
+                            log_qsize = (post_drain_gateway.get("log_queue") or {}).get("qsize")
+                            if (
+                                upstream_acq in (0, None)
+                                and req_pool_in_use in (0, None)
+                                and log_qsize in (0, None)
+                            ):
+                                break
+                        if time.monotonic() > until:
+                            backend_drain_timed_out = True
+                            if post_drain_gateway is None:
+                                post_drain_gateway = await get(probe + "telemetry")
+                            break
+                        await asyncio.sleep(0.05)
+                except Exception as exc:
+                    drain_error = repr(exc)
+                    backend_drain_timed_out = True
                 disk_end, stop = _disk_sample(getattr(args, "block", None))
                 elapsed = stop - start
                 if go_meta and isinstance(go_meta.get("network_drain_sec"), (int, float)):
@@ -581,22 +590,42 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                     final=progress,
                     meta=go_meta,
                 )
+                if drain_error is not None:
+                    report["drain_error"] = drain_error
+                    report["backend_drain_timed_out"] = True
                 await asyncio.sleep(
                     pg_stats_flush_s
                 )  # PG15 cumulative stats flush, outside load window
                 after = await snapshot(mon, args.db)
                 report["db"] = db_stats((*before, disk_start), (*after, disk_end), elapsed)
-                samples = await get(probe + "samples")
-                report.update(
-                    timeline=samples["timeline"],
-                    timings_ms={k: distribution(v) for k, v in samples["us"].items()},
-                )
+                if drain_error is None:
+                    try:
+                        samples = await get(probe + "samples")
+                    except Exception as exc:
+                        drain_error = repr(exc)
+                        report["drain_error"] = drain_error
+                        samples = None
+                else:
+                    samples = None
+                if isinstance(samples, dict):
+                    report.update(
+                        timeline=samples.get("timeline") or [],
+                        timings_ms={
+                            k: distribution(v) for k, v in (samples.get("us") or {}).items()
+                        },
+                    )
+                else:
+                    report.update(timeline=[], timings_ms={})
             elif go_meta is not None:
                 report["meta"] = go_meta
             output.seek(0)
             rows = json.load(output)
     drained = await get(mock + "/__mock__/drain")
     report["load"] = load_stats(rows, drained, seconds, args.slo_ms, meta=go_meta)
+    if gw and isinstance(drained.get("events"), list):
+        ev_name = f"{prefix}_mock_events.json"
+        (args.output / ev_name).write_text(json.dumps(drained["events"]))
+        report["evidence"] = {"mock_events_file": ev_name, "events_count": len(drained["events"])}
     if gw:
         logs = await db.fetch(
             """SELECT request_id, user_id,
@@ -649,9 +678,17 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             k: report["db"][k] / seconds
             for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
         }
-        points = [p for p in samples["timeline"] if p["elapsed_ms"] <= seconds * 1000]
+        points = (
+            [p for p in (samples.get("timeline") or []) if p["elapsed_ms"] <= seconds * 1000]
+            if isinstance(samples, dict)
+            else []
+        )
         report["rates"].update(
-            enqueue=progress["scheduled"] / seconds if args.request_probe != "light" else None,
+            enqueue=(
+                progress["scheduled"] / seconds
+                if args.request_probe != "light" and "scheduled" in progress
+                else None
+            ),
             persisted=len(logs) / seconds,
             queue_growth=(points[-1]["logs"]["queued"] * 1000 / points[-1]["elapsed_ms"])
             if points
@@ -665,9 +702,10 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )
-        report["accounted"] = report["audit"]["accounted"]
+        report["accounted"] = False if report.get("drain_error") else report["audit"]["accounted"]
         report["complete"] = (
-            report["accounted"] is True
+            not report.get("drain_error")
+            and report["accounted"] is True
             and args.request_probe != "no-log"
             and report["load"]["ok"] == report["load"]["scheduled"]
             and report["load"]["ok"] == report["audit"]["rows"]
@@ -850,9 +888,15 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                 for i, rate in enumerate(args.rates):
                     for rep in range(repeats):
                         sfx = f"{i}" if repeats == 1 else f"{i}_r{rep + 1}"
-                        await trial(
+                        warm_res = await trial(
                             args, engine, mock, rate, args.warm, f"warm{sfx}", gw, db, mon, owners
                         )
+                        if warm_res.get("drain_error") or (
+                            (warm_res.get("audit") or {}).get("issues") or {}
+                        ).get("drain_timeout"):
+                            raise RuntimeError(
+                                f"warmup warm{sfx} failed to drain cleanly (see warm{sfx}.json)"
+                            )
                         if warmup_idle_rss_mb is None:
                             warmup_idle_rss_mb = sample_idle_rss_mb(args.pid)
                         res = await trial(

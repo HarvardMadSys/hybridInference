@@ -62,32 +62,104 @@ from benchmark.common.report import (
 )
 
 
-def _wait_idle(mock_url: str, gw_url: str | None = None, timeout_sec: float = 15.0) -> None:
-    deadline = time.monotonic() + timeout_sec
-    while time.monotonic() < deadline:
+def _wait_idle(
+    mock_url: str, gw_url: str | None = None, timeout_sec: float = 15.0
+) -> dict[str, Any]:
+    """Wait until mock streams, gateway in-flight log writes, ledgers, reservations, and pools drain.
+
+    Returns an auditable status dict rather than silently continuing on timeout.
+    """
+    t0 = time.monotonic()
+    deadline = t0 + timeout_sec
+    last_mock: dict[str, Any] = {}
+    last_progress: dict[str, Any] = {}
+    last_tel: dict[str, Any] = {}
+    last_err: str | None = None
+    while True:
         try:
-            if (
-                int(
-                    harness._http_json(f"{mock_url}/__mock__/stats", timeout=2.0).get(
-                        "active_streams", 0
-                    )
+            last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=2.0)
+            mock_active = last_mock.get("active_streams")
+            if mock_active != 0:
+                last_err = None
+            elif gw_url is None:
+                return {
+                    "idle": True,
+                    "timed_out": False,
+                    "elapsed_s": round(time.monotonic() - t0, 4),
+                    "last_mock": last_mock,
+                    "last_progress": None,
+                    "last_telemetry": None,
+                    "error": None,
+                }
+            else:
+                last_progress = harness._http_json(f"{gw_url}/__bench__/progress", timeout=3.0)
+                last_tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=3.0)
+                logs_obj = last_progress.get("logs")
+                logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
+                reserved = last_progress.get("reserved")
+                ledgers = last_progress.get("ledgers")
+                ledgers_done = isinstance(ledgers, list) and all(
+                    isinstance(x, dict) and x.get("finished") is True for x in ledgers
                 )
-                != 0
-            ):
-                time.sleep(0.1)
-                continue
-            if gw_url is None:
-                return
-            tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=3.0)
-            if (
-                int(tel.get("log_queue", {}).get("qsize", 0)) == 0
-                and int((tel.get("db_pools", {}).get("request_pool") or {}).get("in_use", 0)) == 0
-                and int(tel.get("upstream_http", {}).get("acquired", 0)) == 0
-            ):
-                return
-        except OSError:
-            pass
-        time.sleep(0.15)
+                qsize = (last_tel.get("log_queue") or {}).get("qsize")
+                req_in_use = ((last_tel.get("db_pools") or {}).get("request_pool") or {}).get(
+                    "in_use"
+                )
+                up_acq = (last_tel.get("upstream_http") or {}).get("acquired")
+                if (
+                    logs_done
+                    and reserved == 0
+                    and ledgers_done
+                    and qsize == 0
+                    and req_in_use == 0
+                    and up_acq == 0
+                ):
+                    return {
+                        "idle": True,
+                        "timed_out": False,
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                        "last_mock": last_mock,
+                        "last_progress": last_progress,
+                        "last_telemetry": last_tel,
+                        "error": None,
+                    }
+                last_err = None
+        except OSError as exc:
+            last_err = repr(exc)
+        if time.monotonic() >= deadline:
+            return {
+                "idle": False,
+                "timed_out": True,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+                "last_mock": last_mock,
+                "last_progress": last_progress,
+                "last_telemetry": last_tel,
+                "error": last_err,
+            }
+        time.sleep(0.1)
+
+
+def _require_idle_or_record(
+    mock_url: str,
+    gw_url: str | None,
+    *,
+    stage: str,
+    output_dir: Path | None,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Ensure mock and gateway are completely drained before measurement, saving auditable failure state."""
+    res = _wait_idle(mock_url, gw_url, timeout_sec=timeout_sec)
+    if res is None:
+        return {"idle": True, "timed_out": False}
+    if not res["idle"]:
+        failure_record = {"stage": stage, **res}
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / f"{stage}_drain_failure.json").write_text(
+                json.dumps(failure_record, indent=2), encoding="utf-8"
+            )
+        raise RuntimeError(f"{stage} failed to reach idle state within {timeout_sec}s: {res}")
+    return res
 
 
 _OMIT_ZERO_LOAD_FLAGS = frozenset({"drain_timeout_sec", "disconnect_count"})
@@ -846,7 +918,9 @@ def run_from_spec(
                 drain_timeout_sec=10.0,
                 prompt_bytes=traf.prompt_bytes,
             )
-            _wait_idle(mock_url, gw_url)
+            _require_idle_or_record(
+                mock_url, gw_url, stage="warmup", output_dir=obs.output_dir, timeout_sec=15.0
+            )
             warmup_idle_rss_mb = sample_idle_rss_mb(gw_proc.pid)
 
             run_tag = secrets.token_hex(3)
@@ -856,7 +930,13 @@ def run_from_spec(
             for conc in concurrencies:
                 trials: list[dict[str, Any]] = []
                 for rep in range(exp.repeats):
-                    _wait_idle(mock_url, gw_url)
+                    _require_idle_or_record(
+                        mock_url,
+                        gw_url,
+                        stage=f"pre_c{conc}_r{rep + 1}",
+                        output_dir=obs.output_dir,
+                        timeout_sec=15.0,
+                    )
                     tag = f" [{rep + 1}/{exp.repeats}]" if exp.repeats > 1 else ""
                     trial_id = f"c{conc}-r{rep + 1}"
                     trial_prefix = f"s{run_tag}-c{conc}-r{rep + 1}"

@@ -1019,6 +1019,7 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
     assert rec_multi["verdict"]["valid"] is True
 
     # 6. Throughput acceptance mode distinguishes legacy_pass vs strict >=1000 complete_rps target_pass.
+    # Positive case uses self-consistent 60s x 1005 target RPS = 60,300 scheduled, 1,002 complete RPS.
     tp_raw = {
         "target": 1000,
         "seconds": 60,
@@ -1038,6 +1039,10 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
             "complete_rps": 995.0,
             "cohort_rps": 1000.0,
             "goodput": 995.0,
+            "measured_window_sec": 60.0,
+            "has_window_time_evidence": True,
+            "paired_ok_count": 60000,
+            "unpaired_ok_count": 0,
             "peak": 12,
             "e2e_ms": {"n": 60000, "p50": 8.0, "p95": 15.0, "p99": 25.0, "max": 40.0},
             "added_ms": {"n": 60000, "p50": 2.0, "p95": 5.0, "p99": 8.0, "max": 12.0},
@@ -1070,9 +1075,35 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
     assert tp_under["verdict"]["target_pass"] is False
     assert any("target_complete_rps" in r for r in tp_under["verdict"]["reasons"])
 
-    tp_pass_raw = {**tp_raw, "load": {**tp_raw["load"], "complete_rps": 1002.0}}
+    tp_pass_raw = {
+        **tp_raw,
+        "target": 1005,
+        "load": {
+            **tp_raw["load"],
+            "scheduled": 60300,
+            "sent": 60300,
+            "ok": 60300,
+            "scheduled_rps": 1005.0,
+            "sent_rps": 1005.0,
+            "complete_rps": 1002.0,
+            "cohort_rps": 1005.0,
+            "goodput": 1002.0,
+            "paired_ok_count": 60300,
+            "e2e_ms": {"n": 60300, "p50": 8.0, "p95": 15.0, "p99": 25.0, "max": 40.0},
+            "added_ms": {"n": 60300, "p50": 2.0, "p95": 5.0, "p99": 8.0, "max": 12.0},
+            "scheduler_ms": {"n": 60300, "p50": 0.1, "p95": 0.2, "p99": 0.3, "max": 0.5},
+            "outcomes": {"200/ok": 60300},
+        },
+        "audit": {
+            **tp_raw["audit"],
+            "rows": 60300,
+            "expected_logs": 60300,
+            "expected_micro_usd": 1_025_100,
+            "charged_micro_usd": 1_025_100,
+        },
+    }
     tp_pass = build_throughput_trial_record(
-        trial_id="rps1000-r1",
+        trial_id="rps1005-r1",
         repeat_index=1,
         raw_report=tp_pass_raw,
         warmup_idle_rss_mb=120.0,
@@ -1594,8 +1625,9 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
 
         orig_sleep = asyncio.sleep
 
-        async def _fast_sleep(_s: float) -> None:
+        async def _fast_sleep(_s: float, result: Any = None) -> Any:
             await orig_sleep(0)
+            return result
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
         monkeypatch.setattr(throughput_run, "get", _fake_get)
@@ -2712,8 +2744,9 @@ def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
 
         orig_sleep = asyncio.sleep
 
-        async def _fast_sleep(_s: float) -> None:
+        async def _fast_sleep(_s: float, result: Any = None) -> Any:
             await orig_sleep(0)
+            return result
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
         monkeypatch.setattr(throughput_run, "get", _fake_get)
@@ -2855,3 +2888,399 @@ def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
     )
     assert tp_stray["accounted"] is False
     assert tp_stray["audit"]["issues"]["unexpected"] == 1
+
+
+@pytest.mark.unit
+def test_strict_verdict_boundaries_raw_event_separation_and_warmup_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Findings 10, 11, 12: strict target verdict boundaries, compact manifest/report, and auditable warmup/drain."""
+    import asyncio
+    from argparse import Namespace
+
+    from benchmark.streaming import run as streaming_run
+    from benchmark.throughput import run as throughput_run
+
+    zero_integrity = {
+        "missing_frames": 0,
+        "duplicate_frames": 0,
+        "out_of_order_frames": 0,
+        "truncated_streams": 0,
+        "stream_read_errors": 0,
+        "missing_usage_streams": 0,
+        "usage_mismatch_streams": 0,
+    }
+    clean_audit = {
+        "accounted": True,
+        "issues": {},
+        "missing_evidence": [],
+        "rows": 1001,
+        "expected_logs": 1001,
+        "expected_micro_usd": 50_000,
+        "charged_micro_usd": 50_000,
+        "reservations_after": 0,
+        "mock_active_after": 0,
+    }
+    base_load = {
+        "concurrency": 1024,
+        "duration_sec": 3600.0,
+        "measured_window_sec": 3600.0,
+        "avg_active_streams": 1005.0,
+        "exact_avg_active_streams": 1005.0,
+        "active_stream_seconds": 3_618_000.0,
+        "peak_active_streams": 1024,
+        "delivered_frames_per_sec": 40_200.0,
+        "target_frames_per_sec": 40_960.0,
+        "requests_started": 1001,
+        "streams_completed": 1000,
+        "window_requests_started": 1001,
+        "window_streams_completed": 1000,
+        "error_count": 1,
+        "window_error_count": 1,
+        # Go rounds 1/1001 = 0.000999... to 0.0010 — exact fraction MUST PASS (< 0.1%)!
+        "error_rate": 0.001,
+        "window_error_rate": 0.001,
+        "client_ttft_ms": {"count": 1000, "p50": 15.0, "p95": 20.0, "p99": 25.0, "max": 30.0},
+        "added_ttft_ms": {"count": 1000, "p50": 5.0, "p95": 10.0, "p99": 12.0, "max": 20.0},
+        "itl_ms": {"count": 10000, "p50": 25.0, "p95": 26.0, "p99": 28.0, "max": 35.0},
+        "integrity": zero_integrity,
+        "drain_timed_out": 0,
+        "valid_run": True,
+        "invalid_reasons": [],
+    }
+    rss_ok = {"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10}
+
+    # Finding 10a: 1/1001 passes (< 0.1% even though rounded error_rate=0.001); 1/1000 fails (>= 0.1%).
+    rec_1001 = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=base_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_1001["verdict"]["delivery_pass"] is True
+    assert rec_1001["verdict"]["target_pass"] is True
+
+    rec_1000 = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load={**base_load, "requests_started": 1000, "window_requests_started": 1000},
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_1000["verdict"]["delivery_pass"] is False
+    assert rec_1000["verdict"]["target_pass"] is False
+
+    # Finding 10b: Zero paired TTFT samples (all multi-attempt) CANNOT pass P99 as 0.0ms!
+    rec_zero_p99 = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load={
+            **base_load,
+            "multi_attempt_count": 1000,
+            "added_ttft_ms": {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+        },
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_zero_p99["verdict"]["target_pass"] is False
+    assert "missing_valid_paired_ttft_p99" in rec_zero_p99["verdict"]["reasons"]
+
+    # Finding 10c: Missing measured_window_sec and missing log_queue backlog evidence fail acceptance target_pass.
+    no_meas = {k: v for k, v in base_load.items() if k != "measured_window_sec"}
+    rec_no_meas = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=no_meas,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_no_meas["verdict"]["target_pass"] is False
+    assert "missing_measured_window_duration" in rec_no_meas["verdict"]["reasons"]
+
+    tel_no_lq = {k: v for k, v in _stream_telemetry(wall_sec=3600.0).items() if k != "log_queue"}
+    rec_no_lq = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=base_load,
+        telemetry=tel_no_lq,
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_no_lq["verdict"]["target_pass"] is False
+    assert "missing_log_queue_evidence" in rec_no_lq["verdict"]["reasons"]
+
+    # Finding 10d: Log drops fail accounted, legacy_pass, and target_pass while keeping client delivery_pass=True!
+    tel_drop = {
+        **_stream_telemetry(wall_sec=3600.0),
+        "log_queue": {"qsize": 0, "dropped_window": 2, "failed_window": 0},
+    }
+    rec_log_drop = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=base_load,
+        telemetry=tel_drop,
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_log_drop["verdict"]["delivery_pass"] is True
+    assert rec_log_drop["verdict"]["accounted"] is False
+    assert rec_log_drop["verdict"]["legacy_pass"] is False
+    assert rec_log_drop["verdict"]["target_pass"] is False
+
+    # Finding 10e: Skipped direct calibration fails overall acceptance target_pass, while regression stays target_pass=None.
+    out_uncal = tmp_path / "uncal_acceptance"
+    spec_acc = preset_run_spec("smoke", output_dir=out_uncal)
+    alloc = validate_run_spec(spec_acc)
+    manifest_uncal = build_manifest(
+        spec=spec_acc,
+        allocation=alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        calibration=None,
+    )
+    bundle_uncal = write_run_bundle(out_uncal, manifest_uncal, [rec_1001])
+    assert bundle_uncal["verdict"]["target_pass"] is False
+    assert "target_requires_direct_calibration" in bundle_uncal["verdict"]["reasons"]
+
+    # Finding 11: Raw events stripped from load_stats["mock"] and manifest["calibration"].
+    from benchmark.throughput.run import load_stats
+
+    big_events = [
+        {
+            "bench_id": f"e-{i}",
+            "attempt_seq": 1,
+            "endpoint_alias": "primary",
+            "status": 200,
+            "outcome": "ok",
+            "first_content_us": 5000,
+            "end_us": 5000,
+        }
+        for i in range(50)
+    ]
+    rows_50 = [
+        {
+            "ID": f"e-{i}",
+            "Account": 0,
+            "Plan": i * 1000,
+            "Dispatch": i * 1000 + 10,
+            "Sent": i * 1000 + 20,
+            "FirstContent": i * 1000 + 6000,
+            "End": i * 1000 + 6000,
+            "Finish": i * 1000 + 6000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        }
+        for i in range(50)
+    ]
+    ls = load_stats(
+        rows_50,
+        {
+            "timings_us": {f"e-{i}": 5000 for i in range(50)},
+            "events": big_events,
+            "total_requests": 50,
+        },
+        1,
+        500,
+        meta={"measured_window_sec": 1.0},
+    )
+    assert "events" not in ls["mock"] and "timings_us" not in ls["mock"]
+    assert ls["mock"]["events_count"] == 50
+
+    # Defensively sanitized even if raw events are passed directly into build_manifest.
+    manifest_san = build_manifest(
+        spec=spec_acc,
+        allocation=alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        calibration={
+            "ok": 50,
+            "scheduled": 50,
+            "mock": {"events": big_events, "total_requests": 50},
+        },
+    )
+    assert "events" not in manifest_san["calibration"]["mock"]
+    assert manifest_san["calibration"]["mock"]["events_count"] == 50
+
+    # Finding 12a: streaming _wait_idle does NOT return idle when logs.finished=False or reserved>0 even if qsize=0;
+    # _require_idle_or_record writes auditable warmup_drain_failure.json on timeout!
+    def _fake_http_busy(url: str, **_kw: Any) -> dict[str, Any]:
+        if url.endswith("/__mock__/stats"):
+            return {"active_streams": 0}
+        if url.endswith("/__bench__/progress"):
+            return {"reserved": 2, "logs": {"finished": False}, "ledgers": [{"finished": False}]}
+        return {
+            "log_queue": {"qsize": 0},
+            "db_pools": {"request_pool": {"in_use": 0}},
+            "upstream_http": {"acquired": 0},
+        }
+
+    monkeypatch.setattr(streaming_run.harness, "_http_json", _fake_http_busy)
+    warm_fail_dir = tmp_path / "warm_fail"
+    with pytest.raises(RuntimeError, match="warmup failed to reach idle state"):
+        streaming_run._require_idle_or_record(
+            "http://127.0.0.1:9998",
+            "http://127.0.0.1:9999",
+            stage="warmup",
+            output_dir=warm_fail_dir,
+            timeout_sec=0.15,
+        )
+    fail_json = json.loads(
+        (warm_fail_dir / "warmup_drain_failure.json").read_text(encoding="utf-8")
+    )
+    assert fail_json["idle"] is False and fail_json["timed_out"] is True
+    assert fail_json["last_progress"]["reserved"] == 2
+
+    # Finding 12b + 11b: throughput_run.trial writes standalone mock_events file AND preserves partial report on drain error!
+    class _FakeProcOk:
+        def __init__(self, stdout_file: Any) -> None:
+            self.returncode: int | None = None
+            stdout_file.write(json.dumps(rows_50[:1]).encode("utf-8"))
+            stdout_file.flush()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeDbMinimal:
+        async def fetchval(self, _sql: str, *_a: Any) -> int:
+            return 0
+
+        async def fetch(self, _sql: str, *_a: Any) -> list[Any]:
+            return []
+
+    class _FakeRssMinimal:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {"steady_rss_mb": 100.0}
+
+        def timeline(self) -> list[Any]:
+            return []
+
+    async def _run_tp_drain_fail() -> dict[str, Any]:
+        async def _fake_exec(*_cmd: str, **kw: Any) -> _FakeProcOk:
+            return _FakeProcOk(kw["stdout"])
+
+        async def _fake_get_fail(url: str, method: str = "GET") -> dict[str, Any]:
+            if url.endswith("/__bench__/begin"):
+                return {"mode": "local"}
+            if url.endswith("/__bench__/progress"):
+                raise OSError("gateway probe connection reset during drain")
+            if url.endswith("/__bench__/telemetry"):
+                return {"log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0}}
+            if url.endswith("/__mock__/drain"):
+                return {
+                    "active_streams": 0,
+                    "total_requests": 1,
+                    "dropped_timings": 0,
+                    "dropped_events": 0,
+                    "timings_us": {"e-0": 5000},
+                    "events": big_events[:1],
+                }
+            return {}
+
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float, result: Any = None) -> Any:
+            await orig_sleep(0)
+            return result
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr(throughput_run, "get", _fake_get_fail)
+        monkeypatch.setattr(
+            throughput_run,
+            "snapshot",
+            lambda *_a: asyncio.sleep(
+                0, result={"xact_commit": 0, "tup_inserted": 0, "tup_updated": 0, "wal": 0}
+            ),
+        )
+        monkeypatch.setattr(
+            throughput_run, "snapshot_counters", lambda *_a, **_kw: asyncio.sleep(0, result={})
+        )
+        monkeypatch.setattr(
+            throughput_run,
+            "db_stats",
+            lambda *_a: {"xact_commit": 0, "tup_inserted": 0, "tup_updated": 0, "wal": 0},
+        )
+        monkeypatch.setattr(throughput_run.base, "_RssPoller", _FakeRssMinimal)
+        monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
+
+        tp_out = tmp_path / "tp_drain_fail"
+        tp_out.mkdir()
+        args = Namespace(
+            frames=0,
+            frame_interval_ms=0.0,
+            size=64,
+            store_full_content=False,
+            price_per_million="1",
+            request_probe="detail",
+            slo_ms=200.0,
+            mode="local",
+            db="bench_test",
+            analytics=0,
+            limit=100,
+            keys=tmp_path / "keys.txt",
+            pid=1234,
+            block=None,
+            load_cpu="",
+            shared_cpus=False,
+            output=tp_out,
+        )
+        res = await throughput_run.trial(
+            args,
+            Path("/bin/true"),
+            "http://127.0.0.1:9998",
+            1.0,
+            1.0,
+            "run_fail",
+            gw="http://127.0.0.1:9999",
+            db=_FakeDbMinimal(),
+            mon=_FakeDbMinimal(),
+            owners=[("alice", 8, "p")],
+        )
+        assert (tp_out / "run_fail.json").is_file()
+        assert (tp_out / "run_fail_mock_events.json").is_file()
+        return res
+
+    drain_fail_res = asyncio.run(_run_tp_drain_fail())
+    assert "drain_error" in drain_fail_res
+    assert drain_fail_res["accounted"] is False and drain_fail_res["complete"] is False
+    assert "events" not in drain_fail_res["load"]["mock"]
+    assert drain_fail_res["evidence"]["mock_events_file"] == "run_fail_mock_events.json"
