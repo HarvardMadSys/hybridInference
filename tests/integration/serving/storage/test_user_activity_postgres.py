@@ -166,9 +166,6 @@ def _oracle_breakdown(records: list[dict], user_id: str, start, end, window: int
             if ok(r) and r["stream"] is True and r["ttft_ms"] is not None
         ]
 
-    def mean(values: list[int]) -> float | None:
-        return round(sum(values) / len(values), 1) if values else None
-
     def grouped(key) -> dict:
         groups: dict = {}
         for r in rows:
@@ -179,8 +176,6 @@ def _oracle_breakdown(records: list[dict], user_id: str, start, end, window: int
         shown: {
             "model_id": shown,
             **usage(group),
-            "avg_latency_ms": mean(latencies(group)),
-            "avg_ttft_ms": mean(ttfts(group)),
             "p50_latency_ms": _tenth(_percentile_cont(latencies(group), 0.5)),
             "output_tokens_per_sec": _tenth(
                 _percentile_cont([s for s in map(_decode_speed, group) if s is not None], 0.5)
@@ -208,8 +203,6 @@ def _oracle_breakdown(records: list[dict], user_id: str, start, end, window: int
         **{k: totals[k] for k in ("requests", "ok", "failed", "queued")},
         "window": window,
         "capped": capped,
-        "avg_latency_ms": mean(latencies(rows)),
-        "avg_ttft_ms": mean(ttfts(rows)),
         "p50_latency_ms": _tenth(_percentile_cont(latencies(rows), 0.5)),
         "p95_latency_ms": _tenth(_percentile_cont(latencies(rows), 0.95)),
         "p50_ttft_ms": _tenth(_percentile_cont(ttfts(rows), 0.5)),
@@ -586,7 +579,7 @@ async def test_the_breakdown_counts_the_period_as_its_rows_say(db, days):
     # spread of latencies and times to first token, an output speed between
     # two streams', keys and requests without one, and more than one failure.
     heavy = _oracle_breakdown(clock["records"], "heavy", start, end, user_activity.BREAKDOWN_WINDOW)
-    assert heavy["ok"] and heavy["failed"] and heavy["queued"] and heavy["avg_ttft_ms"]
+    assert heavy["ok"] and heavy["failed"] and heavy["queued"] and heavy["p50_ttft_ms"]
     assert "auto-x" in heavy["models"]
     assert heavy["p50_latency_ms"] < heavy["p95_latency_ms"]
     assert heavy["p50_ttft_ms"] < heavy["p95_ttft_ms"]

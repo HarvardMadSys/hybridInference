@@ -362,10 +362,6 @@ export interface UsageActivityUsage {
 /** One model of the breakdown: the requests that asked for it, and how they ended. */
 export interface UsageActivityModel extends UsageActivityUsage {
   model_id: string;
-  /** Mean latency of the OK requests; null when none recorded one. */
-  avg_latency_ms?: number | null;
-  /** Mean time to first token of the OK requests that streamed; null for none. */
-  avg_ttft_ms?: number | null;
   /** Median latency of the OK requests; null when none recorded one. */
   p50_latency_ms?: number | null;
   /**
@@ -402,8 +398,6 @@ export interface UsageActivityBreakdown {
   window: number;
   /** The period had more requests than `window`: the breakdown covers its newest. */
   capped: boolean;
-  avg_latency_ms?: number | null;
-  avg_ttft_ms?: number | null;
   /** The OK requests' median and 95th percentile latency. */
   p50_latency_ms?: number | null;
   p95_latency_ms?: number | null;

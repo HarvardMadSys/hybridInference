@@ -169,10 +169,6 @@ SELECT GROUPING(model_id, key_id, status_code) AS grouping_set,
        COALESCE(SUM(cache_read_tokens), 0) AS cached_tokens,
        COALESCE(SUM(cost_usd), 0) AS cost_usd,
        COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount,
-       COALESCE(SUM(latency_ms) FILTER (WHERE ok), 0) AS latency_sum,
-       COUNT(latency_ms) FILTER (WHERE ok) AS latency_count,
-       COALESCE(SUM(ttft_ms) FILTER (WHERE ok AND stream IS TRUE), 0) AS ttft_sum,
-       COUNT(ttft_ms) FILTER (WHERE ok AND stream IS TRUE) AS ttft_count,
        percentile_cont(ARRAY[0.5, 0.95]::float8[]) WITHIN GROUP (ORDER BY latency_ms)
            FILTER (WHERE ok) AS latency_percentiles,
        percentile_cont(ARRAY[0.5, 0.95]::float8[]) WITHIN GROUP (ORDER BY ttft_ms)
@@ -199,11 +195,6 @@ GROUP BY beyond, GROUPING SETS ((model_id), (key_id), (status_code), ())
 
 # How a group's requests ended: they add up to its ``requests``.
 _COUNTS = ("requests", "ok", "failed", "queued")
-
-
-def _mean(total: Any, count: Any) -> float | None:
-    """``total / count`` in milliseconds, rounded to a tenth; None for no count."""
-    return round(float(total) / int(count), 1) if count else None
 
 
 def _tenth(value: Any) -> float | None:
@@ -243,8 +234,8 @@ def breakdown_of(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     ``queued`` add up to it, and ``capped`` says that the period had more
     than ``window``, :data:`BREAKDOWN_WINDOW`, of which it covers the newest.
     Latencies are over the OK requests that recorded one and times to first
-    token over the OK streams: the mean, the median (``p50``) and the 95th
-    percentile (``p95``), each None when none did.
+    token over the OK streams: the median (``p50``) and the 95th percentile
+    (``p95``), each None when none did.
 
     ``models`` has one entry per model shown, with its median latency and
     median output speed (None when no stream of it was long enough to measure);
@@ -270,8 +261,6 @@ def breakdown_of(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             {
                 "model_id": row["model_id"],
                 **_usage(row),
-                "avg_latency_ms": _mean(row["latency_sum"], row["latency_count"]),
-                "avg_ttft_ms": _mean(row["ttft_sum"], row["ttft_count"]),
                 "p50_latency_ms": median_latency,
                 "output_tokens_per_sec": _tenth(row["median_speed"]),
             }
@@ -297,10 +286,6 @@ def breakdown_of(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         **totals,
         "window": BREAKDOWN_WINDOW,
         "capped": capped,
-        "avg_latency_ms": _mean(overall["latency_sum"], overall["latency_count"])
-        if overall
-        else None,
-        "avg_ttft_ms": _mean(overall["ttft_sum"], overall["ttft_count"]) if overall else None,
         "p50_latency_ms": p50_latency,
         "p95_latency_ms": p95_latency,
         "p50_ttft_ms": p50_ttft,

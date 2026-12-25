@@ -810,13 +810,6 @@ class UsageActivityModel(UsageActivityUsage):
     """One model of the breakdown: the requests that asked for it, and how they ended."""
 
     model_id: str
-    avg_latency_ms: float | None = Field(
-        default=None, description="Mean latency of the OK requests; null when none recorded one"
-    )
-    avg_ttft_ms: float | None = Field(
-        default=None,
-        description="Mean time to first token of the OK requests that streamed; null for none",
-    )
     p50_latency_ms: float | None = Field(
         default=None, description="Median latency of the OK requests; null when none recorded one"
     )
@@ -866,8 +859,6 @@ class UsageActivityBreakdown(BaseModel):
             "covers only its newest ones"
         )
     )
-    avg_latency_ms: float | None = None
-    avg_ttft_ms: float | None = None
     p50_latency_ms: float | None = Field(
         default=None, description="Median latency of the OK requests"
     )
