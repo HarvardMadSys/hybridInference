@@ -254,6 +254,8 @@ jobs:
         run: npm run type-check
 
       - name: Run frontend tests
+        env:
+          CI_VITEST_REPORT: ${{ runner.temp }}/vitest-cases.json
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
@@ -266,6 +268,16 @@ jobs:
             echo "Vitest worker budget: workers=${workers}"
             npm run test -- --maxWorkers="${workers}"
           fi
+
+      - name: Upload Vitest case timings and outcomes
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-cases-${{ github.run_id }}-${{ github.run_attempt }}-vitest
+          path: ${{ runner.temp }}/vitest-cases.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Keep the audit fail-closed, but run it last so an upstream advisory
       # does not suppress formatting, lint, type-check, and test results.
@@ -713,6 +725,8 @@ jobs:
           TEST_DB_NAME: hybridinference_test_db
           TEST_DB_USER: postgres
           TEST_DB_PASSWORD: postgres
+          PYTEST_PLUGINS: ops.ci.pytest_cases
+          CI_PYTEST_REPORT: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
           # A database test that cannot reach PostgreSQL fails instead of skipping.
           TEST_DB_REQUIRED: "1"
           USER_AUTH_ENABLED: "1"
@@ -735,6 +749,10 @@ jobs:
       - name: Run tests (sharded)
         if: ${{ !startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true' }}
         env:
+          PYTEST_PLUGINS: ops.ci.pytest_cases
+          CI_PYTEST_REPORT: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
+          # Small first-attempt failures only. Never replay against a used database.
+          CI_PYTEST_DIAGNOSE: "1"
           # No database runs beside this shard, and nothing listens on port 1:
           # a test that needs one without the dbtest marker fails here instead
           # of skipping.
@@ -762,6 +780,16 @@ jobs:
             -rs \
             -m "not external and not dbtest" \
             "${pytest_files[@]}"
+
+      - name: Upload pytest case timings and outcomes
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-cases-${{ github.run_id }}-${{ github.run_attempt }}-pytest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload pytest file durations
         if: always() && github.event_name == 'push'
