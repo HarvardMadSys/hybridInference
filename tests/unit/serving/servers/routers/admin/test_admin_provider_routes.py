@@ -11394,3 +11394,73 @@ async def test_strict_off_switch_survives_removing_and_restoring_none(admin_clie
         policy = services.live_routing_table.resolve("minimax-fast").reasoning_policy
         assert ("none" in policy.endpoints) == ("none" in levels)
         assert policy.bindings[FEATHERLESS].off_mode == mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "list_all", "save"])
+async def test_admin_reasoning_rows_hold_one_publication_during_refresh(
+    admin_client, monkeypatch, operation
+):
+    """Re-publish the same endpoint while the response is waiting for storage."""
+    client, store, router, _, _ = admin_client
+    model = "minimax-fast"
+    for adapter, _ in router.routes[model].adapters:
+        cfg = adapter.config
+        cfg.strict_reasoning = True
+        level = "high" if cfg.endpoint_id == FEATHERLESS and operation != "save" else "low"
+        cfg.reasoning_effort_map = {level: level}
+    _resync_catalog_seeds(client.app.state.services)
+    url = "/admin/routing/provider-routes"
+    coverage = MagicMock(wraps=provider_routes._reasoning_coverage)
+    monkeypatch.setattr(provider_routes, "_reasoning_coverage", coverage)
+
+    async def save(level):
+        response = await client.put(
+            EFFORT_CAPABILITIES_PATH,
+            json=_with_effort_map(DEFAULT_CAPABILITIES, {level: level}),
+            headers=AUTH,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def listing():
+        response = await client.get(
+            url if operation == "list_all" else f"{url}/{model}", headers=AUTH
+        )
+        assert response.status_code == 200, response.text
+        return [row for row in response.json()["routes"] if row["model_id"] == model]
+
+    owner, name = (
+        (store, "list_provider_route_configs_for_model")
+        if operation == "list"
+        else (provider_routes, "_api_key_ref")
+    )
+    read = getattr(owner, name)
+    refreshed = False
+
+    async def refresh_then_read(*args, **kwargs):
+        nonlocal refreshed
+        if not refreshed:
+            refreshed = True
+            await save("max")
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, refresh_then_read)
+    original = [await save("high")] if operation == "save" else await listing()
+    assert refreshed
+
+    def check(rows, level, source):
+        target = next(row for row in rows if row["route_id"] == FEATHERLESS)
+        assert target["capabilities"]["reasoning_effort_map"] == {level: level}
+        assert target["reasoning_effort_source"] == source
+        assert target["reasoning_efforts_published"] == [level]
+        assert target["reasoning_included"] is True
+        for row in rows:
+            assert set(row["model_reasoning_efforts_published"]) == {"low", level}
+            levels = row["model_reasoning_coverage"]["levels"]
+            assert {item["effort"]: item["cloud"] for item in levels} == {"low": 2, level: 1}
+
+    check(original, "high", "override" if operation == "save" else "configured")
+    coverage.reset_mock()
+    check(await listing(), "max", "override")
+    coverage.assert_called_once()
