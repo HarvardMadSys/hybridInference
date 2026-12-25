@@ -182,7 +182,14 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
             name: delta.nameMode === 'append' ? (existing?.name ?? '') + delta.name : delta.name,
           }
         : {}),
-      ...(delta.arguments ? { arguments: (existing?.arguments ?? '') + delta.arguments } : {}),
+      ...(delta.arguments
+        ? {
+            arguments:
+              delta.argumentsMode === 'replace'
+                ? delta.arguments
+                : (existing?.arguments ?? '') + delta.arguments,
+          }
+        : {}),
     };
     if (position >= 0) calls[position] = merged;
     else calls.push(merged);

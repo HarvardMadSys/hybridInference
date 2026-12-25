@@ -1089,6 +1089,73 @@ describe('PlaygroundPage', () => {
     expect(await screen.findByRole('button', { name: 'Run' })).not.toBeDisabled();
   });
 
+  it.each([
+    ['only in the finished item', []],
+    ['in fragments and again in the finished item', ['{"city":', '"Paris"}']],
+    ['in fragments that fall short of the finished item', ['{"city":']],
+  ])('runs a Responses tool call whose arguments arrive %s', async (_how, fragments) => {
+    stubWindowWidth(true);
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) => {
+      if (path === '/internal/playground/models') return MODELS;
+      if (path === '/internal/playground/mcp/tools') {
+        return {
+          ok: true,
+          json: async () => ({
+            tools: [
+              {
+                name: 'get_weather',
+                description: 'Current weather',
+                inputSchema: { type: 'object' },
+              },
+            ],
+          }),
+        };
+      }
+      if (path === '/internal/playground/mcp/call') {
+        return { ok: true, json: async () => ({ content: 'Sunny', isError: false }) };
+      }
+      const item = { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'get_weather' };
+      return sseResponse([
+        frame({
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { ...item, arguments: '' },
+        }),
+        ...fragments.map((delta) =>
+          frame({ type: 'response.function_call_arguments.delta', output_index: 0, delta }),
+        ),
+        frame({
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: { ...item, arguments: '{"city":"Paris"}', status: 'completed' },
+        }),
+        frame({ type: 'response.completed', response: { status: 'completed' } }),
+      ]);
+    });
+
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    fireEvent.click(screen.getByRole('button', { name: '+ Add MCP server' }));
+    fireEvent.change(screen.getByLabelText('MCP server URL'), {
+      target: { value: 'https://mcp.example/mcp' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: /get_weather/ }));
+    chooseOption('API', 'Responses');
+    await sendPrompt('weather?');
+
+    const run = await screen.findByRole('button', { name: 'Run' });
+    await waitFor(() => expect(run).not.toBeDisabled());
+    fireEvent.click(run);
+
+    await waitFor(() => {
+      const call = fetchWithAuth.mock.calls.find(
+        (args) => args[1] === '/internal/playground/mcp/call',
+      );
+      expect(JSON.parse(call?.[2].body).arguments).toEqual({ city: 'Paris' });
+    });
+  });
+
   it('connects an MCP server from the dialog with a Bearer token and a description', async () => {
     stubWindowWidth(true);
     fetchWithAuth.mockImplementation(async (_base: string, path: string) => {
