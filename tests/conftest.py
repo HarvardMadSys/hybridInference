@@ -195,10 +195,30 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         pytest.exit(f"Test database: {failure}", returncode=pytest.ExitCode.USAGE_ERROR)
 
 
+def pytest_collection() -> None:
+    """From here on, before any test module is imported, nothing leaves this machine."""
+    # Not in pytest_configure: xdist's workers start after it, and must still find
+    # the proxy variables, which ``install`` takes out of the environment.
+    from tests.fixtures import offline
+
+    offline.install()
+
+
 def pytest_sessionfinish(session: pytest.Session) -> None:
     migrations = sys.modules.get("tests.fixtures.migrations")
     if migrations is not None:
         migrations.drop_templates()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item: pytest.Item):
+    """Let a test marked ``external``, and its fixtures, reach the network."""
+    if item.get_closest_marker("external") is None:
+        return (yield)
+    from tests.fixtures import offline
+
+    with offline.lifted():
+        return (yield)
 
 
 @pytest.fixture(autouse=True)
