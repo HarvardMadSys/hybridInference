@@ -204,6 +204,8 @@ def build_router(
             router_cls, "quota_fetcher_resolver"
         ):
             kwargs["quota_fetcher_resolver"] = dependencies.quota_fetcher_resolver
+        if _accepts_parameter(router_cls, "task_tracker"):
+            kwargs["task_tracker"] = dependencies.task_tracker
         return router_cls(**kwargs)
     return router_cls(params=validated)
 

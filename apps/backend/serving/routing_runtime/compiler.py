@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from llm_nimbus.manager.contract import managed_id
 
 from routing.dependencies import RouterBuildDependencies
+from routing.observability import noop_task_tracker
 from routing.routers import FixedRouter, RouteConfig
 from routing.strategies import validate_router_config
 from serving.adapters import provider_registry
@@ -17,6 +18,7 @@ from serving.adapters.upstream_limiter import resolve_deployment_classification
 from serving.admin.provider_quotas import resolve_serving_quota_fetcher
 from serving.config import nimbus_catalog, nimbus_instances, nimbus_routes
 from serving.config.settings import VALID_ROLES
+from serving.observability import detached_tasks
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.registry import _make_adapter, _make_provider_id
 from serving.servers.routewise_compat import (
@@ -1315,11 +1317,18 @@ def _build_strategy_router_offline(
     quota_fetcher_resolver = (
         getattr(registry_deps, "quota_fetcher_resolver", None) or resolve_serving_quota_fetcher
     )
+    registry_task_tracker = getattr(registry_deps, "task_tracker", None)
+    task_tracker = (
+        registry_task_tracker
+        if registry_task_tracker is not None and registry_task_tracker is not noop_task_tracker
+        else detached_tasks.track
+    )
     deps = (
         RouterBuildDependencies(
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
             quota_fetcher_resolver=quota_fetcher_resolver,
+            task_tracker=task_tracker,
         )
         if health_reg is not None
         else None
@@ -1449,6 +1458,7 @@ def _build_strategy_router_offline(
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
             quota_fetcher_resolver=quota_fetcher_resolver,
+            task_tracker=task_tracker,
             runtime_state=existing_rw_state,
             stage_runtime_state=True,
         )
@@ -1482,6 +1492,7 @@ def _build_strategy_router_offline(
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
             quota_fetcher_resolver=quota_fetcher_resolver,
+            task_tracker=task_tracker,
             runtime_state=existing_rw_state if validated_np.routewise is not None else None,
             stage_runtime_state=validated_np.routewise is not None,
         )

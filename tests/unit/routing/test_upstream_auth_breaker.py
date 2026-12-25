@@ -40,6 +40,7 @@ from serving.observability.alerts import (
     AlertSeverity,
     reset_transition_state,
 )
+from serving.observability.routing_sink import ServingHealthAlertSink
 from serving.utils.logging import JsonFormatter
 
 # The endpoint id from the real outage: ``registry._make_provider_id`` stamps
@@ -164,7 +165,7 @@ async def test_local_401_records_unavailability_and_trips_breaker(monkeypatch):
     monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     registry.record_success(_LOCAL_ENDPOINT)
     baseline = registry.snapshot()[_LOCAL_ENDPOINT]["availability"]
 
@@ -194,7 +195,7 @@ async def test_ordinary_client_error_still_skips_the_breaker(monkeypatch, caplog
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     registry.record_success(_LOCAL_ENDPOINT)
     baseline = registry.snapshot()[_LOCAL_ENDPOINT]
 
@@ -232,7 +233,7 @@ async def test_403_still_skips_the_breaker_on_any_endpoint(monkeypatch):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     registry.record_success(_LOCAL_ENDPOINT)
     baseline = registry.snapshot()[_LOCAL_ENDPOINT]["availability"]
 
@@ -253,7 +254,7 @@ async def test_a_success_clears_the_auth_rejection_run(monkeypatch):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
         registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
@@ -285,7 +286,7 @@ async def test_first_401_logs_a_warning_and_pages(monkeypatch, caplog):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with (
         patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert,
@@ -335,7 +336,7 @@ async def test_the_warning_survives_json_serialization(monkeypatch, caplog):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with (
         patch("serving.observability.alerts.alert_slack", new=AsyncMock()),
@@ -377,7 +378,7 @@ async def test_an_accepted_request_closes_the_auth_incident(monkeypatch, caplog)
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
 
     with (
@@ -435,7 +436,7 @@ async def test_a_statusless_failure_keeps_the_auth_incident_open(monkeypatch, la
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
@@ -468,7 +469,7 @@ async def test_a_statused_non_auth_failure_keeps_the_auth_incident_open(monkeypa
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
@@ -498,7 +499,7 @@ async def test_a_statusless_failure_never_opens_an_auth_incident(monkeypatch, ca
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     # Selection always ensures the endpoint before dispatch; the snapshot row
     # below needs that registration because a skipped failure no longer
     # creates one (issue #1440).
@@ -533,7 +534,7 @@ async def test_a_success_still_closes_an_incident_that_outlived_other_failures(m
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
@@ -562,7 +563,7 @@ async def test_one_endpoints_recovery_does_not_close_anothers_incident(monkeypat
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
         registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
@@ -588,7 +589,7 @@ async def test_auth_page_is_throttled_but_every_rejection_is_logged(monkeypatch,
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with (
         patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert,
@@ -614,7 +615,7 @@ async def test_auth_page_reschedules_after_the_throttle_window(monkeypatch):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
         registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
@@ -655,7 +656,7 @@ async def test_recovery_cannot_overtake_the_page_it_closes(monkeypatch):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
     posted: list[str] = []
     lookup_reached = asyncio.Event()
@@ -705,7 +706,7 @@ async def test_a_recovery_scheduled_before_the_page_runs_still_closes_it(monkeyp
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     key = _auth_alert_key(_LOCAL_ENDPOINT)
     statuses: list[str] = []
 
@@ -734,7 +735,7 @@ async def test_one_endpoints_stalled_page_does_not_delay_anothers(monkeypatch):
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     stalled = asyncio.Event()
     delivered: list[str] = []
 
@@ -792,7 +793,9 @@ async def test_streaming_401_through_fixed_router_escalates(monkeypatch, caplog)
     monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    router = FixedRouter()
+    router = FixedRouter(
+        health_registry=EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
+    )
     router.register_route(
         "diffusiongemma", [(_FakeAdapter(_LOCAL_ENDPOINT, error=_StatusError(401)), 1.0)]
     )
@@ -834,7 +837,9 @@ async def test_401_on_primary_still_falls_over_to_a_healthy_backup(monkeypatch):
 
     primary = _FakeAdapter(_LOCAL_ENDPOINT, error=_StatusError(401))
     backup = _FakeAdapter(_REMOTE_ENDPOINT)
-    router = FixedRouter()
+    router = FixedRouter(
+        health_registry=EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
+    )
     router.register_route("diffusiongemma", [(primary, 0.5), (backup, 0.5)])
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
@@ -946,15 +951,15 @@ def test_auth_page_scheduling_closes_its_coroutine_off_the_loop(monkeypatch, sha
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
     coroutines: list[Any] = []
-    original = endpoint_health.alert_on_transition
+    delegate = ServingHealthAlertSink()
 
-    def _capture(**kwargs):
-        coro = original(**kwargs)
-        coroutines.append(coro)
-        return coro
+    class _CapturingSink(ServingHealthAlertSink):
+        def report_transition(self, **kwargs):
+            coro = delegate.report_transition(**kwargs)
+            coroutines.append(coro)
+            return coro
 
-    monkeypatch.setattr(endpoint_health, "alert_on_transition", _capture)
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=_CapturingSink())
 
     _run_off_the_loop(
         lambda: registry.record_failure(
@@ -981,7 +986,7 @@ async def test_a_page_that_could_not_be_scheduled_does_not_mute_later_ones(monke
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
         _run_off_the_loop(
