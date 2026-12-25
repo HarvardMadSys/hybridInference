@@ -21,6 +21,7 @@ from routing.routewise.hedging import CheckpointBackupDispatch
 from routing.routewise.router import HedgePlan, RouteWiseRouter
 from routing.strategies.nimbus import CloudTtft, NimbusParams
 from serving.adapters.base import ModelConfig
+from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import AutoMode
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
@@ -68,6 +69,7 @@ from serving.servers.routers.responses import (
     render_responses_http,
 )
 from serving.surfaces.context import UNTRACKED, ClientOrigin, ExecutionContext, ShadowRun
+from serving.utils import context as req_ctx
 from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.routing_runtime import (
     CHAT_PATH,
@@ -1883,3 +1885,195 @@ async def test_auto_mode_select_with_checkout_releases_lease_and_preserves_sessi
         )
     assert b1.active_leases == 0
     assert auto_b.sessions.get(sess_b[0]) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+async def test_shadow_route_mode_leased_fixed_without_planner_ignores_v2_nimbus_terms(
+    surface: str,
+) -> None:
+    services, table = _make_light_services()
+    registry = ModelRouterRegistry(
+        {"tgt-m": {"router": "fixed"}},
+        shared_fixed_router=services.router,
+    )
+    services.model_router_registry = registry
+
+    src_adapter = _make_adapter("src-m", location="prod")
+    captured_contexts: list[dict[str, Any]] = []
+
+    async def _stream_chat(_adapter: Any, _messages: Any, _params: Any):
+        captured_contexts.append(dict(req_ctx.get() or {}))
+        yield {
+            "id": "s1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "tgt-m",
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+        }
+        yield {
+            "id": "s1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "tgt-m",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        }
+        yield "data: [DONE]\n\n"
+
+    async def _stream_messages(_body: dict[str, Any], **_kw: Any):
+        captured_contexts.append(dict(req_ctx.get() or {}))
+        yield b'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"tgt-m","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+        yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+        yield b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n'
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    tgt_adapter = _make_adapter("tgt-m", location="local", stream_fn=_stream_chat)
+    tgt_adapter.config.admission = object()  # type: ignore[assignment]
+    tgt_adapter.stream_messages = _stream_messages  # type: ignore[method-assign]
+
+    _publish_bundle(table, services, model_id="src-m", adapters=[(src_adapter, 1.0)], revision=1)
+    # V1: Fixed router (no surface_plan) on an adapter carrying admission config.
+    v1_bundle = _publish_bundle(
+        table,
+        services,
+        model_id="tgt-m",
+        adapters=[(tgt_adapter, 1.0)],
+        revision=1,
+        strategy="fixed",
+    )
+
+    plan = ServingPlan(
+        target_model="tgt-m",
+        target_key="tgt-m:local",
+        route=Route(
+            model_id="tgt-m",
+            route_id="tgt-m:local",
+            endpoint_id="tgt-m:local",
+            adapter=tgt_adapter,
+            weight=1.0,
+            exclusion=None,
+        ),
+    )
+    ok_v1, lease_v1 = acquire_shadow_target_lease(table, target_model="tgt-m", adapter=tgt_adapter)
+    assert ok_v1 is True and lease_v1 is not None and lease_v1.bundle is v1_bundle
+
+    dispatch_v1: EngineDispatch | MessagesTarget = (
+        MessagesTarget(
+            plan,
+            experiment_id="exp-adm",
+            registry=registry,
+            bundle_lease=lease_v1,
+        )
+        if surface == "messages"
+        else EngineDispatch(
+            plan,
+            experiment_id="exp-adm",
+            registry=registry,
+            bundle_lease=lease_v1,
+        )
+    )
+
+    # Hot-switch target model from Fixed (V1) to Nimbus (V2) BEFORE V1 replay executes.
+    v2_terms = AdmissionTerms(remote_ttft_ms=123.0, session_id="s-v2", request_id="r-v2")
+    v2_plan_calls = 0
+
+    class _FakeNimbusPlanner:
+        def surface_plan(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal v2_plan_calls
+            v2_plan_calls += 1
+            return SimpleNamespace(terms=v2_terms)
+
+    v2_nimbus = _FakeNimbusPlanner()
+    v2_bundle = _publish_bundle(
+        table,
+        services,
+        model_id="tgt-m",
+        adapters=[(tgt_adapter, 1.0)],
+        revision=2,
+        strategy="nimbus",
+        router=v2_nimbus,
+    )
+    assert registry.get_cached_router("tgt-m") is v2_nimbus
+
+    live = LiveServices(
+        router=services.router,
+        visibility=None,
+        pricing_lookup=services.pricing_lookup,
+        runtime_settings=None,
+        response_store=None,
+        live_routing_table=table,
+    )
+    body = (
+        b'{"model":"src-m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
+        if surface == "messages"
+        else b'{"model":"src-m","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+    )
+    shd_req_v1 = ShadowRequest(
+        surface=surface,
+        body=body,
+        origin=_origin("/v1/messages" if surface == "messages" else "/v1/chat/completions"),
+        user_ctx={"user_id": "u1", "role": "pro", "authenticated": True},
+        shadow=ShadowRun(
+            experiment_id="exp-adm",
+            experiment_version=1,
+            variant_kind="engine",
+            request_id="shd_v1_fixed",
+        ),
+    )
+
+    shd_services_v1 = shadow_services(live, dispatch_v1, batch=False, surface=surface)
+    await asyncio.wait_for(replay(shd_req_v1, shd_services_v1), 5.0)
+    dispatch_v1.release()
+
+    assert v2_plan_calls == 0
+    assert len(captured_contexts) == 1
+    assert req_ctx.UPSTREAM_ADMISSION not in captured_contexts[0]
+
+    # Converse: a shadow leased on V2 Nimbus still receives V2's terms even after
+    # V3 switches back to Fixed before V2's replay runs.
+    ok_v2, lease_v2 = acquire_shadow_target_lease(table, target_model="tgt-m", adapter=tgt_adapter)
+    assert ok_v2 is True and lease_v2 is not None and lease_v2.bundle is v2_bundle
+    dispatch_v2: EngineDispatch | MessagesTarget = (
+        MessagesTarget(
+            plan,
+            experiment_id="exp-adm",
+            registry=registry,
+            bundle_lease=lease_v2,
+        )
+        if surface == "messages"
+        else EngineDispatch(
+            plan,
+            experiment_id="exp-adm",
+            registry=registry,
+            bundle_lease=lease_v2,
+        )
+    )
+    _publish_bundle(
+        table,
+        services,
+        model_id="tgt-m",
+        adapters=[(tgt_adapter, 1.0)],
+        revision=3,
+        strategy="fixed",
+    )
+    shd_req_v2 = ShadowRequest(
+        surface=surface,
+        body=body,
+        origin=_origin("/v1/messages" if surface == "messages" else "/v1/chat/completions"),
+        user_ctx={"user_id": "u1", "role": "pro", "authenticated": True},
+        shadow=ShadowRun(
+            experiment_id="exp-adm",
+            experiment_version=1,
+            variant_kind="engine",
+            request_id="shd_v2_nimbus",
+        ),
+    )
+    shd_services_v2 = shadow_services(live, dispatch_v2, batch=False, surface=surface)
+    await asyncio.wait_for(replay(shd_req_v2, shd_services_v2), 5.0)
+    dispatch_v2.release()
+
+    assert v2_plan_calls == 1
+    assert len(captured_contexts) == 2
+    assert captured_contexts[1].get(req_ctx.UPSTREAM_ADMISSION) is v2_terms
+    await table.await_drain_tasks()

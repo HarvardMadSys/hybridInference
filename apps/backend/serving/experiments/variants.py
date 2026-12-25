@@ -653,7 +653,8 @@ def route_admission_terms(
     required_modalities: Iterable[str],
     session_id: str | None,
     request_id: str | None,
-    planner_override: Any | None = None,
+    has_bundle_lease: bool = False,
+    leased_planner: Any | None = None,
 ) -> Any:
     """The terms for the admission process at *route*, if it has one.
 
@@ -663,8 +664,9 @@ def route_admission_terms(
     """
     if getattr(route.adapter.config, "admission", None) is None:
         return None
-    planner = planner_override
-    if not callable(getattr(planner, "surface_plan", None)):
+    if has_bundle_lease:
+        planner = leased_planner
+    else:
         if registry is None:
             return None
         try:
@@ -714,6 +716,7 @@ class EngineDispatch:
         self._experiment_id = experiment_id
         self._registry = registry
         self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         self._target_router: Any = plan.router
         self._sync_router_from_lease(bundle_lease)
         self._leaf = (
@@ -742,9 +745,14 @@ class EngineDispatch:
 
     def _sync_router_from_lease(self, lease: Any | None) -> None:
         """Bind router-mode execution to the leased bundle's own router instance."""
-        if self._plan.router is None or lease is None:
+        if lease is None:
             return
-        leased_router = getattr(getattr(lease, "bundle", None), "router", None)
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
+        if self._plan.router is None:
+            return
+        leased_router = getattr(leased_bundle, "router", None)
         if leased_router is not None:
             self._target_router = leased_router
 
@@ -909,7 +917,8 @@ class EngineDispatch:
             required_modalities=getattr(options, "required_modalities", None) or (),
             session_id=leaf_params.get("session_id"),
             request_id=leaf_params.get("request_id"),
-            planner_override=getattr(getattr(self._bundle_lease, "bundle", None), "router", None),
+            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            leased_planner=getattr(self._leased_bundle, "router", None),
         )
 
     # -- router mode ------------------------------------------------------------------
@@ -1024,7 +1033,15 @@ class MessagesTarget:
     has none (``EngineVariant.surfaces``).
     """
 
-    __slots__ = ("_bundle_lease", "_experiment_id", "_plan", "_registry", "health", "prefill")
+    __slots__ = (
+        "_bundle_lease",
+        "_experiment_id",
+        "_leased_bundle",
+        "_plan",
+        "_registry",
+        "health",
+        "prefill",
+    )
 
     def __init__(
         self,
@@ -1041,6 +1058,7 @@ class MessagesTarget:
         self._experiment_id = experiment_id
         self._registry = registry
         self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         #: The health registry the execution claims and reports through.
         self.health = ShadowHealth()
         #: The prefill accounting the execution charges, apart from every router's.
@@ -1059,6 +1077,9 @@ class MessagesTarget:
     def bind_bundle_lease(self, lease: Any | None) -> None:
         """Bind a target bundle lease owned by this shadow target."""
         self._bundle_lease = lease
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
 
     def release(self) -> None:
         """Idempotently release the target bundle lease held by this shadow target."""
@@ -1104,6 +1125,7 @@ class MessagesTarget:
             required_modalities=required_modalities,
             session_id=namespaced(self._experiment_id, session_id) if session_id else None,
             request_id=request_id,
-            planner_override=getattr(getattr(self._bundle_lease, "bundle", None), "router", None),
+            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            leased_planner=getattr(self._leased_bundle, "router", None),
         )
         return {} if terms is None else admission_context(terms)
