@@ -661,7 +661,7 @@ msgstr "在仓库根目录运行以下命令："
 #: ../operator/deployment.md:227
 msgid ""
 "`make up` and `make build` create the external volume "
-"`hybridinference_postgres_data` if needed and migrate with the backend "
+"`hybridinference_postgres_data` if needed and migrate with the gateway "
 "image before starting; `make restart` migrates nothing. Pass profiles on "
 "the command line, which outranks every env file: `make up "
 "COMPOSE_PROFILES=admin` (comma-separated). For lasting host-local choices"
@@ -669,21 +669,21 @@ msgid ""
 "`.ops.env` and uncomment what you need."
 msgstr ""
 "`make up` 和 `make build` 会在需要时创建外部卷 "
-"`hybridinference_postgres_data`，并在启动前用后端镜像执行迁移；`make restart` "
+"`hybridinference_postgres_data`，并在启动前用网关镜像执行迁移；`make restart` "
 "不执行任何迁移。在命令行上指定 profile，命令行的优先级高于所有 env 文件：`make up "
 "COMPOSE_PROFILES=admin`（逗号分隔）。要长期保留本机的选择（例如 profile 和 "
 "`PGADMIN_PUBLISH`），把 `.ops.env.example` 复制为 `.ops.env`，再取消注释需要的项。"
 
 #: ../operator/deployment.md:235
 msgid ""
-"The backend image includes the tokenizer file (tiktoken's `cl100k_base`) "
+"The gateway image includes the tokenizer file (tiktoken's `cl100k_base`) "
 "that token estimates use. A build that can't reach "
 "`openaipublic.blob.core.windows.net` only warns. The gateway then "
 "downloads the file in the background while it runs and, until it has it, "
 "estimates a token per 4 bytes of UTF-8 and sends no default output limit "
 "upstream."
 msgstr ""
-"后端镜像自带估算 token 用量所需的分词器文件（tiktoken 的 `cl100k_base`）。构建时若无法访问 "
+"网关镜像自带估算 token 用量所需的分词器文件（tiktoken 的 `cl100k_base`）。构建时若无法访问 "
 "`openaipublic.blob.core.windows.net`，只会给出警告；网关随后在运行期间于后台下载该文件，"
 "在下载完成之前按每 4 字节 UTF-8 计 1 个 token 估算，并且不向上游发送默认的输出上限。"
 
@@ -700,12 +700,12 @@ msgstr "为需要认证的推理检查设置 `GATEWAY_API_KEY`。如果发行版
 #: ../operator/deployment.md:254
 msgid ""
 "`make deploy` records what's running, pulls the pinned images, migrates "
-"with the new backend image, switches over and runs the acceptance smoke. "
+"with the new gateway image, switches over and runs the acceptance smoke. "
 "Any failure after the switch, interruption included, restores the "
 "previous images and re-runs acceptance on them."
 msgstr ""
 "`make deploy` "
-"会记录正在运行的内容，拉取固定的镜像，用新的后端镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
+"会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
 
 #: ../operator/deployment.md:258
 msgid ""
@@ -1020,10 +1020,10 @@ msgstr "**Admin → Settings** 中的设置项"
 
 #: ../operator/deployment.md:346
 msgid ""
-"Nothing, unless marked **Restart required**: then **Restart backend**, or"
+"Nothing, unless marked **Restart required**: then **Restart gateway**, or"
 " `make restart s=backend`"
 msgstr ""
-"什么都不用做，除非它标有 **Restart required**：这时选择 **Restart backend**，或运行 `make "
+"什么都不用做，除非它标有 **Restart required**：这时选择 **Restart gateway**，或运行 `make "
 "restart s=backend`"
 
 #: ../operator/deployment.md:347
@@ -1190,13 +1190,13 @@ msgstr "本地推理服务器"
 
 #: ../operator/deployment.md:395
 msgid ""
-"The backend container reaches the host at `host.docker.internal` (mapped "
+"The gateway container reaches the host at `host.docker.internal` (mapped "
 "with `extra_hosts: host.docker.internal:host-gateway`). The gateway never"
 " rewrites provider URLs, so put that address in the route; a backend "
 "running on the host itself uses `localhost`. See [Adding a New Local "
 "Model](add-local-model.md)."
 msgstr ""
-"后端容器通过 `host.docker.internal` 访问主机（由 `extra_hosts: host.docker.internal"
+"网关容器通过 `host.docker.internal` 访问主机（由 `extra_hosts: host.docker.internal"
 ":host-gateway` 映射）。网关从不改写 provider URL，所以在路由中写这个地址；直接运行在主机上的后端使用 "
 "`localhost`。见[添加新的本地模型](add-local-model.md)。"
 
@@ -1311,8 +1311,8 @@ msgid "`ALERTS_ENABLED`"
 msgstr ""
 
 #: ../operator/deployment.md:464
-msgid "Turns the in-process engine on; applies after a backend restart"
-msgstr "开启进程内告警引擎；重启后端后生效"
+msgid "Turns the in-process engine on; applies after a gateway restart"
+msgstr "开启进程内告警引擎；重启网关后生效"
 
 #: ../operator/deployment.md:465
 msgid "`SLACK_ALERTS_WEBHOOK_URL`"
@@ -1341,7 +1341,7 @@ msgstr "企业微信群 webhook；同时启用失败请求检测器"
 #: ../operator/deployment.md:469
 msgid ""
 "Slack and WeCom are mutually exclusive. Webhook changes apply after a "
-"backend restart, or within about ten seconds once the `alerts.runtime` "
+"gateway restart, or within about ten seconds once the `alerts.runtime` "
 "live group is active ([Settings that apply without a "
 "restart](configuration.md#settings-that-apply-without-a-restart)). **Send"
 " test notification** saves nothing, and a URL typed there must be the "
@@ -1352,7 +1352,7 @@ msgid ""
 "message holds at most 4,096 bytes; a longer card says how many of its "
 "lines were cut to fit."
 msgstr ""
-"Slack 和企业微信只能二选一。webhook 的修改在重启后端后生效，或者在 `alerts.runtime` "
+"Slack 和企业微信只能二选一。webhook 的修改在重启网关后生效，或者在 `alerts.runtime` "
 "实时组启用后约十秒内生效（[无需重启即可生效的设置项](configuration.md#settings-that-apply-"
 "without-a-restart)）。**Send test notification** 不保存任何内容，在那里输入的 URL "
 "必须是该平台的官方 HTTPS 端点（`hooks.slack.com`、`hooks.slack-gov.com` 或 "
@@ -1407,7 +1407,7 @@ msgid ""
 "`outbound_delivery:<channel>:<provider>` (`rules.outbound_delivery`, on "
 "by default) pages at once when the provider refuses the gateway's "
 "settings, such as a revoked API token, and after three failures in a row "
-"in one backend process otherwise. A bounce or a suppressed address never "
+"in one gateway process otherwise. A bounce or a suppressed address never "
 "counts. The card gives the reason, the failure count and since when. "
 "While failures continue it repeats at most hourly; it closes once a "
 "message goes out and five minutes pass without another failure. **Send "
@@ -1417,7 +1417,7 @@ msgstr ""
 "邮件或短信发送失败，不会让触发它的注册、密码重置、审批或手机验证码请求失败。只有用于确认账号更改的手机验证码，在无法发送时会返回 "
 "503。`outbound_delivery:<channel>:<provider>`（`rules.outbound_delivery`，默认开启）在服务商拒绝网关的设置（例如"
 " API token "
-"已被吊销）时立即告警；其他情况下，同一后端进程内连续失败三次后告警。退信或被抑制的地址从不计入。告警卡片给出原因、失败次数和起始时间。失败持续期间，告警最多每小时重复一次；有消息发出、且五分钟内没有再次失败后，告警关闭。**Admin"
+"已被吊销）时立即告警；其他情况下，同一网关进程内连续失败三次后告警。退信或被抑制的地址从不计入。告警卡片给出原因、失败次数和起始时间。失败持续期间，告警最多每小时重复一次；有消息发出、且五分钟内没有再次失败后，告警关闭。**Admin"
 " → Settings → Email** 中的 **Send test email** 可以随时显示同样的原因。"
 
 #: ../operator/deployment.md:508
@@ -1652,9 +1652,9 @@ msgstr "在第一个管理员创建之前，后端拒绝所有注册，无论通
 
 #: ../operator/deployment.md:613
 msgid ""
-"Read the setup code from the backend log. It survives restarts until "
+"Read the setup code from the gateway log. It survives restarts until "
 "setup completes and is logged at every start, whatever `LOG_LEVEL` is:"
-msgstr "从后端日志中读取设置码。在设置完成之前，它跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
+msgstr "从网关日志中读取设置码。在设置完成之前，它跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
 
 #: ../operator/deployment.md:620
 msgid "Open the console; every page redirects to `/setup` until you're done."
@@ -1671,12 +1671,12 @@ msgstr ""
 
 #: ../operator/deployment.md:625
 msgid ""
-"Anyone who can read the backend log or the database can create this "
+"Anyone who can read the gateway log or the database can create this "
 "account, so keep both private. Wrong codes are limited to ten per client "
 "address per 15 minutes, but the right code always works. Afterwards you "
 "can close signup with the `signup_enabled` runtime setting."
 msgstr ""
-"能读取后端日志或数据库的人就能创建这个账号，所以两者都要保密。错误的设置码每个客户端地址每 15 "
+"能读取网关日志或数据库的人就能创建这个账号，所以两者都要保密。错误的设置码每个客户端地址每 15 "
 "分钟最多十次，但正确的设置码总能通过。之后可以用运行时设置 `signup_enabled` 关闭注册。"
 
 #: ../operator/deployment.md:630
@@ -2169,12 +2169,12 @@ msgstr ""
 #: ../operator/deployment.md:851
 msgid ""
 "Once the database has a compatibility floor (`python -m migrations "
-"status`), never start an unlabelled backend image, even to roll back: it "
+"status`), never start an unlabelled gateway image, even to roll back: it "
 "ignores the floor and creates its own tables. `make rollback` and a "
 "failed `make deploy`'s restore refuse them."
 msgstr ""
 "数据库有了兼容下限之后（`python -m migrations "
-"status`），不要启动没有标签的后端镜像，回滚也不行：它会忽略兼容下限并自己建表。`make rollback` 和 `make "
+"status`），不要启动没有标签的网关镜像，回滚也不行：它会忽略兼容下限并自己建表。`make rollback` 和 `make "
 "deploy` 失败后的恢复都会拒绝这样的镜像。"
 
 #: ../operator/deployment.md:855

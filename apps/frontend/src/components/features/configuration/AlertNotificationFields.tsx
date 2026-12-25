@@ -73,7 +73,7 @@ export function AlertNotificationFields({
           Notification channel
         </label>
         <p id={`${id}-description`} className="mt-1 text-[12px] text-gray-500">
-          Choose one channel for backend alerts.
+          Choose one channel for gateway alerts.
         </p>
       </div>
       <div className="min-w-0 space-y-4 lg:max-w-2xl">
@@ -117,11 +117,11 @@ export function AlertNotificationFields({
                 {testing ? 'Sending test…' : 'Send test notification'}
               </button>
               {/* The test goes where the button says, at once: the saved webhook
-                  is not necessarily the one a backend process alerts through. */}
+                  is not necessarily the one a gateway process alerts through. */}
               <p id={`${id}-test-target`} className="min-w-0 flex-1 text-[11px] text-gray-500">
                 {typedUrl
                   ? 'Sends a test to the address you typed, without saving it.'
-                  : `Sends a test to the saved ${name} webhook, without saving changes. It tests the saved setting, not necessarily the channel alerts go to now: a backend process keeps the channel it applied until it applies the save${live ? '' : ', after a restart'}.`}
+                  : `Sends a test to the saved ${name} webhook, without saving changes. It tests the saved setting, not necessarily the channel alerts go to now: a gateway process keeps the channel it applied until it applies the save${live ? '' : ', after a restart'}.`}
               </p>
             </div>
             {testResult ? (
@@ -184,9 +184,9 @@ export function AlertNotificationFields({
               effect.
             </>
           ) : live ? (
-            'Saved changes apply in every backend process within about ten seconds, without a restart. Alerts already being sent finish on the old channel; the recovery of an incident opened earlier goes to the new one.'
+            'Saved changes apply in every gateway process within about ten seconds, without a restart. Alerts already being sent finish on the old channel; the recovery of an incident opened earlier goes to the new one.'
           ) : (
-            'Changes apply after saving and restarting the backend.'
+            'Changes apply after saving and restarting the gateway.'
           )}
         </p>
       </div>
