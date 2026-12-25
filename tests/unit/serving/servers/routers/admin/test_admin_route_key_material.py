@@ -74,7 +74,6 @@ def keys(monkeypatch):
         "pool": [],
         "static": [],
         "settings": [],
-        "marked": [],
         "declared": [],
     }
 
@@ -93,11 +92,6 @@ def keys(monkeypatch):
         dynamic_keys, "configured_env_keys_for_provider", lambda provider: list(state["settings"])
     )
     monkeypatch.setattr(dynamic_keys, "is_env_key_disabled", lambda provider, key_hash: False)
-    monkeypatch.setattr(
-        dynamic_keys,
-        "mark_db_key_for_provider",
-        lambda provider, key: state["marked"].append((provider, key)),
-    )
 
     async def declare(store, provider):
         state["declared"].append(provider)
@@ -135,7 +129,6 @@ async def test_without_a_key_id_every_active_key_is_used_once(keys):
     # Pre-commit key resolution stays side-effect-free; RoutingReconciler commits
     # tier declarations and DB-key provenance atomically upon publication.
     assert keys["declared"] == []
-    assert keys["marked"] == []
 
 
 async def test_a_single_key_adapter_without_a_pool_supplies_its_key(keys):
@@ -318,7 +311,6 @@ async def test_a_settings_key_is_chosen_by_its_id(keys):
     keys["settings"] = [ENV_A, ENV_B]
 
     assert await _resolve(Store(), dynamic_keys.env_key_id(ENV_B)) == (None, [ENV_B])
-    assert keys["marked"] == []  # a settings key is not DB-sourced
 
 
 async def test_a_disabled_settings_key_cannot_be_chosen_by_id(keys):
@@ -336,7 +328,6 @@ async def test_a_key_row_is_used_alone_without_precommit_pool_mutation(keys):
     store = Store(rows={"row-1": ("zai", DB_C)}, db_keys=[DB_C])
 
     assert await _resolve(store, "row-1") == (None, [DB_C])
-    assert keys["marked"] == []
 
 
 async def test_a_disabled_key_row_is_not_key_material(keys):
@@ -345,7 +336,6 @@ async def test_a_disabled_key_row_is_not_key_material(keys):
     store = Store(rows={"row-1": ("zai", DB_C)})
 
     assert await _status(store, "row-1") == (409, "Provider key is disabled")
-    assert keys["marked"] == []
 
 
 async def test_a_key_row_whose_status_cannot_be_read_is_a_503(keys):
@@ -364,7 +354,6 @@ async def test_another_providers_key_row_is_not_borrowed(keys):
         400,
         "Provider key belongs to 'deepseek', expected 'zai'",
     )
-    assert keys["marked"] == []
 
 
 async def test_an_unknown_key_row_is_a_404(keys):
