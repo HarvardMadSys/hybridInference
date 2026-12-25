@@ -1455,3 +1455,37 @@ async def test_strict_pricing_covers_every_possible_fallback(
         assert "unsupported_reasoning" in response.text
     if status == 503:
         assert "pricing" in response.text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_routewise_checks_out_of_scope_reference_before_dispatch(
+    gateway, monkeypatch, surface, stream
+):
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    first, second = (a.config for a, _ in gateway.router.routes["overlap"].adapters)
+    first.strict_reasoning = second.strict_reasoning = True
+    first.reasoning_effort_map = {"none": "none"}
+    second.reasoning_effort_map = {"max": "max"}
+    services = gateway.app.state.services
+    registry = services.model_router_registry = ModelRouterRegistry(
+        {"overlap": {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=gateway.router,
+    )
+    registry.get_router("overlap")
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    bundle = services.live_routing_table.resolve("overlap")
+    second.pricing_source = {"provider": "missing"}
+
+    def unexpected_commit(*args, **kwargs):
+        pytest.fail("missing RouteWise reference price reached resource commitment")
+
+    monkeypatch.setattr(bundle.router, "_commit_candidate", unexpected_commit)
+    response = await gateway.post(*_intent_request(surface, "overlap", "off", stream))
+    assert response.status_code == 503, response.text
+    assert not gateway.primary.bodies and not gateway.healthy.bodies
+    assert not bundle.active_leases

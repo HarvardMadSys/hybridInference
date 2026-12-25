@@ -105,6 +105,7 @@ from serving.servers.routers.routing_refusal import (
     no_route_refusal,
     unsupported_modality_refusal,
 )
+from serving.servers.routewise_compat import routewise_router_for
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
 from serving.servers.surface_http import (
@@ -1928,6 +1929,10 @@ async def _execute_chat_bound(
         model_router_registry=model_router_registry,
         shadow_override=ctx.shadow is not None,
     )
+    if resolved is not None:
+        reference_router = routewise_router_for(active_router)
+        if reference_router is not None:
+            reference_router.require_reference_pricing(model, endpoint_scope)
     caller_role_for_gate = (user_ctx or {}).get("role") or "free"
     model_role_exempt = bool(is_model_reserved_for(route_model, user_ctx))
     # A composed router delegates to gated leaves without exposing their gate.

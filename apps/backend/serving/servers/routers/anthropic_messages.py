@@ -3736,6 +3736,13 @@ async def _execute_messages_bound(
                     try:
                         for cand in cloud_candidates:
                             require_source_pricing(cand.config)
+                        if (
+                            reasoning_scope is not None
+                            and nimbus.cloud_routewise_router is not None
+                        ):
+                            nimbus.cloud_routewise_router.require_reference_pricing(
+                                canonical, cloud_endpoints
+                            )
                     except HTTPException as exc:
                         return _messages_error(
                             exc.status_code, safe_detail_text(exc.detail, exc.status_code)
@@ -3811,6 +3818,8 @@ async def _execute_messages_bound(
                 try:
                     for cand in eligible_for_rw or route_candidates:
                         require_source_pricing(cand.config)
+                    if reasoning_scope is not None:
+                        top_rw.require_reference_pricing(canonical, reasoning_scope)
                 except HTTPException as exc:
                     return _messages_error(
                         exc.status_code, safe_detail_text(exc.detail, exc.status_code)
