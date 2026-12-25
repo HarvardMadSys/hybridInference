@@ -11523,6 +11523,7 @@ async def test_admin_injected_route_uses_its_own_state(admin_client, monkeypatch
     client, store, router, _, _ = admin_client
     services = client.app.state.services
     model = "minimax-fast"
+    _resync_catalog_seeds(services)
     published = services.live_routing_table.resolve(model)
     # An explicitly supplied route can have the same model and endpoint IDs.
     monkeypatch.setitem(router.routes, model, replace(published.route))
