@@ -23,7 +23,7 @@ from routing.strategies.nimbus import CloudTtft, NimbusParams
 from serving.adapters.base import ModelConfig
 from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import EngineDeclined
-from serving.auto_mode import AutoMode
+from serving.auto_mode import AutoMode, AutoModelUnavailable
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
     EngineDispatch,
@@ -2145,3 +2145,192 @@ async def test_strict_fallback_disconnect_closes_upstream_before_returning_lease
     assert calls == [("m:first", "max"), ("m:second", "max")]
     assert closed == [1]
     assert bundle.active_leases == 0
+
+
+@pytest.mark.asyncio
+async def test_auto_mode_reachable_filters_retired_model_referenced_by_alias() -> None:
+    services, table = _make_light_services()
+    retired_adapter = _make_adapter("canon-retired", location="1")
+    live_adapter = _make_adapter("canon-live", location="2")
+    _publish_bundle(
+        table,
+        services,
+        model_id="canon-retired",
+        aliases=("alias-retired",),
+        adapters=[(retired_adapter, 1.0)],
+        revision=1,
+    )
+    _publish_bundle(
+        table,
+        services,
+        model_id="canon-live",
+        adapters=[(live_adapter, 1.0)],
+        revision=1,
+    )
+
+    # Retire the canonical model while a stale legacy mirror still holds the alias route.
+    stale_alias_route = services.router.routes["alias-retired"]
+    table.retire("canon-retired", services=services)
+    services.router.routes["alias-retired"] = stale_alias_route
+
+    cfg = parse_auto_config(
+        {
+            "default_profile": "balance",
+            "profiles": {
+                "balance": {
+                    "candidates": [{"model": "alias-retired"}, {"model": "canon-live"}],
+                }
+            },
+        }
+    )
+    auto = AutoMode(cfg)
+    user = {"user_id": "u-free", "role": "free", "authenticated": True}
+    reachable = await auto.reachable(
+        "auto-balance",
+        services.router,
+        user,
+        None,
+        app_services=services,
+    )
+    assert "alias-retired" not in reachable
+    assert "canon-live" in reachable
+    await table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["retired", "access_denied", "transition_blocked"])
+async def test_auto_mode_post_checkout_refusal_returns_404_for_inaccessible_and_503_for_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    services, table = _make_light_services()
+    adapter = _make_adapter("auto-only", location="1")
+    _publish_bundle(table, services, model_id="auto-only", adapters=[(adapter, 1.0)], revision=1)
+
+    cfg = parse_auto_config(
+        {
+            "default_profile": "balance",
+            "profiles": {"balance": {"candidates": [{"model": "auto-only"}]}},
+        }
+    )
+    auto = AutoMode(cfg)
+    features = RequestFeatures(
+        prompt_tokens=20,
+        turn=TurnKind.NEW_TURN,
+        max_tokens=64,
+        input_modalities=frozenset({"text"}),
+        uses_tools=False,
+    )
+    user = {"user_id": "u-free", "role": "free", "authenticated": True}
+
+    # Keep reachable() returning the candidate (simulating a stale snapshot/race)
+    # while post-checkout validation rejects it for the specific failure kind.
+    initial_reachable = await auto.reachable(
+        "auto-balance", services.router, user, None, app_services=services
+    )
+    assert "auto-only" in initial_reachable
+
+    async def _stale_reachable(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return dict(initial_reachable)
+
+    monkeypatch.setattr(auto, "reachable", _stale_reachable)
+    orig_checkout = runtime_checkout.checkout_model
+
+    def _mutate_on_checkout(model_id: str, **kwargs: Any) -> BoundRequestExecution:
+        if failure_kind == "retired":
+            table.retire("auto-only", services=services)
+        elif failure_kind == "access_denied":
+            table.security_gate.observe_local_role_tightening("auto-only", "admin")
+        elif failure_kind == "transition_blocked":
+            monkeypatch.setattr(
+                table.security_gate,
+                "transition_block_for",
+                lambda mid: SimpleNamespace(reason="draining") if mid == "auto-only" else None,
+            )
+        return orig_checkout(model_id, **kwargs)
+
+    monkeypatch.setattr("serving.auto_mode.checkout_model", _mutate_on_checkout)
+
+    with pytest.raises(AutoModelUnavailable) as exc_info:
+        await auto.select_with_checkout(
+            "auto-balance",
+            features,
+            router_exec=services.router,
+            user_ctx=user,
+            visibility_resolver=None,
+            session=None,
+            app_services=services,
+        )
+
+    expected_status = 503 if failure_kind == "transition_blocked" else 404
+    assert exc_info.value.status_code == expected_status
+    await table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+async def test_acquire_shadow_target_lease_rejects_alias_of_retired_model() -> None:
+    services, table = _make_light_services()
+    adapter = _make_adapter("shadow-canon", location="1")
+    _publish_bundle(
+        table,
+        services,
+        model_id="shadow-canon",
+        aliases=("shadow-alias",),
+        adapters=[(adapter, 1.0)],
+        revision=1,
+    )
+    legacy_router = FixedRouter(
+        health_registry=services.router.endpoint_health_registry,
+        dispatch_gate=table.security_gate,
+    )
+    legacy_router.register_route("shadow-canon", [(adapter, 1.0)], aliases=["shadow-alias"])
+
+    table.retire("shadow-canon", services=services)
+
+    ok_adapter, lease_adapter = acquire_shadow_target_lease(
+        table, target_model="shadow-alias", adapter=adapter
+    )
+    assert ok_adapter is False and lease_adapter is None
+
+    ok_router, lease_router = acquire_shadow_target_lease(
+        table, target_model="shadow-alias", router=legacy_router
+    )
+    assert ok_router is False and lease_router is None
+    await table.await_drain_tasks()
+
+
+@pytest.mark.asyncio
+async def test_boot_epoch_role_denied_shared_across_checkout_and_auto_mode() -> None:
+    services, table = _make_light_services()
+    adapter = _make_adapter("boot-gated", location="1")
+    _publish_bundle(
+        table,
+        services,
+        model_id="boot-gated",
+        adapters=[(adapter, 1.0)],
+        revision=0,
+        required_role="free",
+        epoch="boot",
+    )
+    table.security_gate.observe_local_role_tightening("boot-gated", "admin")
+
+    free_user = {"user_id": "u-free", "role": "free", "authenticated": True}
+    admin_user = {"user_id": "u-admin", "role": "admin", "authenticated": True}
+
+    with checkout_model("boot-gated", router_exec=services.router, app_services=services) as ex:
+        assert await ex.check_access(free_user) is not None
+        assert await ex.check_access(admin_user) is None
+
+    cfg = parse_auto_config(
+        {
+            "default_profile": "balance",
+            "profiles": {"balance": {"candidates": [{"model": "boot-gated"}]}},
+        }
+    )
+    auto = AutoMode(cfg)
+    assert "boot-gated" not in await auto.reachable(
+        "auto-balance", services.router, free_user, None, app_services=services
+    )
+    assert "boot-gated" in await auto.reachable(
+        "auto-balance", services.router, admin_user, None, app_services=services
+    )

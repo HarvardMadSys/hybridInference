@@ -301,32 +301,13 @@ export const AUTH_MESSAGE_KEYS = [
   'auth.consent.intro',
   'auth.consent.kicker',
   'auth.consent.progress',
-  'auth.consent.research_body',
-  'auth.consent.research_consent',
-  'auth.consent.research_contact',
-  'auth.consent.research_contact_fallback',
-  'auth.consent.research_item_1',
-  'auth.consent.research_item_2',
-  'auth.consent.research_item_3',
-  'auth.consent.research_item_4',
-  'auth.consent.research_item_5',
-  'auth.consent.research_item_6',
-  'auth.consent.research_title',
-  'auth.consent.research_use',
-  'auth.consent.research_voluntary',
-  'auth.consent.research_warning',
-  'auth.consent.sharing_body_1',
-  'auth.consent.sharing_body_2',
-  'auth.consent.sharing_body_3',
-  'auth.consent.sharing_consent',
-  'auth.consent.sharing_future_use',
-  'auth.consent.sharing_title',
   'auth.consent.terms_agree',
   'auth.consent.terms_body',
   'auth.consent.terms_link',
   'auth.consent.terms_scroll_hint',
   'auth.consent.terms_title',
   'auth.consent.title',
+  'auth.consent.unavailable',
   'auth.forgot.back_to_login',
   'auth.forgot.email_label',
   'auth.forgot.kicker',
@@ -545,8 +526,6 @@ export const AUTH_MESSAGE_KEYS = [
   'terms.s4.body_2',
   'terms.s4.title',
   'terms.s5.body_1',
-  'terms.s5.body_2',
-  'terms.s5.body_3',
   'terms.s5.body_4',
   'terms.s5.title',
   'terms.s6.body_1',
@@ -584,7 +563,8 @@ export type SiteUiClientModule = SiteUiClientExports & (ConsoleLegalText | Modul
 /**
  * A module that publishes no legal text of its own. `/terms` shows the
  * console's terms in the console's container, and the sign-up consent step
- * shows the same terms with the console's four confirmations.
+ * shows the same terms with the age and terms confirmations plus any
+ * confirmations supplied by the deployment policy.
  */
 export interface ConsoleLegalText {
   TermsFrame?: null;

@@ -50,6 +50,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -58,6 +59,7 @@ from typing import TYPE_CHECKING, Any
 import jwt
 
 from serving.config.app_config import config_value
+from serving.config.app_config_registry import ConfigEntry, register_config_entries
 from serving.config.settings import settings
 from serving.utils.identity_keys import (
     ALGORITHM,
@@ -71,8 +73,6 @@ if TYPE_CHECKING:
 
 #: The cloud agent's client id, and the ``aud`` of its tokens.
 CLOUD_AGENT_CLIENT_ID = "cloud-agent"
-#: The research platform's (openEval's) client id, and the ``aud`` of its tokens.
-OPENEVAL_CLIENT_ID = "openeval"
 
 #: Long enough to survive a redirect, short enough that a leaked code from a
 #: proxy log or browser history is almost certainly already dead.
@@ -86,25 +86,45 @@ CHALLENGE_METHOD = "S256"
 
 ENV_ISSUER = "IDENTITY_ISSUER"
 ENV_ALLOWED_REDIRECTS = "IDENTITY_ALLOWED_REDIRECTS"
-ENV_OPENEVAL_REDIRECTS = "IDENTITY_OPENEVAL_REDIRECTS"
+# Only trusted backend extensions may add a client. Configuration supplies
+# exact callbacks for registered clients, never a client or an email grant.
+_clients = {CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS}
+IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(_clients)
+_labels: dict[str, str] = {}
+EMAIL_CLIENTS: frozenset[str] = frozenset()
 
-#: The clients this gateway issues identity tokens for, each with the setting
-#: that lists its own callbacks. Adding a consumer is a deliberate act, a change
-#: here, not a configuration change: a client this table does not name gets no
-#: code, whatever the settings say.
-IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(
-    {
-        CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS,
-        OPENEVAL_CLIENT_ID: ENV_OPENEVAL_REDIRECTS,
-    }
-)
 
-#: The clients whose tokens also carry the account's verified email, as the
-#: ``email`` claim of an OpenID Connect ID token does: the research platform,
-#: whose reviewers need to know who applied. It learns an email only so, at
-#: that account's own sign-in; the research API never gives one out. The cloud
-#: agent's tokens carry the account id alone, as before.
-EMAIL_CLIENTS: frozenset[str] = frozenset({OPENEVAL_CLIENT_ID})
+def register_identity_client(
+    *, client_id: str, label: str, redirects_key: str, include_email: bool = False
+) -> None:
+    """Register an additional audience and its own guarded callback setting."""
+    global EMAIL_CLIENTS
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", client_id) or client_id in _clients:
+        raise ValueError("Invalid or duplicate identity client")
+    if not label.strip() or not re.fullmatch(r"IDENTITY_[A-Z0-9_]+_REDIRECTS", redirects_key):
+        raise ValueError("Invalid identity client label or callback key")
+    if type(include_email) is not bool:
+        raise TypeError("include_email must be a boolean")
+    register_config_entries(
+        [
+            ConfigEntry(
+                redirects_key,
+                "integrations",
+                f"Comma-separated exact callback URLs for {label} (identity client {client_id}). "
+                "Empty disables sign-in for this client.",
+                type="list",
+            )
+        ]
+    )
+    _clients[client_id] = redirects_key
+    _labels[client_id] = label.strip()
+    if include_email:
+        EMAIL_CLIENTS = EMAIL_CLIENTS | {client_id}
+
+
+def public_identity_clients() -> dict[str, str]:
+    """Additional application labels for the console, never their callbacks."""
+    return {key: label for key, label in _labels.items() if _configured_redirects(_clients[key])}
 
 
 class IdentityNotConfigured(Exception):

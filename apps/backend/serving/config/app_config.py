@@ -2581,7 +2581,6 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "SITE_SUPPORT_EMAIL",
         "IDENTITY_ISSUER",
         "IDENTITY_ALLOWED_REDIRECTS",
-        "IDENTITY_OPENEVAL_REDIRECTS",
         "API_KEY_AUTHORIZATION_CALLBACKS",
         "API_KEY_AUTHORIZATION_RESERVED_MODELS",
         "API_KEY_AUTHORIZATION_APPLICATION_SECRETS",
@@ -2622,6 +2621,7 @@ def _security_relevant_entry(key: str, setting: ConfigEntry | None) -> bool:
         or setting.category in SECURITY_CATEGORIES
         or setting.origin != "static"
         or key in SECURITY_SETTING_KEYS
+        or (key.startswith("IDENTITY_") and key.endswith("_REDIRECTS"))
         or key.endswith("_URL")
     )
 

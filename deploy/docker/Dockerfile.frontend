@@ -1,5 +1,5 @@
 # ---- Stage 1: dependencies ----
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS deps
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 WORKDIR /app
 COPY apps/frontend/package.json apps/frontend/package-lock.json ./
 RUN npm ci
@@ -8,6 +8,11 @@ RUN npm ci
 # Without --build-context site-ui=..., the existing neutral build is selected.
 FROM scratch AS site-ui
 COPY deploy/docker/site-ui/.built-in-ui /.built-in-ui
+
+# Operator-reviewed console code, independent of the restricted public Site UI.
+# An image without a named report-ui context keeps the empty registry.
+FROM scratch AS report-ui
+COPY apps/frontend/src/report-ui/active/ /
 
 # ---- Stage 3: build ----
 FROM deps AS builder
@@ -27,6 +32,10 @@ ENV BACKEND_INTERNAL_URL=$BACKEND_INTERNAL_URL
 ENV NEXT_PUBLIC_BUILD_SHA=$NEXT_PUBLIC_BUILD_SHA
 ENV NEXT_PUBLIC_BUILD_TIMESTAMP=$NEXT_PUBLIC_BUILD_TIMESTAMP
 COPY apps/frontend/ .
+
+ARG REPORT_UI_API=
+COPY --from=report-ui / /tmp/report-ui-context/
+RUN node scripts/report-ui.mjs /tmp/report-ui-context "$REPORT_UI_API"
 
 # Which module, if any. `SITE_UI_SUBDIR` names the module inside the context, so
 # a repository can pass its whole `frontend/` tree and point at `site-ui` rather
@@ -85,7 +94,7 @@ RUN node scripts/site-ui/prepare-module.mjs merge --repo-root . --app . \
  && node scripts/site-ui/prepare-module.mjs check --repo-root . --app .
 
 # ---- Stage 4: runtime ----
-FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
 WORKDIR /app
 
 # `PORT` and `HOSTNAME` are what the standalone server binds. Without them Next

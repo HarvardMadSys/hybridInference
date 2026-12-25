@@ -52,7 +52,7 @@ concurrency:
 env:
   PYTHON_VERSION: "3.12"
   DOCS_PYTHON_VERSION: "3.13"
-  # deploy/docker/uv-requirements.txt pins the backend image's uv to this
+  # deploy/docker/uv-requirements.txt pins the gateway image's uv to this
   # release, with its hashes; bump both together.
   UV_VERSION: "0.5.0"
   # The image installs uv.lock as it is. Without this, uv would update a lock
@@ -189,7 +189,7 @@ jobs:
         # after its download. The uv cache above is what keeps the sync fast.
         run: |
           set -euo pipefail
-          uv venv
+          uv venv --python "${PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
             if uv sync --group dev; then
@@ -254,20 +254,30 @@ jobs:
         run: npm run type-check
 
       - name: Run frontend tests
+        env:
+          CI_VITEST_REPORT: ${{ runner.temp }}/vitest-cases.json
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
             # A hosted runner is a single-job VM: one worker per CPU is right.
             npm run test
           else
-            # Self-hosted runners share a host four ways (see "Select pytest
-            # worker budget"). Vitest's default of one worker per visible CPU
-            # oversubscribed it, and tests that take a second alone passed the
-            # 5s test timeout on dev pushes: four Frontend Quality failures in
-            # sixteen dev runs, never on PRs, which then ran hosted. Same budget as
-            # pytest's.
-            npm run test -- --maxWorkers=2
+            # Use pytest's per-runner allocation. Vitest's per-visible-CPU
+            # default caused timeouts when several jobs shared a host.
+            workers="$(python3 "${GITHUB_WORKSPACE}/ops/ci/runner_budget.py")"
+            echo "Vitest worker budget: workers=${workers}"
+            npm run test -- --maxWorkers="${workers}"
           fi
+
+      - name: Upload Vitest case timings and outcomes
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-cases-${{ github.run_id }}-${{ github.run_attempt }}-vitest
+          path: ${{ runner.temp }}/vitest-cases.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Keep the audit fail-closed, but run it last so an upstream advisory
       # does not suppress formatting, lint, type-check, and test results.
@@ -590,7 +600,8 @@ jobs:
       - name: Install dependencies
         run: |
           set -euo pipefail
-          uv venv
+          # Installing 3.12 doesn't make it uv's default on a shared runner.
+          uv venv --python "${PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
             if uv sync --group dev; then
@@ -615,9 +626,9 @@ jobs:
             # budget for, so use every core it has.
             pytest_workers="$(nproc)"
           else
-            # Four runner services share each physical host's 8 CPUs. Keep
-            # their combined pytest budget within that.
-            pytest_workers=2
+            # Default to two (four services on eight CPUs). Visible CPUs
+            # below are diagnostic, not this runner's entitlement.
+            pytest_workers="$(python3 "${GITHUB_WORKSPACE}/ops/ci/runner_budget.py")"
           fi
 
           runner_hostname="$(hostname)"
@@ -714,6 +725,8 @@ jobs:
           TEST_DB_NAME: hybridinference_test_db
           TEST_DB_USER: postgres
           TEST_DB_PASSWORD: postgres
+          PYTEST_PLUGINS: ops.ci.pytest_cases
+          CI_PYTEST_REPORT: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
           # A database test that cannot reach PostgreSQL fails instead of skipping.
           TEST_DB_REQUIRED: "1"
           USER_AUTH_ENABLED: "1"
@@ -736,6 +749,10 @@ jobs:
       - name: Run tests (sharded)
         if: ${{ !startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true' }}
         env:
+          PYTEST_PLUGINS: ops.ci.pytest_cases
+          CI_PYTEST_REPORT: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
+          # Small first-attempt failures only. Never replay against a used database.
+          CI_PYTEST_DIAGNOSE: "1"
           # No database runs beside this shard, and nothing listens on port 1:
           # a test that needs one without the dbtest marker fails here instead
           # of skipping.
@@ -763,6 +780,16 @@ jobs:
             -rs \
             -m "not external and not dbtest" \
             "${pytest_files[@]}"
+
+      - name: Upload pytest case timings and outcomes
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-cases-${{ github.run_id }}-${{ github.run_attempt }}-pytest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pytest-cases-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload pytest file durations
         if: always() && github.event_name == 'push'
@@ -1057,77 +1084,30 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build exact tutorial backend image
-        id: tutorial-backend-build
+      # Bake solves both independent targets on this builder. Keep the GHA cache
+      # environment inside the local action and the images on this runner.
+      - name: Build tutorial gateway and same-origin frontend together
+        id: tutorial-build
         continue-on-error: true
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.backend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-backend
-          cache-from: |
-            type=gha,scope=backend
-            type=gha,scope=tutorial-e2e-backend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-backend
+        uses: ./.github/actions/tutorial-bake
 
-      - name: Set up Docker Buildx for backend retry
-        if: steps.tutorial-backend-build.outcome == 'failure'
+      # A failed solve can cancel its sibling. Retry both once on a fresh
+      # builder, one at a time to reduce peak memory use.
+      - name: Set up Docker Buildx for tutorial retry
+        if: steps.tutorial-build.outcome == 'failure'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build exact tutorial backend image (retry)
-        if: steps.tutorial-backend-build.outcome == 'failure'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - name: Build tutorial gateway then frontend (retry)
+        if: steps.tutorial-build.outcome == 'failure'
+        uses: ./.github/actions/tutorial-bake
         with:
-          context: .
-          file: deploy/docker/Dockerfile.backend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-backend
-          cache-from: |
-            type=gha,scope=backend
-            type=gha,scope=tutorial-e2e-backend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-backend
+          mode: serial
 
-      - name: Build exact same-origin tutorial frontend image
-        id: tutorial-frontend-build
-        continue-on-error: true
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.frontend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-frontend
-          build-args: |
-            NEXT_PUBLIC_API_BASE=
-            BACKEND_INTERNAL_URL=http://backend:8080
-          cache-from: |
-            type=gha,scope=frontend
-            type=gha,scope=tutorial-e2e-frontend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-frontend
-
-      - name: Set up Docker Buildx for frontend retry
-        if: steps.tutorial-frontend-build.outcome == 'failure'
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Build exact same-origin tutorial frontend image (retry)
-        if: steps.tutorial-frontend-build.outcome == 'failure'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.frontend
-          push: false
-          load: true
-          tags: ${{ env.COMPOSE_PROJECT_NAME }}-frontend
-          build-args: |
-            NEXT_PUBLIC_API_BASE=
-            BACKEND_INTERNAL_URL=http://backend:8080
-          cache-from: |
-            type=gha,scope=frontend
-            type=gha,scope=tutorial-e2e-frontend
-          cache-to: type=gha,mode=min,scope=tutorial-e2e-frontend
+      # Compose could otherwise build a missing tag before the image ID checks.
+      - name: Require both loaded tutorial images
+        run: |
+          docker image inspect "${COMPOSE_PROJECT_NAME}-backend" \
+            "${COMPOSE_PROJECT_NAME}-frontend" >/dev/null
 
       - name: Start tutorial Stage 1
         id: tutorial-up
@@ -1223,7 +1203,7 @@ jobs:
             DEMO_BASE_URL="http://localhost:${port}" \
             make demo-smoke DISTRIBUTION=example
 
-      - name: Restore the previous backend on the migrated database
+      - name: Restore the previous gateway on the migrated database
         id: demo-previous-smoke
         # A failed deploy restores the image that ran before it, on the schema
         # this image has just migrated, and without running that image's
@@ -1255,8 +1235,9 @@ jobs:
           for tag in $(git tag --merged "${PREVIOUS_SHA}" --sort=-v:refname \
                          | grep -E '^[0-9]{8}(\.[0-9]+)?$' | head -5); do
             sha="$(git rev-list -n 1 "refs/tags/${tag}")"
-            for prefix in sha dev; do
-              candidate="ghcr.io/harvardmadsys/hybridinference-backend:${prefix}-${sha}"
+            # Older releases predate the gateway name or the sha- tag.
+            for ref in gateway:sha backend:sha backend:dev; do
+              candidate="ghcr.io/harvardmadsys/hybridinference-${ref}-${sha}"
               if DOCKER_CONFIG="${docker_cfg}" docker manifest inspect "${candidate}" >/dev/null 2>&1; then
                 image="${candidate}"
                 break 2
@@ -1537,10 +1518,10 @@ jobs:
             --classification-json "${CLASSIFICATION_JSON}" \
             --job-results-json "${JOB_RESULTS_JSON}"
 
-  # ---- Backend image publishing -------------------------------------------
+  # ---- Gateway image publishing -------------------------------------------
   # Images are built and published only for releases. A maintainer releases
   # by moving main up to a commit on dev (release.yml tags it), and the green
-  # CI run of that main push publishes the backend and console images as
+  # CI run of that main push publishes the gateway and console images as
   # sha-<full-sha>. A dispatch of this workflow on main re-publishes main's
   # commit when that run was cancelled or failed for an unrelated reason.
   # Dev pushes, pull requests and other branches build images only to test
@@ -1597,8 +1578,8 @@ jobs:
   # the job anyway. The CLI plugins stay visible, since
   # buildx may be installed for the runner account alone. The checkouts here
   # leave no token in .git/config either.
-  publish-backend-arm64:
-    name: Publish backend candidate (arm64)
+  publish-gateway-arm64:
+    name: Publish gateway candidate (arm64)
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate]
     runs-on: ubuntu-24.04-arm
@@ -1610,7 +1591,7 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -1655,7 +1636,7 @@ jobs:
           platforms: linux/arm64
           # Push by digest, no tags: the per-arch halves are anonymous until
           # the stitch job assembles them under the sha-<sha> tags.
-          outputs: type=image,name=ghcr.io/harvardmadsys/hybridinference-backend,name-canonical=true,push-by-digest=true,push=true
+          outputs: type=image,name=ghcr.io/harvardmadsys/hybridinference-gateway,name-canonical=true,push-by-digest=true,push=true
           # The digest deploy and the bump gate both read the revision label
           # back and compare it against their SHA truth; a candidate without
           # it is refused at deploy time.
@@ -1670,8 +1651,8 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/docker-config/config.json"
 
-  publish-backend-amd64:
-    name: Publish backend candidate (amd64)
+  publish-gateway-amd64:
+    name: Publish gateway candidate (amd64)
     # Native twin of the arm64 half, on a hosted x86_64 runner.
     if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' }}
     needs: [ci-gate]
@@ -1684,7 +1665,7 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -1707,7 +1688,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          # See "Provenance" above publish-backend-arm64.
+          # See "Provenance" above publish-gateway-arm64.
           cache-binary: false
 
       - name: Log in to GHCR
@@ -1724,19 +1705,19 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile.backend
           platforms: linux/amd64
-          outputs: type=image,name=ghcr.io/harvardmadsys/hybridinference-backend,name-canonical=true,push-by-digest=true,push=true
+          outputs: type=image,name=ghcr.io/harvardmadsys/hybridinference-gateway,name-canonical=true,push-by-digest=true,push=true
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          # No cache in or out; see "Provenance" above publish-gateway-arm64.
           no-cache: true
 
       - name: Remove the registry login
         if: always()
         run: rm -f "${RUNNER_TEMP}/docker-config/config.json"
 
-  publish-backend:
-    name: Publish backend candidate
+  publish-gateway:
+    name: Publish gateway candidate
     # The stitch: assemble both native halves into one manifest list under
     # the sha-<sha> tags. Keeps the historical job name — this is the job
     # whose success means "a complete candidate exists for this SHA", which
@@ -1744,9 +1725,9 @@ jobs:
     # arch results explicitly: a half-published candidate must never get a
     # tag (the tag is the completeness signal). It signs the build
     # provenance of the index it tags (see "Provenance" above
-    # publish-backend-arm64).
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.publish-backend-arm64.result == 'success' && needs.publish-backend-amd64.result == 'success' }}
-    needs: [ci-gate, publish-backend-arm64, publish-backend-amd64]
+    # publish-gateway-arm64).
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.publish-gateway-arm64.result == 'success' && needs.publish-gateway-amd64.result == 'success' }}
+    needs: [ci-gate, publish-gateway-arm64, publish-gateway-amd64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # id-token and attestations: write sign the build provenance; no
@@ -1758,7 +1739,7 @@ jobs:
       attestations: write
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -1787,24 +1768,24 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver: docker
-          # See "Provenance" above publish-backend-arm64.
+          # See "Provenance" above publish-gateway-arm64.
           cache-binary: false
 
       - name: Stitch and tag the multi-arch manifest
         id: stitch
         env:
-          ARM_DIGEST: ${{ needs.publish-backend-arm64.outputs.digest }}
-          AMD_DIGEST: ${{ needs.publish-backend-amd64.outputs.digest }}
+          ARM_DIGEST: ${{ needs.publish-gateway-arm64.outputs.digest }}
+          AMD_DIGEST: ${{ needs.publish-gateway-amd64.outputs.digest }}
         run: |
           set -euo pipefail
-          img="ghcr.io/harvardmadsys/hybridinference-backend"
+          img="ghcr.io/harvardmadsys/hybridinference-gateway"
           short="${GITHUB_SHA:0:8}"
           if [ -z "${ARM_DIGEST}" ] || [ -z "${AMD_DIGEST}" ]; then
             echo "::error title=Missing arch digest::arm64='${ARM_DIGEST}' amd64='${AMD_DIGEST}' — an arch job succeeded without a digest"
             exit 1
           fi
           # A tag already here is replaced, never adopted (see "Provenance"
-          # above publish-backend-arm64): a re-run of a release finds its own
+          # above publish-gateway-arm64): a re-run of a release finds its own
           # earlier build, and anything else was pushed by someone else.
           if previous="$(docker buildx imagetools inspect "${img}:sha-${GITHUB_SHA}" --format '{{ json .Manifest.Digest }}' 2>/dev/null | tr -d '"')"; then
             echo "::warning title=Candidate tag replaced::sha-${GITHUB_SHA} pointed at ${previous}; it now points at this run's build. Expected when a release run is re-run; otherwise find out who pushed that image."
@@ -1829,6 +1810,26 @@ jobs:
       - name: Sign the candidate's build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
+          subject-name: ghcr.io/harvardmadsys/hybridinference-gateway
+          subject-digest: ${{ steps.stitch.outputs.digest }}
+
+      # Existing distribution updaters still resolve the backend package.
+      # Copy the signed index by digest so both names identify the same build.
+      - name: Publish the legacy backend alias
+        id: legacy
+        env:
+          INDEX: ${{ steps.stitch.outputs.digest }}
+        run: |
+          set -euo pipefail
+          legacy="ghcr.io/harvardmadsys/hybridinference-backend"
+          docker buildx imagetools create \
+            -t "${legacy}:sha-${GITHUB_SHA}" -t "${legacy}:sha-${GITHUB_SHA:0:8}" \
+            "ghcr.io/harvardmadsys/hybridinference-gateway@${INDEX}"
+          docker buildx imagetools inspect --raw "${legacy}@${INDEX}" > /dev/null
+
+      - name: Sign the same digest under the legacy name
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
           subject-name: ghcr.io/harvardmadsys/hybridinference-backend
           subject-digest: ${{ steps.stitch.outputs.digest }}
 
@@ -1837,10 +1838,10 @@ jobs:
           INDEX: ${{ steps.stitch.outputs.digest }}
         run: |
           {
-            echo "## Backend candidate"
+            echo "## Gateway candidate"
             echo ""
             echo "- source SHA: \`${GITHUB_SHA}\`"
-            echo "- pushed multi-arch (arm64+amd64): \`ghcr.io/harvardmadsys/hybridinference-backend@${INDEX}\` (tag \`sha-${GITHUB_SHA:0:8}\`), build provenance signed"
+            echo "- pushed multi-arch (arm64+amd64): \`ghcr.io/harvardmadsys/hybridinference-gateway@${INDEX}\` (tag \`sha-${GITHUB_SHA:0:8}\`), build provenance signed"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove the registry login
@@ -1851,7 +1852,7 @@ jobs:
   # W7 makes the console an upstream artifact too. These jobs deliberately
   # pass no distribution branding or private route target: deployments inject
   # public identity through /site-config and server-only proxy targets at
-  # runtime. As with the backend, every released SHA gets a native arm64 and
+  # runtime. As with the gateway, every released SHA gets a native arm64 and
   # amd64 child stitched into one immutable index for distribution lock files.
   publish-console-arm64:
     name: Publish console candidate (arm64)
@@ -1866,7 +1867,7 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -1889,7 +1890,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          # See "Provenance" above publish-backend-arm64.
+          # See "Provenance" above publish-gateway-arm64.
           cache-binary: false
 
       - name: Log in to GHCR
@@ -1916,7 +1917,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          # No cache in or out; see "Provenance" above publish-gateway-arm64.
           no-cache: true
 
       - name: Refuse distribution identity in the arm64 payload
@@ -1950,7 +1951,7 @@ jobs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -1973,7 +1974,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
-          # See "Provenance" above publish-backend-arm64.
+          # See "Provenance" above publish-gateway-arm64.
           cache-binary: false
 
       - name: Log in to GHCR
@@ -1998,7 +1999,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          # No cache in or out; see "Provenance" above publish-gateway-arm64.
           no-cache: true
 
       - name: Refuse distribution identity in the amd64 payload
@@ -2034,7 +2035,7 @@ jobs:
       attestations: write
     steps:
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -2063,7 +2064,7 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver: docker
-          # See "Provenance" above publish-backend-arm64.
+          # See "Provenance" above publish-gateway-arm64.
           cache-binary: false
 
       - name: Stitch and tag the neutral multi-arch console
@@ -2080,13 +2081,13 @@ jobs:
             exit 1
           fi
           # A tag already here is replaced, never adopted (see "Provenance"
-          # above publish-backend-arm64): a re-run of a release finds its own
+          # above publish-gateway-arm64): a re-run of a release finds its own
           # earlier build, and anything else was pushed by someone else.
           if previous="$(docker buildx imagetools inspect "${img}:sha-${GITHUB_SHA}" --format '{{ json .Manifest.Digest }}' 2>/dev/null | tr -d '"')"; then
             echo "::warning title=Console candidate tag replaced::sha-${GITHUB_SHA} pointed at ${previous}; it now points at this run's build. Expected when a release run is re-run; otherwise find out who pushed that image."
           fi
           # The signed digest comes from the index's own bytes, as for the
-          # backend above.
+          # gateway above.
           tags=(-t "${img}:sha-${GITHUB_SHA}" -t "${img}:sha-${short}")
           sources=("${img}@${ARM_DIGEST}" "${img}@${AMD_DIGEST}")
           index_json="$(docker buildx imagetools create --dry-run "${tags[@]}" "${sources[@]}")"

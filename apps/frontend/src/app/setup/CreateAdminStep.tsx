@@ -20,7 +20,7 @@ import { navigateTo } from '@/lib/utils/navigation';
 import { SETUP_INPUT_CLASS, SETUP_INPUT_ERROR_CLASS, SetupField } from './SetupField';
 
 /** The command that finds the code; the backend logs it at every boot until setup is done. */
-const SETUP_CODE_LOG_COMMAND = "docker logs hybridinference-backend 2>&1 | grep 'setup code'";
+const SETUP_CODE_LOG_COMMAND = "docker logs hybridinference-gateway 2>&1 | grep 'setup code'";
 
 /**
  * Each field's rule, as an error. The form checks the same rules first, and
@@ -41,7 +41,7 @@ const createAdminSchema = z
     setupCode: z
       .string()
       .trim()
-      .min(1, 'Enter the setup code from the backend log.')
+      .min(1, 'Enter the setup code from the gateway log.')
       .refine(isWellFormedSetupCode, FIELD_RULES.setupCode),
     loginName: z
       .string()
@@ -122,7 +122,7 @@ export function CreateAdminStep({ onCreated }: { onCreated: () => void }) {
         case 403:
           setError('setupCode', {
             message:
-              'That setup code is not correct. Copy it from the backend log — it stays the same until setup is complete, so restarting does not change it.',
+              'That setup code is not correct. Copy it from the gateway log — it stays the same until setup is complete, so restarting does not change it.',
           });
           return;
         case 409:
@@ -153,7 +153,7 @@ export function CreateAdminStep({ onCreated }: { onCreated: () => void }) {
           // account columns are still waiting for the table lock.
           setFormError(
             err.message ||
-              'The backend cannot reach its database. Check the database, then try again.',
+              'The gateway cannot reach its database. Check the database, then try again.',
           );
           return;
         default:
@@ -195,11 +195,11 @@ export function CreateAdminStep({ onCreated }: { onCreated: () => void }) {
         error={errors.setupCode?.message}
         hint={
           <>
-            Find the setup code in the backend log, for example with{' '}
+            Find the setup code in the gateway log, for example with{' '}
             <code className="rounded bg-gray-100 px-1 font-mono text-gray-800">
               {SETUP_CODE_LOG_COMMAND}
             </code>{' '}
-            (use your backend container&apos;s name). The code stays the same until setup is
+            (use your gateway container&apos;s name). The code stays the same until setup is
             complete.
           </>
         }

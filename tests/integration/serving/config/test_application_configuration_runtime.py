@@ -7,30 +7,142 @@ import contextlib
 import json
 import os
 import socket
-import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from tests.fixtures import migrations as mig, postgres
 
-pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
+pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[4]
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+@pytest.fixture
+def gateway_sockets():
+    """Keep both TCP ports bound in the parent, including between worker generations."""
+    with socket.socket() as first, socket.socket() as second:
+        for listener in (first, second):
+            listener.bind(("127.0.0.1", 0))
+        yield first, second
 
 
+def _startup_phase(log_path):
+    # Logs can contain setup codes and connection strings. Only emit known milestones.
+    with log_path.open("rb") as log:
+        log.seek(max(0, log.seek(0, os.SEEK_END) - 8192))
+        tail = log.read(8192)
+    for phase in (
+        "Application startup failed",
+        "Traceback",
+        "Application startup complete",
+        "Waiting for application startup",
+        "Started server process",
+    ):
+        if phase.encode() in tail:
+            return phase
+    return "no startup marker"
+
+
+async def _ready(client, process, log_path, *, timeout=20):
+    last = "no response"
+
+    async def probe():
+        nonlocal last
+        while process.returncode is None:
+            try:
+                response = await client.get("/health/ready", timeout=2)
+                last = f"HTTP {response.status_code}"
+                if response.status_code == 200:
+                    return
+            except httpx.HTTPError as exc:
+                last = type(exc).__name__
+            await asyncio.sleep(0.1)
+
+    # The parent's socket can still accept connections after its worker exits.
+    async with asyncio.TaskGroup() as group:
+        ready = group.create_task(probe())
+        exited = group.create_task(process.wait())
+        done, pending = await asyncio.wait(
+            (ready, exited), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+    if process.returncode is not None:
+        reason = f"exited with code {process.returncode}"
+    elif ready in done:
+        return
+    else:
+        reason = f"timed out after {timeout}s"
+    phase = await asyncio.to_thread(_startup_phase, log_path)
+    raise AssertionError(
+        f"{log_path.stem} (pid={process.pid}, port={client.base_url.port}) {reason} "
+        f"before readiness; /health/ready: {last}; {phase}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "last_line", "phase"),
+    [
+        (3, "Application startup failed.", "Application startup failed"),
+        (1, "RuntimeError: private", "Traceback"),
+        (None, "Application startup failed.", "Application startup failed"),
+    ],
+    ids=["startup-failure", "uncaught-exception", "timeout"],
+)
+async def test_readiness_failure_reports_progress_without_credentials(
+    tmp_path, exit_code, last_line, phase
+):
+    log = tmp_path / "gateway-1-2.log"
+    log.write_text(
+        "Started server process\nWaiting for application startup\n"
+        f"Traceback (most recent call last): password=private\n{last_line}\n"
+    )
+    exited = asyncio.Event()
+    process = SimpleNamespace(pid=42, returncode=None, wait=exited.wait)
+
+    def probe(request):
+        if exit_code is not None:
+            process.returncode = exit_code
+            exited.set()
+        return httpx.Response(503, text="private")
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8001", transport=httpx.MockTransport(probe)
+    ) as client:
+        with pytest.raises(AssertionError) as failure:
+            await _ready(client, process, log, timeout=0 if exit_code is None else 20)
+    message = str(failure.value)
+    if exit_code is None:
+        assert "timed out" in message
+    else:
+        assert f"exited with code {exit_code}" in message and "HTTP 503" in message
+    assert "gateway-1-2" in message and "port=8001" in message
+    assert message.endswith(phase)
+    assert "private" not in message
+
+
+async def _stop(process):
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 10)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+
+
+@pytest.mark.dbtest
 @pytest.mark.timeout(150)
-async def test_database_configuration_across_real_processes(tmp_path):
+async def test_database_configuration_across_real_processes(tmp_path, gateway_sockets):
     held = threading.Event()
     release = threading.Event()
     revocation_probes = []
@@ -91,9 +203,9 @@ async def test_database_configuration_across_real_processes(tmp_path):
     # A second upstream, so a route added to a model gets an endpoint of its own.
     second_upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     threading.Thread(target=second_upstream.serve_forever, daemon=True).start()
-    processes = []
-    logs = []
-    ports = [free_port(), free_port()]
+    processes = {}
+    launches = count()
+    ports = [listener.getsockname()[1] for listener in gateway_sockets]
     async with mig.migrated_database() as database:
         try:
             env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
@@ -111,17 +223,14 @@ async def test_database_configuration_across_real_processes(tmp_path):
                 }
             )
 
-            def start(index, previous_root=None):
-                log = (tmp_path / f"gateway-{index}-{len(logs)}.log").open("wb")
-                logs.append(log)
+            async def start(index, client, previous_root=None):
+                log_path = tmp_path / f"gateway-{index}-{next(launches)}.log"
                 # Accelerate the existing, injectable poll interval for this
                 # acceptance test; production retains its ten-second default.
                 code = (
                     "from serving.config import routing_sync; "
                     "from functools import partial; "
                     "routing_sync.RoutingSynchronizer=partial(routing_sync.RoutingSynchronizer,interval=0.1); "
-                    "import uvicorn; "
-                    f"uvicorn.run('serving.servers.app:app',host='127.0.0.1',port={ports[index]},proxy_headers=False)"
                 )
                 process_env = env
                 if previous_root is not None:
@@ -130,30 +239,53 @@ async def test_database_configuration_across_real_processes(tmp_path):
                     code = (
                         "import serving.servers.bootstrap as bootstrap; "
                         f"assert bootstrap.__file__.startswith({str(previous)!r}); "
-                        "import uvicorn; "
-                        f"uvicorn.run('serving.servers.app:app',host='127.0.0.1',port={ports[index]},proxy_headers=False)"
                     )
-                return subprocess.Popen(
-                    [sys.executable, "-c", code], cwd=ROOT, env=process_env, stdout=log, stderr=log
+                listener = gateway_sockets[index]
+                fd = listener.fileno()
+                # Uvicorn's fd= reconstructs a Unix-domain socket. Pass the TCP socket
+                # explicitly; Windows shares sockets by child PID instead of pass_fds.
+                inherited = (
+                    "socket.fromshare(sys.stdin.buffer.read())"
+                    if os.name == "nt"
+                    else f"socket.socket(fileno={fd})"
                 )
+                code += (
+                    "import socket, sys, uvicorn; "
+                    "config=uvicorn.Config('serving.servers.app:app',proxy_headers=False); "
+                    f"uvicorn.Server(config).run(sockets=[{inherited}])"
+                )
+                with log_path.open("wb") as log:
+                    process = await asyncio.create_subprocess_exec(
+                        sys.executable,
+                        "-c",
+                        code,
+                        cwd=ROOT,
+                        env=process_env,
+                        stdout=log,
+                        stderr=log,
+                        pass_fds=() if os.name == "nt" else (fd,),
+                        stdin=asyncio.subprocess.PIPE if os.name == "nt" else None,
+                    )
+                processes[index] = process
+                if os.name == "nt":
+                    process.stdin.write(listener.share(process.pid))
+                    process.stdin.close()
+                await _ready(client, process, log_path)
 
-            async def ready(client):
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    try:
-                        if (await client.get("/health/ready")).status_code == 200:
-                            return
-                    except httpx.HTTPError:
-                        pass
-                    await asyncio.sleep(0.1)
-                raise AssertionError("isolated gateway did not become ready")
+            async def start_both():
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(start(0, first))
+                    group.create_task(start(1, second))
 
-            processes.extend(start(index) for index in range(2))
             async with (
-                httpx.AsyncClient(base_url=f"http://127.0.0.1:{ports[0]}", timeout=20) as first,
-                httpx.AsyncClient(base_url=f"http://127.0.0.1:{ports[1]}", timeout=20) as second,
+                httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{ports[0]}", timeout=20, trust_env=False
+                ) as first,
+                httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{ports[1]}", timeout=20, trust_env=False
+                ) as second,
             ):
-                await asyncio.gather(ready(first), ready(second))
+                await start_both()
                 assert (await first.get("/v1/models")).json()["data"] == []
                 assert (await first.get("/site-config")).json()["configuration"][
                     "incomplete"
@@ -213,12 +345,8 @@ async def test_database_configuration_across_real_processes(tmp_path):
                 assert saved.status_code == 200, saved.text
                 assert "MODEL_CATALOG" in saved.json()["pending_restart"]
                 # Apply the explicitly marked catalog restart in both workers.
-                for process in processes:
-                    process.terminate()
-                for process in processes:
-                    await asyncio.to_thread(process.wait, 10)
-                processes[:] = [start(index) for index in range(2)]
-                await asyncio.gather(ready(first), ready(second))
+                await asyncio.gather(*(_stop(process) for process in processes.values()))
+                await start_both()
                 key = await first.post("/user/api-keys", headers=auth, json={})
                 assert key.status_code == 201, key.text
                 inference_auth = {"Authorization": "Bearer " + key.json()["api_key"]}
@@ -507,10 +635,8 @@ async def test_database_configuration_across_real_processes(tmp_path):
                         await asyncio.sleep(0.2)
 
                 await await_served(second, "runtime-chat", "second")
-                processes[1].terminate()
-                await asyncio.to_thread(processes[1].wait, 10)
-                processes[1] = start(1)
-                await ready(second)
+                await _stop(processes[1])
+                await start(1, second)
                 await await_served(second, "runtime-chat", "second")
                 for client in (first, second):
                     await await_routing_applied(client)
@@ -534,10 +660,8 @@ async def test_database_configuration_across_real_processes(tmp_path):
                     await await_routing_applied(client)
                 previous_root = os.environ.get("PREVIOUS_GATEWAY_SOURCE")
                 if previous_root:
-                    processes[1].terminate()
-                    await asyncio.to_thread(processes[1].wait, 10)
-                    processes[1] = start(1, previous_root=previous_root)
-                    await ready(second)
+                    await _stop(processes[1])
+                    await start(1, second, previous_root=previous_root)
                     for model in ("fixed-chat", "routewise-chat"):
                         response = await second.post(
                             "/v1/chat/completions",
@@ -553,13 +677,9 @@ async def test_database_configuration_across_real_processes(tmp_path):
 
         finally:
             release.set()
-            for process in processes:
-                if process.poll() is None:
-                    process.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    await asyncio.to_thread(process.wait, 10)
-            for stream in logs:
-                stream.close()
+            for process in processes.values():
+                with contextlib.suppress(TimeoutError):
+                    await _stop(process)
             for server in (upstream, second_upstream):
-                server.shutdown()
+                await asyncio.to_thread(server.shutdown)
                 server.server_close()

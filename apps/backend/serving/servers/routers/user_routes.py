@@ -24,7 +24,6 @@ from serving import organizations
 from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
 from serving.auth.browser_sessions import email_verification_required, identity_unverified
-from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
     AccountKeysExpiredError,
     AccountKeysSuspendedError,
@@ -457,7 +456,7 @@ async def give_research_consent(
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
-    if not research_consent_required():
+    if not research_consent.collecting():
         raise HTTPException(
             status_code=409, detail="This deployment does not ask for research consent."
         )

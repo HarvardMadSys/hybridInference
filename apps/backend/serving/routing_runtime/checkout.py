@@ -41,10 +41,34 @@ if TYPE_CHECKING:
 __all__ = [
     "BoundRequestExecution",
     "acquire_shadow_target_lease",
+    "boot_epoch_role_denied",
     "checkout_embedding_model",
     "checkout_model",
     "resolve_live_routing_table",
 ]
+
+
+def boot_epoch_role_denied(
+    live_table: LiveRoutingTable | None,
+    bundle: PublishedModelBundle | None,
+    canonical_model_id: str,
+    user_ctx: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether a boot-epoch bundle's security-gate role fence denies *user_ctx*."""
+    if live_table is None or bundle is None or bundle.stamp.epoch != "boot":
+        return False
+    policy = live_table.security_gate.policy_for(canonical_model_id)
+    if policy is None:
+        return False
+    user_dict = (
+        user_ctx
+        if isinstance(user_ctx, dict)
+        else (dict(user_ctx) if user_ctx is not None else None)
+    )
+    return not is_model_reserved_for(canonical_model_id, user_dict) and not has_role(
+        (user_dict or {}).get("role") or "free", policy.required_role
+    )
+
 
 _T = TypeVar("_T")
 _StreamT = TypeVar("_StreamT")
@@ -336,19 +360,10 @@ class BoundRequestExecution:
             effective_required_role=self.effective_required_role,
             grant_scope=grant_scope,
         )
-        if (
-            denial is None
-            and self.live_table is not None
-            and self.bundle is not None
-            and self.bundle.stamp.epoch == "boot"
+        if denial is None and boot_epoch_role_denied(
+            self.live_table, self.bundle, self.canonical_model_id, user_dict
         ):
-            policy = self.live_table.security_gate.policy_for(self.bundle.model_id)
-            if (
-                policy is not None
-                and not is_model_reserved_for(self.canonical_model_id, user_dict)
-                and not has_role((user_dict or {}).get("role") or "free", policy.required_role)
-            ):
-                return ModelAccessDenial.ROLE
+            return ModelAccessDenial.ROLE
         return denial
 
     async def try_rebind(
@@ -583,6 +598,35 @@ def checkout_embedding_model(
     )
 
 
+def _shadow_canonical_candidates(
+    live_table: LiveRoutingTable,
+    target_model: str,
+    *,
+    adapter: Any | None = None,
+    router: Any | None = None,
+) -> tuple[str, ...]:
+    """Return distinct candidate canonical model ids for *target_model* (including aliases)."""
+    candidates: list[str] = [target_model]
+    resolved_canonical = live_table.canonical_model_id(target_model)
+    if resolved_canonical and resolved_canonical not in candidates:
+        candidates.append(resolved_canonical)
+    adapter_model_id = getattr(getattr(adapter, "config", None), "id", None)
+    if (
+        isinstance(adapter_model_id, str)
+        and adapter_model_id
+        and adapter_model_id not in candidates
+    ):
+        candidates.append(adapter_model_id)
+    routes = getattr(router, "routes", None)
+    if isinstance(routes, dict):
+        route = routes.get(target_model)
+        if route is not None:
+            route_canonical = route_canonical_model_id(route, target_model)
+            if route_canonical and route_canonical not in candidates:
+                candidates.append(route_canonical)
+    return tuple(candidates)
+
+
 def acquire_shadow_target_lease(
     live_table: LiveRoutingTable | None,
     *,
@@ -591,6 +635,11 @@ def acquire_shadow_target_lease(
     router: Any | None = None,
 ) -> tuple[bool, Any | None]:
     """Acquire and verify a target bundle lease for an experiment shadow dispatch.
+
+    *target_model* is normally canonical; alias inputs are also checked via
+    ``live_table``, *adapter*, and *router* before falling back to the
+    unmanaged-router path so an alias of a retired model never bypasses lease
+    verification.
 
     Returns ``(ok, lease)``. When ``live_table`` is ``None`` or the target was
     registered outside ``live_table`` (unmanaged unit test router), returns
@@ -602,9 +651,13 @@ def acquire_shadow_target_lease(
         return True, None
     cand_bundle, cand_lease = live_table.acquire(target_model)
     if cand_bundle is None or cand_lease is None:
-        if (
-            not live_table.security_gate.is_model_retired(target_model)
-            and live_table.model_generation(target_model) == 0
+        candidates = _shadow_canonical_candidates(
+            live_table, target_model, adapter=adapter, router=router
+        )
+        if all(
+            not live_table.security_gate.is_model_retired(cid)
+            and live_table.model_generation(cid) == 0
+            for cid in candidates
         ):
             return True, None
         return False, None

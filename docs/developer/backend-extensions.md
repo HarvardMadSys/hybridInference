@@ -1,7 +1,8 @@
 # Backend Extensions
 
 A backend extension is a trusted Python module, loaded at startup, that adds an
-adapter kind, decides who may use the Cloud Agent or reports provider quotas.
+adapter kind, registers account policies or identity clients, decides who may
+use the Cloud Agent or reports provider quotas.
 If configuration alone can do it, see
 [Distribution customization](../operator/distribution-customization.md).
 
@@ -38,6 +39,75 @@ Routes saved, or a provider switched off, under the kind's name count as the
 provider's; usage already logged keeps the old label. Use this only where both
 take the same keys: the provider's keys go to all its routes, and keys stored
 under the kind's name are not moved to it.
+
+## Consent policy
+
+Call `serving.auth.research_consent.register_consent_policy` once from the
+extension. Supply these keyword arguments.
+
+| Argument | Contract |
+|---|---|
+| `terms` | Public plain text by locale. Supply `en` and optionally `zh-CN`. |
+| `refusal` | What to tell a registrant who has missed a required confirmation. |
+| `signup(accepted)` | Return `"research"` for explicit acceptance or `None` to refuse before creating the account. |
+| `pending(store, account)` | Async. Return whether this signed-in account needs to accept. Recheck a stale negative against `store.get_research_consent_at(account["id"])`. |
+| `eligible(consented_at, received_at)` | Synchronous. Return `True` to admit a request to a consent-filtered experiment or research export. The gateway excludes missing, ambiguous and later consent times before calling. |
+
+Each translation supplies `header`, `overview`, `data_use` (paragraphs),
+`notice`, a nonempty `items` list and two screens, `signup` and `sign_in`.
+Each item needs an `id`, `title`, `body` and checkbox `label`. Body blocks can be
+paragraphs, lists of bullets or a pair of strings named `contact` and
+`fallback`, selected by the availability of a contact email. The console
+inserts `{app_name}` and `{contact_email}` as text.
+
+Each screen specifies `kicker`, `title`, `intro`, `submit` and an ordered list
+of `confirmations`. The sign-in screen also specifies `decline`. Include
+`terms` and every item id exactly once on both screens. Include `age` on
+signup and optionally on sign-in. The console reserves `age` and `terms`.
+Keep item ids unique and preserve the order of each list across languages.
+Load terms at extension startup. The gateway publishes the validated copy as
+`consent_terms` on `/site-config` only while collecting consent.
+
+[Enabling collection and upgrading](../operator/distribution-customization.md#research-consent)
+covers the existing setting and records. A compiled legal module continues
+to own its entire checklist and text.
+
+## Additional identity clients
+
+Register each audience in trusted startup code. For example,
+
+```python
+from serving.utils.identity_tokens import register_identity_client
+
+register_identity_client(
+    client_id="reports",
+    label="Reports",
+    redirects_key="IDENTITY_REPORTS_REDIRECTS",
+)
+```
+
+Set its exact callback URLs under Integrations. Each client owns one guarded
+`IDENTITY_*_REDIRECTS` setting. The console learns only configured client ids
+and labels from `identity_clients` on `/site-config`. The server checks callbacks
+and binds the code and token to the client. Only pass `include_email=True`
+for an application authorized to receive the account's verified email.
+
+To name an external proposer in the admin experiment list, call
+`serving.servers.routers.admin.experiments.register_research_source(label)`
+once at startup. This label is for display only. It grants no access and
+does not change the research API.
+
+## Site reports
+
+Call `register_site_reports(SiteReports(...))` once from `register()`. The types live in `serving.analytics.site_reports`. Missing entries stay disabled. The gateway mounts each `AdminReport` behind its administrator check and runs only the scheduling callbacks supplied at startup. A `research_platform` router receives the platform credential check under `/internal/research`. Keep platform-specific input and response models in the extension.
+
+`content_export` enables raw content for administrators. `research_export` supplies a label and a projection for each consent-filtered record and its content fields. The gateway rechecks both permissions when a download link is used. A `public_stats` policy sets aggregation limits and projects both new and previously stored snapshots. A zero language sample size disables text sampling.
+
+### Building the report panels
+
+A trusted distribution can implement `ReportUI` from `apps/frontend/src/report-ui/contract.ts`. Supply `index.ts`, a `manifest.json` with `api` set to `1` and a boolean `publicStats`, and optional additive translation catalogs under `messages/`. Pass `--build-context report-ui=/path/to/module --build-arg REPORT_UI_API=1` to the frontend Docker build. Omitting both builds the empty registry.
+
+Review these components as privileged administrator code. They are compiled into the console separately from the restricted Site UI. The gateway supplies only plain labels in `report_panels` on `/site-config`. A missing panel or missing runtime capability keeps the corresponding report out of the console. Deploy compatible gateway and console builds together.
 
 ## Cloud Agent access
 

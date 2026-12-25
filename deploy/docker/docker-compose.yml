@@ -37,7 +37,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.backend
-    container_name: hybridinference-backend
+    container_name: hybridinference-gateway
     restart: unless-stopped
     logging: *logging
     # A deploy or a restart stops the backend with SIGTERM, then SIGKILL once
@@ -78,7 +78,7 @@ services:
       DB_HOST: postgres
       DB_PORT: "5432"     # always use container-internal port; DB_PORT in .env controls host mapping only
       # `restart: unless-stopped` above starts the backend again when it exits,
-      # which is what lets Admin > Configuration offer "Restart backend". An
+      # which is what lets Admin > Configuration offer "Restart gateway". An
       # override that drops the policy must drop this line with it.
       SUPERVISOR_RESTARTS_BACKEND: "1"
       # Fail closed: the compose default does NOT trust forwarding headers.

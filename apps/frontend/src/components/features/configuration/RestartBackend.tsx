@@ -10,10 +10,10 @@ import { ConfirmDialog } from './ConfirmDialog';
 type Phase = 'idle' | 'confirm' | 'requesting' | 'waiting' | 'back' | 'timeout';
 
 /** The command an operator runs when the backend cannot restart itself. */
-const MANUAL_RESTART_COMMAND = 'docker restart hybridinference-backend';
+const MANUAL_RESTART_COMMAND = 'docker restart hybridinference-gateway';
 
 /**
- * "Restart backend", with the confirmation and the wait.
+ * "Restart gateway", with the confirmation and the wait.
  *
  * After the backend accepts the request this polls `/health` until a new process
  * answers, then calls `onRestarted` — which should load a fresh
@@ -85,7 +85,7 @@ export function RestartBackendButton({
           'rounded-md bg-gray-900 px-3 py-1.5 text-[13px] font-medium text-white transition hover:bg-gray-700 disabled:opacity-40'
         }
       >
-        Restart backend
+        Restart gateway
       </button>
 
       {phase === 'waiting' || phase === 'back' ? (
@@ -95,16 +95,16 @@ export function RestartBackendButton({
             aria-hidden
           />
           {phase === 'back'
-            ? 'The backend is back. Reloading…'
-            : 'Restarting the backend. This page reloads when it answers again.'}
+            ? 'The gateway is back. Reloading…'
+            : 'Restarting the gateway. This page reloads when it answers again.'}
         </p>
       ) : null}
 
       {phase === 'timeout' ? (
         <div className="rounded-lg bg-red-50 px-3 py-2 text-[12px] text-red-700" role="alert">
           <p>
-            The backend has not come back after two minutes. Check its log (
-            <code className="rounded bg-red-100 px-1">docker logs hybridinference-backend</code>)
+            The gateway has not come back after two minutes. Check its log (
+            <code className="rounded bg-red-100 px-1">docker logs hybridinference-gateway</code>)
             and reload this page once it is running.
           </p>
           <button
@@ -119,8 +119,8 @@ export function RestartBackendButton({
 
       {phase === 'confirm' || phase === 'requesting' ? (
         <ConfirmDialog
-          title="Restart the backend?"
-          confirmLabel="Restart backend"
+          title="Restart the gateway?"
+          confirmLabel="Restart gateway"
           busyLabel="Restarting…"
           tone="danger"
           busy={phase === 'requesting'}
@@ -132,7 +132,7 @@ export function RestartBackendButton({
           }}
         >
           <p>
-            The backend process exits and Docker or systemd starts it again. Requests in flight —
+            The gateway process exits and Docker or systemd starts it again. Requests in flight —
             including streaming responses — are dropped, and the API is unavailable until it is
             back, usually within a few seconds.
           </p>
@@ -146,7 +146,7 @@ export function RestartBackendButton({
 export function ManualRestartHint() {
   return (
     <p className="text-[12px] text-gray-600">
-      This backend cannot restart itself (its deployment does not declare a supervisor that starts
+      This gateway cannot restart itself (its deployment does not declare a supervisor that starts
       it again, or several worker processes serve it). Restart it to apply these settings, for
       example with{' '}
       <code className="rounded bg-gray-100 px-1 font-mono text-gray-800">

@@ -1,17 +1,12 @@
-# Backend-coupled database analysis tools
+# Database repair
 
-The operational database toolkit (backup, restore, archive and export scripts
-and their schedules, the trace viewer, per-deployment one-off analyses) lives in
-the repository of the deployment that runs it. This directory keeps only the
-tools that import the gateway backend (`serving.*`) at the top level, so they
-work only next to this repository's `apps/backend`:
+`backfill_num_user_turns.py` backfills `api_logs.num_user_turns` using
+`serving.storage.utils.conversation_shape`. It writes to the database selected
+by the `DB_*` environment variables. Check the target and the command's
+`--help` before running it.
 
-| Tool | Purpose |
-|---|---|
-| `analysis/user_automation_score.py` | Scores how automated a user's traffic looks; see `docs/operator/automation-score.md` |
-| `analysis/user_prompt_sample.py` | Samples prompts through `serving.utils.prompt_sampling` |
-| `analysis/geo_hourly_export.py`, `analysis/geo_globe.html` | Hourly geographic-demand export and its standalone globe viewer |
-| `backfill_num_user_turns.py` | Backfills `api_logs.num_user_turns` with `serving.storage.utils.conversation_shape` |
-
-All of them build a Postgres DSN from the `DB_*` environment variables. Only the
-backfill writes; the others are safe to run read-only against a replica.
+Deployment repositories own the operational reports, their viewers and the
+jobs that run them. Use the distribution's matching release for prompt
+sampling, automation scoring and hourly geography exports. The gateway
+provides the shared parsers, activity features, country resolver and UTC hour
+index. Switching implementations requires no data copy or backfill.
