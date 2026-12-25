@@ -60,10 +60,6 @@ function member(over: Partial<OrganizationMember>): OrganizationMember {
     spent_today_usd: 3.2,
     spent_7d_usd: 24.46,
     spent_alltime_usd: 310.05,
-    spend_days: [1, 2, 3, 4, 5, 6, 3.2].map((cost_usd, index) => ({
-      day: `2026-11-${12 + index}`,
-      cost_usd,
-    })),
     monthly_limit_usd: 130,
     monthly_limit_source: 'member',
     protected: false,
@@ -115,7 +111,6 @@ const BO = member({
   spent_today_usd: 0,
   spent_7d_usd: 0,
   spent_alltime_usd: 0,
-  spend_days: [],
   monthly_limit_usd: null,
   monthly_limit_source: 'none',
 });

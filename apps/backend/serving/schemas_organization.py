@@ -288,14 +288,6 @@ class OrganizationMessageResponse(BaseModel):
     message: str
 
 
-class SpendDay(MoneyResponse):
-    """What a member spent on one UTC day (``YYYY-MM-DD``)."""
-
-    day: str
-    cost_usd: float = 0.0
-    cost: Decimal | None = None
-
-
 class OrganizationMember(MoneyResponse):
     """One member, with its usage in the requested period.
 
@@ -346,8 +338,6 @@ class OrganizationMember(MoneyResponse):
     spent_7d: Decimal | None = None
     spent_alltime_usd: float = 0.0
     spent_alltime: Decimal | None = None
-    #: The spend of each of the last 7 UTC days, the oldest first, with today.
-    spend_days: list[SpendDay] = Field(default_factory=list)
     monthly_limit_usd: float | None = None
     monthly_limit: Decimal | None = None
     monthly_limit_source: Literal["member", "default", "platform", "none"] = "none"

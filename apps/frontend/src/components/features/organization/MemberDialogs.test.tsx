@@ -47,7 +47,6 @@ const LEI: OrganizationMember = {
   spent_today_usd: 0,
   spent_7d_usd: 0,
   spent_alltime_usd: 0,
-  spend_days: [],
 };
 
 const ORGANIZATION = {
