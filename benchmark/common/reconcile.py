@@ -379,16 +379,22 @@ def build_cluster_drain_state(
     logs_finished = None if any(v is None for v in logs_finished_vals) else all(logs_finished_vals)
 
     ledgers_all: list[Any] | None = []
-    for p in all_prog:
+    ledgers_by_worker: dict[str, list[Any] | None] = {}
+    for wid, p in zip(expected_worker_ids, all_prog, strict=True):
         if not isinstance(p, Mapping) or not isinstance(p.get("ledgers"), list):
+            ledgers_by_worker[wid] = None
             ledgers_all = None
-            break
-        ledgers_all.extend(p["ledgers"])
+        else:
+            w_ledgers = list(p["ledgers"])
+            ledgers_by_worker[wid] = w_ledgers
+            if ledgers_all is not None:
+                ledgers_all.extend(w_ledgers)
 
     return {
         "reservations_after": _int_or_none(reservations_after),
         "progress_reserved": prog_reserved,
         "ledgers": ledgers_all,
+        "ledgers_by_worker": ledgers_by_worker,
         "log_queue": log_queue,
         "logs_finished": logs_finished,
         "upstream_http_acquired": _sum_nested(all_post, "upstream_http", "acquired"),
@@ -912,9 +918,13 @@ def reconcile_trial(
             continue
 
         if worker_attr is not None:
+            for _ewid in expected_worker_ids:
+                _worker_ev(_ewid)
             exp_wid = f"w{req['worker_index']}" if req["worker_index"] is not None else None
             if exp_wid is not None:
                 _worker_ev(exp_wid)["planned_requests"] += 1
+            elif len(expected_worker_ids) > 1:
+                issues["missing_worker_index"] += 1
             map_ws = {str(w) for w in (map_workers_by_cid.get(uid) or ())}
             charge_ws = {str(w) for w in (charge_workers_by_cid.get(uid) or ())}
             cancel_ws = {str(w) for w in (cancel_workers_by_cid.get(uid) or ())}
@@ -1418,21 +1428,53 @@ def reconcile_trial(
             issues["drain_timeout"] += 1
         if drain_state.get("logs_finished") is False and request_probe != "no-log":
             issues["unflushed_logs"] += 1
-        ledgers = drain_state.get("ledgers")
-        if isinstance(ledgers, list):
-            if not ledgers and (
-                expected_micro_usd_total > 0
-                or charged_micro_usd_total > 0
-                or any(bool(v) for v in charges_map.values())
+        ledgers_by_worker = drain_state.get("ledgers_by_worker")
+        if isinstance(ledgers_by_worker, Mapping) and len(ledgers_by_worker) > 0:
+            active_billing_workers: set[str] = set()
+            for wid, ev in per_worker_evidence.items():
+                if ev["charges"] > 0:
+                    active_billing_workers.add(wid)
+            for _cid, wlist in charge_workers_by_cid.items():
+                for w_name in wlist or ():
+                    active_billing_workers.add(str(w_name))
+            for wid, w_ledgers in ledgers_by_worker.items():
+                if w_ledgers is None:
+                    missing_evidence.append(f"missing_worker_ledger_state:{wid}")
+                    continue
+                if not isinstance(w_ledgers, list):
+                    missing_evidence.append(f"missing_worker_ledger_state:{wid}")
+                    continue
+                if not w_ledgers and wid in active_billing_workers:
+                    issues["missing_active_ledger"] += 1
+                for ledger in w_ledgers:
+                    if not (
+                        isinstance(ledger, Mapping)
+                        and ledger.get("confirmed") is True
+                        and ledger.get("finished") is True
+                    ):
+                        issues["unconfirmed_ledger"] += 1
+            if (
+                not any(bool(wl) for wl in ledgers_by_worker.values() if isinstance(wl, list))
+                and not active_billing_workers
+                and (expected_micro_usd_total > 0 or charged_micro_usd_total > 0)
             ):
                 issues["missing_active_ledger"] += 1
-            for ledger in ledgers:
-                if not (
-                    isinstance(ledger, Mapping)
-                    and ledger.get("confirmed") is True
-                    and ledger.get("finished") is True
+        else:
+            ledgers = drain_state.get("ledgers")
+            if isinstance(ledgers, list):
+                if not ledgers and (
+                    expected_micro_usd_total > 0
+                    or charged_micro_usd_total > 0
+                    or any(bool(v) for v in charges_map.values())
                 ):
-                    issues["unconfirmed_ledger"] += 1
+                    issues["missing_active_ledger"] += 1
+                for ledger in ledgers:
+                    if not (
+                        isinstance(ledger, Mapping)
+                        and ledger.get("confirmed") is True
+                        and ledger.get("finished") is True
+                    ):
+                        issues["unconfirmed_ledger"] += 1
         log_q = drain_state.get("log_queue")
         if isinstance(log_q, Mapping) and request_probe != "no-log":
             win_drop = _int_or_none(log_q.get("dropped_window"))

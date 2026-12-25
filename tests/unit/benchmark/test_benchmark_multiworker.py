@@ -39,13 +39,19 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.contention import (
+    _wait_cluster_settled,
     audit_contention_wave,
+    audit_disconnect_wave,
     compute_interval_overlap,
     evaluate_disconnect_slot_release_case,
     evaluate_process_local_concurrency_case,
     evaluate_shared_budget_case,
     matches_expected_429,
     parse_429_reason,
+)
+from benchmark.common.database import (
+    _managed_native_postgres,
+    _resolve_native_pg_parent,
 )
 from benchmark.common.gateway_runner import _LatencyHistogram
 from benchmark.common.harness import compile_go_engine
@@ -1495,19 +1501,354 @@ def test_contention_wave_audit_429_parser_and_disconnect_slot_proof_negatives() 
     assert leaked_upstream_audit["passed"] is False
     assert "rejected_reached_upstream" in leaked_upstream_audit["issues"]
 
-    # Item 3: disconnect slot-release positive + negative (disabled limiter / leaked slot).
+    # Negative: extra unknown charge, unattributed_charges=1, extra write, dup rejection log,
+    # col_key_id/col_project_id mismatch, and charge.request_id mismatch!
+    extra_charge_samples = {
+        **samples,
+        "charges": {
+            **samples["charges"],
+            "ghost-bid": [
+                {
+                    "user_id": "u0",
+                    "api_key_id": 1,
+                    "project_id": "p0",
+                    "amount": 17,
+                    "worker_id": "w0",
+                    "worker_pid": 1001,
+                }
+            ],
+        },
+    }
+    res_extra_ch = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=logs,
+        samples=extra_charge_samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_extra_ch["passed"] is False
+    assert "unexpected_charge" in res_extra_ch["issues"]
+
+    unattr_samples = {**samples, "unattributed_charges": 1}
+    res_unattr = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=logs,
+        samples=unattr_samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_unattr["passed"] is False
+    assert "unattributed_charges" in res_unattr["issues"]
+
+    extra_write_samples = {**samples, "writes": {**samples["writes"], "srv-ghost": 3000}}
+    res_extra_w = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=logs,
+        samples=extra_write_samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_extra_w["passed"] is False
+    assert "unexpected_write" in res_extra_w["issues"]
+
+    dup_rej_logs = [
+        *logs,
+        {
+            "request_id": "srv-r1",
+            "user_id": "u0",
+            "col_key_id": 1,
+            "col_project_id": "p0",
+            "kid": "1",
+            "project_id": "p0",
+            "client": "b1",
+            "status_code": 429,
+            "amount": 0,
+        },
+        {
+            "request_id": "srv-r2",
+            "user_id": "u0",
+            "col_key_id": 1,
+            "col_project_id": "p0",
+            "kid": "1",
+            "project_id": "p0",
+            "client": "b1",
+            "status_code": 429,
+            "amount": 0,
+        },
+    ]
+    res_dup_rej = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=dup_rej_logs,
+        samples=samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_dup_rej["passed"] is False
+    assert "duplicate_rejection_log" in res_dup_rej["issues"]
+
+    bad_col_logs = [{**logs[0], "col_key_id": 999, "col_project_id": "p0"}]
+    res_bad_col = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=bad_col_logs,
+        samples=samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_bad_col["passed"] is False
+    assert "admitted_log_identity_mismatch" in res_bad_col["issues"]
+
+    bad_ch_rid_samples = {
+        **samples,
+        "charges": {"b0": [{**samples["charges"]["b0"][0], "request_id": "srv-other"}]},
+    }
+    res_bad_rid = audit_contention_wave(
+        replies=replies,
+        mock_events=mock_events,
+        logs=logs,
+        samples=bad_ch_rid_samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_map,
+        expected_429_code="budget_exceeded",
+        expected_429_scope="account",
+        expected_429_window="day",
+    )
+    assert res_bad_rid["passed"] is False
+    assert "admitted_charge_request_id_mismatch" in res_bad_rid["issues"]
+
+    # Item 3: disconnect slot-release via REAL audit_disconnect_wave data path (no pre-filled bool).
+    def _mk_disc_audit(
+        wid: str, wpid: int, *, overrides: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        ov = overrides or {}
+        hold_bid = f"hold-{wid}"
+        blk_bid = f"blk-{wid}"
+        rid = f"srv-disc-{wid}"
+        mock_drained = ov.get(
+            "mock_drained",
+            {
+                "active_streams": 0,
+                "client_disconnects": 1,
+                "events": [
+                    {
+                        "bench_id": hold_bid,
+                        "status": 200,
+                        "outcome": "client_disconnect",
+                        "frames_sent": 3,
+                    }
+                ],
+            },
+        )
+        disc_logs = ov.get(
+            "logs",
+            [
+                {
+                    "request_id": rid,
+                    "user_id": "u0",
+                    "col_key_id": 1,
+                    "col_project_id": "p0",
+                    "kid": "1",
+                    "project_id": "p0",
+                    "client": hold_bid,
+                    "status_code": 499,
+                    "amount": 19,
+                    "estimated": True,
+                }
+            ],
+        )
+        disc_samples = ov.get(
+            "samples",
+            {
+                "writes": {rid: 1500},
+                "request_id_map": {hold_bid: [rid]},
+                "cancelled": {
+                    hold_bid: {
+                        "status": 499,
+                        "estimated": True,
+                        "worker_id": wid,
+                        "worker_pid": wpid,
+                    }
+                },
+                "charges": {
+                    hold_bid: [
+                        {
+                            "user_id": "u0",
+                            "api_key_id": 1,
+                            "project_id": "p0",
+                            "request_id": rid,
+                            "amount": 19,
+                            "worker_id": wid,
+                            "worker_pid": wpid,
+                        }
+                    ]
+                },
+                "unattributed_charges": 0,
+                "worker_attribution": {
+                    "write_worker_by_rid": {rid: wid},
+                    "map_workers_by_cid": {hold_bid: [wid]},
+                    "charge_workers_by_cid": {hold_bid: [wid]},
+                    "cancel_workers_by_cid": {hold_bid: [wid]},
+                    "duplicate_worker_writes": [],
+                    "duplicate_worker_cancels": [],
+                },
+            },
+        )
+        disc_after = ov.get(
+            "after_counters",
+            {
+                ("user", "u0"): (1, 19),
+                ("key", "1"): (1, 19),
+                ("scope", "p0d:"): (1, 19),
+                ("scope", "p0m:"): (1, 19),
+            },
+        )
+        return audit_disconnect_wave(
+            worker_id=wid,
+            worker_pid=wpid,
+            hold_bench_id=hold_bid,
+            blocked_bench_id=blk_bid,
+            entity=("u0", 1, "p0"),
+            inflight_block_reply=ov.get(
+                "inflight_block_reply",
+                {"worker_id": wid, "worker_pid": wpid, "status": 429, "parsed_429": p_uconc},
+            ),
+            frames_before_cancel=2,
+            mock_drained=mock_drained,
+            logs=disc_logs,
+            samples=disc_samples,
+            before_counters={},
+            after_counters=disc_after,
+            reservations_after=ov.get("reservations_after", 0),
+            settled_ok=ov.get("settled_ok", True),
+        )
+
+    disc_a0 = _mk_disc_audit("w0", 1001)
+    disc_a1 = _mk_disc_audit("w1", 1002)
+    assert disc_a0["passed"] is True
+    assert disc_a1["passed"] is True
+
+    # Disconnect counterexamples: missing cancel evidence, wrong PID, wrong project, blocked side effect.
+    assert (
+        _mk_disc_audit(
+            "w0",
+            1001,
+            overrides={
+                "samples": {
+                    "writes": {},
+                    "request_id_map": {},
+                    "cancelled": {},
+                    "charges": {},
+                    "worker_attribution": {},
+                }
+            },
+        )["passed"]
+        is False
+    )
+    bad_pid_s = {
+        "writes": {"srv-disc-w0": 1500},
+        "request_id_map": {"hold-w0": ["srv-disc-w0"]},
+        "cancelled": {
+            "hold-w0": {"status": 499, "estimated": True, "worker_id": "w0", "worker_pid": 9999}
+        },
+        "charges": {
+            "hold-w0": [
+                {
+                    "user_id": "u0",
+                    "api_key_id": 1,
+                    "project_id": "p0",
+                    "request_id": "srv-disc-w0",
+                    "amount": 19,
+                    "worker_id": "w0",
+                    "worker_pid": 9999,
+                }
+            ]
+        },
+        "worker_attribution": {
+            "write_worker_by_rid": {"srv-disc-w0": "w0"},
+            "map_workers_by_cid": {"hold-w0": ["w0"]},
+            "charge_workers_by_cid": {"hold-w0": ["w0"]},
+            "cancel_workers_by_cid": {"hold-w0": ["w0"]},
+        },
+    }
+    bad_pid_res = _mk_disc_audit("w0", 1001, overrides={"samples": bad_pid_s})
+    assert bad_pid_res["passed"] is False
+    assert "cancel_pid_mismatch" in bad_pid_res["issues"]
+    assert "hold_charge_pid_mismatch" in bad_pid_res["issues"]
+
+    bad_proj_after = {
+        ("user", "u0"): (1, 19),
+        ("key", "1"): (1, 19),
+        ("scope", "pWRONGd:"): (1, 19),
+        ("scope", "p0m:"): (1, 19),
+    }
+    bad_proj_res = _mk_disc_audit("w0", 1001, overrides={"after_counters": bad_proj_after})
+    assert bad_proj_res["passed"] is False
+    assert "scope_counter_mismatch" in bad_proj_res["issues"]
+
+    blocked_upstream_res = _mk_disc_audit(
+        "w0",
+        1001,
+        overrides={
+            "mock_drained": {
+                "active_streams": 0,
+                "client_disconnects": 1,
+                "events": [
+                    {
+                        "bench_id": "hold-w0",
+                        "status": 200,
+                        "outcome": "client_disconnect",
+                        "frames_sent": 3,
+                    },
+                    {"bench_id": "blk-w0", "status": 200, "outcome": "ok", "frames_sent": 1},
+                ],
+            }
+        },
+    )
+    assert blocked_upstream_res["passed"] is False
+    assert "blocked_reached_upstream" in blocked_upstream_res["issues"]
+
     good_disc_w0 = {
         "worker_id": "w0",
         "worker_pid": 1001,
         "frames_before_cancel": 2,
-        "inflight_block_reply": {"status": 429, "parsed_429": p_uconc},
+        "inflight_block_reply": {
+            "worker_id": "w0",
+            "worker_pid": 1001,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
         "inflight_block_upstream_events": 0,
         "inflight_block_charges": 0,
         "disconnect_settled_ok": True,
         "mock_disconnects": 1,
         "mock_active_after": 0,
         "disconnect_reservations_after": 0,
-        "disconnect_log_verified": True,
+        "disconnect_audit": disc_a0,
         "reacquire_reply": {"status": 200},
         "reacquire_settled_ok": True,
         "reacquire_reservations_after": 0,
@@ -1517,13 +1858,33 @@ def test_contention_wave_audit_429_parser_and_disconnect_slot_proof_negatives() 
         "post_reacquire_reservations_after": 0,
         "post_reacquire_audit": {"passed": True},
     }
-    good_disc_w1 = {**good_disc_w0, "worker_id": "w1", "worker_pid": 1002}
+    good_disc_w1 = {
+        **good_disc_w0,
+        "worker_id": "w1",
+        "worker_pid": 1002,
+        "inflight_block_reply": {
+            "worker_id": "w1",
+            "worker_pid": 1002,
+            "status": 429,
+            "parsed_429": p_uconc,
+        },
+        "disconnect_audit": disc_a1,
+    }
     assert (
         evaluate_disconnect_slot_release_case(
             per_worker_results=[good_disc_w0, good_disc_w1], expected_worker_ids=["w0", "w1"]
         )["passed"]
         is True
     )
+
+    # Pre-filled boolean without real disconnect_audit MUST NOT pass.
+    bool_only = {k: v for k, v in good_disc_w1.items() if k != "disconnect_audit"}
+    bool_only["disconnect_log_verified"] = True
+    res_bool_only = evaluate_disconnect_slot_release_case(
+        per_worker_results=[good_disc_w0, bool_only], expected_worker_ids=["w0", "w1"]
+    )
+    assert res_bool_only["passed"] is False
+    assert "missing_disconnect_audit" in res_bool_only["issues"]["w1"]
 
     # Killer negative: disabled limiter lets in-flight challenger through with 200.
     disabled_cap = {**good_disc_w1, "inflight_block_reply": {"status": 200}}
@@ -1988,22 +2349,22 @@ def test_reconcile_real_pid_attribution_duplicate_writes_and_phase_timeline() ->
 @pytest.mark.unit
 def test_invalid_raw_histogram_degraded_none_full_report_and_item17_polish(tmp_path: Path) -> None:
     """Items 14 & 17: bad histograms rejected (no fabricated 0), p99=None renders cleanly, CPU hint & contention verdict work."""
-    # Item 14a: corrupted raw histograms (bad unit, count mismatch, missing max_ms).
+    # Item 14a: corrupted raw histograms (bad unit, valid-shaped list count mismatch, missing max_ms).
     bad_unit = {
         "version": "piecewise-v1",
         "unit": "us",
         "count": 1,
         "max_ms": 1.0,
-        "buckets": {"10": 1},
+        "buckets": [[10, 1]],
     }
     bad_count = {
         "version": "piecewise-v1",
         "unit": "ms",
         "count": 5,
         "max_ms": 1.0,
-        "buckets": {"10": 1},
+        "buckets": [[10, 1]],
     }
-    missing_max = {"version": "piecewise-v1", "unit": "ms", "count": 1, "buckets": {"10": 1}}
+    missing_max = {"version": "piecewise-v1", "unit": "ms", "count": 1, "buckets": [[10, 1]]}
     res_bad = merge_piecewise_histograms(
         [bad_unit, bad_count, missing_max], fallback_summaries=[None, None, None]
     )
@@ -2011,6 +2372,10 @@ def test_invalid_raw_histogram_degraded_none_full_report_and_item17_polish(tmp_p
     assert res_bad["p99"] is None
     assert res_bad["max"] is None
     assert len(res_bad["invalid_histogram_reasons"]) == 3
+    assert any(
+        "histogram_count_mismatch(declared=5,sum=1)" in r
+        for r in res_bad["invalid_histogram_reasons"]
+    )
 
     # Item 14b: degraded summary-only p99=None passes through streaming _evaluate_trial + format_markdown_report without TypeError!
     t0 = _make_worker_telemetry(worker_id="w0", pid=1001, cpu_pct=60.0, include_raw_hist=False)
@@ -2181,3 +2546,1020 @@ def test_go_engine_finite_window_account_parity_across_workers(tmp_path: Path) -
     finally:
         mock_proc.terminate()
         mock_proc.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_review2_native_pg_mount_validation_and_safe_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review2 DB item: native PG enforces mount type matching db_mode and never deletes live pgdata."""
+    import benchmark.common.database as db_mod
+
+    # 1. private-tmpfs rejects a disk mount; private-disk rejects a tmpfs mount; unknown mount fails.
+    monkeypatch.setenv("BENCH_PG_DATA_ROOT", str(tmp_path / "disk_dir"))
+    monkeypatch.setattr(
+        db_mod,
+        "_inspect_mount_info",
+        lambda _p: {"fstype": "xfs", "source": "/dev/vdc", "target": "/data", "options": "rw"},
+    )
+    with pytest.raises(ConfigError, match="private-tmpfs"):
+        _resolve_native_pg_parent("private-tmpfs")
+    parent_disk, mount_disk, from_env = _resolve_native_pg_parent("private-disk")
+    assert parent_disk == tmp_path / "disk_dir"
+    assert mount_disk["fstype"] == "xfs"
+    assert from_env is True
+
+    monkeypatch.setattr(
+        db_mod,
+        "_inspect_mount_info",
+        lambda _p: {"fstype": "tmpfs", "source": "tmpfs", "target": "/dev/shm", "options": "rw"},
+    )
+    with pytest.raises(ConfigError, match="private-disk"):
+        _resolve_native_pg_parent("private-disk")
+    _parent_tmpfs, mount_tmpfs, _ = _resolve_native_pg_parent("private-tmpfs")
+    assert mount_tmpfs["fstype"] == "tmpfs"
+
+    monkeypatch.setattr(db_mod, "_inspect_mount_info", lambda _p: {})
+    with pytest.raises(ConfigError, match="cannot verify filesystem mount"):
+        _resolve_native_pg_parent("private-disk")
+
+    # 2. If native PG fails to stop, pgdata directory MUST NOT be deleted and stop error is raised!
+    root_dir = tmp_path / "stop_fail_root"
+    root_dir.mkdir()
+    monkeypatch.setenv("BENCH_PG_DATA_ROOT", str(root_dir))
+    monkeypatch.setattr(
+        db_mod,
+        "_inspect_mount_info",
+        lambda _p: {"fstype": "xfs", "source": "/dev/vdc", "target": "/data", "options": "rw"},
+    )
+    monkeypatch.setattr(db_mod, "_run_as_pg_user", lambda cmd, **kw: None)
+    monkeypatch.setattr(
+        db_mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0),
+    )
+    monkeypatch.setattr(db_mod, "_read_native_pg_durability", lambda *a: {"fsync": "on"})
+    monkeypatch.setattr(db_mod, "_migrate_database", lambda _h: None)
+    monkeypatch.setattr(
+        db_mod, "_stop_native_pg_safely", lambda _pgdata, _pid: ["postmaster_still_running:pid=42"]
+    )
+    created_dirs_before = set(root_dir.iterdir())
+    with (
+        pytest.raises(RuntimeError, match="failed to stop native postgres"),
+        _managed_native_postgres(
+            db_mode="private-disk",
+            resolved_name="hi_test_native",
+            pg_cpus=(),
+            block_device=None,
+            shared_cpus=True,
+        ) as handle,
+    ):
+        assert handle.container_id is None
+        assert handle.volume_info["runtime"] == "native"
+        assert handle.volume_info["backing"] == "native_disk"
+        assert handle.volume_info["filesystem"] == "xfs"
+        san = handle.to_sanitized_dict()
+        assert san["private_container"] is False
+    # pgdata directory was preserved rather than deleted while PG was still running!
+    created_dirs_after = set(root_dir.iterdir()) - created_dirs_before
+    assert len(created_dirs_after) == 1
+    assert (next(iter(created_dirs_after)) / "pgdata").is_dir()
+
+
+@pytest.mark.unit
+def test_review2_contention_barrier_nway_overlap_and_missing_settle_fields() -> None:
+    """Review2 contention items: barrier failure, pairwise-only cap=3, outside-hold challenge, and missing settle fields."""
+    import asyncio
+
+    p_acct = parse_429_reason(
+        json.dumps({"detail": {"code": "budget_exceeded", "scope": "account", "window": "day"}})
+    )
+    replies = [
+        {"bench_id": "h0", "worker_id": "w0", "worker_pid": 1001, "status": 200},
+        {"bench_id": "h1", "worker_id": "w1", "worker_pid": 1002, "status": 200},
+        {"bench_id": "h2", "worker_id": "w0", "worker_pid": 1001, "status": 200},
+        {
+            "bench_id": "c0",
+            "worker_id": "w1",
+            "worker_pid": 1002,
+            "status": 429,
+            "parsed_429": p_acct,
+        },
+    ]
+    req_map = {"h0": ("w0", 1001), "h1": ("w1", 1002), "h2": ("w0", 1001), "c0": ("w1", 1002)}
+    reacq = [
+        {"bench_id": "r0", "worker_id": "w0", "status": 200},
+        {"bench_id": "r1", "worker_id": "w1", "status": 200},
+    ]
+
+    # Pairwise-only overlap for cap=3 (h0=[0,500], h1=[400,900], h2=[800,1300]): max_overlap=2 < 3!
+    pairwise_evs = [
+        {"bench_id": "h0", "received_unix_us": 1000, "end_us": 500},
+        {"bench_id": "h1", "received_unix_us": 1400, "end_us": 500},
+        {"bench_id": "h2", "received_unix_us": 1800, "end_us": 500},
+    ]
+    ov_pair = compute_interval_overlap(
+        pairwise_evs, req_map, holder_bids=["h0", "h1", "h2"], challenge_sent_unix_us=[1450]
+    )
+    assert ov_pair["max_overlap_count"] == 2
+    assert ov_pair["all_holders_simultaneous"] is False
+    res_pair = evaluate_shared_budget_case(
+        name="cap3_pairwise",
+        accounting_mode="shared",
+        expected_global_cap=3,
+        limit_micro_usd=30000,
+        replies=replies,
+        overlap=ov_pair,
+        spent_delta_micro_usd=51,
+        reservations_after=0,
+        reacquire_results=reacq,
+        worker_count=2,
+        expected_worker_ids=["w0", "w1"],
+        barrier={"reached": True, "observed_db_reservations": 3},
+    )
+    assert res_pair["passed"] is False
+    assert "insufficient_in_flight_overlap" in res_pair["issues"]
+    assert "holders_not_simultaneously_overlapping" in res_pair["issues"]
+
+    # True 3-way simultaneous overlap, but challenge sent AFTER hold ended -> rejected!
+    true_3way_evs = [
+        {"bench_id": "h0", "received_unix_us": 1000, "end_us": 1000},
+        {"bench_id": "h1", "received_unix_us": 1100, "end_us": 1000},
+        {"bench_id": "h2", "received_unix_us": 1200, "end_us": 1000},
+    ]
+    ov_late_c = compute_interval_overlap(
+        true_3way_evs, req_map, holder_bids=["h0", "h1", "h2"], challenge_sent_unix_us=[2500]
+    )
+    assert ov_late_c["all_holders_simultaneous"] is True
+    assert ov_late_c["challenges_during_hold_overlap"] is False
+    res_late = evaluate_shared_budget_case(
+        name="cap3_late_challenge",
+        accounting_mode="shared",
+        expected_global_cap=3,
+        limit_micro_usd=30000,
+        replies=replies,
+        overlap=ov_late_c,
+        spent_delta_micro_usd=51,
+        reservations_after=0,
+        reacquire_results=reacq,
+        worker_count=2,
+        expected_worker_ids=["w0", "w1"],
+        barrier={"reached": True, "observed_db_reservations": 3},
+    )
+    assert res_late["passed"] is False
+    assert "challenge_outside_hold_overlap" in res_late["issues"]
+
+    # Barrier timeout (reached=False) MUST fail even with valid overlap!
+    ov_ok = compute_interval_overlap(
+        true_3way_evs, req_map, holder_bids=["h0", "h1", "h2"], challenge_sent_unix_us=[1500]
+    )
+    assert ov_ok["all_holders_simultaneous"] is True
+    assert ov_ok["challenges_during_hold_overlap"] is True
+    res_bar_fail = evaluate_shared_budget_case(
+        name="cap3_barrier_timeout",
+        accounting_mode="shared",
+        expected_global_cap=3,
+        limit_micro_usd=30000,
+        replies=replies,
+        overlap=ov_ok,
+        spent_delta_micro_usd=51,
+        reservations_after=0,
+        reacquire_results=reacq,
+        worker_count=2,
+        expected_worker_ids=["w0", "w1"],
+        barrier={"reached": False, "observed_db_reservations": 1},
+    )
+    assert res_bar_fail["passed"] is False
+    assert "holder_barrier_not_reached" in res_bar_fail["issues"]
+    assert "shared_barrier_db_reservations_insufficient" in res_bar_fail["issues"]
+
+    # _wait_cluster_settled MUST NOT treat missing mock fields / upstream_http / request_pool as 0,
+    # and MUST reject w1.ledgers=[] when w1 is an active billing worker!
+    class _FakeWorker:
+        def __init__(self, wid: str, pid: int) -> None:
+            self.worker_id = wid
+            self.pid = pid
+
+    class _FakeCluster:
+        def __init__(self, progs: dict[str, Any], tels: dict[str, Any]) -> None:
+            self.workers = [_FakeWorker("w0", 1001), _FakeWorker("w1", 1002)]
+            self._progs = progs
+            self._tels = tels
+
+        def expected_roster(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "worker_id": "w0",
+                    "pid": 1001,
+                    "generation": 1,
+                    "accounting_mode": "shared",
+                    "config_version": "v1",
+                },
+                {
+                    "worker_id": "w1",
+                    "pid": 1002,
+                    "generation": 1,
+                    "accounting_mode": "shared",
+                    "config_version": "v1",
+                },
+            ]
+
+        def progress_all(
+            self, phase: str = "drain"
+        ) -> tuple[dict[str, Any], dict[str, str], float]:
+            return self._progs, {}, 0.1
+
+        def telemetry_all(self) -> tuple[dict[str, Any], dict[str, str], float]:
+            return self._tels, {}, 0.1
+
+    import benchmark.common.contention as cont_mod
+
+    orig_http = cont_mod.harness._http_json
+    try:
+        # Case A: Missing mock active_streams -> not settled!
+        cont_mod.harness._http_json = lambda _u, **kw: {"in_flight": 0}
+        fc_a = _FakeCluster({}, {})
+        st_a = asyncio.run(
+            _wait_cluster_settled(
+                fc_a, "http://127.0.0.1:1", expected_accounting_mode="shared", timeout_s=0.12
+            )
+        )
+        assert st_a["settled"] is False
+        assert "mock_missing_active_streams" in st_a["errors"]
+
+        # Case B: w1 billed requests but w1.ledgers == [] (while w0.ledgers is valid) -> fails!
+        cont_mod.harness._http_json = lambda _u, **kw: {"active_streams": 0, "in_flight": 0}
+        progs_w1_empty = {
+            "w0": {
+                "worker_id": "w0",
+                "pid": 1001,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "reserved": 0,
+                "logs": {"finished": True},
+                "ledgers": [{"finished": True, "confirmed": True}],
+            },
+            "w1": {
+                "worker_id": "w1",
+                "pid": 1002,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "reserved": 0,
+                "logs": {"finished": True},
+                "ledgers": [],
+            },
+        }
+        fc_b = _FakeCluster(progs_w1_empty, {})
+        st_b = asyncio.run(
+            _wait_cluster_settled(
+                fc_b,
+                "http://127.0.0.1:1",
+                expected_accounting_mode="shared",
+                active_billing_worker_ids=["w0", "w1"],
+                timeout_s=0.12,
+            )
+        )
+        assert st_b["settled"] is False
+        assert "missing_active_ledger:w1" in st_b["errors"]
+
+        # Case C: Missing upstream_http.acquired / request_pool.in_use -> fails (never treated as 0)!
+        progs_ok = {
+            "w0": {
+                "worker_id": "w0",
+                "pid": 1001,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "reserved": 0,
+                "logs": {"finished": True},
+                "ledgers": [{"finished": True, "confirmed": True}],
+            },
+            "w1": {
+                "worker_id": "w1",
+                "pid": 1002,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "reserved": 0,
+                "logs": {"finished": True},
+                "ledgers": [{"finished": True, "confirmed": True}],
+            },
+        }
+        tels_missing = {
+            "w0": {
+                "worker": {
+                    "worker_id": "w0",
+                    "pid": 1001,
+                    "generation": 1,
+                    "accounting_mode": "shared",
+                    "config_version": "v1",
+                },
+                "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+                "upstream_http": {},
+                "db_pools": {"request_pool": {}},
+            },
+            "w1": {
+                "worker": {
+                    "worker_id": "w1",
+                    "pid": 1002,
+                    "generation": 1,
+                    "accounting_mode": "shared",
+                    "config_version": "v1",
+                },
+                "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+                "upstream_http": {"acquired": 0},
+                "db_pools": {"request_pool": {"in_use": 0}},
+            },
+        }
+        fc_c = _FakeCluster(progs_ok, tels_missing)
+        st_c = asyncio.run(
+            _wait_cluster_settled(
+                fc_c,
+                "http://127.0.0.1:1",
+                expected_accounting_mode="shared",
+                active_billing_worker_ids=["w0", "w1"],
+                timeout_s=0.12,
+            )
+        )
+        assert st_c["settled"] is False
+        assert "missing_upstream_http_acquired:w0" in st_c["errors"]
+        assert "missing_request_pool_in_use:w0" in st_c["errors"]
+    finally:
+        cont_mod.harness._http_json = orig_http
+
+
+@pytest.mark.unit
+def test_review2_throughput_ports_acceptance_empty_telemetry_and_compare_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Review2 report & compare items: throughput ports 60s acceptance, full-path empty tel, and strict capacity boundary."""
+    # 1. Throughput ports (W=1) 60s acceptance MUST match single-worker throughput semantics (NO 3600s streaming rule!).
+    t0 = _make_worker_telemetry(worker_id="w0", pid=1001, wall_sec=60.0)
+    raw_tp_ports = {
+        "target": 1000,
+        "seconds": 60,
+        "complete": True,
+        "accounted": True,
+        "reservations": 0,
+        "load": {
+            "scheduled": 60000,
+            "sent": 60000,
+            "ok": 60000,
+            "dropped": 0,
+            "complete_rps": 1000.0,
+            "completed_in_window": 60000,
+            "measured_window_us": 60_000_000,
+            "measured_window_sec": 60.0,
+            "has_window_time_evidence": True,
+            "goodput": 1000.0,
+            "paired_ok_count": 60000,
+            "unpaired_ok_count": 0,
+            "invalid_pairing_count": 0,
+            "multi_attempt_excluded": 0,
+            "negative_added_ttft_count": 0,
+            "negative_added_e2e_count": 0,
+            "mock_dropped_events": 0,
+            "mock_dropped_timings": 0,
+            "added_ms": {"n": 60000, "p50": 5.0, "p99": 12.0},
+            "e2e_ms": {"n": 60000, "p50": 15.0, "p99": 22.0},
+        },
+        "gateway": t0,
+        "gateway_by_worker": {"w0": t0},
+        "post_drain_gateway": t0,
+        "post_drain_gateway_by_worker": {"w0": t0},
+        "rss": {"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "sample_count": 10},
+        "rss_by_worker": {
+            "w0": {"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "sample_count": 10}
+        },
+        "synchronized_queue_snapshots": [(10.0, {"w0": 0}), (30.0, {"w0": 0}), (50.0, {"w0": 0})],
+        "audit": {"accounted": True, "issues": {}, "reservations_after": 0},
+    }
+    rec_tp = build_throughput_trial_record(
+        trial_id="rps1000-r1",
+        repeat_index=1,
+        raw_report=raw_tp_ports,
+        warmup_idle_rss_mb=180.0,
+        worker_pid=1001,
+        request_probe="detail",
+        check_mode="acceptance",
+        expected_workers=[
+            {
+                "worker_id": "w0",
+                "pid": 1001,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "config_version": "v1",
+            }
+        ],
+        expected_accounting_mode="shared",
+        expected_config_version="v1",
+    )
+    assert rec_tp["verdict"]["valid"] is True
+    assert rec_tp["verdict"]["target_pass"] is True
+    assert not any("target_worker_duration_s" in r for r in rec_tp["verdict"]["reasons"])
+
+    # 2. Full-path empty telemetry (all workers failed, combined_telemetry == {}) NEVER crashes through report writing!
+    agg_empty = aggregate_worker_telemetry(
+        per_worker_telemetry={}, expected_worker_ids=["w0", "w1"]
+    )
+    assert agg_empty["combined_telemetry"] == {}
+    load_empty_tel = {
+        "concurrency": 4,
+        "avg_active_streams": 4.0,
+        "peak_active_streams": 4,
+        "streams_completed": 4,
+        "requests_started": 4,
+        "target_frames_per_sec": 100.0,
+        "delivered_frames_per_sec": 100.0,
+        "error_rate": 0.0,
+        "error_count": 0,
+        "valid_run": False,
+        "invalid_reasons": ["telemetry_snapshot_missing"],
+        "measured_window_sec": 10.0,
+        "duration_sec": 10.0,
+        "added_ttft_ms": {"count": 4, "p50": 3.0, "p99": 5.0},
+        "client_ttft_ms": {"count": 4, "p50": 203.0, "p99": 205.0},
+        "itl_ms": {"count": 10, "p99": 20.0},
+        "integrity": {
+            "missing_frames": 0,
+            "duplicate_frames": 0,
+            "out_of_order_frames": 0,
+            "truncated_streams": 0,
+            "stream_read_errors": 0,
+        },
+    }
+    rec_empty = build_streaming_trial_record(
+        trial_id="c4-r1",
+        repeat_index=1,
+        load=load_empty_tel,
+        telemetry=agg_empty["combined_telemetry"],
+        rss=agg_empty["cluster_rss"],
+        warmup_idle_rss_mb=None,
+        configured_window_s=10.0,
+        workers_telemetry={},
+        expected_workers=[
+            {
+                "worker_id": "w0",
+                "pid": 1001,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "config_version": "v1",
+            },
+            {
+                "worker_id": "w1",
+                "pid": 1002,
+                "generation": 1,
+                "accounting_mode": "shared",
+                "config_version": "v1",
+            },
+        ],
+        expected_accounting_mode="shared",
+        expected_config_version="v1",
+    )
+    assert rec_empty["verdict"]["valid"] is False
+    assert any("missing_worker_telemetry:w0" in r for r in rec_empty["verdict"]["reasons"])
+    spec_s = RunSpec(
+        experiment=ExperimentSpec(scenario="streaming", duration_sec=10.0, ramp_sec=2.0),
+        deployment=DeploymentSpec(workers=2, topology="ports"),
+        traffic=TrafficSpec(concurrencies=(4,), skip_direct=True, skip_disconnect=True),
+        data=DataSpec(accounting_mode="shared"),
+    )
+    manifest_s = build_manifest(
+        spec=spec_s,
+        allocation=validate_run_spec(spec_s),
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+    )
+    out_empty = write_run_bundle(tmp_path / "empty_tel_bundle", manifest_s, [rec_empty])
+    assert out_empty["verdict"]["valid"] is False
+    md_empty = streaming_format_markdown_report(
+        {
+            "meta": {
+                "git_commit": "abc",
+                "python_version": "3.13",
+                "cpu_count": 4,
+                "config": {},
+                "runtime": {},
+            },
+            "rungs": [{"load": load_empty_tel, "telemetry": {}, "rss": agg_empty["cluster_rss"]}],
+        }
+    )
+    assert "n/a" in md_empty
+
+    # 3. compare.py rejects inconsistent same-rung pass/fail, non-monotone rungs, and contention_pass=False!
+    def _write_cmp_bundle(
+        sub: str,
+        workers: int,
+        trials_spec: list[tuple[int, bool, float, bool | None]],
+        *,
+        contention_ok: bool | None = None,
+    ) -> Path:
+        bdir = tmp_path / sub
+        spec_c = RunSpec(
+            experiment=ExperimentSpec(scenario="streaming", duration_sec=10.0, ramp_sec=2.0),
+            deployment=DeploymentSpec(workers=workers, topology="ports"),
+            traffic=TrafficSpec(concurrencies=tuple(sorted({c for c, _, _, _ in trials_spec}))),
+            data=DataSpec(accounting_mode="shared"),
+        )
+        man = build_manifest(
+            spec=spec_c,
+            allocation=validate_run_spec(spec_c),
+            engine=_fake_engine_info(),
+            database={"mode": "private-tmpfs"},
+            calibration={"passed": True, "valid_run": True},
+            contention_checks={"all_passed": contention_ok, "cases": {}}
+            if contention_ok is not None
+            else None,
+        )
+        t_recs = []
+        for idx, (conc, dpass, fps, tpass) in enumerate(trials_spec):
+            t_recs.append(
+                {
+                    "trial_id": f"c{conc}-r{idx + 1}",
+                    "repeat_index": idx + 1,
+                    "scenario": "streaming",
+                    "streaming": {
+                        "concurrency": conc,
+                        "delivered_frames_per_sec": fps,
+                        "added_ttft_ms": {"p99": 10.0},
+                        "itl_ms": {"p99": 25.0},
+                        "error_rate": 0.0,
+                    },
+                    "gateway": {"cpu_percent": 40.0, "event_loop_lag_ms": {"p99": 2.0}},
+                    "memory": {"steady_rss_peak_mb": 200.0},
+                    "verdict": {
+                        "valid": True,
+                        "delivery_pass": dpass,
+                        "accounted": True,
+                        "target_pass": tpass,
+                        "reasons": [] if dpass else ["breach"],
+                    },
+                }
+            )
+        write_run_bundle(bdir, man, t_recs)
+        return bdir
+
+    # Inconsistent same-rung pass/fail (c=32 passes once and fails once) -> efficiency MUST be None!
+    b_inc = _write_cmp_bundle("cmp_b_inc", 1, [(32, True, 1200.0, None), (32, False, 900.0, None)])
+    c_ok = _write_cmp_bundle("cmp_c_ok", 2, [(32, True, 1280.0, None), (64, False, 1800.0, None)])
+    cmp_inc = compare_runs(b_inc, c_ok, allow_diff={"workers"})
+    assert cmp_inc["scaling"]["sustainable_capacity_scaling_efficiency"] is None
+    assert (
+        "inconsistent_rung_pass_fail" in cmp_inc["scaling"]["capacity_boundary_unavailable_reason"]
+    )
+
+    # Non-monotone (c=16 fails, c=32 passes, c=64 fails) -> efficiency MUST be None!
+    b_nonmono = _write_cmp_bundle(
+        "cmp_b_nm",
+        1,
+        [(16, False, 500.0, None), (32, True, 1200.0, None), (64, False, 1500.0, None)],
+    )
+    c_ok_3r = _write_cmp_bundle(
+        "cmp_c_ok3",
+        2,
+        [(16, True, 640.0, None), (32, True, 1280.0, None), (64, False, 1800.0, None)],
+    )
+    cmp_nm = compare_runs(b_nonmono, c_ok_3r, allow_diff={"workers"})
+    assert cmp_nm["compatible"] is True
+    assert cmp_nm["scaling"]["sustainable_capacity_scaling_efficiency"] is None
+    assert (
+        "non_monotone_capacity_rungs" in cmp_nm["scaling"]["capacity_boundary_unavailable_reason"]
+    )
+
+    # contention_pass=False -> efficiency MUST be None!
+    b_valid = _write_cmp_bundle(
+        "cmp_b_val", 1, [(32, True, 1200.0, None), (64, False, 1500.0, None)]
+    )
+    c_cont_fail = _write_cmp_bundle(
+        "cmp_c_cf", 2, [(32, True, 1280.0, None), (64, False, 1800.0, None)], contention_ok=False
+    )
+    cmp_cf = compare_runs(b_valid, c_cont_fail, allow_diff={"workers"})
+    assert cmp_cf["scaling"]["sustainable_capacity_scaling_efficiency"] is None
+    assert "contention_failed" in cmp_cf["scaling"]["capacity_boundary_unavailable_reason"]
+
+    # target_pass=False on passing delivery rung -> treated as breach, no passing rung -> efficiency None!
+    c_tp_fail = _write_cmp_bundle(
+        "cmp_c_tpf", 2, [(32, True, 1280.0, False), (64, False, 1800.0, False)]
+    )
+    cmp_tpf = compare_runs(b_valid, c_tp_fail, allow_diff={"workers"})
+    assert cmp_tpf["scaling"]["sustainable_capacity_scaling_efficiency"] is None
+
+
+@pytest.mark.unit
+def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_sticky_errors() -> None:
+    """Review2 reconcile & queue-clock items: missing WorkerIndex, idle W=2 coverage, per-PID ledger, queue timestamps, sticky PID errors."""
+    roster = [
+        {
+            "worker_id": "w0",
+            "pid": 2001,
+            "generation": 1,
+            "accounting_mode": "shared",
+            "config_version": "v1",
+        },
+        {
+            "worker_id": "w1",
+            "pid": 2002,
+            "generation": 1,
+            "accounting_mode": "shared",
+            "config_version": "v1",
+        },
+    ]
+    owners = [("u0", 1, "p0"), ("u1", 2, "p1")]
+    contract = UsageContract.standard_synthetic(
+        frames=0, prompt_bytes=1024, padding_style="throughput"
+    )
+
+    def _mk_s(wid: str, pid: int, items: list[tuple[str, str, str, int, str]]) -> dict[str, Any]:
+        return {
+            "worker_id": wid,
+            "pid": pid,
+            "generation": 1,
+            "mode": "shared",
+            "detail_enabled": True,
+            "skip_log": False,
+            "writes": {rid: 1200 for _, rid, _, _, _ in items},
+            "request_id_map": {cid: [rid] for cid, rid, _, _, _ in items},
+            "charges": {
+                cid: [
+                    {
+                        "user_id": u,
+                        "api_key_id": k,
+                        "project_id": p,
+                        "amount": 17,
+                        "day": "2026-12-25",
+                        "worker_id": wid,
+                        "worker_pid": pid,
+                    }
+                ]
+                for cid, _, u, k, p in items
+            },
+            "busy": [],
+            "cancelled": {},
+            "us": {},
+            "timeline": [],
+        }
+
+    # 1. Missing WorkerIndex in W=2 MUST fail accounted=False (missing_worker_index)!
+    s0 = _mk_s("w0", 2001, [("r0", "srv-0", "u0", 1, "p0")])
+    s1 = _mk_s("w1", 2002, [("r1", "srv-1", "u1", 2, "p1")])
+    merged, errs = merge_worker_probe_samples(
+        {"w0": s0, "w1": s1}, expected_workers=roster, expected_accounting_mode="shared"
+    )
+    assert errs == []
+    reqs_no_widx = [
+        {"ID": "r0", "Account": 0, "Status": 200, "Result": "ok", "Sent": 100, "End": 1000},
+        {
+            "ID": "r1",
+            "Account": 1,
+            "Status": 200,
+            "Result": "ok",
+            "Sent": 200,
+            "End": 1100,
+            "WorkerIndex": 1,
+        },
+    ]
+    logs = [
+        {
+            "request_id": "srv-0",
+            "user_id": "u0",
+            "col_key_id": 1,
+            "col_project_id": "p0",
+            "kid": "1",
+            "project_id": "p0",
+            "client": "r0",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+            "spend_charged_days": ["2026-12-25"],
+            "logged_day": "2026-12-25",
+        },
+        {
+            "request_id": "srv-1",
+            "user_id": "u1",
+            "col_key_id": 2,
+            "col_project_id": "p1",
+            "kid": "2",
+            "project_id": "p1",
+            "client": "r1",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+            "spend_charged_days": ["2026-12-25"],
+            "logged_day": "2026-12-25",
+        },
+    ]
+    upstream = [
+        {
+            "bench_id": "r0",
+            "status": 200,
+            "outcome": "ok",
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+        },
+        {
+            "bench_id": "r1",
+            "status": 200,
+            "outcome": "ok",
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+        },
+    ]
+    after_c = {
+        ("user", "u0", "2026-12-25"): (1, 17),
+        ("key", "1", "2026-12-25"): (1, 17),
+        ("scope", "p0", "d:2026-12-25"): (1, 17),
+        ("scope", "p0", "m:2026-12"): (1, 17),
+        ("user", "u1", "2026-12-25"): (1, 17),
+        ("key", "2", "2026-12-25"): (1, 17),
+        ("scope", "p1", "d:2026-12-25"): (1, 17),
+        ("scope", "p1", "m:2026-12"): (1, 17),
+    }
+    rec_no_widx = reconcile_trial(
+        requests=reqs_no_widx,
+        logs=logs,
+        samples=merged,
+        owners=owners,
+        before_counters={},
+        after_counters=after_c,
+        contract=contract,
+        request_probe="detail",
+        upstream=upstream,
+        require_drain_evidence=False,
+    )
+    assert rec_no_widx["accounted"] is False
+    assert "missing_worker_index" in rec_no_widx["issues"]
+
+    # 2. Per-PID ledger check: w1 billed requests with w1.ledgers == [] while w0.ledgers is valid -> MUST fail!
+    reqs_ok = [
+        {
+            "ID": "r0",
+            "Account": 0,
+            "Status": 200,
+            "Result": "ok",
+            "Sent": 100,
+            "End": 1000,
+            "WorkerIndex": 0,
+        },
+        {
+            "ID": "r1",
+            "Account": 1,
+            "Status": 200,
+            "Result": "ok",
+            "Sent": 200,
+            "End": 1100,
+            "WorkerIndex": 1,
+        },
+    ]
+    t0 = _make_worker_telemetry(worker_id="w0", pid=2001)
+    t1 = _make_worker_telemetry(worker_id="w1", pid=2002)
+    drain_w1_no_ledger = build_cluster_drain_state(
+        expected_worker_ids=["w0", "w1"],
+        window_telemetry_by_worker={"w0": t0, "w1": t1},
+        post_drain_telemetry_by_worker={"w0": t0, "w1": t1},
+        progress_by_worker={
+            "w0": {
+                "reserved": 0,
+                "logs": {"finished": True},
+                "ledgers": [{"confirmed": True, "finished": True}],
+            },
+            "w1": {"reserved": 0, "logs": {"finished": True}, "ledgers": []},
+        },
+        mock_stats={"active_streams": 0, "total_requests": 2},
+        reservations_after=0,
+        backend_drain_timed_out=False,
+    )
+    rec_no_w1_ledger = reconcile_trial(
+        requests=reqs_ok,
+        logs=logs,
+        samples=merged,
+        owners=owners,
+        before_counters={},
+        after_counters=after_c,
+        contract=contract,
+        request_probe="detail",
+        upstream=upstream,
+        drain_state=drain_w1_no_ledger,
+        require_drain_evidence=True,
+    )
+    assert rec_no_w1_ledger["accounted"] is False
+    assert "missing_active_ledger" in rec_no_w1_ledger["issues"]
+
+    # 3. All traffic routed to w0 only (w1 has 0 planned & 0 actual) -> skew includes full roster [2, 0] & trial invalid!
+    s0_all = _mk_s("w0", 2001, [("r0", "srv-0", "u0", 1, "p0"), ("r1", "srv-1", "u1", 2, "p1")])
+    s1_empty = _mk_s("w1", 2002, [])
+    merged_all0, _ = merge_worker_probe_samples(
+        {"w0": s0_all, "w1": s1_empty}, expected_workers=roster, expected_accounting_mode="shared"
+    )
+    reqs_all0 = [
+        {
+            "ID": "r0",
+            "Account": 0,
+            "Status": 200,
+            "Result": "ok",
+            "Sent": 100,
+            "End": 1000,
+            "WorkerIndex": 0,
+        },
+        {
+            "ID": "r1",
+            "Account": 1,
+            "Status": 200,
+            "Result": "ok",
+            "Sent": 200,
+            "End": 1100,
+            "WorkerIndex": 0,
+        },
+    ]
+    rec_all0 = reconcile_trial(
+        requests=reqs_all0,
+        logs=logs,
+        samples=merged_all0,
+        owners=owners,
+        before_counters={},
+        after_counters=after_c,
+        contract=contract,
+        request_probe="detail",
+        upstream=upstream,
+        require_drain_evidence=False,
+    )
+    assert rec_all0["worker_coverage"]["idle_workers"] == ["w1"]
+    assert rec_all0["worker_coverage"]["all_expected_active"] is False
+    # Build unified streaming record -> skew has {"w0": 2, "w1": 0} and valid=False!
+    tr_idle = build_streaming_trial_record(
+        trial_id="c2-r1",
+        repeat_index=1,
+        load={
+            "concurrency": 2,
+            "avg_active_streams": 2.0,
+            "peak_active_streams": 2,
+            "streams_completed": 2,
+            "requests_started": 2,
+            "target_frames_per_sec": 80.0,
+            "delivered_frames_per_sec": 80.0,
+            "error_rate": 0.0,
+            "valid_run": True,
+            "measured_window_sec": 10.0,
+            "duration_sec": 10.0,
+            "added_ttft_ms": {"count": 2, "p50": 3.0, "p99": 5.0},
+            "client_ttft_ms": {"count": 2, "p50": 203.0, "p99": 205.0},
+            "itl_ms": {"count": 10, "p99": 25.0},
+            "integrity": {
+                "missing_frames": 0,
+                "duplicate_frames": 0,
+                "out_of_order_frames": 0,
+                "truncated_streams": 0,
+                "stream_read_errors": 0,
+            },
+        },
+        telemetry={},
+        rss={},
+        warmup_idle_rss_mb=None,
+        configured_window_s=10.0,
+        audit=rec_all0,
+        request_probe="detail",
+        workers_telemetry={"w0": t0, "w1": t1},
+        expected_workers=roster,
+        expected_accounting_mode="shared",
+        expected_config_version="v1",
+    )
+    assert tr_idle["cluster"]["worker_skew"]["per_worker_requests"] == {"w0": 2, "w1": 0}
+    assert tr_idle["cluster"]["worker_skew"]["min"] == 0
+    assert tr_idle["cluster"]["worker_skew"]["max"] == 2
+    assert tr_idle["verdict"]["valid"] is False
+    assert any("multi_worker_incomplete_coverage" in r for r in tr_idle["verdict"]["reasons"])
+
+    # 4. Queue clock alignment: w0 at t=1s:10, t=2s:0 and w1 ONLY at t=2s:10 -> NEVER sums to 20!
+    s0_q = {
+        **s0,
+        "timeline": [
+            {"elapsed_ms": 1000, "phase": "steady", "logs": {"queued": 10}},
+            {"elapsed_ms": 2000, "phase": "steady", "logs": {"queued": 0}},
+        ],
+    }
+    s1_q = {**s1, "timeline": [{"elapsed_ms": 2000, "phase": "steady", "logs": {"queued": 10}}]}
+    merged_q, _ = merge_worker_probe_samples(
+        {"w0": s0_q, "w1": s1_q},
+        expected_workers=roster,
+        expected_accounting_mode="shared",
+        window_ms=5000.0,
+    )
+    steady_qs = [pt["logs"]["queued"] for pt in merged_q["timeline"] if pt["phase"] == "steady"]
+    # Tick at 1000ms has missing w1 -> None (not 10+10=20!); tick at 2000ms has w0=0 + w1=10 -> 10!
+    assert steady_qs == [None, 10]
+
+    # Missing steady RSS samples in [T0, T1) MUST stay None (never fall back to full-run peak)!
+    agg_no_steady = aggregate_worker_telemetry(
+        per_worker_telemetry={"w0": t0, "w1": t1},
+        synchronized_rss_snapshots=[
+            (0.5, {"w0": 100.0, "w1": 100.0}),
+            (15.0, {"w0": 120.0, "w1": 120.0}),
+        ],
+        expected_worker_ids=["w0", "w1"],
+        win_start=2.0,
+        win_end=10.0,
+    )
+    assert agg_no_steady["cluster_rss"]["steady_sample_count"] == 0
+    assert agg_no_steady["cluster_rss"]["peak_mb"] is None
+    assert agg_no_steady["cluster_rss"]["avg_mb"] is None
+    assert agg_no_steady["cluster_rss"]["all_peak_mb"] == 240.0
+
+    # Strict half-open [win_start, win_end) boundary: sample at ts == win_end excluded!
+    sync_bnd = aggregate_synchronized_peaks(
+        [(1.0, {"w0": 1, "w1": 2}), (10.0, {"w0": 99, "w1": 99})],
+        expected_worker_ids=["w0", "w1"],
+        win_start=0.0,
+        win_end=10.0,
+    )
+    assert sync_bnd["complete_ticks"] == 1
+    assert sync_bnd["cluster_peak"] == 3.0
+
+    # 5. Missing expected_reset_seqs entry MUST NOT skip reset_seq check!
+    val_missing_seq = validate_worker_snapshots(
+        expected_workers=roster,
+        snapshots_by_worker={"w0": t0, "w1": t1},
+        expected_accounting_mode="shared",
+        expected_reset_seqs={"w0": 1},
+        stage="window",
+    )
+    assert val_missing_seq["valid"] is False
+    assert "window:missing_expected_reset_seq:w1" in val_missing_seq["reasons"]
+
+    # 6. Sticky identity error in _wait_backend_drain_cluster: earlier wrong PID NOT masked by later clean poll!
+    from benchmark.streaming.run import _wait_backend_drain_cluster
+
+    t0_drain = {
+        **t0,
+        "worker": {**t0["worker"], "reset_seq": 1},
+        "upstream_http": {"acquired": 0},
+    }
+    t1_drain = {
+        **t1,
+        "worker": {**t1["worker"], "reset_seq": 1},
+        "upstream_http": {"acquired": 0},
+    }
+
+    class _FlakyPidCluster:
+        def __init__(self) -> None:
+            self.workers = [
+                type("W", (), {"worker_id": "w0", "pid": 2001})(),
+                type("W", (), {"worker_id": "w1", "pid": 2002})(),
+            ]
+            self.calls = 0
+
+        def expected_roster(self) -> list[dict[str, Any]]:
+            return roster
+
+        def progress_all(
+            self, phase: str = "drain"
+        ) -> tuple[dict[str, Any], dict[str, str], float]:
+            self.calls += 1
+            bad_pid = 9999 if self.calls == 1 else 2002
+            return (
+                {
+                    "w0": {
+                        "worker_id": "w0",
+                        "pid": 2001,
+                        "generation": 1,
+                        "accounting_mode": "shared",
+                        "reserved": 0,
+                        "logs": {"finished": True},
+                        "ledgers": [{"finished": True, "confirmed": True}],
+                    },
+                    "w1": {
+                        "worker_id": "w1",
+                        "pid": bad_pid,
+                        "generation": 1,
+                        "accounting_mode": "shared",
+                        "reserved": 0,
+                        "logs": {"finished": True},
+                        "ledgers": [{"finished": True, "confirmed": True}],
+                    },
+                },
+                {},
+                0.1,
+            )
+
+        def telemetry_all(self) -> tuple[dict[str, Any], dict[str, str], float]:
+            return ({"w0": t0_drain, "w1": t1_drain}, {}, 0.1)
+
+    import benchmark.streaming.run as st_mod
+
+    orig_st_http = st_mod.harness._http_json
+    try:
+        st_mod.harness._http_json = lambda _u, **kw: {"active_streams": 0}
+        _, _, _, _, timed_out, drain_errs = _wait_backend_drain_cluster(
+            _FlakyPidCluster(),
+            "http://127.0.0.1:1",
+            expected_accounting_mode="shared",
+            expected_config_version="v1",
+            expected_reset_seqs={"w0": 1, "w1": 1},
+            timeout_sec=2.0,
+        )
+        assert timed_out is False
+        assert any("worker_pid_mismatch:w1(expected=2002,got=9999)" in e for e in drain_errs)
+    finally:
+        st_mod.harness._http_json = orig_st_http

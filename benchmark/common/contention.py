@@ -137,12 +137,17 @@ def matches_expected_429(
 def compute_interval_overlap(
     events: Sequence[Mapping[str, Any]],
     request_worker_map: Mapping[str, tuple[str, int]],
+    *,
+    holder_bids: Sequence[str] | None = None,
+    challenge_sent_unix_us: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact sweep-line overlap count and simultaneous distinct-PID overlap from Mock events."""
+    """Compute sweep-line overlap, N-way simultaneous holder overlap, and challenge-in-hold proof."""
     sweep: list[tuple[int, int, str, int | None]] = []
     admitted_by_worker: Counter[str] = Counter()
     admitted_pids: set[int] = set()
     event_count = 0
+    holder_set = set(holder_bids) if holder_bids is not None else None
+    holder_intervals: list[tuple[int, int, str, int]] = []
 
     for ev in events:
         if not isinstance(ev, Mapping):
@@ -161,6 +166,8 @@ def compute_interval_overlap(
         admitted_pids.add(pid)
         sweep.append((start_us, 1, wid, pid))
         sweep.append((end_us, -1, wid, pid))
+        if holder_set is None or bid in holder_set:
+            holder_intervals.append((start_us, end_us, wid, pid))
 
     sweep.sort(key=lambda item: (item[0], item[1]))
     cur_count = 0
@@ -179,12 +186,48 @@ def compute_interval_overlap(
         if len(cur_pid_counts) > max_distinct_pids:
             max_distinct_pids = len(cur_pid_counts)
 
+    expected_holders = len(holder_set) if holder_set is not None else len(holder_intervals)
+    holder_overlap_start_us: int | None = None
+    holder_overlap_end_us: int | None = None
+    all_holders_overlap_us: int | None = None
+    all_holders_simultaneous: bool | None = None
+    if expected_holders > 0:
+        if len(holder_intervals) == expected_holders:
+            holder_overlap_start_us = max(s for s, _, _, _ in holder_intervals)
+            holder_overlap_end_us = min(e for _, e, _, _ in holder_intervals)
+            all_holders_overlap_us = holder_overlap_end_us - holder_overlap_start_us
+            all_holders_simultaneous = holder_overlap_start_us < holder_overlap_end_us
+        else:
+            all_holders_simultaneous = False
+
+    challenges_during_hold_overlap: bool | None = None
+    if challenge_sent_unix_us is not None:
+        if (
+            all_holders_simultaneous is True
+            and holder_overlap_start_us is not None
+            and holder_overlap_end_us is not None
+            and len(challenge_sent_unix_us) > 0
+        ):
+            challenges_during_hold_overlap = all(
+                holder_overlap_start_us <= int(ts) <= holder_overlap_end_us
+                for ts in challenge_sent_unix_us
+            )
+        else:
+            challenges_during_hold_overlap = False
+
     return {
         "matched_events": event_count,
         "max_overlap_count": max_overlap,
         "max_overlap_distinct_pids": max_distinct_pids,
         "admitted_distinct_pids": sorted(admitted_pids),
         "admitted_by_worker": dict(sorted(admitted_by_worker.items())),
+        "expected_holders": expected_holders,
+        "matched_holders": len(holder_intervals),
+        "all_holders_simultaneous": all_holders_simultaneous,
+        "all_holders_overlap_us": all_holders_overlap_us,
+        "holder_overlap_start_us": holder_overlap_start_us,
+        "holder_overlap_end_us": holder_overlap_end_us,
+        "challenges_during_hold_overlap": challenges_during_hold_overlap,
     }
 
 
@@ -257,12 +300,17 @@ def audit_contention_wave(
         issues["duplicate_worker_write"] += len(worker_attr["duplicate_worker_writes"])
     if worker_attr.get("duplicate_worker_cancels"):
         issues["duplicate_worker_cancel"] += len(worker_attr["duplicate_worker_cancels"])
+    unattr_raw = sample_map.get("unattributed_charges")
+    if isinstance(unattr_raw, int) and not isinstance(unattr_raw, bool) and unattr_raw > 0:
+        issues["unattributed_charges"] += unattr_raw
 
     expected_counts: Counter[tuple[str, str]] = Counter()
     expected_amounts: Counter[tuple[str, str]] = Counter()
     per_worker_admitted: Counter[str] = Counter()
     per_worker_rejected_429: Counter[str] = Counter()
     seen_bids: set[str] = set()
+    consumed_writes: set[str] = set()
+    consumed_charge_bids: set[str] = set()
     wrong_429_samples: list[dict[str, Any]] = []
 
     for r in replies:
@@ -278,6 +326,7 @@ def audit_contention_wave(
         evs = mock_by_bid.pop(bid, [])
         lrows = logs_by_bid.pop(bid, [])
         obs_charges = charges_map.get(bid) or []
+        consumed_charge_bids.add(bid)
         mapped_rids = id_map.get(bid) or []
         entity = entity_by_bid.get(bid)
 
@@ -293,6 +342,7 @@ def audit_contention_wave(
             elif int(evs[0].get("status", 0)) != 200 or evs[0].get("outcome") != "ok":
                 issues["admitted_upstream_status"] += 1
 
+            logged_rid: str | None = None
             if len(lrows) != 1:
                 issues["admitted_missing_or_dup_log"] += 1
             else:
@@ -303,17 +353,28 @@ def audit_contention_wave(
                     issues["admitted_log_cost_mismatch"] += 1
                 if entity is not None:
                     uid, kid, proj = entity
+                    col_kid = row.get("col_key_id")
+                    col_proj = row.get("col_project_id")
                     if (
                         str(row.get("user_id") or "") != uid
                         or str(row.get("kid") or "") != str(kid)
                         or (proj and str(row.get("project_id") or "") != proj)
+                        or ("col_key_id" in row and (col_kid is None or str(col_kid) != str(kid)))
+                        or (
+                            proj
+                            and "col_project_id" in row
+                            and (col_proj is None or str(col_proj) != proj)
+                        )
                     ):
                         issues["admitted_log_identity_mismatch"] += 1
                 rid = str(row.get("request_id") or "")
+                logged_rid = rid or None
                 if not rid or rid not in writes_map:
                     issues["admitted_missing_write_ack"] += 1
-                elif write_worker_by_rid.get(rid) and write_worker_by_rid.get(rid) != wid:
-                    issues["admitted_write_worker_mismatch"] += 1
+                else:
+                    consumed_writes.add(rid)
+                    if write_worker_by_rid.get(rid) and write_worker_by_rid.get(rid) != wid:
+                        issues["admitted_write_worker_mismatch"] += 1
                 if mapped_rids and rid not in mapped_rids:
                     issues["admitted_request_id_mismatch"] += 1
 
@@ -338,8 +399,16 @@ def audit_contention_wave(
                         issues["admitted_charge_identity_mismatch"] += 1
                     if proj and str(ch.get("project_id") or "") != proj:
                         issues["admitted_charge_identity_mismatch"] += 1
+                    if ch.get("worker_id") is not None and str(ch.get("worker_id")) != wid:
+                        issues["admitted_charge_worker_mismatch"] += 1
                     if wpid is not None and ch.get("worker_pid") not in (None, wpid):
                         issues["admitted_charge_pid_mismatch"] += 1
+                    ch_rid = ch.get("request_id")
+                    if ch_rid is not None and (
+                        (logged_rid is not None and str(ch_rid) != logged_rid)
+                        or (mapped_rids and str(ch_rid) not in mapped_rids)
+                    ):
+                        issues["admitted_charge_request_id_mismatch"] += 1
             charge_ws = set(charge_workers_by_cid.get(bid) or ())
             if charge_ws and charge_ws != {wid}:
                 issues["admitted_charge_worker_mismatch"] += 1
@@ -385,9 +454,32 @@ def audit_contention_wave(
                 issues["rejected_reached_upstream"] += len(evs)
             if obs_charges:
                 issues["rejected_charged"] += len(obs_charges)
+            if len(lrows) > 1:
+                issues["duplicate_rejection_log"] += len(lrows) - 1
             for row in lrows:
                 if int(row.get("status_code") or 0) != 429 or int(row.get("amount") or 0) != 0:
                     issues["rejected_billed_or_wrong_log_status"] += 1
+                if entity is not None:
+                    uid, kid, proj = entity
+                    col_kid = row.get("col_key_id")
+                    col_proj = row.get("col_project_id")
+                    if (
+                        str(row.get("user_id") or "") != uid
+                        or str(row.get("kid") or "") != str(kid)
+                        or (proj and str(row.get("project_id") or "") != proj)
+                        or ("col_key_id" in row and (col_kid is None or str(col_kid) != str(kid)))
+                        or (
+                            proj
+                            and "col_project_id" in row
+                            and (col_proj is None or str(col_proj) != proj)
+                        )
+                    ):
+                        issues["rejected_log_identity_mismatch"] += 1
+                rid = str(row.get("request_id") or "")
+                if rid and rid in writes_map:
+                    consumed_writes.add(rid)
+                    if write_worker_by_rid.get(rid) and write_worker_by_rid.get(rid) != wid:
+                        issues["rejected_write_worker_mismatch"] += 1
         else:
             issues["unexpected_http_status"] += 1
             if evs:
@@ -403,6 +495,16 @@ def audit_contention_wave(
             issues["unexpected_billed_log"] += len(leftover_rows)
         elif leftover_bid:
             issues["unexpected_log_row"] += len(leftover_rows)
+    for extra_rid in writes_map:
+        if str(extra_rid) not in consumed_writes:
+            issues["unexpected_write"] += 1
+    for extra_cid, extra_ch_list in charges_map.items():
+        if (
+            str(extra_cid) not in consumed_charge_bids
+            and isinstance(extra_ch_list, list)
+            and extra_ch_list
+        ):
+            issues["unexpected_charge"] += len(extra_ch_list)
 
     # Exact DB counter delta check across user, key, and project day/month scopes.
     observed_deltas: dict[tuple[str, str], tuple[int, int]] = {}
@@ -443,6 +545,292 @@ def audit_contention_wave(
     }
 
 
+def audit_disconnect_wave(
+    *,
+    worker_id: str,
+    worker_pid: int,
+    hold_bench_id: str,
+    blocked_bench_id: str,
+    entity: tuple[str, int, str],
+    inflight_block_reply: Mapping[str, Any],
+    frames_before_cancel: int,
+    mock_drained: Mapping[str, Any],
+    logs: Sequence[Mapping[str, Any]],
+    samples: Mapping[str, Any] | None,
+    before_counters: Mapping[tuple[str, ...], tuple[int, int]],
+    after_counters: Mapping[tuple[str, ...], tuple[int, int]],
+    reservations_after: int,
+    settled_ok: bool,
+    probe_validation_errors: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Reconcile a mid-stream disconnect wave strictly by hold/blocked bench_id and worker PID."""
+    issues: Counter[str] = Counter()
+    uid, kid, proj = entity
+    for err in probe_validation_errors:
+        issues[f"probe:{err}"] += 1
+    if not settled_ok:
+        issues["disconnect_settle_failed"] += 1
+    if reservations_after != 0:
+        issues["disconnect_leaked_reservations"] += reservations_after
+    if frames_before_cancel < 2:
+        issues["insufficient_frames_before_cancel"] += 1
+
+    # 1. Verify blocked same-PID challenger got exact 429 on this worker/PID.
+    if not matches_expected_429(
+        inflight_block_reply,
+        expected_code="concurrency_limit_exceeded",
+        expected_scope="user",
+    ):
+        issues["inflight_cap1_not_enforced"] += 1
+    if inflight_block_reply.get("worker_id") not in (None, worker_id):
+        issues["inflight_block_worker_mismatch"] += 1
+    if inflight_block_reply.get("worker_pid") not in (None, worker_pid):
+        issues["inflight_block_pid_mismatch"] += 1
+
+    # 2. Verify Mock drained state & per-ID upstream events (never global counts alone).
+    mock_active = mock_drained.get("active_streams")
+    if not isinstance(mock_active, int) or isinstance(mock_active, bool) or mock_active != 0:
+        issues["mock_active_missing_or_nonzero"] += 1
+    mock_disc_cnt = mock_drained.get("client_disconnects")
+    if not isinstance(mock_disc_cnt, int) or isinstance(mock_disc_cnt, bool) or mock_disc_cnt < 1:
+        issues["missing_mock_disconnect"] += 1
+
+    mock_events = mock_drained.get("events")
+    if not isinstance(mock_events, (list, tuple)):
+        issues["missing_mock_events"] += 1
+        mock_events = []
+    mock_by_bid: dict[str, list[Mapping[str, Any]]] = {}
+    for ev in mock_events:
+        if isinstance(ev, Mapping):
+            mock_by_bid.setdefault(str(ev.get("bench_id") or ""), []).append(ev)
+
+    hold_evs = mock_by_bid.pop(hold_bench_id, [])
+    block_evs = mock_by_bid.pop(blocked_bench_id, [])
+    if len(hold_evs) != 1:
+        issues["hold_upstream_event_count"] += 1
+    else:
+        hev = hold_evs[0]
+        outcome = str(hev.get("outcome") or "")
+        frames_sent = hev.get("frames_sent")
+        if outcome == "ok" and not hev.get("disconnected"):
+            issues["hold_upstream_not_disconnected"] += 1
+        if isinstance(frames_sent, int) and frames_sent < 1:
+            issues["hold_upstream_zero_frames"] += 1
+    if block_evs:
+        issues["blocked_reached_upstream"] += len(block_evs)
+    if mock_by_bid:
+        issues["unexpected_upstream_attempt"] += sum(len(v) for v in mock_by_bid.values())
+
+    # 3. Verify probe evidence (cancelled, request_id_map, writes, charges, PID & worker_id).
+    sample_map = dict(samples or {})
+    writes_map = sample_map.get("writes") if isinstance(sample_map.get("writes"), Mapping) else {}
+    charges_map = (
+        sample_map.get("charges") if isinstance(sample_map.get("charges"), Mapping) else {}
+    )
+    id_map = (
+        sample_map.get("request_id_map")
+        if isinstance(sample_map.get("request_id_map"), Mapping)
+        else {}
+    )
+    cancelled_map = (
+        sample_map.get("cancelled") if isinstance(sample_map.get("cancelled"), Mapping) else {}
+    )
+    worker_attr = (
+        sample_map.get("worker_attribution")
+        if isinstance(sample_map.get("worker_attribution"), Mapping)
+        else {}
+    )
+    write_worker_by_rid = (
+        worker_attr.get("write_worker_by_rid")
+        if isinstance(worker_attr.get("write_worker_by_rid"), Mapping)
+        else {}
+    )
+    map_workers_by_cid = (
+        worker_attr.get("map_workers_by_cid")
+        if isinstance(worker_attr.get("map_workers_by_cid"), Mapping)
+        else {}
+    )
+    charge_workers_by_cid = (
+        worker_attr.get("charge_workers_by_cid")
+        if isinstance(worker_attr.get("charge_workers_by_cid"), Mapping)
+        else {}
+    )
+    cancel_workers_by_cid = (
+        worker_attr.get("cancel_workers_by_cid")
+        if isinstance(worker_attr.get("cancel_workers_by_cid"), Mapping)
+        else {}
+    )
+    unattr_raw = sample_map.get("unattributed_charges")
+    if isinstance(unattr_raw, int) and not isinstance(unattr_raw, bool) and unattr_raw > 0:
+        issues["unattributed_charges"] += unattr_raw
+    if worker_attr.get("duplicate_worker_writes"):
+        issues["duplicate_worker_write"] += len(worker_attr["duplicate_worker_writes"])
+    if worker_attr.get("duplicate_worker_cancels"):
+        issues["duplicate_worker_cancel"] += len(worker_attr["duplicate_worker_cancels"])
+
+    cancel_rec = cancelled_map.get(hold_bench_id)
+    if not isinstance(cancel_rec, Mapping):
+        issues["missing_cancel_evidence"] += 1
+    else:
+        if int(cancel_rec.get("status") or 0) != 499:
+            issues["cancel_wrong_status"] += 1
+        if cancel_rec.get("estimated") is not True:
+            issues["cancel_not_estimated"] += 1
+        if cancel_rec.get("worker_id") != worker_id:
+            issues["cancel_worker_mismatch"] += 1
+        if cancel_rec.get("worker_pid") != worker_pid:
+            issues["cancel_pid_mismatch"] += 1
+    cancel_ws = set(cancel_workers_by_cid.get(hold_bench_id) or ())
+    if cancel_ws != {worker_id}:
+        issues["cancel_attr_worker_mismatch"] += 1
+    if blocked_bench_id in cancelled_map:
+        issues["blocked_unexpected_cancel"] += 1
+    for extra_cancel_cid in cancelled_map:
+        if str(extra_cancel_cid) != hold_bench_id:
+            issues["unexpected_cancel_evidence"] += 1
+
+    mapped_rids = id_map.get(hold_bench_id) or []
+    if not isinstance(mapped_rids, list) or len(mapped_rids) != 1:
+        issues["hold_missing_request_id_map"] += 1
+    map_ws = set(map_workers_by_cid.get(hold_bench_id) or ())
+    if map_ws != {worker_id}:
+        issues["hold_map_worker_mismatch"] += 1
+
+    # 4. Verify DB api_logs paired by bench_id, PID, request_id, user, key, project.
+    logs_by_bid: dict[str, list[Mapping[str, Any]]] = {}
+    for row in logs:
+        if isinstance(row, Mapping):
+            logs_by_bid.setdefault(str(row.get("client") or ""), []).append(row)
+    hold_logs = logs_by_bid.pop(hold_bench_id, [])
+    block_logs = logs_by_bid.pop(blocked_bench_id, [])
+    if logs_by_bid:
+        issues["unexpected_log_row"] += sum(len(v) for v in logs_by_bid.values())
+
+    consumed_writes: set[str] = set()
+    hold_amount = 0
+    hold_rid: str | None = None
+    if len(hold_logs) != 1:
+        issues["hold_missing_or_dup_log"] += 1
+    else:
+        row = hold_logs[0]
+        if int(row.get("status_code") or 0) != 499:
+            issues["hold_log_wrong_status"] += 1
+        if row.get("estimated") is not True:
+            issues["hold_log_not_estimated"] += 1
+        hold_amount = int(row.get("amount") or 0)
+        if hold_amount <= 0:
+            issues["hold_log_nonpositive_amount"] += 1
+        col_kid = row.get("col_key_id")
+        col_proj = row.get("col_project_id")
+        if (
+            str(row.get("user_id") or "") != uid
+            or str(row.get("kid") or "") != str(kid)
+            or (proj and str(row.get("project_id") or "") != proj)
+            or ("col_key_id" in row and (col_kid is None or str(col_kid) != str(kid)))
+            or (proj and "col_project_id" in row and (col_proj is None or str(col_proj) != proj))
+        ):
+            issues["hold_log_identity_mismatch"] += 1
+        rid = str(row.get("request_id") or "")
+        hold_rid = rid or None
+        if not rid or rid not in writes_map:
+            issues["hold_missing_write_ack"] += 1
+        else:
+            consumed_writes.add(rid)
+            if write_worker_by_rid.get(rid) != worker_id:
+                issues["hold_write_worker_mismatch"] += 1
+        if mapped_rids and rid not in mapped_rids:
+            issues["hold_request_id_mismatch"] += 1
+
+    if len(block_logs) > 1:
+        issues["blocked_duplicate_log"] += len(block_logs) - 1
+    for brow in block_logs:
+        if int(brow.get("status_code") or 0) != 429 or int(brow.get("amount") or 0) != 0:
+            issues["blocked_billed_or_wrong_log_status"] += 1
+        brid = str(brow.get("request_id") or "")
+        if brid and brid in writes_map:
+            consumed_writes.add(brid)
+            if write_worker_by_rid.get(brid) and write_worker_by_rid.get(brid) != worker_id:
+                issues["blocked_write_worker_mismatch"] += 1
+
+    for extra_rid in writes_map:
+        if str(extra_rid) not in consumed_writes:
+            issues["unexpected_write"] += 1
+
+    # 5. Verify probe charges for hold_bench_id (and zero for blocked or unknown).
+    hold_charges = charges_map.get(hold_bench_id) or []
+    block_charges = charges_map.get(blocked_bench_id) or []
+    if block_charges:
+        issues["blocked_charged"] += len(block_charges)
+    for extra_cid, extra_chs in charges_map.items():
+        if (
+            str(extra_cid) not in (hold_bench_id, blocked_bench_id)
+            and isinstance(extra_chs, list)
+            and extra_chs
+        ):
+            issues["unexpected_charge"] += len(extra_chs)
+
+    if len(hold_charges) != 1:
+        issues["hold_missing_or_dup_charge"] += 1
+    else:
+        ch = hold_charges[0]
+        if not isinstance(ch, Mapping):
+            issues["hold_charge_invalid"] += 1
+        else:
+            ch_amt = int(ch.get("amount") or 0)
+            if hold_amount > 0 and ch_amt != hold_amount:
+                issues["hold_charge_amount_mismatch"] += 1
+            if (
+                str(ch.get("user_id") or "") != uid
+                or str(ch.get("api_key_id") or "") != str(kid)
+                or (proj and str(ch.get("project_id") or "") != proj)
+            ):
+                issues["hold_charge_identity_mismatch"] += 1
+            if ch.get("worker_id") != worker_id:
+                issues["hold_charge_worker_mismatch"] += 1
+            if ch.get("worker_pid") != worker_pid:
+                issues["hold_charge_pid_mismatch"] += 1
+            ch_rid = ch.get("request_id")
+            if ch_rid is not None and hold_rid is not None and str(ch_rid) != hold_rid:
+                issues["hold_charge_request_id_mismatch"] += 1
+    charge_ws = set(charge_workers_by_cid.get(hold_bench_id) or ())
+    if charge_ws != {worker_id}:
+        issues["hold_charge_attr_worker_mismatch"] += 1
+
+    # 6. Exact DB counter delta match across user, key, and applicable project day/month scopes.
+    observed_deltas: dict[tuple[str, str], tuple[int, int]] = {}
+    for k in before_counters.keys() | after_counters.keys():
+        n1, c1 = after_counters.get(k, (0, 0))
+        n0, c0 = before_counters.get(k, (0, 0))
+        dn, dc = n1 - n0, c1 - c0
+        if dn < 0 or dc < 0:
+            issues["negative_counter_delta"] += 1
+        if dn != 0 or dc != 0:
+            observed_deltas[(k[0], k[1])] = (dn, dc)
+
+    expected_deltas: dict[tuple[str, str], tuple[int, int]] = {}
+    if hold_amount > 0:
+        expected_deltas[("user", uid)] = (1, hold_amount)
+        expected_deltas[("key", str(kid))] = (1, hold_amount)
+        if proj:
+            expected_deltas[("scope", f"{proj}d:")] = (1, hold_amount)
+            expected_deltas[("scope", f"{proj}m:")] = (1, hold_amount)
+    for k in observed_deltas.keys() | expected_deltas.keys():
+        if observed_deltas.get(k, (0, 0)) != expected_deltas.get(k, (0, 0)):
+            issues[f"{k[0]}_counter_mismatch"] += 1
+
+    return {
+        "passed": len(issues) == 0,
+        "issues": dict(issues),
+        "worker_id": worker_id,
+        "worker_pid": worker_pid,
+        "hold_bench_id": hold_bench_id,
+        "blocked_bench_id": blocked_bench_id,
+        "hold_billed_micro_usd": hold_amount,
+        "observed_deltas": {f"{k[0]}:{k[1]}": list(v) for k, v in sorted(observed_deltas.items())},
+        "reservations_after": reservations_after,
+    }
+
+
 def evaluate_shared_budget_case(
     *,
     name: str,
@@ -463,6 +851,7 @@ def evaluate_shared_budget_case(
     reacquire_settled_ok: bool = True,
     reacquire_reservations_after: int = 0,
     expected_worker_ids: Sequence[str] | None = None,
+    barrier: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a multi-worker user/project/key budget contention scenario with strict evidence."""
     status_counts = Counter(int(r.get("status", 0)) for r in replies)
@@ -519,6 +908,14 @@ def evaluate_shared_budget_case(
     if reacquire_audit is not None and not reacquire_audit.get("passed"):
         issues["reacquire_audit_failed"] = dict(reacquire_audit.get("issues") or {})
 
+    if barrier is not None:
+        if barrier.get("reached") is not True:
+            issues["holder_barrier_not_reached"] = dict(barrier)
+        if accounting_mode == "shared":
+            obs_res = barrier.get("observed_db_reservations")
+            if not isinstance(obs_res, int) or obs_res < expected_global_cap:
+                issues["shared_barrier_db_reservations_insufficient"] = dict(barrier)
+
     if accounting_mode == "shared":
         scope = "global_shared_reservation"
         if admitted > expected_global_cap:
@@ -547,10 +944,15 @@ def evaluate_shared_budget_case(
                 "admitted": admitted,
             }
         if worker_count >= 2 and expected_global_cap >= 2:
-            if int(overlap.get("max_overlap_count", 0)) < 2:
+            if int(overlap.get("max_overlap_count", 0)) < expected_global_cap:
                 issues["insufficient_in_flight_overlap"] = dict(overlap)
-            if int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
+            req_pids = min(expected_global_cap, worker_count)
+            if int(overlap.get("max_overlap_distinct_pids", 0)) < req_pids:
                 issues["no_cross_pid_overlap"] = dict(overlap)
+            if overlap.get("all_holders_simultaneous") is False:
+                issues["holders_not_simultaneously_overlapping"] = dict(overlap)
+            if overlap.get("challenges_during_hold_overlap") is False:
+                issues["challenge_outside_hold_overlap"] = dict(overlap)
     else:
         # Local accounting enforces per-process cap independently on each PID.
         scope = "process_local"
@@ -581,8 +983,16 @@ def evaluate_shared_budget_case(
                 "matched_events": overlap.get("matched_events"),
                 "admitted": admitted,
             }
-        if len(exp_wids) >= 2 and int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
-            issues["no_cross_pid_overlap"] = dict(overlap)
+        expected_local_overlap = expected_global_cap * len(exp_wids)
+        if len(exp_wids) >= 2:
+            if int(overlap.get("max_overlap_count", 0)) < expected_local_overlap:
+                issues["insufficient_in_flight_overlap"] = dict(overlap)
+            if int(overlap.get("max_overlap_distinct_pids", 0)) < len(exp_wids):
+                issues["no_cross_pid_overlap"] = dict(overlap)
+            if overlap.get("all_holders_simultaneous") is False:
+                issues["holders_not_simultaneously_overlapping"] = dict(overlap)
+            if overlap.get("challenges_during_hold_overlap") is False:
+                issues["challenge_outside_hold_overlap"] = dict(overlap)
         if spent_delta_micro_usd <= 0:
             issues["zero_spent_delta"] = spent_delta_micro_usd
 
@@ -603,6 +1013,7 @@ def evaluate_shared_budget_case(
         "rejected_429": rejected_429,
         "status_counts": {str(k): v for k, v in sorted(status_counts.items())},
         "overlap": dict(overlap),
+        "barrier": dict(barrier) if barrier is not None else None,
         "spent_delta_micro_usd": spent_delta_micro_usd,
         "reservations_after": reservations_after,
         "reacquire_reservations_after": reacquire_reservations_after,
@@ -632,6 +1043,7 @@ def evaluate_process_local_concurrency_case(
     settled_ok: bool = True,
     reacquire_settled_ok: bool = True,
     reacquire_reservations_after: int = 0,
+    barrier: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a process-local user or project concurrency cap across W worker PIDs."""
     admitted_per_worker: dict[str, int] = dict.fromkeys(expected_worker_ids, 0)
@@ -678,14 +1090,25 @@ def evaluate_process_local_concurrency_case(
         if rejected_per_worker[wid] < 1:
             issues[f"missing_429_rejection:{wid}"] = rejected_per_worker[wid]
 
+    if barrier is not None and barrier.get("reached") is not True:
+        issues["holder_barrier_not_reached"] = dict(barrier)
+
     total_admitted = sum(admitted_per_worker.values())
     if int(overlap.get("matched_events", 0)) != total_admitted:
         issues["upstream_admitted_count_mismatch"] = {
             "matched_events": overlap.get("matched_events"),
             "admitted": total_admitted,
         }
-    if len(expected_worker_ids) >= 2 and int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
-        issues["no_cross_pid_overlap"] = dict(overlap)
+    expected_total_overlap = per_worker_cap * len(expected_worker_ids)
+    if len(expected_worker_ids) >= 2:
+        if int(overlap.get("max_overlap_count", 0)) < expected_total_overlap:
+            issues["insufficient_in_flight_overlap"] = dict(overlap)
+        if int(overlap.get("max_overlap_distinct_pids", 0)) < len(expected_worker_ids):
+            issues["no_cross_pid_overlap"] = dict(overlap)
+        if overlap.get("all_holders_simultaneous") is False:
+            issues["holders_not_simultaneously_overlapping"] = dict(overlap)
+        if overlap.get("challenges_during_hold_overlap") is False:
+            issues["challenge_outside_hold_overlap"] = dict(overlap)
     if reservations_after != 0:
         issues["leaked_reservations"] = reservations_after
     if reacquire_reservations_after != 0:
@@ -716,6 +1139,7 @@ def evaluate_process_local_concurrency_case(
         "admitted_per_worker": admitted_per_worker,
         "rejected_429_per_worker": rejected_per_worker,
         "overlap": dict(overlap),
+        "barrier": dict(barrier) if barrier is not None else None,
         "reservations_after": reservations_after,
         "reacquire_reservations_after": reacquire_reservations_after,
         "settled_ok": settled_ok,
@@ -760,16 +1184,11 @@ def evaluate_disconnect_slot_release_case(
             w_issues.append("inflight_block_charged")
         if not rec.get("disconnect_settled_ok"):
             w_issues.append("disconnect_settle_failed")
-        if int(rec.get("mock_disconnects", 0)) < 1:
-            w_issues.append("missing_mock_disconnect")
-        if int(rec.get("mock_active_after", -1)) != 0:
-            w_issues.append(f"mock_active_after={rec.get('mock_active_after')}")
-        if int(rec.get("disconnect_reservations_after", -1)) != 0:
-            w_issues.append(
-                f"disconnect_reservations_after={rec.get('disconnect_reservations_after')}"
-            )
-        if not rec.get("disconnect_log_verified"):
-            w_issues.append("disconnect_log_or_billing_mismatch")
+        disc_audit = rec.get("disconnect_audit")
+        if not isinstance(disc_audit, Mapping):
+            w_issues.append("missing_disconnect_audit")
+        elif not disc_audit.get("passed"):
+            w_issues.append(f"disconnect_audit_failed({dict(disc_audit.get('issues') or {})})")
         reacq = rec.get("reacquire_reply") or {}
         if int(reacq.get("status", 0)) != 200:
             w_issues.append(f"reacquire_status={reacq.get('status')}")
@@ -815,12 +1234,19 @@ async def _wait_cluster_settled(
     expected_accounting_mode: str,
     expected_config_version: str = "v1",
     expect_ledger_activity: bool = False,
+    active_billing_worker_ids: Sequence[str] | None = None,
     timeout_s: float = 20.0,
 ) -> dict[str, Any]:
     """Wait until Mock and EVERY worker PID pass strict drain, ledger, pool, and identity checks."""
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     roster = cluster.expected_roster()
+    billing_wids = (
+        list(dict.fromkeys(str(w) for w in active_billing_worker_ids))
+        if active_billing_worker_ids is not None
+        else None
+    )
+    sticky_val_errs: list[str] = []
     last_errors: list[str] = []
     last_progs: dict[str, Any] = {}
     last_tels: dict[str, Any] = {}
@@ -831,11 +1257,18 @@ async def _wait_cluster_settled(
         last_mock = await asyncio.to_thread(
             harness._http_json, f"{mock_url}/__mock__/stats", timeout=5.0
         )
-        if last_mock.get("active_streams", 0) != 0 or last_mock.get("in_flight", 0) != 0:
-            errors.append(
-                f"mock_not_idle(active={last_mock.get('active_streams')},in_flight={last_mock.get('in_flight')})"
-            )
-        else:
+        m_act = last_mock.get("active_streams")
+        m_inf = last_mock.get("in_flight")
+        if not (isinstance(m_act, int) and not isinstance(m_act, bool)):
+            errors.append("mock_missing_active_streams")
+        elif m_act != 0:
+            errors.append(f"mock_not_idle(active={m_act})")
+        if not (isinstance(m_inf, int) and not isinstance(m_inf, bool)):
+            errors.append("mock_missing_in_flight")
+        elif m_inf != 0:
+            errors.append(f"mock_not_idle(in_flight={m_inf})")
+
+        if not errors:
             last_progs, p_errs, _ = await asyncio.to_thread(cluster.progress_all, phase="drain")
             for wid, err in p_errs.items():
                 errors.append(f"progress_error:{wid}({err})")
@@ -845,6 +1278,8 @@ async def _wait_cluster_settled(
                 expected_accounting_mode=expected_accounting_mode,
                 stage="settle_progress",
             )
+            if p_val["reasons"]:
+                sticky_val_errs.extend(p_val["reasons"])
             errors.extend(p_val["reasons"])
             if not errors:
                 for w in cluster.workers:
@@ -852,12 +1287,17 @@ async def _wait_cluster_settled(
                     logs_obj = p.get("logs")
                     if not (isinstance(logs_obj, dict) and logs_obj.get("finished") is True):
                         errors.append(f"logs_not_finished:{w.worker_id}")
-                    if p.get("reserved") != 0:
-                        errors.append(f"reserved_nonzero:{w.worker_id}={p.get('reserved')}")
+                    res_val = p.get("reserved")
+                    if not (isinstance(res_val, int) and not isinstance(res_val, bool)):
+                        errors.append(f"missing_reserved:{w.worker_id}")
+                    elif res_val != 0:
+                        errors.append(f"reserved_nonzero:{w.worker_id}={res_val}")
                     ledgers = p.get("ledgers")
                     if not isinstance(ledgers, list):
                         errors.append(f"missing_ledgers:{w.worker_id}")
                     else:
+                        if billing_wids is not None and w.worker_id in billing_wids and not ledgers:
+                            errors.append(f"missing_active_ledger:{w.worker_id}")
                         for lg in ledgers:
                             if not (
                                 isinstance(lg, dict)
@@ -865,7 +1305,7 @@ async def _wait_cluster_settled(
                                 and lg.get("confirmed") is True
                             ):
                                 errors.append(f"ledger_unconfirmed:{w.worker_id}")
-                if expect_ledger_activity:
+                if expect_ledger_activity and billing_wids is None:
                     total_ledgers = sum(
                         len((last_progs.get(w.worker_id) or {}).get("ledgers") or [])
                         for w in cluster.workers
@@ -885,32 +1325,45 @@ async def _wait_cluster_settled(
                     stage="settle_telemetry",
                     require_config_version=True,
                 )
+                if t_val["reasons"]:
+                    sticky_val_errs.extend(t_val["reasons"])
                 errors.extend(t_val["reasons"])
                 if not errors:
                     for w in cluster.workers:
                         tel = last_tels.get(w.worker_id) or {}
-                        lq = tel.get("log_queue") or {}
-                        if lq.get("qsize") != 0:
-                            errors.append(f"log_qsize_nonzero:{w.worker_id}={lq.get('qsize')}")
-                        if (
-                            int(lq.get("dropped_window", 0)) > 0
-                            or int(lq.get("failed_window", 0)) > 0
-                        ):
-                            errors.append(f"log_queue_drop_or_fail:{w.worker_id}")
+                        lq = tel.get("log_queue")
+                        if not isinstance(lq, Mapping):
+                            errors.append(f"missing_log_queue:{w.worker_id}")
+                        else:
+                            qsize = lq.get("qsize")
+                            if not (isinstance(qsize, int) and not isinstance(qsize, bool)):
+                                errors.append(f"missing_log_qsize:{w.worker_id}")
+                            elif qsize != 0:
+                                errors.append(f"log_qsize_nonzero:{w.worker_id}={qsize}")
+                            if (
+                                int(lq.get("dropped_window", 0)) > 0
+                                or int(lq.get("failed_window", 0)) > 0
+                            ):
+                                errors.append(f"log_queue_drop_or_fail:{w.worker_id}")
                         up_acq = (tel.get("upstream_http") or {}).get("acquired")
-                        if up_acq not in (0, None):
+                        if not (isinstance(up_acq, int) and not isinstance(up_acq, bool)):
+                            errors.append(f"missing_upstream_http_acquired:{w.worker_id}")
+                        elif up_acq != 0:
                             errors.append(f"upstream_http_leaked:{w.worker_id}={up_acq}")
                         req_in = ((tel.get("db_pools") or {}).get("request_pool") or {}).get(
                             "in_use"
                         )
-                        if req_in not in (0, None):
+                        if not (isinstance(req_in, int) and not isinstance(req_in, bool)):
+                            errors.append(f"missing_request_pool_in_use:{w.worker_id}")
+                        elif req_in != 0:
                             errors.append(f"request_pool_leaked:{w.worker_id}={req_in}")
 
         if not errors:
+            all_errs = list(dict.fromkeys(sticky_val_errs))
             return {
-                "settled": True,
+                "settled": len(all_errs) == 0,
                 "elapsed_s": round(time.monotonic() - t0, 4),
-                "errors": [],
+                "errors": all_errs,
                 "mock_stats": last_mock,
             }
         last_errors = errors
@@ -919,7 +1372,7 @@ async def _wait_cluster_settled(
     return {
         "settled": False,
         "elapsed_s": round(time.monotonic() - t0, 4),
-        "errors": list(dict.fromkeys(last_errors)),
+        "errors": list(dict.fromkeys([*sticky_val_errs, *last_errors])),
         "mock_stats": last_mock,
     }
 
@@ -932,20 +1385,53 @@ async def _wait_for_active_holders(
     check_db_reservations: bool = False,
     expected_db_reservations: int = 0,
     timeout_s: float = 5.0,
-) -> bool:
+) -> dict[str, Any]:
     """Wait until holders are actively held at Mock (and in DB spend_reservations when shared)."""
-    deadline = time.monotonic() + timeout_s
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    max_in_flight = 0
+    max_db_res: int | None = 0 if check_db_reservations else None
     while time.monotonic() < deadline:
         st = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/stats", timeout=2.0)
-        if int(st.get("in_flight", 0)) >= expected_in_flight:
+        inf_raw = st.get("in_flight")
+        inf = int(inf_raw) if isinstance(inf_raw, int) and not isinstance(inf_raw, bool) else 0
+        if inf > max_in_flight:
+            max_in_flight = inf
+        if inf >= expected_in_flight:
             if not check_db_reservations:
-                return True
+                return {
+                    "reached": True,
+                    "expected_in_flight": expected_in_flight,
+                    "observed_in_flight": max_in_flight,
+                    "check_db_reservations": False,
+                    "expected_db_reservations": 0,
+                    "observed_db_reservations": None,
+                    "elapsed_s": round(time.monotonic() - t0, 4),
+                }
             async with pool.acquire() as conn:
                 res_cnt = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+            if max_db_res is None or res_cnt > max_db_res:
+                max_db_res = res_cnt
             if res_cnt >= expected_db_reservations:
-                return True
+                return {
+                    "reached": True,
+                    "expected_in_flight": expected_in_flight,
+                    "observed_in_flight": max_in_flight,
+                    "check_db_reservations": True,
+                    "expected_db_reservations": expected_db_reservations,
+                    "observed_db_reservations": max_db_res,
+                    "elapsed_s": round(time.monotonic() - t0, 4),
+                }
         await asyncio.sleep(0.02)
-    return False
+    return {
+        "reached": False,
+        "expected_in_flight": expected_in_flight,
+        "observed_in_flight": max_in_flight,
+        "check_db_reservations": check_db_reservations,
+        "expected_db_reservations": expected_db_reservations,
+        "observed_db_reservations": max_db_res,
+        "elapsed_s": round(time.monotonic() - t0, 4),
+    }
 
 
 async def _fetch_logs_since(pool: asyncpg.Pool, last_log_id: int) -> list[dict[str, Any]]:
@@ -987,6 +1473,7 @@ async def _send_chat_request(
     }
     if stream:
         body["stream_options"] = {"include_usage": True}
+    sent_unix_us = time.time_ns() // 1000
     try:
         async with session.post(
             f"{worker_url}/v1/chat/completions",
@@ -1004,6 +1491,7 @@ async def _send_chat_request(
                 "bench_id": bench_id,
                 "worker_id": worker_id,
                 "worker_pid": worker_pid,
+                "sent_unix_us": sent_unix_us,
                 "status": resp.status,
                 "parsed_429": parsed_429,
                 "body_snippet": raw[:240] if resp.status != 200 else "",
@@ -1013,6 +1501,7 @@ async def _send_chat_request(
             "bench_id": bench_id,
             "worker_id": worker_id,
             "worker_pid": worker_pid,
+            "sent_unix_us": sent_unix_us,
             "status": -1,
             "error": repr(exc),
         }
@@ -1059,11 +1548,17 @@ async def _run_and_audit_reacquire(
                 if int(await conn.fetchval("SELECT count(*) FROM spend_reservations")) == 0:
                     break
             await asyncio.sleep(0.01)
+    active_billing_wids = [
+        str(r["worker_id"])
+        for r in replies
+        if int(r.get("status", 0)) == 200 and r.get("worker_id")
+    ]
     settle = await _wait_cluster_settled(
         cluster,
         mock_url,
         expected_accounting_mode=accounting_mode,
         expect_ledger_activity=True,
+        active_billing_worker_ids=active_billing_wids,
     )
     drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
     s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
@@ -1246,8 +1741,10 @@ async def _exercise_contention_cases(
         # Phase A: Launch deterministic holders pinned across distinct PIDs and wait until all
         # holders are actively held at Mock (and in DB spend_reservations for shared mode).
         holder_tasks = []
+        holder_bids: list[str] = []
         for idx, (w, raw_key, entity) in enumerate(holder_plan):
             bid = f"cont-{case_name}-h{idx}"
+            holder_bids.append(bid)
             req_map[bid] = (w.worker_id, w.pid)
             entity_by_bid[bid] = entity
             holder_tasks.append(
@@ -1263,7 +1760,7 @@ async def _exercise_contention_cases(
                     )
                 )
             )
-        await _wait_for_active_holders(
+        barrier_info = await _wait_for_active_holders(
             mock_url=mock_url,
             pool=pool,
             expected_in_flight=len(holder_plan),
@@ -1274,8 +1771,10 @@ async def _exercise_contention_cases(
 
         # Phase B: Fire challengers across ALL worker PIDs while holders hold overlapping slots.
         challenger_tasks = []
+        challenger_bids: list[str] = []
         for idx, (w, raw_key, entity) in enumerate(challenger_plan):
             bid = f"cont-{case_name}-c{idx}"
+            challenger_bids.append(bid)
             req_map[bid] = (w.worker_id, w.pid)
             entity_by_bid[bid] = entity
             challenger_tasks.append(
@@ -1292,11 +1791,17 @@ async def _exercise_contention_cases(
             )
 
         replies = list(await asyncio.gather(*holder_tasks, *challenger_tasks))
+        billing_wids = [
+            str(r["worker_id"])
+            for r in replies
+            if int(r.get("status", 0)) == 200 and r.get("worker_id")
+        ]
         settle = await _wait_cluster_settled(
             cluster,
             mock_url,
             expected_accounting_mode=accounting_mode,
             expect_ledger_activity=True,
+            active_billing_worker_ids=billing_wids,
         )
         drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
         s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
@@ -1311,7 +1816,18 @@ async def _exercise_contention_cases(
             after_c = await snapshot_counters(conn, bucketed=False)
             res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
 
-        overlap = compute_interval_overlap(drained.get("events") or [], req_map)
+        challenger_bid_set = set(challenger_bids)
+        challenge_ts = [
+            int(r["sent_unix_us"])
+            for r in replies
+            if r.get("bench_id") in challenger_bid_set and isinstance(r.get("sent_unix_us"), int)
+        ]
+        overlap = compute_interval_overlap(
+            drained.get("events") or [],
+            req_map,
+            holder_bids=holder_bids,
+            challenge_sent_unix_us=challenge_ts,
+        )
         spent_delta = (
             after_c.get(spent_counter_key, (0, 0))[1] - before_c.get(spent_counter_key, (0, 0))[1]
         )
@@ -1358,6 +1874,7 @@ async def _exercise_contention_cases(
             reacquire_settled_ok=reacq_settled,
             reacquire_reservations_after=reacq_res_after,
             expected_worker_ids=expected_wids,
+            barrier=barrier_info,
         )
 
     results: dict[str, Any] = {}
@@ -1540,8 +2057,10 @@ async def _exercise_contention_cases(
                 req_map: dict[str, tuple[str, int]] = {}
                 entity_by_bid: dict[str, tuple[str, int, str]] = {}
                 h_tasks = []
+                h_bids: list[str] = []
                 for idx, (w, raw_key, entity) in enumerate(holder_plan):
                     bid = f"cont-{case_name}-h{idx}"
+                    h_bids.append(bid)
                     req_map[bid] = (w.worker_id, w.pid)
                     entity_by_bid[bid] = entity
                     h_tasks.append(
@@ -1557,7 +2076,7 @@ async def _exercise_contention_cases(
                             )
                         )
                     )
-                await _wait_for_active_holders(
+                barrier_info = await _wait_for_active_holders(
                     mock_url=mock_url,
                     pool=pool,
                     expected_in_flight=len(holder_plan),
@@ -1565,8 +2084,10 @@ async def _exercise_contention_cases(
                     timeout_s=5.0,
                 )
                 c_tasks = []
+                c_bids: list[str] = []
                 for idx, (w, raw_key, entity) in enumerate(challenger_plan):
                     bid = f"cont-{case_name}-c{idx}"
+                    c_bids.append(bid)
                     req_map[bid] = (w.worker_id, w.pid)
                     entity_by_bid[bid] = entity
                     c_tasks.append(
@@ -1582,11 +2103,17 @@ async def _exercise_contention_cases(
                         )
                     )
                 replies = list(await asyncio.gather(*h_tasks, *c_tasks))
+                billing_wids = [
+                    str(r["worker_id"])
+                    for r in replies
+                    if int(r.get("status", 0)) == 200 and r.get("worker_id")
+                ]
                 settle = await _wait_cluster_settled(
                     cluster,
                     mock_url,
                     expected_accounting_mode=accounting_mode,
                     expect_ledger_activity=True,
+                    active_billing_worker_ids=billing_wids,
                 )
                 drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
                 s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
@@ -1604,7 +2131,18 @@ async def _exercise_contention_cases(
                     after_c = await snapshot_counters(conn, bucketed=False)
                     res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
 
-                overlap = compute_interval_overlap(drained.get("events") or [], req_map)
+                c_bid_set = set(c_bids)
+                c_ts = [
+                    int(r["sent_unix_us"])
+                    for r in replies
+                    if r.get("bench_id") in c_bid_set and isinstance(r.get("sent_unix_us"), int)
+                ]
+                overlap = compute_interval_overlap(
+                    drained.get("events") or [],
+                    req_map,
+                    holder_bids=h_bids,
+                    challenge_sent_unix_us=c_ts,
+                )
                 wave_audit = audit_contention_wave(
                     replies=replies,
                     mock_events=drained.get("events") or [],
@@ -1645,6 +2183,7 @@ async def _exercise_contention_cases(
                     settled_ok=bool(settle["settled"]),
                     reacquire_settled_ok=reacq_settled,
                     reacquire_reservations_after=reacq_res_after,
+                    barrier=barrier_info,
                 )
 
             # 4. User concurrency cap=2 per worker
@@ -1782,6 +2321,7 @@ async def _exercise_contention_cases(
                     mock_url,
                     expected_accounting_mode=accounting_mode,
                     expect_ledger_activity=True,
+                    active_billing_worker_ids=[w.worker_id],
                 )
                 drained_disc = await asyncio.to_thread(
                     harness._http_json, f"{mock_url}/__mock__/drain"
@@ -1792,6 +2332,10 @@ async def _exercise_contention_cases(
                     expected_workers=cluster.expected_roster(),
                     expected_accounting_mode=accounting_mode,
                 )
+                all_disc_probe_errs = [
+                    *(f"samples_err:{k}({v})" for k, v in s_errs.items()),
+                    *probe_errs,
+                ]
                 logs_disc = await _fetch_logs_since(pool, last_id)
                 async with pool.acquire() as conn:
                     after_c = await snapshot_counters(conn, bucketed=False)
@@ -1802,30 +2346,22 @@ async def _exercise_contention_cases(
                 mock_evs_disc = drained_disc.get("events") or []
                 block_evs = [e for e in mock_evs_disc if e.get("bench_id") == bid_blocked]
                 block_charges = (merged_disc.get("charges") or {}).get(bid_blocked) or []
-                hold_logs = [row for row in logs_disc if row.get("client") == bid_hold]
-                user_delta = (
-                    after_c.get(("user", dc_uid), (0, 0))[1]
-                    - before_c.get(("user", dc_uid), (0, 0))[1]
-                )
-                key_delta = (
-                    after_c.get(("key", str(dc_kid)), (0, 0))[1]
-                    - before_c.get(("key", str(dc_kid)), (0, 0))[1]
-                )
-                hold_attr_ws = set(
-                    (
-                        (merged_disc.get("worker_attribution") or {}).get("cancel_workers_by_cid")
-                        or {}
-                    ).get(bid_hold, [])
-                )
-                disc_log_ok = (
-                    not s_errs
-                    and not probe_errs
-                    and len(hold_logs) == 1
-                    and int(hold_logs[0].get("status_code") or 0) == 499
-                    and bool(hold_logs[0].get("estimated")) is True
-                    and int(hold_logs[0].get("amount") or 0) > 0
-                    and int(hold_logs[0].get("amount") or 0) == user_delta == key_delta
-                    and (not hold_attr_ws or hold_attr_ws == {w.worker_id})
+                disc_audit = audit_disconnect_wave(
+                    worker_id=w.worker_id,
+                    worker_pid=w.pid,
+                    hold_bench_id=bid_hold,
+                    blocked_bench_id=bid_blocked,
+                    entity=dc_entity,
+                    inflight_block_reply=inflight_block_reply,
+                    frames_before_cancel=frames_seen,
+                    mock_drained=drained_disc,
+                    logs=logs_disc,
+                    samples=merged_disc,
+                    before_counters=before_c,
+                    after_counters=after_c,
+                    reservations_after=disc_res_after,
+                    settled_ok=bool(disc_settle["settled"]),
+                    probe_validation_errors=all_disc_probe_errs,
                 )
 
                 # Step 2: Re-acquire slot on the SAME PID w + full audit.
@@ -1870,8 +2406,8 @@ async def _exercise_contention_cases(
                         "mock_disconnects": int(drained_disc.get("client_disconnects", 0)),
                         "mock_active_after": int(drained_disc.get("active_streams", -1)),
                         "disconnect_reservations_after": disc_res_after,
-                        "disconnect_log_verified": disc_log_ok,
-                        "disconnect_billed_micro_usd": user_delta,
+                        "disconnect_audit": disc_audit,
+                        "disconnect_billed_micro_usd": disc_audit["hold_billed_micro_usd"],
                         "reacquire_reply": reacq_replies[0] if reacq_replies else {},
                         "reacquire_settled_ok": reacq_settled,
                         "reacquire_reservations_after": reacq_res_after,

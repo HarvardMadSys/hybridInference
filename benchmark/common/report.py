@@ -329,6 +329,7 @@ def _validate_worker_window_durations(
     window_tolerance_pct: float = 1.0,
     barrier_skew_ms: float | None = None,
     check_mode: str = "regression",
+    require_acceptance_min_duration_s: float | None = None,
 ) -> list[str]:
     """Validate every worker's individual telemetry window duration and cross-worker alignment."""
     reasons: list[str] = []
@@ -350,8 +351,14 @@ def _validate_worker_window_durations(
         )
         if drift is not None:
             reasons.append(drift)
-        if check_mode == "acceptance" and wall_f < 3600.0:
-            reasons.append(f"target_worker_duration_s:{wid}({wall_f:.3f}<3600)")
+        if (
+            check_mode == "acceptance"
+            and require_acceptance_min_duration_s is not None
+            and wall_f < require_acceptance_min_duration_s
+        ):
+            reasons.append(
+                f"target_worker_duration_s:{wid}({wall_f:.3f}<{require_acceptance_min_duration_s:g})"
+            )
 
     if len(observed_walls) >= 2 and configured_window_s > 0:
         min_w, max_w = min(observed_walls), max(observed_walls)
@@ -773,6 +780,7 @@ def _build_worker_entries_and_cluster(
     synchronized_queue_snapshots: list[tuple[float, dict[str, int | None]]] | None = None,
     expected_reset_seqs: dict[str, int] | None = None,
     post_drain_workers_telemetry: dict[str, dict[str, Any] | None] | None = None,
+    audit: dict[str, Any] | None = None,
 ) -> tuple[
     list[dict[str, Any]], dict[str, Any], dict[str, Any], dict[str, Any], float | None, list[str]
 ]:
@@ -862,26 +870,73 @@ def _build_worker_entries_and_cluster(
             }
         )
 
-    # Compute per-worker load skew when request counts are available.
-    load_counts: dict[str, int] = {}
+    # Compute per-worker load skew across the FULL worker roster using actual handled counts.
+    # Distinguish real 0 from unknown (None); never drop idle/zero workers from skew or coverage.
+    audit_per_worker = (
+        audit.get("per_worker_evidence")
+        if isinstance(audit, dict) and isinstance(audit.get("per_worker_evidence"), dict)
+        else None
+    )
+    load_counts: dict[str, int | None] = {}
     for wid in all_wids:
-        w_load = (per_worker_load or {}).get(wid)
-        if isinstance(w_load, dict):
-            cnt = w_load.get("requests_started", w_load.get("requests"))
-            if isinstance(cnt, int):
-                load_counts[wid] = cnt
-        elif isinstance(w_load, int):
-            load_counts[wid] = w_load
+        actual_cnt: int | None = None
+        if isinstance(audit_per_worker, dict) and isinstance(audit_per_worker.get(wid), dict):
+            ev = audit_per_worker[wid]
+            obs_n = max(
+                int(ev.get("mapped_requests", 0)),
+                int(ev.get("writes", 0)),
+                int(ev.get("charges", 0)),
+                int(ev.get("cancellations", 0)),
+                int(ev.get("busy", 0)),
+            )
+            actual_cnt = obs_n
+        if actual_cnt is None:
+            w_load = (per_worker_load or {}).get(wid)
+            if isinstance(w_load, dict):
+                cnt = w_load.get("requests_started", w_load.get("requests"))
+                if isinstance(cnt, int) and not isinstance(cnt, bool):
+                    actual_cnt = cnt
+            elif isinstance(w_load, int) and not isinstance(w_load, bool):
+                actual_cnt = w_load
+        load_counts[wid] = actual_cnt
+
+    unknown_wids = [wid for wid, cnt in load_counts.items() if cnt is None]
+    known_vals = [cnt for cnt in load_counts.values() if isinstance(cnt, int)]
     skew_info: dict[str, Any] | None = None
-    if load_counts:
-        vals = list(load_counts.values())
-        avg_v = sum(vals) / len(vals)
-        skew_info = {
-            "per_worker_requests": load_counts,
-            "min": min(vals),
-            "max": max(vals),
-            "max_to_avg_ratio": round(max(vals) / avg_v, 4) if avg_v > 0 else None,
-        }
+    if load_counts and (known_vals or unknown_wids):
+        if unknown_wids:
+            skew_info = {
+                "per_worker_requests": load_counts,
+                "unknown_workers": unknown_wids,
+                "min": None,
+                "max": None,
+                "max_to_avg_ratio": None,
+            }
+        else:
+            avg_v = sum(known_vals) / len(known_vals)
+            skew_info = {
+                "per_worker_requests": load_counts,
+                "unknown_workers": [],
+                "min": min(known_vals),
+                "max": max(known_vals),
+                "max_to_avg_ratio": round(max(known_vals) / avg_v, 4) if avg_v > 0 else None,
+            }
+
+    if len(all_wids) > 1:
+        total_known = sum(known_vals)
+        idle_wids = [wid for wid in all_wids if load_counts.get(wid) == 0]
+        if not unknown_wids and total_known >= len(all_wids) and idle_wids:
+            val_reasons.append(f"multi_worker_incomplete_coverage(idle={','.join(idle_wids)})")
+        elif (
+            isinstance(audit, dict)
+            and isinstance(audit.get("worker_coverage"), dict)
+            and audit["worker_coverage"].get("all_expected_active") is False
+            and int(audit.get("client_requests", 0)) >= len(all_wids)
+        ):
+            cov_idle = audit["worker_coverage"].get("idle_workers") or []
+            val_reasons.append(
+                f"multi_worker_incomplete_coverage(idle={','.join(str(x) for x in cov_idle)})"
+            )
 
     cluster_info = dict(agg["cluster"])
     cluster_info.update(
@@ -972,6 +1027,7 @@ def build_streaming_trial_record(
             synchronized_queue_snapshots=synchronized_queue_snapshots,
             expected_reset_seqs=expected_reset_seqs,
             post_drain_workers_telemetry=post_drain_workers_telemetry,
+            audit=audit,
         )
         if not eff_telemetry:
             eff_telemetry = telemetry
@@ -1037,6 +1093,7 @@ def build_streaming_trial_record(
                 if telemetry_barrier_skew_ms is not None
                 else load.get("telemetry_barrier_skew_ms"),
                 check_mode=check_mode,
+                require_acceptance_min_duration_s=3600.0 if check_mode == "acceptance" else None,
             )
         )
         worker_val_reasons = list(dict.fromkeys(worker_val_reasons))
@@ -1237,6 +1294,7 @@ def build_throughput_trial_record(
             post_drain_workers_telemetry=workers_post_tel
             if isinstance(workers_post_tel, dict)
             else None,
+            audit=audit,
         )
         worker_val_reasons.extend(
             _validate_worker_window_durations(
@@ -1245,6 +1303,7 @@ def build_throughput_trial_record(
                 window_tolerance_pct=window_tolerance_pct,
                 barrier_skew_ms=barrier_skew_ms,
                 check_mode=check_mode,
+                require_acceptance_min_duration_s=None,
             )
         )
         worker_val_reasons = list(dict.fromkeys(worker_val_reasons))
@@ -1439,15 +1498,24 @@ def build_throughput_trial_record(
     )
     win_ms = (go_win_s or seconds) * 1000.0
     tp_queue_samples: list[int] = []
-    for pt in raw_report.get("timeline") or []:
-        if (
-            isinstance(pt, dict)
-            and pt.get("phase") != "drain"
-            and float(pt.get("elapsed_ms", 0)) < win_ms
-        ):
-            q_val = (pt.get("logs") or {}).get("queued")
-            if isinstance(q_val, int) and not isinstance(q_val, bool):
-                tp_queue_samples.append(q_val)
+    if isinstance(cluster_block, dict) and isinstance(
+        cluster_block.get("queue_depth_aligned"), dict
+    ):
+        # Multi-worker synchronized [T0, T1) complete-roster ticks only; never zero-fill or fall back.
+        for pt in cluster_block["queue_depth_aligned"].get("timeline") or []:
+            if isinstance(pt, dict) and isinstance(pt.get("total"), (int, float)):
+                tp_queue_samples.append(round(float(pt["total"])))
+    else:
+        for pt in raw_report.get("timeline") or []:
+            if (
+                isinstance(pt, dict)
+                and pt.get("phase") != "drain"
+                and pt.get("complete_roster", True) is not False
+                and 0 <= float(pt.get("elapsed_ms", 0)) < win_ms
+            ):
+                q_val = (pt.get("logs") or {}).get("queued")
+                if isinstance(q_val, int) and not isinstance(q_val, bool):
+                    tp_queue_samples.append(q_val)
     target_pass: bool | None = None
     if check_mode == "acceptance":
         has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(

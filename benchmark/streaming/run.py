@@ -877,6 +877,7 @@ def _wait_backend_drain_cluster(
     last_tels: dict[str, dict[str, Any] | None] = {}
     roster = cluster.expected_roster()
     last_val_errs: list[str] = []
+    sticky_val_errs: list[str] = []
     while True:
         last_progs, p_errs, _ = cluster.progress_all(phase="drain")
         last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=5.0)
@@ -886,6 +887,8 @@ def _wait_backend_drain_cluster(
             expected_accounting_mode=expected_accounting_mode,
             stage="progress_drain",
         )
+        if p_val["reasons"]:
+            sticky_val_errs.extend(p_val["reasons"])
         last_val_errs = [
             *(f"progress_drain:worker_error:{wid}({err})" for wid, err in p_errs.items()),
             *p_val["reasons"],
@@ -914,6 +917,8 @@ def _wait_backend_drain_cluster(
                     stage="post_drain",
                     require_config_version=expected_config_version is not None,
                 )
+                if t_val["reasons"]:
+                    sticky_val_errs.extend(t_val["reasons"])
                 last_val_errs = [
                     *(f"post_drain:worker_error:{wid}({err})" for wid, err in t_errs.items()),
                     *t_val["reasons"],
@@ -927,9 +932,7 @@ def _wait_backend_drain_cluster(
                             "in_use"
                         )
                         qsize = (tel.get("log_queue") or {}).get("qsize")
-                        if not (
-                            up_acq in (0, None) and req_in_use in (0, None) and qsize in (0, None)
-                        ):
+                        if not (up_acq == 0 and req_in_use == 0 and qsize == 0):
                             tels_ready = False
                             break
                     if tels_ready:
@@ -939,7 +942,7 @@ def _wait_backend_drain_cluster(
                             last_tels,
                             round(time.monotonic() - t0, 4),
                             False,
-                            [],
+                            list(dict.fromkeys(sticky_val_errs)),
                         )
         if time.monotonic() >= deadline:
             if not last_tels:
@@ -953,6 +956,8 @@ def _wait_backend_drain_cluster(
                     stage="post_drain",
                     require_config_version=expected_config_version is not None,
                 )
+                if t_val["reasons"]:
+                    sticky_val_errs.extend(t_val["reasons"])
                 last_val_errs.extend(
                     [
                         *(f"post_drain:worker_error:{wid}({err})" for wid, err in t_errs.items()),
@@ -965,7 +970,7 @@ def _wait_backend_drain_cluster(
                 last_tels,
                 round(time.monotonic() - t0, 4),
                 True,
-                list(dict.fromkeys(last_val_errs)),
+                list(dict.fromkeys([*sticky_val_errs, *last_val_errs])),
             )
         time.sleep(0.05)
 
@@ -1550,7 +1555,7 @@ def run_from_spec(
                         load_timeline = ld.pop("timeline", None) or []
 
                         stage_val_errs: list[str] = list(q_poller.validation_errors())
-                        expected_reset_seqs: dict[str, int] | None = None
+                        expected_reset_seqs: dict[str, int] = {}
                         if isinstance(reset_tel_by_worker, dict) and reset_tel_by_worker:
                             reset_val = validate_worker_snapshots(
                                 expected_workers=cluster.expected_roster(),
@@ -1561,13 +1566,19 @@ def run_from_spec(
                                 require_config_version=True,
                             )
                             stage_val_errs.extend(reset_val["reasons"])
-                            expected_reset_seqs = {
-                                wid: int(r["worker"]["reset_seq"])
-                                for wid, r in reset_tel_by_worker.items()
-                                if isinstance(r, dict)
-                                and isinstance(r.get("worker"), dict)
-                                and isinstance(r["worker"].get("reset_seq"), int)
-                            }
+                            for w in cluster.workers:
+                                r = reset_tel_by_worker.get(w.worker_id)
+                                seq_val = (
+                                    r["worker"].get("reset_seq")
+                                    if isinstance(r, dict) and isinstance(r.get("worker"), dict)
+                                    else None
+                                )
+                                if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                                    expected_reset_seqs[w.worker_id] = seq_val
+                                else:
+                                    stage_val_errs.append(
+                                        f"reset:missing_worker_reset_seq:{w.worker_id}"
+                                    )
                         else:
                             stage_val_errs.append("reset:missing_reset_telemetry_by_worker")
 
@@ -1812,8 +1823,20 @@ def run_from_spec(
                         t_rows = [{"stage": "rss", **pt} for pt in s_poller.timeline()]
                         t_rows.extend({"stage": "load", **pt} for pt in load_timeline)
                         timelines[trial_id] = t_rows
+                    cpu_raw = (tel.get("rusage") or {}).get("cpu_percent")
+                    cpu_disp = (
+                        f"{float(cpu_raw):.1f}%"
+                        if isinstance(cpu_raw, (int, float)) and not isinstance(cpu_raw, bool)
+                        else "n/a"
+                    )
+                    ttft_raw = (ld.get("added_ttft_ms") or {}).get("p99")
+                    ttft_disp = (
+                        f"{float(ttft_raw):.2f}ms"
+                        if isinstance(ttft_raw, (int, float)) and not isinstance(ttft_raw, bool)
+                        else "n/a"
+                    )
                     print(
-                        f"[bench] C={conc}{tag} (W={dep.workers}): done={ld['streams_completed']}/{ld['requests_started']}, fps={ld['delivered_frames_per_sec']:.1f}, ttft_p99={ld['added_ttft_ms']['p99']:.2f}ms, cpu={tel['rusage']['cpu_percent']:.1f}%, err={ld['error_count']}, valid={ld['valid_run']}, accounted={audit_res['accounted']}",
+                        f"[bench] C={conc}{tag} (W={dep.workers}): done={ld['streams_completed']}/{ld['requests_started']}, fps={ld['delivered_frames_per_sec']:.1f}, ttft_p99={ttft_disp}, cpu={cpu_disp}, err={ld['error_count']}, valid={ld['valid_run']}, accounted={audit_res['accounted']}",
                         file=sys.stderr,
                     )
                 rungs.append(_aggregate_trials(trials, mode=exp.check_mode))

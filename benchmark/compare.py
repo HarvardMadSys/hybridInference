@@ -307,8 +307,9 @@ def compare_runs(
                 fixed_ratio_by_key[pair["key"]] = None
 
         # Sustainable capacity scaling efficiency requires BOTH sides to be calibrated, valid,
-        # reconciled (accounted=True), and to establish a passing sustainable boundary (where a
-        # higher rung actually breaches or is explicitly marked as a capacity boundary).
+        # reconciled (accounted=True), pass contention/target checks, and exhibit a strictly
+        # monotone stable rung sequence up to a ceiling followed by a cleanly failing higher rung
+        # (never mixed pass/fail on the same rung, nor lower-rung failure + higher-rung pass).
         def _qualified_capacity_boundary(
             manifest_doc: dict[str, Any], trials_doc: dict[str, Any]
         ) -> tuple[float | None, str | None]:
@@ -319,25 +320,71 @@ def compare_runs(
                 return None, "invalid_run"
             if v_doc.get("accounted") is not True:
                 return None, "unaccounted_run"
+            if v_doc.get("contention_pass") is False:
+                return None, "contention_failed"
             trials_list = trials_doc.get("trials") or []
-            passing_vals: list[float] = []
-            saw_breach = False
+            rungs: dict[float, list[dict[str, Any]]] = {}
             for t_obj in trials_list:
-                tv = t_obj.get("verdict") or {}
-                if tv.get("valid") and tv.get("delivery_pass") and tv.get("accounted") is True:
-                    if scenario == "streaming":
-                        val = (t_obj.get("streaming") or {}).get("delivered_frames_per_sec")
+                if scenario == "streaming":
+                    rung_key = (t_obj.get("streaming") or {}).get("concurrency")
+                else:
+                    rung_key = (t_obj.get("short") or {}).get("target_rps")
+                if not isinstance(rung_key, (int, float)) or isinstance(rung_key, bool):
+                    return None, "missing_rung_key"
+                rungs.setdefault(float(rung_key), []).append(t_obj)
+            if not rungs:
+                return None, "no_trials"
+
+            highest_passing_cap: float | None = None
+            saw_breach_after_pass = False
+            saw_any_breach = False
+            for rkey in sorted(rungs):
+                rung_trials = rungs[rkey]
+                pass_vals: list[float] = []
+                fail_valid = 0
+                invalid_cnt = 0
+                for t_obj in rung_trials:
+                    tv = t_obj.get("verdict") or {}
+                    if not tv.get("valid"):
+                        invalid_cnt += 1
+                        continue
+                    if tv.get("contention_pass") is False:
+                        return None, "contention_failed"
+                    trial_passed = (
+                        tv.get("delivery_pass") is True
+                        and tv.get("accounted") is True
+                        and tv.get("target_pass") is not False
+                    )
+                    if trial_passed:
+                        val = (
+                            (t_obj.get("streaming") or {}).get("delivered_frames_per_sec")
+                            if scenario == "streaming"
+                            else (t_obj.get("short") or {}).get("complete_rps")
+                        )
+                        if not isinstance(val, (int, float)) or isinstance(val, bool):
+                            return None, "missing_throughput_metric"
+                        pass_vals.append(float(val))
                     else:
-                        val = (t_obj.get("short") or {}).get("complete_rps")
-                    if isinstance(val, (int, float)):
-                        passing_vals.append(float(val))
-                elif tv.get("valid"):
-                    saw_breach = True
-            if not passing_vals:
+                        fail_valid += 1
+
+                if invalid_cnt > 0:
+                    return None, "invalid_trial_in_rung"
+                if pass_vals and fail_valid > 0:
+                    return None, "inconsistent_rung_pass_fail"
+                if pass_vals:
+                    if saw_any_breach:
+                        return None, "non_monotone_capacity_rungs"
+                    highest_passing_cap = float(statistics.median(pass_vals))
+                else:
+                    saw_any_breach = True
+                    if highest_passing_cap is not None:
+                        saw_breach_after_pass = True
+
+            if highest_passing_cap is None:
                 return None, "no_passing_qualified_trial"
-            if not saw_breach:
-                return None, "no_capacity_boundary_breach_observed"
-            return max(passing_vals), None
+            if not saw_breach_after_pass:
+                return None, "no_higher_rung_capacity_breach"
+            return round(highest_passing_cap, 4), None
 
         base_cap, base_cap_reason = _qualified_capacity_boundary(base_manifest, base_trials_doc)
         cand_cap, cand_cap_reason = _qualified_capacity_boundary(cand_manifest, cand_trials_doc)

@@ -583,7 +583,7 @@ def aggregate_synchronized_peaks(
     for ts, snap in snapshots:
         if win_start is not None and ts < win_start:
             continue
-        if win_end is not None and ts > win_end:
+        if win_end is not None and ts >= win_end:
             continue
         tick_vals: dict[str, float] = {}
         missing_any = False
@@ -670,7 +670,7 @@ def aggregate_concurrent_peaks(
         for ts, val in per_worker_series.get(wid) or ():
             if win_start is not None and ts < win_start:
                 continue
-            if win_end is not None and ts > win_end:
+            if win_end is not None and ts >= win_end:
                 continue
             fts = round(float(ts), 6)
             pts.append((fts, float(val)))
@@ -822,16 +822,20 @@ def validate_worker_snapshots(
                     f"{pfx}worker_config_version_mismatch:{wid}(expected={exp_cfg},got={obs_cfg})"
                 )
                 worker_ok = False
-        if expected_reset_seqs is not None and wid in expected_reset_seqs:
-            exp_seq = expected_reset_seqs[wid]
-            if not isinstance(obs_reset_seq, int) or isinstance(obs_reset_seq, bool):
-                reasons.append(f"{pfx}missing_worker_reset_seq:{wid}")
+        if expected_reset_seqs is not None:
+            if wid not in expected_reset_seqs:
+                reasons.append(f"{pfx}missing_expected_reset_seq:{wid}")
                 worker_ok = False
-            elif obs_reset_seq != exp_seq:
-                reasons.append(
-                    f"{pfx}worker_reset_seq_mismatch:{wid}(expected={exp_seq},got={obs_reset_seq})"
-                )
-                worker_ok = False
+            else:
+                exp_seq = expected_reset_seqs[wid]
+                if not isinstance(obs_reset_seq, int) or isinstance(obs_reset_seq, bool):
+                    reasons.append(f"{pfx}missing_worker_reset_seq:{wid}")
+                    worker_ok = False
+                elif obs_reset_seq != exp_seq:
+                    reasons.append(
+                        f"{pfx}worker_reset_seq_mismatch:{wid}(expected={exp_seq},got={obs_reset_seq})"
+                    )
+                    worker_ok = False
 
         observed_workers.append(
             {
@@ -1093,16 +1097,38 @@ def aggregate_worker_telemetry(
         round(sum(idle_vals), 2) if len(idle_vals) == len(exp_wids) and exp_wids else None
     )
     if full_rss_info is not None and full_rss_info["complete_ticks"] > 0:
+        has_window_bounds = win_start is not None or win_end is not None
         has_steady = steady_rss_info is not None and steady_rss_info["complete_ticks"] > 0
-        eff_steady = steady_rss_info if has_steady else full_rss_info
-        assert eff_steady is not None
+        if has_window_bounds:
+            # Never fall back to full-run peak when steady-window [T0, T1) has zero complete ticks.
+            steady_avg = (
+                round(float(steady_rss_info["cluster_avg"]), 2)
+                if has_steady
+                and steady_rss_info is not None
+                and steady_rss_info["cluster_avg"] is not None
+                else None
+            )
+            steady_peak = (
+                round(float(steady_rss_info["cluster_peak"]), 2)
+                if has_steady
+                and steady_rss_info is not None
+                and steady_rss_info["cluster_peak"] is not None
+                else None
+            )
+        else:
+            steady_avg = (
+                round(float(full_rss_info["cluster_avg"]), 2)
+                if full_rss_info["cluster_avg"] is not None
+                else None
+            )
+            steady_peak = (
+                round(float(full_rss_info["cluster_peak"]), 2)
+                if full_rss_info["cluster_peak"] is not None
+                else None
+            )
         cluster_rss_summary: dict[str, Any] = {
-            "avg_mb": round(float(eff_steady["cluster_avg"]), 2)
-            if eff_steady["cluster_avg"] is not None
-            else None,
-            "peak_mb": round(float(eff_steady["cluster_peak"]), 2)
-            if eff_steady["cluster_peak"] is not None
-            else None,
+            "avg_mb": steady_avg,
+            "peak_mb": steady_peak,
             "end_mb": round(float(full_rss_info["cluster_end"]), 2)
             if full_rss_info["cluster_end"] is not None
             else None,
@@ -1335,22 +1361,40 @@ def merge_worker_probe_samples(
             for pt in w_tl:
                 if not isinstance(pt, Mapping):
                     continue
-                ems = int(pt.get("elapsed_ms", 0))
+                ems_raw = pt.get("elapsed_ms")
+                if not isinstance(ems_raw, (int, float)) or isinstance(ems_raw, bool):
+                    continue
+                ems = int(ems_raw)
                 phase_raw = pt.get("phase")
-                if phase_raw in ("steady", "drain"):
+                if window_ms is not None:
+                    # Enforce strict half-open [0, window_ms) steady boundary.
+                    phase = "steady" if (0 <= ems < window_ms and phase_raw != "drain") else "drain"
+                elif phase_raw in ("steady", "drain"):
                     phase = str(phase_raw)
-                elif window_ms is not None and ems >= window_ms:
-                    phase = "drain"
                 else:
                     phase = "steady"
+                logs_obj = pt.get("logs")
+                q_raw = logs_obj.get("queued") if isinstance(logs_obj, Mapping) else None
+                queued_val = (
+                    q_raw if isinstance(q_raw, int) and not isinstance(q_raw, bool) else None
+                )
+                persisted_raw = pt.get("persisted")
+                scheduled_raw = pt.get("scheduled")
+                reserved_raw = pt.get("reserved")
                 cleaned_pts.append(
                     {
                         "elapsed_ms": ems,
                         "phase": phase,
-                        "persisted": int(pt.get("persisted", 0)),
-                        "scheduled": int(pt.get("scheduled", 0)),
-                        "queued": int((pt.get("logs") or {}).get("queued", 0)),
-                        "reserved": int(pt.get("reserved", 0)),
+                        "persisted": int(persisted_raw)
+                        if isinstance(persisted_raw, int) and not isinstance(persisted_raw, bool)
+                        else None,
+                        "scheduled": int(scheduled_raw)
+                        if isinstance(scheduled_raw, int) and not isinstance(scheduled_raw, bool)
+                        else None,
+                        "queued": queued_val,
+                        "reserved": int(reserved_raw)
+                        if isinstance(reserved_raw, int) and not isinstance(reserved_raw, bool)
+                        else None,
                     }
                 )
             per_worker_timelines[wid] = cleaned_pts
@@ -1369,7 +1413,7 @@ def merge_worker_probe_samples(
             "cancelled_count": len(w_cancelled) if isinstance(w_cancelled, Mapping) else 0,
         }
 
-    # Build phase-preserving synchronized timeline without round(elapsed_ms / 1000) collisions.
+    # Align worker progress points on synchronized timestamps (never by list index or missing->0).
     expected_wids = (
         [str(w["worker_id"]) for w in expected_workers]
         if expected_workers is not None
@@ -1377,24 +1421,78 @@ def merge_worker_probe_samples(
     )
     merged_timeline: list[dict[str, Any]] = []
     if expected_wids and all(wid in per_worker_timelines for wid in expected_wids):
+        max_tick_skew_ms = 250
         for phase in ("steady", "drain"):
             by_w_phase = {
-                wid: [p for p in per_worker_timelines[wid] if p["phase"] == phase]
+                wid: sorted(
+                    (p for p in per_worker_timelines[wid] if p["phase"] == phase),
+                    key=lambda p: p["elapsed_ms"],
+                )
                 for wid in expected_wids
             }
-            n_rounds = min(len(v) for v in by_w_phase.values()) if by_w_phase else 0
-            for ridx in range(n_rounds):
-                w_map = {wid: by_w_phase[wid][ridx] for wid in expected_wids}
-                max_ems = max(v["elapsed_ms"] for v in w_map.values())
+            all_ems = sorted({p["elapsed_ms"] for pts in by_w_phase.values() for p in pts})
+            anchors: list[int] = []
+            for ems in all_ems:
+                if not anchors or (ems - anchors[-1]) > max_tick_skew_ms:
+                    anchors.append(ems)
+            used_indices: dict[str, set[int]] = {wid: set() for wid in expected_wids}
+            for ridx, anchor in enumerate(anchors):
+                w_map: dict[str, dict[str, Any] | None] = {}
+                complete_roster = True
+                for wid in expected_wids:
+                    best_i: int | None = None
+                    best_dt: int | None = None
+                    for idx, pt in enumerate(by_w_phase[wid]):
+                        if idx in used_indices[wid]:
+                            continue
+                        dt = abs(pt["elapsed_ms"] - anchor)
+                        if dt <= max_tick_skew_ms and (best_dt is None or dt < best_dt):
+                            best_dt = dt
+                            best_i = idx
+                    if best_i is None:
+                        w_map[wid] = None
+                        complete_roster = False
+                    else:
+                        used_indices[wid].add(best_i)
+                        w_map[wid] = by_w_phase[wid][best_i]
+
+                present = [v for v in w_map.values() if v is not None]
+                if not present:
+                    continue
+                if complete_roster and all(
+                    v is not None and v["queued"] is not None for v in w_map.values()
+                ):
+                    queued_sum: int | None = sum(int(v["queued"]) for v in present)
+                else:
+                    queued_sum = None
+                persisted_sum = (
+                    sum(int(v["persisted"]) for v in present)
+                    if complete_roster
+                    and all(v is not None and v["persisted"] is not None for v in w_map.values())
+                    else None
+                )
+                scheduled_sum = (
+                    sum(int(v["scheduled"]) for v in present)
+                    if complete_roster
+                    and all(v is not None and v["scheduled"] is not None for v in w_map.values())
+                    else None
+                )
+                reserved_sum = (
+                    sum(int(v["reserved"]) for v in present)
+                    if complete_roster
+                    and all(v is not None and v["reserved"] is not None for v in w_map.values())
+                    else None
+                )
                 merged_timeline.append(
                     {
-                        "elapsed_ms": max_ems,
+                        "elapsed_ms": max(v["elapsed_ms"] for v in present),
                         "phase": phase,
                         "round_index": ridx,
-                        "persisted": sum(v["persisted"] for v in w_map.values()),
-                        "scheduled": sum(v["scheduled"] for v in w_map.values()),
-                        "logs": {"queued": sum(v["queued"] for v in w_map.values())},
-                        "reserved": sum(v["reserved"] for v in w_map.values()),
+                        "complete_roster": complete_roster,
+                        "persisted": persisted_sum,
+                        "scheduled": scheduled_sum,
+                        "logs": {"queued": queued_sum},
+                        "reserved": reserved_sum,
                         "workers": w_map,
                     }
                 )
@@ -1468,24 +1566,20 @@ class MultiRssPoller:
         for wid, pts in self._samples.items():
             if not pts:
                 summaries[wid] = {
-                    "avg_mb": 0.0,
-                    "peak_mb": 0.0,
-                    "end_mb": 0.0,
-                    "all_peak_mb": 0.0,
+                    "avg_mb": None,
+                    "peak_mb": None,
+                    "end_mb": None,
+                    "all_peak_mb": None,
                     "steady_sample_count": 0,
                     "sample_count": 0,
                 }
                 continue
             all_v = [v for _, v in pts]
-            win_v = (
-                [v for ts, v in pts if win_start <= ts <= win_end]
-                if (win_start is not None and win_end is not None)
-                else all_v
-            )
-            eff = win_v or all_v
+            has_bounds = win_start is not None and win_end is not None
+            win_v = [v for ts, v in pts if win_start <= ts < win_end] if has_bounds else all_v
             summaries[wid] = {
-                "avg_mb": round(sum(eff) / len(eff), 2),
-                "peak_mb": round(max(eff), 2),
+                "avg_mb": round(sum(win_v) / len(win_v), 2) if win_v else None,
+                "peak_mb": round(max(win_v), 2) if win_v else None,
                 "end_mb": round(all_v[-1], 2),
                 "all_peak_mb": round(max(all_v), 2),
                 "steady_sample_count": len(win_v),

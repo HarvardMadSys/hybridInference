@@ -467,6 +467,7 @@ async def trial(
         before = await snapshot(mon, args.db)
     await get(mock + "/__mock__/drain")
     expected_reset_seqs: dict[str, int] | None = None
+    reset_val_errors: list[str] = []
     if cluster is not None:
         await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=args.mode)
         reset_res, reset_errs, _ = await asyncio.to_thread(
@@ -476,13 +477,18 @@ async def trial(
         )
         if reset_errs:
             raise RuntimeError(f"worker reset_all failed: {reset_errs}")
-        expected_reset_seqs = {
-            wid: int(r["worker"]["reset_seq"])
-            for wid, r in reset_res.items()
-            if isinstance(r, dict)
-            and isinstance(r.get("worker"), dict)
-            and isinstance(r["worker"].get("reset_seq"), int)
-        }
+        expected_reset_seqs = {}
+        for w in cluster.workers:
+            r = reset_res.get(w.worker_id)
+            seq_val = (
+                r["worker"].get("reset_seq")
+                if isinstance(r, dict) and isinstance(r.get("worker"), dict)
+                else None
+            )
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                expected_reset_seqs[w.worker_id] = seq_val
+            else:
+                reset_val_errors.append(f"reset:missing_worker_reset_seq:{w.worker_id}")
         rss_multi = MultiRssPoller(
             cluster.pids_by_worker,
             interval_sec=float(getattr(args, "sample_interval_sec", 0.5)),
@@ -545,7 +551,7 @@ async def trial(
         window_gateway = None
         window_tels_by_worker: dict[str, dict[str, Any] | None] | None = None
         barrier_skew_ms: float | None = None
-        worker_val_errors: list[str] = []
+        worker_val_errors: list[str] = list(reset_val_errors)
         queue_series_by_worker: dict[str, list[tuple[float, int]]] = (
             {w.worker_id: [] for w in cluster.workers} if cluster is not None else {}
         )
@@ -700,6 +706,7 @@ async def trial(
                             window_gateway = await get(probe + "telemetry")
                         rss_win_end = t_load_done - start
                     until = time.monotonic() + 45
+                    sticky_drain_val_errs: list[str] = []
                     while True:
                         if cluster is not None:
                             progs_by_worker, p_errs, _ = await asyncio.to_thread(
@@ -711,6 +718,8 @@ async def trial(
                                 expected_accounting_mode=args.mode,
                                 stage="progress_drain",
                             )
+                            if p_drain_val["reasons"]:
+                                sticky_drain_val_errs.extend(p_drain_val["reasons"])
                             if not p_errs and p_drain_val["valid"]:
                                 all_progs_done = True
                                 for w in cluster.workers:
@@ -743,6 +752,8 @@ async def trial(
                                         stage="post_drain",
                                         require_config_version=True,
                                     )
+                                    if t_post_val["reasons"]:
+                                        sticky_drain_val_errs.extend(t_post_val["reasons"])
                                     if not t_errs and t_post_val["valid"]:
                                         all_tels_done = True
                                         for w in cluster.workers:
@@ -752,11 +763,7 @@ async def trial(
                                                 (pt.get("db_pools") or {}).get("request_pool") or {}
                                             ).get("in_use")
                                             lq = (pt.get("log_queue") or {}).get("qsize")
-                                            if not (
-                                                up_acq in (0, None)
-                                                and req_in in (0, None)
-                                                and lq in (0, None)
-                                            ):
+                                            if not (up_acq == 0 and req_in == 0 and lq == 0):
                                                 all_tels_done = False
                                                 break
                                         if all_tels_done:
@@ -844,6 +851,8 @@ async def trial(
                                 post_drain_gateway = await get(probe + "telemetry")
                             break
                         await asyncio.sleep(0.05)
+                    if sticky_drain_val_errs:
+                        worker_val_errors.extend(sticky_drain_val_errs)
                 except Exception as exc:
                     drain_error = repr(exc)
                     backend_drain_timed_out = True
@@ -1339,6 +1348,7 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                         "io_available": bool(
                             getattr(args, "block", None) is not None and args.block.is_file()
                         ),
+                        "database_info": handle.to_sanitized_dict() if handle is not None else None,
                     }
                     (args.output / "auth-plan.json").write_text(
                         json.dumps(
@@ -1443,6 +1453,7 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                         "io_available": bool(
                             getattr(args, "block", None) is not None and args.block.is_file()
                         ),
+                        "database_info": handle.to_sanitized_dict() if handle is not None else None,
                     }
                     (args.output / "auth-plan.json").write_text(
                         json.dumps(
@@ -1563,19 +1574,30 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         timelines[trial_id] = t_rows
 
     direct_rep = getattr(args, "_direct_report", None)
+    db_info_raw = meta.get("database_info") if isinstance(meta.get("database_info"), dict) else None
+    manifest_db = (
+        {
+            **db_info_raw,
+            "durability": meta.get("settings") or db_info_raw.get("durability") or {},
+            "sampled_device": meta.get("sampled_device", db_info_raw.get("sampled_device")),
+            "io_available": meta.get("io_available", db_info_raw.get("io_available", False)),
+        }
+        if db_info_raw is not None
+        else {
+            "mode": data.db_mode,
+            "db_name": getattr(args, "db", None),
+            "private_container": False,
+            "durability": meta.get("settings") or {},
+            "sampled_device": meta.get("sampled_device"),
+            "io_available": meta.get("io_available", False),
+            "volume_info": {"backing": "unknown"},
+        }
+    )
     manifest = build_manifest(
         spec=spec,
         allocation=allocation,
         engine=engine_info,
-        database={
-            "mode": data.db_mode,
-            "db_name": getattr(args, "db", None),
-            "private_container": True,
-            "durability": meta.get("settings") or {},
-            "sampled_device": meta.get("sampled_device"),
-            "io_available": meta.get("io_available", False),
-            "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
-        },
+        database=manifest_db,
         runtime=meta.get("runtime") or {},
         calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
         workers_roster=workers_roster,
@@ -1762,19 +1784,32 @@ def main():
             t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
             timelines[tid] = t_rows
         direct_rep = getattr(args, "_direct_report", None)
+        db_info_raw = (
+            meta.get("database_info") if isinstance(meta.get("database_info"), dict) else None
+        )
+        manifest_db = (
+            {
+                **db_info_raw,
+                "durability": meta.get("settings") or db_info_raw.get("durability") or {},
+                "sampled_device": meta.get("sampled_device", db_info_raw.get("sampled_device")),
+                "io_available": meta.get("io_available", db_info_raw.get("io_available", False)),
+            }
+            if db_info_raw is not None
+            else {
+                "mode": "private-disk" if args.disk else "private-tmpfs",
+                "db_name": getattr(args, "db", None),
+                "private_container": False,
+                "durability": meta.get("settings") or {},
+                "sampled_device": meta.get("sampled_device"),
+                "io_available": meta.get("io_available", False),
+                "volume_info": {"backing": "unknown"},
+            }
+        )
         manifest = build_manifest(
             spec=spec,
             allocation=allocation,
             engine=engine_info,
-            database={
-                "mode": "private-disk" if args.disk else "private-tmpfs",
-                "db_name": getattr(args, "db", None),
-                "private_container": True,
-                "durability": meta.get("settings") or {},
-                "sampled_device": meta.get("sampled_device"),
-                "io_available": meta.get("io_available", False),
-                "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
-            },
+            database=manifest_db,
             runtime=meta.get("runtime") or {},
             calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
             rlimit_nofile=nofile,

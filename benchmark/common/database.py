@@ -7,11 +7,12 @@ import pwd
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -248,7 +249,10 @@ def managed_database(
             block_device=resolved_block,
             sampled_device=sampled_dev,
             io_available=io_avail,
-            volume_info={"backing": "tmpfs" if db_mode == "private-tmpfs" else "docker_disk"},
+            volume_info={
+                "runtime": "docker",
+                "backing": "docker_tmpfs" if db_mode == "private-tmpfs" else "docker_disk",
+            },
         )
         _migrate_database(handle)
         yield handle
@@ -299,6 +303,175 @@ def _read_native_pg_durability(host: str, port: int, user: str, password: str) -
     return result
 
 
+_TMPFS_FSTYPES = frozenset({"tmpfs", "ramfs"})
+
+
+def _inspect_mount_info(path: Path) -> dict[str, str]:
+    """Return ``{fstype, source, target, options}`` for *path*'s filesystem mount, or ``{}``."""
+    resolved = path.resolve()
+    if shutil.which("findmnt") is not None:
+        try:
+            raw = subprocess.check_output(
+                ["findmnt", "-no", "FSTYPE,SOURCE,TARGET,OPTIONS", "-T", str(resolved)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            parts = raw.split(None, 3)
+            if len(parts) >= 3:
+                return {
+                    "fstype": parts[0],
+                    "source": parts[1],
+                    "target": parts[2],
+                    "options": parts[3] if len(parts) > 3 else "",
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    proc_mounts = Path("/proc/mounts")
+    if proc_mounts.is_file():
+        try:
+            resolved_str = str(resolved)
+            best: tuple[int, dict[str, str]] | None = None
+            for line in proc_mounts.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                src, target, fstype, opts = parts[0], parts[1], parts[2], parts[3]
+                if (
+                    resolved_str == target or resolved_str.startswith(target.rstrip("/") + "/")
+                ) and (best is None or len(target) > best[0]):
+                    best = (
+                        len(target),
+                        {
+                            "fstype": fstype,
+                            "source": src,
+                            "target": target,
+                            "options": opts,
+                        },
+                    )
+            if best is not None:
+                return best[1]
+        except OSError:
+            pass
+    return {}
+
+
+def _resolve_native_pg_parent(db_mode: DbMode) -> tuple[Path, dict[str, str], bool]:
+    """Select and verify a writable directory whose mount strictly matches *db_mode*."""
+    base_root = os.environ.get("BENCH_PG_DATA_ROOT")
+    if base_root:
+        candidate = Path(base_root)
+        candidate.mkdir(parents=True, exist_ok=True)
+        mount = _inspect_mount_info(candidate)
+        fstype = mount.get("fstype", "")
+        if not fstype:
+            raise ConfigError(
+                f"cannot verify filesystem mount for BENCH_PG_DATA_ROOT={candidate} (mode={db_mode})"
+            )
+        is_tmpfs = fstype in _TMPFS_FSTYPES
+        if db_mode == "private-tmpfs" and not is_tmpfs:
+            raise ConfigError(
+                f"db_mode='private-tmpfs' requires tmpfs, but BENCH_PG_DATA_ROOT={candidate} "
+                f"is mounted on fstype={fstype!r}"
+            )
+        if db_mode == "private-disk" and is_tmpfs:
+            raise ConfigError(
+                f"db_mode='private-disk' requires persistent disk, but BENCH_PG_DATA_ROOT={candidate} "
+                f"is mounted on fstype={fstype!r}"
+            )
+        return candidate, mount, True
+
+    candidates = (
+        [Path("/dev/shm"), Path(tempfile.gettempdir())]
+        if db_mode == "private-tmpfs"
+        else [Path(tempfile.gettempdir()), Path("/var/tmp")]
+    )
+    seen: list[str] = []
+    for cand in candidates:
+        if not cand.is_dir() or not os.access(cand, os.W_OK | os.X_OK):
+            continue
+        mount = _inspect_mount_info(cand)
+        fstype = mount.get("fstype", "")
+        seen.append(f"{cand}:{fstype or 'unknown'}")
+        if not fstype:
+            continue
+        is_tmpfs = fstype in _TMPFS_FSTYPES
+        if (db_mode == "private-tmpfs" and is_tmpfs) or (
+            db_mode == "private-disk" and not is_tmpfs
+        ):
+            return cand, mount, False
+    raise ConfigError(
+        f"cannot provision native PostgreSQL for db_mode={db_mode!r}: no writable directory "
+        f"matching requested storage type found (checked {', '.join(seen) or 'none'}; "
+        "set BENCH_PG_DATA_ROOT to a verified mount)"
+    )
+
+
+def _read_postmaster_pid(pgdata: Path) -> int | None:
+    pid_file = pgdata / "postmaster.pid"
+    try:
+        first = pid_file.read_text(encoding="utf-8").splitlines()[0].strip()
+        pid = int(first)
+        return pid if pid > 0 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _is_own_postmaster_alive(pgdata: Path, pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            cmdline = cmdline_path.read_bytes().decode("utf-8", errors="ignore")
+            if str(pgdata) not in cmdline and "postgres" not in cmdline:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def _stop_native_pg_safely(pgdata: Path, known_pid: int | None) -> list[str]:
+    """Stop ONLY this instance's PostgreSQL process and return any remaining stop errors."""
+    errors: list[str] = []
+    pid = _read_postmaster_pid(pgdata) or known_pid
+    if pid is None and not (pgdata / "postmaster.pid").exists():
+        return []
+
+    for mode in ("fast", "immediate"):
+        try:
+            _run_as_pg_user(["pg_ctl", "-D", str(pgdata), "-m", mode, "stop"])
+        except Exception as exc:
+            errors.append(f"pg_ctl_{mode}_stop:{exc}")
+        pid = _read_postmaster_pid(pgdata) or pid
+        if not _is_own_postmaster_alive(pgdata, pid):
+            return []
+
+    if pid is not None and _is_own_postmaster_alive(pgdata, pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return []
+        except OSError as exc:
+            errors.append(f"sigkill_pid_{pid}:{exc}")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not _is_own_postmaster_alive(pgdata, pid):
+                return []
+            time.sleep(0.1)
+
+    if _is_own_postmaster_alive(pgdata, pid):
+        errors.append(f"postmaster_still_running:pid={pid}")
+        return errors
+    return []
+
+
 @contextmanager
 def _managed_native_postgres(
     *,
@@ -309,19 +482,17 @@ def _managed_native_postgres(
     shared_cpus: bool,
 ) -> Iterator[DatabaseHandle]:
     """Provision an isolated native PostgreSQL instance (non-root ``postgres`` when uid==0)."""
-    base_root = os.environ.get("BENCH_PG_DATA_ROOT")
-    if base_root:
-        Path(base_root).mkdir(parents=True, exist_ok=True)
-        parent_dir: str | None = base_root
-    else:
-        parent_dir = None
+    parent_dir, mount_info, data_root_set = _resolve_native_pg_parent(db_mode)
+    root = Path(tempfile.mkdtemp(prefix="hi-native-pg-", dir=str(parent_dir)))
+    pgdata = root / "pgdata"
+    sock_dir = root / "sock"
+    log_file = root / "postgres.log"
+    pw_file = root / "pgpass"
+    pg_started = False
+    postmaster_pid: int | None = None
+    active_exc = False
 
-    with tempfile.TemporaryDirectory(prefix="hi-native-pg-", dir=parent_dir) as tmp_str:
-        root = Path(tmp_str)
-        pgdata = root / "pgdata"
-        sock_dir = root / "sock"
-        log_file = root / "postgres.log"
-        pw_file = root / "pgpass"
+    try:
         pgdata.mkdir(mode=0o700)
         sock_dir.mkdir(mode=0o755)
         password = secrets.token_hex(24)
@@ -360,40 +531,73 @@ def _managed_native_postgres(
         start_cmd = ["pg_ctl", "-D", str(pgdata), "-l", str(log_file), "-o", pg_opts, "start"]
         if pg_cpus and not shared_cpus and shutil.which("taskset") is not None:
             start_cmd = ["taskset", "-c", ",".join(str(c) for c in pg_cpus), *start_cmd]
+        pg_started = True
         _run_as_pg_user(start_cmd)
-        try:
-            for _ in range(100):
-                ready = subprocess.run(
-                    ["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(port), "-U", pg_user],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                if ready.returncode == 0:
-                    break
-                time.sleep(0.2)
-            else:
-                raise TimeoutError(f"native postgres on port {port} did not become ready")
+        postmaster_pid = _read_postmaster_pid(pgdata)
 
-            durability = _read_native_pg_durability("127.0.0.1", port, pg_user, password)
-            resolved_block = (
-                block_device if (block_device is not None and block_device.is_file()) else None
+        for _ in range(100):
+            ready = subprocess.run(
+                ["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(port), "-U", pg_user],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
-            handle = DatabaseHandle(
-                mode=db_mode,
-                host="127.0.0.1",
-                port=port,
-                user=pg_user,
-                password=password,
-                db_name=resolved_name,
-                container_id=None,
-                durability=durability,
-                block_device=resolved_block,
-                sampled_device=resolved_block.parent.name if resolved_block is not None else None,
-                io_available=resolved_block is not None,
-                volume_info={"backing": "native_postgres_disk", "data_root_set": bool(base_root)},
+            if ready.returncode == 0:
+                break
+            postmaster_pid = postmaster_pid or _read_postmaster_pid(pgdata)
+            time.sleep(0.2)
+        else:
+            log_tail = ""
+            if log_file.is_file():
+                try:
+                    log_tail = log_file.read_text(encoding="utf-8", errors="replace")[-600:]
+                except OSError:
+                    log_tail = ""
+            raise TimeoutError(
+                f"native postgres on port {port} did not become ready"
+                + (f": {log_tail}" if log_tail else "")
             )
-            _migrate_database(handle)
-            yield handle
-        finally:
-            with suppress(Exception):
-                _run_as_pg_user(["pg_ctl", "-D", str(pgdata), "-m", "fast", "stop"])
+
+        durability = _read_native_pg_durability("127.0.0.1", port, pg_user, password)
+        resolved_block = (
+            block_device if (block_device is not None and block_device.is_file()) else None
+        )
+        handle = DatabaseHandle(
+            mode=db_mode,
+            host="127.0.0.1",
+            port=port,
+            user=pg_user,
+            password=password,
+            db_name=resolved_name,
+            container_id=None,
+            durability=durability,
+            block_device=resolved_block,
+            sampled_device=resolved_block.parent.name if resolved_block is not None else None,
+            io_available=resolved_block is not None,
+            volume_info={
+                "runtime": "native",
+                "backing": "native_tmpfs" if db_mode == "private-tmpfs" else "native_disk",
+                "filesystem": mount_info.get("fstype"),
+                "mount_source": mount_info.get("source"),
+                "mount_target": mount_info.get("target"),
+                "mount_options": mount_info.get("options"),
+                "data_root_set": data_root_set,
+            },
+        )
+        _migrate_database(handle)
+        yield handle
+    except BaseException:
+        active_exc = True
+        raise
+    finally:
+        stop_errors: list[str] = []
+        if pg_started:
+            stop_errors = _stop_native_pg_safely(pgdata, postmaster_pid)
+        if stop_errors:
+            # Never delete pgdata while PostgreSQL may still be running; preserve error.
+            if not active_exc:
+                raise RuntimeError(
+                    f"failed to stop native postgres at {pgdata}; directory preserved: "
+                    + "; ".join(stop_errors)
+                )
+        else:
+            shutil.rmtree(root, ignore_errors=True)
