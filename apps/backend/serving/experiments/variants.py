@@ -86,6 +86,7 @@ from serving.protocols.text_completions import is_completion_model
 from serving.reserved_models import reserved_models
 from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.routing_runtime.reasoning import ReasoningRefusal
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
@@ -214,10 +215,32 @@ def unpriced(adapter: Any) -> bool:
     return True
 
 
-def route_table(router: Any) -> dict[str, list[Route]]:
+def route_table(router: Any, *, live_table: Any | None = None) -> dict[str, list[Route]]:
     """Every published model's routes, by canonical model id."""
+    if live_table is not None:
+        table: dict[str, list[Route]] = {}
+        for bundle in live_table.all_bundles().values():
+            if bundle.model_type == "embedding" or live_table.is_model_retired(bundle.model_id):
+                continue
+            model_id = bundle.model_id
+            effective_route = bundle.route_table.effective_route_for_model(model_id)
+            if effective_route is None:
+                continue
+            exclusion_of = getattr(bundle.route_table, "route_admin_exclusion", None)
+            table[model_id] = [
+                Route(
+                    model_id=model_id,
+                    route_id=route_id_for_adapter(adapter),
+                    endpoint_id=endpoint_id_for_adapter(adapter),
+                    adapter=adapter,
+                    weight=float(weight),
+                    exclusion=exclusion_of(model_id, adapter) if callable(exclusion_of) else None,
+                )
+                for adapter, weight in effective_route.adapters
+            ]
+        return table
     exclusion_of = getattr(router, "route_admin_exclusion", None)
-    table: dict[str, list[Route]] = {}
+    table = {}
     for route in router.iter_effective_routes():
         model_id = route.canonical_model_id
         table[model_id] = [
@@ -234,14 +257,23 @@ def route_table(router: Any) -> dict[str, list[Route]]:
     return table
 
 
-def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory:
+def build_inventory(
+    router: Any,
+    role_overrides: Mapping[str, str],
+    *,
+    live_table: Any | None = None,
+) -> Inventory:
     """The inventory of *router*'s routes, given the stored per-model role overrides."""
-    table = route_table(router)
-    route_configs = getattr(router, "routes", {})
+    table = route_table(router, live_table=live_table)
+    route_configs = {} if live_table is not None else getattr(router, "routes", {})
     reserved = reserved_models()
     serves_users: set[str] = set()
     for model_id in table:
-        config = route_configs.get(model_id)
+        if live_table is not None:
+            bundle = live_table.resolve(model_id)
+            config = bundle.route if bundle is not None else None
+        else:
+            config = route_configs.get(model_id)
         role = baseline_required_role(config) if config is not None else "free"
         override = role_overrides.get(model_id)
         if override is not None:
@@ -271,15 +303,26 @@ def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory
     )
 
 
-async def load_inventory(router: Any, op_store: Any) -> Inventory:
+async def load_inventory(
+    router: Any,
+    op_store: Any,
+    *,
+    live_table: Any | None = None,
+    app_services: Any | None = None,
+) -> Inventory:
     """The inventory of *router*'s routes, with the role overrides read from *op_store*."""
+    active_table = (
+        live_table
+        if live_table is not None
+        else resolve_active_live_routing_table(app_services, router)
+    )
     overrides: dict[str, str] = {}
     if op_store is not None:
         overrides = {
             str(row["model_id"]): row["required_role"]
             for row in await op_store.list_model_visibility_overrides()
         }
-    return build_inventory(router, overrides)
+    return build_inventory(router, overrides, live_table=active_table)
 
 
 def shared_endpoint(routes: list[Route], inventory: Inventory) -> str | None:
@@ -562,8 +605,17 @@ def capability_gap(adapter: Any, needs: RequestNeeds) -> str | None:
 # -- where a shadow goes --------------------------------------------------------
 
 
-def live_router(router: Any, registry: Any, model_id: str) -> Any:
+def live_router(router: Any, registry: Any, model_id: str, *, live_table: Any | None = None) -> Any:
     """The live router of *model_id*, never one built for a shadow; None when it has none."""
+    if live_table is not None:
+        bundle = live_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or live_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.route_table if bundle.router is router else bundle.router
     if registry is None:
         return router
     try:
@@ -601,6 +653,7 @@ def plan_engine(
     *,
     router: Any,
     registry: Any,
+    live_table: Any | None = None,
 ) -> ServingPlan:
     """Where a shadow of *experiment*'s engine target goes.
 
@@ -622,7 +675,7 @@ def plan_engine(
         key = f"router:{target.model}"
         if check.problem is not None:
             return ServingPlan(target.model, key, decline="target_unavailable")
-        found = live_router(router, registry, target.model)
+        found = live_router(router, registry, target.model, live_table=live_table)
         if found is None:
             return ServingPlan(target.model, key, decline="target_unavailable")
         if all(capability_gap(route.adapter, needs) for route in check.routes):
@@ -659,6 +712,7 @@ def route_admission_terms(
     request_id: str | None,
     has_bundle_lease: bool = False,
     leased_planner: Any | None = None,
+    live_table: Any | None = None,
 ) -> Any:
     """The terms for the admission process at *route*, if it has one.
 
@@ -671,12 +725,18 @@ def route_admission_terms(
     if has_bundle_lease:
         planner = leased_planner
     else:
-        if registry is None:
+        if registry is None and live_table is None:
             return None
-        try:
-            planner = registry.get_cached_router(route.model_id)
-        except Exception:
-            return None
+        planner = None
+        if live_table is not None:
+            bundle = live_table.resolve(route.model_id)
+            if bundle is not None and not live_table.is_model_retired(bundle.model_id):
+                planner = bundle.router
+        elif registry is not None:
+            try:
+                planner = registry.get_cached_router(route.model_id)
+            except Exception:
+                return None
     plan = getattr(planner, "surface_plan", None)
     if not callable(plan):
         return None
@@ -733,6 +793,7 @@ class EngineDispatch:
         experiment_id: str,
         registry: Any = None,
         bundle_lease: Any | None = None,
+        live_table: Any | None = None,
     ) -> None:
         """Dispatch to *plan*'s target; *registry* plans an admission process's terms."""
         if plan.decline is not None or (plan.route is None) == (plan.router is None):
@@ -743,6 +804,7 @@ class EngineDispatch:
         self._bundle_lease = bundle_lease
         self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         self._target_router: Any = plan.router
+        self._live_table = live_table
         self._sync_router_from_lease(bundle_lease)
         self._leaf = (
             None
@@ -945,7 +1007,10 @@ class EngineDispatch:
         """The terms for the admission process at the planned route (:func:`route_admission_terms`)."""
         route = self._plan.route
         assert route is not None
-        if getattr(route.adapter.config, "admission", None) is None or self._registry is None:
+        has_bundle_lease = self._leased_bundle is not None or self._bundle_lease is not None
+        if getattr(route.adapter.config, "admission", None) is None or (
+            not has_bundle_lease and self._registry is None and self._live_table is None
+        ):
             return None
         options = params.get("routing_options")
         prefill = prefill_load.estimate_prefill_tokens(
@@ -961,8 +1026,9 @@ class EngineDispatch:
             required_modalities=getattr(options, "required_modalities", None) or (),
             session_id=leaf_params.get("session_id"),
             request_id=leaf_params.get("request_id"),
-            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            has_bundle_lease=has_bundle_lease,
             leased_planner=getattr(self._leased_bundle, "router", None),
+            live_table=self._live_table,
         )
 
     # -- router mode ------------------------------------------------------------------
@@ -1084,6 +1150,7 @@ class MessagesTarget:
         "_bundle_lease",
         "_experiment_id",
         "_leased_bundle",
+        "_live_table",
         "_plan",
         "_registry",
         "health",
@@ -1097,6 +1164,7 @@ class MessagesTarget:
         experiment_id: str,
         registry: Any = None,
         bundle_lease: Any | None = None,
+        live_table: Any | None = None,
     ) -> None:
         """Send to *plan*'s route; *registry* plans an admission process's terms."""
         if plan.decline is not None or plan.route is None:
@@ -1106,6 +1174,7 @@ class MessagesTarget:
         self._registry = registry
         self._bundle_lease = bundle_lease
         self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
+        self._live_table = live_table
         #: The health registry the execution claims and reports through.
         self.health = ShadowHealth()
         #: The prefill accounting the execution charges, apart from every router's.
@@ -1184,5 +1253,6 @@ class MessagesTarget:
             request_id=request_id,
             has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
             leased_planner=getattr(self._leased_bundle, "router", None),
+            live_table=self._live_table,
         )
         return {} if terms is None else admission_context(terms)

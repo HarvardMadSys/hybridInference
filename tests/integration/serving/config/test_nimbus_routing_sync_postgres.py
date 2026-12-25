@@ -1549,6 +1549,7 @@ async def test_a_catalog_model_stays_with_a_stored_route_this_process_could_not_
         provider_model_id="example",
     )
     reader.router.register_route(model_id, [(adapter, 1.0)])
+    reader.routing_reconciler.seed_from_services()
     reader.route_state_resolver = await bootstrap._attach_route_states(reader.router, store)
     missing_hosts.add("canary.example")
     await _add_canary(store, model_id=model_id)
@@ -1582,6 +1583,7 @@ async def test_two_workers_cannot_remove_a_catalog_models_last_routes(
             for name in ("one", "two")
         ]
         worker.router.register_route(model_id, entries)
+        worker.routing_reconciler.seed_from_services()
         worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
     writer, reader = processes
     path = f"/admin/routing/provider-route-removals/{model_id}/{model_id}"

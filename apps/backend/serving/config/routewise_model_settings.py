@@ -102,18 +102,34 @@ class RouteWiseSettingsResolver:
         store: Any,
         runtime_settings: RuntimeSettings | None,
         registry: ModelRouterRegistry,
+        *,
+        live_table: Any | None = None,
     ) -> None:
         self._store = store
         self._runtime_settings = runtime_settings
         self._registry = registry
+        self._live_table = live_table
         self._snapshots: dict[str, dict[str, bool | int | float]] = {}
         self._snapshot_generation = 0
         self._global_lkg: dict[str, bool | int | float] = {}
         self._global_refresh_generation = 0
         self._lock = RLock()
 
+    def attach_live_table(self, live_table: Any | None) -> None:
+        """Bind the active ``LiveRoutingTable`` for runtime model/alias resolution."""
+        self._live_table = live_table
+
     def canonical_model_id(self, model_id: str) -> str:
         """Resolve an alias and reject unknown models without constructing one."""
+        live_table = self._live_table
+        if live_table is not None and (
+            live_table.has_published_history or live_table.has_any_bundle()
+        ):
+            bundle = live_table.resolve(model_id)
+            if bundle is not None and not live_table.is_model_retired(bundle.model_id):
+                return bundle.model_id
+            if live_table.is_model_retired(model_id):
+                raise KeyError(f"unknown model: {model_id}")
         canonical_model_id = self._registry.canonical_model_id(model_id)
         if not self._registry.has_model(canonical_model_id):
             raise KeyError(f"unknown model: {model_id}")

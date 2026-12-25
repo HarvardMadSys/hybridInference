@@ -187,19 +187,21 @@ async def checking_context(
 def _admission_context(
     user_ctx: dict[str, Any], *, services: Any, router_exec: Any, visibility_resolver: Any
 ) -> AdmissionContext:
-    return AdmissionContext(
-        user_ctx=user_ctx,
-        routes=router_exec.routes,
+    return AdmissionContext.from_services(
+        user_ctx,
         services=services,
+        router_exec=router_exec,
         visibility_resolver=visibility_resolver,
-        embedding_adapters=getattr(services, "embedding_adapters", None),
-        embedding_routes=getattr(router_exec, "embedding_routes", None),
-        batch_routes=getattr(router_exec, "batch_route_resolver", None),
     )
 
 
 async def _catalog(
-    user_ctx: dict[str, Any], *, router_exec: Any, embedding_adapters: Any, visibility_resolver: Any
+    user_ctx: dict[str, Any],
+    *,
+    router_exec: Any,
+    embedding_adapters: Any,
+    visibility_resolver: Any,
+    services: Any = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
     """The models the user may pick, by type, and the limits of each (by canonical id)."""
     catalog = await _build_model_list_async(
@@ -207,6 +209,7 @@ async def _catalog(
         embedding_adapters=embedding_adapters or {},
         model_visibility_resolver=visibility_resolver,
         user_ctx=user_ctx,
+        app_services=services,
     )
     models: dict[str, list[dict[str, Any]]] = {"chat": [], "embeddings": []}
     info: dict[str, dict[str, Any]] = {}
@@ -304,6 +307,7 @@ async def create_context(
     store=Depends(get_batch_store),
     file_store=Depends(get_batch_file_store),
     op_store=Depends(get_operational_store),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters=Depends(get_embedding_adapters),
     visibility_resolver=Depends(get_model_visibility_resolver),
@@ -336,6 +340,7 @@ async def create_context(
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         visibility_resolver=visibility_resolver,
+        services=services,
     )
     usage = await file_store.usage(owner)
     return {
@@ -531,6 +536,7 @@ async def preflight(
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         visibility_resolver=visibility_resolver,
+        services=services,
     )
     scan = ConsoleScan(
         store=store,
@@ -793,6 +799,7 @@ async def create_console_batch(
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         visibility_resolver=visibility_resolver,
+        services=services,
     )
     overrides = body.overrides.as_overrides()
     scan = ConsoleScan(

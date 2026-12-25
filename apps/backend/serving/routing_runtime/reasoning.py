@@ -89,9 +89,13 @@ class CompiledReasoningPolicy:
     ) -> CanonicalEndpointIds:
         """Intersect requirements on the very same endpoint, without expanding IDs as labels."""
         candidates = self.endpoints[resolved.level]
+        active_endpoints = getattr(route, "active_endpoints", None)
+        entries = (
+            active_endpoints if active_endpoints is not None else (a for a, _ in route.adapters)
+        )
         possible = CanonicalEndpointIds(
             endpoint_id_for_adapter(a)
-            for a, _ in route.adapters
+            for a in entries
             if endpoint_id_for_adapter(a) in candidates
             and (batch or not is_lab_route(a))
             and (existing is None or endpoint_id_for_adapter(a) in existing)

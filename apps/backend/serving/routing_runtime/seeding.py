@@ -511,6 +511,8 @@ def _seed_one_chat_input(
     security_gate: RoutingSecurityGate,
     catalog_seeds: dict[str, CatalogModelSeed],
     alias_to_catalog: dict[str, str],
+    reserved_canonicals: Collection[str] = (),
+    embedding_adapters: dict[str, Any] | None = None,
 ) -> None:
     canonical = item.model_id
     aliases = item.aliases
@@ -571,6 +573,14 @@ def _seed_one_chat_input(
         )
     role_for_route = item.required_role or "free"
     allowed_rids = frozenset(ep.spec.route_id for ep in compiled_eps)
+    with live_table._lock:
+        owned_gate_aliases = tuple(
+            alias
+            for alias in aliases
+            if alias not in reserved_canonicals
+            and alias not in catalog_seeds
+            and live_table._can_register_alias_locked(canonical, alias)
+        )
     if not is_runtime_only:
         seed = CatalogModelSeed(
             model_id=canonical,
@@ -589,7 +599,7 @@ def _seed_one_chat_input(
         )
         security_gate.seed_baseline_model(
             canonical,
-            aliases=aliases,
+            aliases=owned_gate_aliases,
             required_role=seed.required_role,
             nimbus_active=(item.configured_strategy == "nimbus"),
             cloud_max_input_tokens=int(nimbus_cap) if nimbus_cap is not None else None,
@@ -598,7 +608,7 @@ def _seed_one_chat_input(
     else:
         security_gate.seed_baseline_model(
             canonical,
-            aliases=aliases,
+            aliases=owned_gate_aliases,
             required_role=role_for_route,
             allowed_route_ids=allowed_rids,
         )
@@ -689,20 +699,31 @@ def _seed_one_chat_input(
                 if live_table._alias_to_canonical.get(old_alias) == canonical:
                     live_table._alias_to_canonical.pop(old_alias, None)
         live_table._retired_models.discard(canonical)
+        live_table._alias_to_canonical.pop(canonical, None)
+        alias_to_catalog.pop(canonical, None)
         live_table._bundles[canonical] = boot_bundle
         live_table._bump_model_generation_locked(canonical)
         for alias in aliases:
-            live_table._alias_to_canonical[alias] = canonical
-            if not is_runtime_only:
-                alias_to_catalog[alias] = canonical
+            if (
+                alias not in reserved_canonicals
+                and alias not in catalog_seeds
+                and live_table._can_register_alias_locked(canonical, alias)
+            ):
+                live_table._alias_to_canonical[alias] = canonical
+                if not is_runtime_only:
+                    alias_to_catalog[alias] = canonical
         if previous is not None and previous is not boot_bundle:
             live_table._retiring_bundles.add(previous)
             previous.mark_retired(live_table._on_bundle_drained)
     if shared_router is not None:
         with shared_router._lock:
+            shared_router.embedding_routes.pop(canonical, None)
             shared_router.routes[canonical] = boot_route
             for alias in aliases:
-                shared_router.routes[alias] = boot_route
+                if live_table._alias_to_canonical.get(alias) == canonical:
+                    shared_router.routes[alias] = boot_route
+    if isinstance(embedding_adapters, dict):
+        embedding_adapters.pop(canonical, None)
 
 
 def _seed_one_embedding_input(
@@ -715,6 +736,8 @@ def _seed_one_embedding_input(
     security_gate: RoutingSecurityGate,
     catalog_seeds: dict[str, CatalogModelSeed],
     alias_to_catalog: dict[str, str],
+    reserved_canonicals: Collection[str] = (),
+    embedding_adapters: dict[str, Any] | None = None,
 ) -> None:
     canonical = item.model_id
     aliases = item.aliases
@@ -760,9 +783,17 @@ def _seed_one_embedding_input(
         routes=tuple(seeds),
     )
     catalog_seeds[canonical] = seed
+    with live_table._lock:
+        owned_gate_aliases = tuple(
+            alias
+            for alias in aliases
+            if alias not in reserved_canonicals
+            and alias not in catalog_seeds
+            and live_table._can_register_alias_locked(canonical, alias)
+        )
     security_gate.seed_baseline_model(
         canonical,
-        aliases=aliases,
+        aliases=owned_gate_aliases,
         required_role=seed.required_role,
         allowed_route_ids=frozenset(ep.spec.route_id for ep in compiled_eps),
     )
@@ -840,19 +871,33 @@ def _seed_one_embedding_input(
                 if live_table._alias_to_canonical.get(old_alias) == canonical:
                     live_table._alias_to_canonical.pop(old_alias, None)
         live_table._retired_models.discard(canonical)
+        live_table._alias_to_canonical.pop(canonical, None)
+        alias_to_catalog.pop(canonical, None)
         live_table._bundles[canonical] = boot_bundle
         live_table._bump_model_generation_locked(canonical)
         for alias in aliases:
-            live_table._alias_to_canonical[alias] = canonical
-            alias_to_catalog[alias] = canonical
+            if (
+                alias not in reserved_canonicals
+                and alias not in catalog_seeds
+                and live_table._can_register_alias_locked(canonical, alias)
+            ):
+                live_table._alias_to_canonical[alias] = canonical
+                alias_to_catalog[alias] = canonical
         if previous is not None and previous is not boot_bundle:
             live_table._retiring_bundles.add(previous)
             previous.mark_retired(live_table._on_bundle_drained)
     if shared_router is not None:
         with shared_router._lock:
+            shared_router.routes.pop(canonical, None)
             shared_router.embedding_routes[canonical] = emb_boot_route
             for alias in aliases:
-                shared_router.embedding_routes[alias] = emb_boot_route
+                if live_table._alias_to_canonical.get(alias) == canonical:
+                    shared_router.embedding_routes[alias] = emb_boot_route
+    if isinstance(embedding_adapters, dict) and emb_adapter is not None:
+        embedding_adapters[canonical] = emb_adapter
+        for alias in aliases:
+            if live_table._alias_to_canonical.get(alias) == canonical:
+                embedding_adapters[alias] = emb_adapter
 
 
 def seed_from_catalog_inputs(
@@ -865,6 +910,8 @@ def seed_from_catalog_inputs(
     alias_to_catalog: dict[str, str],
     retired_models: Collection[str] = (),
     retired_aliases: Collection[str] = (),
+    embedding_adapters: dict[str, Any] | None = None,
+    extra_reserved_canonicals: Collection[str] = (),
 ) -> None:
     """Publish boot bundles into ``LiveRoutingTable`` from explicit ``CatalogModelInput`` items."""
     boot_stamp = SnapshotStamp(
@@ -874,6 +921,22 @@ def seed_from_catalog_inputs(
         routewise_defaults_revision=0,
     )
     baseline_adapters: list[Any] = []
+    batch_canonicals = frozenset(
+        (
+            *(
+                item.model_id
+                for item in inputs
+                if not _is_retired_for_seeding(
+                    item.model_id,
+                    live_table=live_table,
+                    security_gate=security_gate,
+                    retired_models=retired_models,
+                    retired_aliases=retired_aliases,
+                )
+            ),
+            *extra_reserved_canonicals,
+        )
+    )
     for item in inputs:
         canonical = item.model_id
         if _is_retired_for_seeding(
@@ -901,6 +964,8 @@ def seed_from_catalog_inputs(
                 security_gate=security_gate,
                 catalog_seeds=catalog_seeds,
                 alias_to_catalog=alias_to_catalog,
+                reserved_canonicals=batch_canonicals,
+                embedding_adapters=embedding_adapters,
             )
         else:
             _seed_one_chat_input(
@@ -912,6 +977,8 @@ def seed_from_catalog_inputs(
                 security_gate=security_gate,
                 catalog_seeds=catalog_seeds,
                 alias_to_catalog=alias_to_catalog,
+                reserved_canonicals=batch_canonicals,
+                embedding_adapters=embedding_adapters,
             )
     if baseline_adapters:
         live_table.register_baseline_adapters(baseline_adapters)
@@ -932,10 +999,10 @@ def seed_from_services(
     if not isinstance(shared_router, FixedRouter):
         return
     registry = getattr(services, "model_router_registry", None)
-    emb_adapters = getattr(services, "embedding_adapters", None) or {}
+    emb_adapters = getattr(services, "embedding_adapters", None)
     inputs = capture_catalog_inputs(
         shared_router,
-        embedding_adapters=emb_adapters,
+        embedding_adapters=emb_adapters or {},
         model_router_registry=registry,
     )
     seed_from_catalog_inputs(
@@ -947,6 +1014,7 @@ def seed_from_services(
         alias_to_catalog=alias_to_catalog,
         retired_models=retired_models,
         retired_aliases=retired_aliases,
+        embedding_adapters=emb_adapters if isinstance(emb_adapters, dict) else None,
     )
 
 
@@ -962,10 +1030,11 @@ def ensure_catalog_seed(
     retired_aliases: Collection[str] = (),
 ) -> None:
     """Capture an unseeded catalog route on ``services.router`` lazily before reconciling."""
+    with live_table._lock:
+        already_published = model_id in live_table._bundles
     if (
         model_id in catalog_seeds
-        or model_id in alias_to_catalog
-        or live_table.resolve(model_id) is not None
+        or already_published
         or _is_retired_for_seeding(
             model_id,
             live_table=live_table,
@@ -984,9 +1053,11 @@ def ensure_catalog_seed(
         canonical = route.canonical_model_id or (
             route.adapters[0][0].config.id if route.adapters else model_id
         )
+        with live_table._lock:
+            canonical_published = canonical in live_table._bundles
         if (
             canonical in catalog_seeds
-            or live_table.resolve(canonical) is not None
+            or canonical_published
             or _is_retired_for_seeding(
                 canonical,
                 live_table=live_table,
@@ -1029,9 +1100,11 @@ def ensure_catalog_seed(
         canonical = emb_route.canonical_model_id or (
             emb_route.adapters[0][0].config.id if emb_route.adapters else model_id
         )
+        with live_table._lock:
+            canonical_published = canonical in live_table._bundles
         if (
             canonical in catalog_seeds
-            or live_table.resolve(canonical) is not None
+            or canonical_published
             or _is_retired_for_seeding(
                 canonical,
                 live_table=live_table,

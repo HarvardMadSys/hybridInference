@@ -66,7 +66,11 @@ from serving.config.batch_routes import (
     route_batch_paused,
     routes_paused,
 )
-from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.model_access import (
+    model_access_denial,
+    model_view_access_denial,
+    route_canonical_model_id,
+)
 from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import (
     chat_limit_problem,
@@ -88,6 +92,12 @@ from serving.protocols.text_completions import (
     text_completion_refusal,
 )
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for
+from serving.routing_runtime.view import (
+    PublishedModelView,
+    ReadOnlyRoutingSnapshot,
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.schemas import (
     ChatCompletionRequest,
     EmbeddingRequest,
@@ -262,7 +272,47 @@ class AdmissionContext:
     #: paused for a lab machine; without a resolver every route follows its
     #: locality and lab routes are off.
     batch_routes: Any = None
+    #: Active ``LiveRoutingTable`` when serving from published bundles.
+    live_table: Any = None
+    #: Optional immutable routing snapshot for read-only batch admission.
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None
     _models: dict[tuple[str, str], str] = field(default_factory=dict)
+    _views: dict[str, PublishedModelView | None] = field(default_factory=dict)
+
+    @classmethod
+    def from_services(
+        cls,
+        user_ctx: dict[str, Any],
+        *,
+        services: Any,
+        router_exec: Any,
+        visibility_resolver: Any,
+        profile: AnthropicProfile | None = None,
+    ) -> AdmissionContext:
+        """Build an admission context backed by ``LiveRoutingTable`` when active."""
+        active_table = resolve_active_live_routing_table(services, router_exec)
+        if active_table is not None:
+            return cls(
+                user_ctx=user_ctx,
+                routes={},
+                services=services,
+                visibility_resolver=visibility_resolver,
+                embedding_adapters=None,
+                embedding_routes=None,
+                batch_routes=getattr(router_exec, "batch_route_resolver", None),
+                profile=profile,
+                live_table=active_table,
+            )
+        return cls(
+            user_ctx=user_ctx,
+            routes=getattr(router_exec, "routes", {}) if router_exec is not None else {},
+            services=services,
+            visibility_resolver=visibility_resolver,
+            embedding_adapters=getattr(services, "embedding_adapters", None),
+            embedding_routes=getattr(router_exec, "embedding_routes", None),
+            batch_routes=getattr(router_exec, "batch_route_resolver", None),
+            profile=profile,
+        )
 
 
 def _tools_problem(tools: Any, *, translated: bool) -> str | None:
@@ -473,12 +523,39 @@ class AdapterRequirement:
         return adapter_problem(adapter, self.body)
 
 
+def _ctx_has_view_source(ctx: AdmissionContext) -> bool:
+    return (
+        getattr(ctx, "routing_snapshot", None) is not None
+        or getattr(ctx, "live_table", None) is not None
+    )
+
+
+def _ctx_resolve_view(ctx: AdmissionContext, name: str) -> PublishedModelView | None:
+    snapshot = getattr(ctx, "routing_snapshot", None)
+    if snapshot is not None:
+        return snapshot.resolve_model(name)
+    live_table = getattr(ctx, "live_table", None)
+    if live_table is None:
+        return None
+    views = getattr(ctx, "_views", None)
+    if isinstance(views, dict) and name in views:
+        return views[name]
+    view = resolve_readonly_model_view(ctx.services, name, live_table=live_table)
+    if isinstance(views, dict):
+        views[name] = view
+    return view
+
+
 def _route_adapters(route: Any) -> list[Any]:
+    if isinstance(route, PublishedModelView):
+        return list(route.active_endpoints)
     return [entry[0] for entry in getattr(route, "adapters", None) or []]
 
 
-def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
+def _lab_routes(ctx: AdmissionContext, canonical: str, route: Any = None) -> bool:
     """Whether *canonical*'s lab routes may take its batch work (``batch_lab_routes``)."""
+    if isinstance(route, PublishedModelView):
+        return route.strategy == "fixed" and not route.uses_hybrid_composition
     services = ctx.services
     return batch_lab_routes(
         getattr(services, "router", None),
@@ -497,7 +574,7 @@ def _batch_adapters(
     narrowed first, so a switched-off lab route that serves one still counts
     beside an allowed route that does not.
     """
-    lab_routes = _lab_routes(ctx, canonical)
+    lab_routes = _lab_routes(ctx, canonical, route)
     adapters = _route_adapters(route)
     if text:
         adapters = [adapter for adapter in adapters if serves_text_completions(adapter)]
@@ -521,38 +598,68 @@ async def _admit_route_model(
     """Return ``(canonical id, route)`` of a chat-route model the caller may batch."""
     if not isinstance(model, str) or not model:
         raise ItemRejected("invalid_request", "model: a model name is required", param="model")
-    if is_auto_model_id(model) and (
-        model not in ctx.routes or await auto_mode_for(model, ctx.services) is not None
-    ):
-        raise ItemRejected(
-            "invalid_request",
-            f"auto models ({AUTO_MODEL_ID!r}, '{AUTO_MODEL_PREFIX}<tier>') cannot be used in a "
-            "batch; name a specific model",
-            param="model",
-        )
-    lookup = alias_resolver(model) if alias_resolver is not None else model
-    route = ctx.routes.get(lookup)
-    if (
-        route is None
-        or not _route_adapters(route)
-        or (
-            await model_access_denial(
-                route, lookup, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+    use_view = _ctx_has_view_source(ctx)
+    if is_auto_model_id(model):
+        registered_as_chat = (
+            (
+                (auto_view := _ctx_resolve_view(ctx, model)) is not None
+                and auto_view.model_type != "embedding"
             )
-            is not None
+            if use_view
+            else (model in ctx.routes)
         )
-    ):
-        # Every reason the caller may not use a model reads as an unknown model,
-        # as on the interactive surfaces.
-        raise ItemRejected(
-            "model_not_found",
-            model_not_found_detail(model, user_ctx=ctx.user_ctx),
-            status=404,
-            param="model",
-        )
-    canonical = route_canonical_model_id(route, lookup)
+        if not registered_as_chat or await auto_mode_for(model, ctx.services) is not None:
+            raise ItemRejected(
+                "invalid_request",
+                f"auto models ({AUTO_MODEL_ID!r}, '{AUTO_MODEL_PREFIX}<tier>') cannot be used in a "
+                "batch; name a specific model",
+                param="model",
+            )
+    lookup = alias_resolver(model) if alias_resolver is not None else model
+    if use_view:
+        view = _ctx_resolve_view(ctx, lookup)
+        if (
+            view is None
+            or view.model_type == "embedding"
+            or not view.active_endpoints
+            or (
+                await model_view_access_denial(
+                    view, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx),
+                status=404,
+                param="model",
+            )
+        canonical = view.model_id
+        route: Any = view
+    else:
+        route = ctx.routes.get(lookup)
+        if (
+            route is None
+            or not _route_adapters(route)
+            or (
+                await model_access_denial(
+                    route, lookup, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            # Every reason the caller may not use a model reads as an unknown model,
+            # as on the interactive surfaces.
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx),
+                status=404,
+                param="model",
+            )
+        canonical = route_canonical_model_id(route, lookup)
     adapters = _route_adapters(route)
-    lab_routes = _lab_routes(ctx, canonical)
+    lab_routes = _lab_routes(ctx, canonical, route)
     if not any_batch_route(
         ctx.batch_routes, canonical, adapters, lab_routes=lab_routes
     ) and not routes_paused(ctx.batch_routes, canonical, adapters, lab_routes=lab_routes):
@@ -647,7 +754,10 @@ async def _cached_route_model(
     key = (target, model if isinstance(model, str) else repr(model))
     canonical = ctx._models.get(key)
     if canonical is not None:
-        route = ctx.routes.get(resolver(model) if resolver else model)
+        lookup = resolver(model) if resolver else model
+        route = (
+            _ctx_resolve_view(ctx, lookup) if _ctx_has_view_source(ctx) else ctx.routes.get(lookup)
+        )
         return canonical, route
     canonical, route = await _admit_route_model(model, ctx, alias_resolver=resolver)
     if target != TARGET_COMPLETIONS and completion_model(route):
@@ -769,6 +879,31 @@ async def _admit_embeddings(body: dict[str, Any], ctx: AdmissionContext) -> str:
 
 async def _admit_embedding_model(model: str, ctx: AdmissionContext) -> str:
     """The canonical id of an embedding model the caller may batch."""
+    if _ctx_has_view_source(ctx):
+        view = _ctx_resolve_view(ctx, model)
+        if (
+            view is None
+            or view.model_type != "embedding"
+            or not view.has_embedding_adapter
+            or (
+                await model_view_access_denial(
+                    view, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx, noun="Embedding model"),
+                status=404,
+                param="model",
+            )
+        if not any_batch_route(ctx.batch_routes, view.model_id, view.active_endpoints):
+            raise ItemRejected(
+                BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(model), status=400, param="model"
+            )
+        primary_cfg = view.primary_embedding_config
+        return getattr(primary_cfg, "id", None) or view.model_id
     adapters = ctx.embedding_adapters or {}
     adapter = adapters.get(model)
     gate = (ctx.embedding_routes or {}).get(model)

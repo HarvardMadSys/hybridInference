@@ -28,6 +28,7 @@ from serving.config.distribution import DistributionConfigError, get_active_dist
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.setup_state import refresh_setup_state
 from serving.utils.identity_tokens import public_identity_clients
 from serving.utils.sms import is_sms_enabled
@@ -44,17 +45,23 @@ _NEUTRAL: dict[str, Any] = {
 
 
 async def _deployment_state(
-    router_exec: Any = None, *, site_invalid: bool = False
+    router_exec: Any = None, *, services: Any = None, site_invalid: bool = False
 ) -> dict[str, Any]:
     """Return the top-level ``setup`` and ``configuration`` flags.
 
     An invalid site document leaves the configuration incomplete too: the
     console then sends an administrator to Admin Settings to correct it.
     """
-    routes = getattr(router_exec, "routes", None)
-    no_models = (
-        isinstance(routes, dict) and not routes and not getattr(router_exec, "embedding_routes", {})
-    )
+    active_table = resolve_active_live_routing_table(services, router_exec)
+    if active_table is not None:
+        no_models = not active_table.has_any_bundle()
+    else:
+        routes = getattr(router_exec, "routes", None)
+        no_models = (
+            isinstance(routes, dict)
+            and not routes
+            and not getattr(router_exec, "embedding_routes", {})
+        )
     return {
         "setup": {"required": await refresh_setup_state()},
         "configuration": {
@@ -121,7 +128,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         public_signup = False
     services = getattr(request.app.state, "services", None) if request is not None else None
     deployment_state = await _deployment_state(
-        getattr(services, "router", None), site_invalid=site_invalid
+        getattr(services, "router", None), services=services, site_invalid=site_invalid
     )
     if terms is not None:
         deployment_state["consent_terms"] = terms

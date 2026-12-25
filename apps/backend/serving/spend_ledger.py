@@ -288,7 +288,11 @@ class SpendCheck:
         return self.ledger.admit(self, amount)
 
     async def reserve(
-        self, amount: Money | None = None, *, operation: str = "request"
+        self,
+        amount: Money | None = None,
+        *,
+        operation: str = "request",
+        replacing: Any | None = None,
     ) -> tuple[Any, quota.BudgetRefusal | None]:
         """Admit against this check in whichever mode the process runs.
 
@@ -297,12 +301,21 @@ class SpendCheck:
         reserves in the database, and raises a
         :class:`~serving.storage.pools.DatabaseBusyError` when it cannot in time.
         *operation* names what is admitted (``request``, ``batch``,
-        ``playground``), recorded with a shared reservation.
+        ``playground``), recorded with a shared reservation. When *replacing* is
+        an active reservation already owned by this request, the shared ledger
+        revises it in place without blocking on unsettled rows, and the local
+        ledger releases it atomically before admitting the new amount.
         """
         if amount is None:
             amount = quota.estimated_request_cost()
         if self.ledger is not None and getattr(self.ledger, "shared", False):
+            if replacing is not None:
+                if callable(getattr(self.ledger, "readmit", None)):
+                    return await self.ledger.readmit(self, replacing, amount, operation=operation)
+                replacing.release()
             return await self.ledger.admit(self, amount, operation=operation)
+        if replacing is not None:
+            replacing.release()
         return self.admit(amount)
 
 

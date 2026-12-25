@@ -758,6 +758,18 @@ class _SpillCarry:
 
 def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter | None:
     """Return the router of ``canonical`` when it is a nimbus one (``router: nimbus``)."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services.app_services, services.router)
+    if active_table is not None:
+        bundle = active_table.resolve(canonical)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.router if isinstance(bundle.router, NimbusRouter) else None
     registry = getattr(services.app_services, "model_router_registry", None)
     if registry is None:
         return None
@@ -770,6 +782,18 @@ def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter |
 
 def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRouter | None:
     """Return the router of ``canonical`` when it is a top-level RouteWise router."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services.app_services, services.router)
+    if active_table is not None:
+        bundle = active_table.resolve(canonical)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.router if isinstance(bundle.router, RouteWiseRouter) else None
     registry = getattr(services.app_services, "model_router_registry", None)
     if registry is None:
         return None

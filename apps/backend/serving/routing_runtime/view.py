@@ -36,6 +36,12 @@ __all__ = [
     "RemovedRouteRecord",
     "build_catalog_baseline_view",
     "build_readonly_routing_snapshot",
+    "log_published_route_weight_divergence",
+    "published_provider_status",
+    "published_route_exclusions",
+    "resolve_active_live_routing_table",
+    "resolve_readonly_model_view",
+    "resolve_readonly_routing_snapshot",
 ]
 
 
@@ -100,6 +106,7 @@ def _redacted_model_config(cfg: Any) -> ModelConfig:
         aliases=list(getattr(cfg, "aliases", ()) or ()),
         provider_model_id=getattr(cfg, "provider_model_id", None),
         endpoint_id=getattr(cfg, "endpoint_id", None),
+        quantization=str(getattr(cfg, "quantization", "bf16")),
         input_modalities=list(getattr(cfg, "input_modalities", None) or ["text"]),
         output_modalities=list(getattr(cfg, "output_modalities", None) or ["text"]),
         context_length=int(getattr(cfg, "context_length", 8192)),
@@ -107,15 +114,23 @@ def _redacted_model_config(cfg: Any) -> ModelConfig:
         token_limits_declared=bool(getattr(cfg, "token_limits_declared", False)),
         supports_tools=bool(getattr(cfg, "supports_tools", False)),
         supports_structured_output=bool(getattr(cfg, "supports_structured_output", False)),
+        vllm_structured_outputs=bool(getattr(cfg, "vllm_structured_outputs", False)),
         on_demand=bool(getattr(cfg, "on_demand", False)),
         supported_params=list(getattr(cfg, "supported_params", ()) or ()),
         reasoning_efforts=list(getattr(cfg, "reasoning_efforts", ()) or ()),
         reasoning_effort_map=dict(getattr(cfg, "reasoning_effort_map", None) or {}),
+        strict_reasoning=bool(getattr(cfg, "strict_reasoning", False)),
+        default_reasoning_effort=getattr(cfg, "default_reasoning_effort", None),
+        reasoning_off_mode=str(getattr(cfg, "reasoning_off_mode", "effort_none")),
+        reasoning_effort_preset_label=getattr(cfg, "reasoning_effort_preset_label", None),
+        reasoning_effort_preset_map=dict(getattr(cfg, "reasoning_effort_preset_map", None) or {}),
+        reasoning_effort_declared=bool(getattr(cfg, "reasoning_effort_declared", True)),
         pricing=dict(getattr(cfg, "pricing", None) or {}),
         pricing_schedule=getattr(cfg, "pricing_schedule", None),
         pricing_source=(
             dict(raw_pricing_source) if isinstance(raw_pricing_source, Mapping) else None
         ),
+        pricing_currency=getattr(cfg, "pricing_currency", "USD"),
         deployment_type=getattr(cfg, "deployment_type", "auto"),
         deployment_type_inferred=bool(getattr(cfg, "deployment_type_inferred", False)),
         admission=getattr(cfg, "admission", None),
@@ -196,6 +211,7 @@ class PublishedEndpointView:
     serves_text_completions: bool
     forwards_reasoning_effort: bool
     config: ModelConfig
+    forwards_logprob_token_ids: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,7 +240,14 @@ class PublishedModelView:
     transition_blocked: bool
     published: bool = True
     nimbus_policy_blocked: bool = False
+    security_gate_required_role: str | None = None
     reasoning_policy: CompiledReasoningPolicy | None = None
+    uses_hybrid_composition: bool = False
+
+    @property
+    def primary_embedding_config(self) -> ModelConfig | None:
+        """Return the primary backend config of an embedding model, if available."""
+        return self.embedding_backend_configs[0] if self.embedding_backend_configs else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,12 +260,14 @@ class ReadOnlyRoutingSnapshot:
     disabled_providers: frozenset[str]
 
     def resolve_model(self, model_or_alias: str) -> PublishedModelView | None:
-        """Resolve a published model view by canonical id or alias."""
+        """Resolve a published model view by canonical id first, then alias."""
         direct = self.models.get(model_or_alias)
         if direct is not None:
             return direct
         canonical = self.alias_to_canonical.get(model_or_alias)
-        return self.models.get(canonical) if canonical is not None else None
+        if canonical is not None:
+            return self.models.get(canonical)
+        return None
 
     def resolve_chat_or_completion(self, model_or_alias: str) -> PublishedModelView | None:
         """Resolve a published chat or completion model view by canonical id or alias."""
@@ -266,7 +291,11 @@ class ReadOnlyRoutingSnapshot:
                 continue
             entries.append((canonical, view))
             for alias in view.aliases:
-                if alias != canonical and self.alias_to_canonical.get(alias) == canonical:
+                if (
+                    alias != canonical
+                    and alias not in self.models
+                    and self.alias_to_canonical.get(alias) == canonical
+                ):
                     entries.append((alias, view))
         return tuple(entries)
 
@@ -278,7 +307,11 @@ class ReadOnlyRoutingSnapshot:
                 continue
             entries.append((canonical, view))
             for alias in view.aliases:
-                if alias != canonical and self.alias_to_canonical.get(alias) == canonical:
+                if (
+                    alias != canonical
+                    and alias not in self.models
+                    and self.alias_to_canonical.get(alias) == canonical
+                ):
                     entries.append((alias, view))
         return tuple(entries)
 
@@ -352,6 +385,7 @@ def _endpoint_view_from_compiled(
         serves_text_completions=bool(serves_text_completions(adapter)),
         forwards_reasoning_effort=bool(getattr(adapter, "forwards_reasoning_effort", False)),
         config=_redacted_model_config(cfg),
+        forwards_logprob_token_ids=getattr(adapter, "forwards_logprob_token_ids", False) is True,
     )
 
 
@@ -392,13 +426,14 @@ def _endpoint_view_from_adapter(
         serves_text_completions=bool(serves_text_completions(adapter)),
         forwards_reasoning_effort=bool(getattr(adapter, "forwards_reasoning_effort", False)),
         config=_redacted_model_config(cfg),
+        forwards_logprob_token_ids=getattr(adapter, "forwards_logprob_token_ids", False) is True,
     )
 
 
-def _collect_embedding_backend_configs(embedding_adapter: Any) -> tuple[ModelConfig, ...]:
+def _collect_embedding_leaf_adapters(embedding_adapter: Any) -> tuple[Any, ...]:
     if embedding_adapter is None:
         return ()
-    configs: list[ModelConfig] = []
+    leaves: list[Any] = []
 
     def _walk(node: Any) -> None:
         children = getattr(node, "_adapters", None) or getattr(node, "backends", None)
@@ -406,11 +441,18 @@ def _collect_embedding_backend_configs(embedding_adapter: Any) -> tuple[ModelCon
             for child in children:
                 _walk(child)
             return
-        cfg = getattr(node, "config", None)
-        if cfg is not None:
-            configs.append(_redacted_model_config(cfg))
+        leaves.append(node)
 
     _walk(embedding_adapter)
+    return tuple(leaves)
+
+
+def _collect_embedding_backend_configs(embedding_adapter: Any) -> tuple[ModelConfig, ...]:
+    configs: list[ModelConfig] = []
+    for leaf in _collect_embedding_leaf_adapters(embedding_adapter):
+        cfg = getattr(leaf, "config", None)
+        if cfg is not None:
+            configs.append(_redacted_model_config(cfg))
     return tuple(configs)
 
 
@@ -451,12 +493,17 @@ def _project_bundle(
             and callable(getattr(weight_res, "get_snapshot_for_model", None))
             else {}
         )
+        disabled_routes = policy.disabled_route_ids if policy is not None else frozenset()
+        allowed_routes = policy.allowed_route_ids if policy is not None else None
         zero_fenced = policy.zero_weight_endpoint_ids if policy is not None else frozenset()
         for ep in bundle.endpoints:
             eff_w = float(weight_snap.get(ep.spec.endpoint_id, ep.spec.weight))
+            route_id = ep.spec.route_id
             if (
                 ep.spec.disabled
                 or ep.adapter.config.provider in disabled_providers
+                or (disabled_routes and route_id in disabled_routes)
+                or (allowed_routes is not None and route_id and route_id not in allowed_routes)
                 or ep.spec.endpoint_id in zero_fenced
                 or eff_w <= 0.0
             ):
@@ -481,7 +528,26 @@ def _project_bundle(
         )
 
     active_endpoints: list[PublishedEndpointView] = []
-    for adapter, route_w in bundle.route.adapters:
+    if bundle.model_type == "embedding":
+        route_weights_by_id = {
+            id(adapter): float(route_w) for adapter, route_w in bundle.route.adapters
+        }
+        active_pairs: list[tuple[Any, float]] = [
+            (
+                leaf,
+                route_weights_by_id.get(
+                    id(leaf),
+                    float(comp.spec.weight)
+                    if (comp := compiled_by_adapter_id.get(id(leaf))) is not None
+                    else 1.0,
+                ),
+            )
+            for leaf in _collect_embedding_leaf_adapters(bundle.embedding_adapter)
+        ]
+    else:
+        active_pairs = [(adapter, float(route_w)) for adapter, route_w in bundle.route.adapters]
+
+    for adapter, route_w in active_pairs:
         eff_w = effective_weight_by_id.get(id(adapter), 0.0)
         admitted = id(adapter) in eligible_ids
         comp = compiled_by_adapter_id.get(id(adapter))
@@ -526,6 +592,8 @@ def _project_bundle(
                 )
             )
 
+    from routing.routers import FixedRouter
+
     return PublishedModelView(
         model_id=canonical,
         model_type=bundle.model_type,
@@ -551,7 +619,11 @@ def _project_bundle(
         transition_blocked=transition_blocked,
         published=bool(getattr(bundle.route, "published", True)),
         nimbus_policy_blocked=bool(getattr(bundle.route, "nimbus_policy_blocked", False)),
+        security_gate_required_role=(policy.required_role if policy is not None else None),
         reasoning_policy=getattr(bundle, "reasoning_policy", None),
+        uses_hybrid_composition=(
+            bundle.strategy == "fixed" and not isinstance(bundle.router, FixedRouter)
+        ),
     )
 
 
@@ -581,8 +653,18 @@ def build_readonly_routing_snapshot(
     filtered_aliases = {
         alias: canonical
         for alias, canonical in alias_map.items()
-        if canonical in models_map and alias != canonical
+        if canonical in models_map and alias != canonical and not live_table.is_model_retired(alias)
     }
+    # Preserve declared aliases that collide with a canonical model id regardless
+    # of publish order so /internal/model-catalog keeps refusing ambiguous catalogs.
+    for canonical, view in models_map.items():
+        for alias in view.aliases:
+            if (
+                alias != canonical
+                and alias not in filtered_aliases
+                and not live_table.is_model_retired(alias)
+            ):
+                filtered_aliases[alias] = canonical
     seed_items = list(catalog_seeds.items()) if catalog_seeds is not None else []
     baselines_map: dict[str, CatalogModelBaselineView] = {
         mid: build_catalog_baseline_view(seed) for mid, seed in seed_items
@@ -593,3 +675,146 @@ def build_readonly_routing_snapshot(
         catalog_baselines=MappingProxyType(baselines_map),
         disabled_providers=disabled_providers,
     )
+
+
+def resolve_active_live_routing_table(
+    app_services: Any | None,
+    router_exec: Any | None = None,
+) -> LiveRoutingTable | None:
+    """Return the active ``LiveRoutingTable`` when *app_services* owns runtime state."""
+    if app_services is None:
+        return None
+    live_table = getattr(app_services, "live_routing_table", None)
+    if live_table is None:
+        return None
+    if router_exec is not None:
+        underlying = getattr(router_exec, "_router", router_exec)
+        if underlying is not getattr(app_services, "router", None):
+            return None
+    reconciler = getattr(app_services, "routing_reconciler", None)
+    is_active = (
+        bool(getattr(reconciler, "_initial_seed_completed", False))
+        or live_table.has_published_history
+        or live_table.has_any_bundle()
+    )
+    return live_table if is_active else None
+
+
+def resolve_readonly_model_view(
+    app_services: Any | None,
+    model_or_alias: str,
+    router_exec: Any | None = None,
+    *,
+    live_table: LiveRoutingTable | None = None,
+) -> PublishedModelView | None:
+    """Resolve and project one published model view in O(1) without scanning other models."""
+    if not model_or_alias:
+        return None
+    table = (
+        live_table
+        if live_table is not None
+        else resolve_active_live_routing_table(app_services, router_exec)
+    )
+    if table is None or table.is_model_retired(model_or_alias):
+        return None
+    with table._lock:
+        bundle = table._bundles.get(model_or_alias)
+        if bundle is None:
+            canonical = table._alias_to_canonical.get(model_or_alias)
+            bundle = table._bundles.get(canonical) if canonical is not None else None
+    if (
+        bundle is None
+        or table.is_model_retired(bundle.model_id)
+        or not getattr(bundle.route, "published", True)
+    ):
+        return None
+    return _project_bundle(
+        bundle,
+        live_table=table,
+        disabled_providers=table.security_gate.disabled_providers,
+    )
+
+
+def resolve_readonly_routing_snapshot(
+    app_services: Any | None,
+    router_exec: Any | None = None,
+) -> ReadOnlyRoutingSnapshot | None:
+    """Return an immutable ``ReadOnlyRoutingSnapshot`` when *app_services* owns active runtime state."""
+    live_table = resolve_active_live_routing_table(app_services, router_exec)
+    if live_table is None:
+        return None
+    reconciler = getattr(app_services, "routing_reconciler", None)
+    if reconciler is not None and callable(getattr(reconciler, "readonly_snapshot", None)):
+        return reconciler.readonly_snapshot()
+    return live_table.readonly_snapshot()
+
+
+def published_route_exclusions(
+    app_services: Any | None,
+    router_exec: Any | None,
+) -> list[dict[str, Any]]:
+    """Return route-exclusion facts across all published chat models."""
+    active_table = resolve_active_live_routing_table(app_services, router_exec)
+    if active_table is None:
+        get_exclusions = getattr(router_exec, "get_route_exclusions", None)
+        return get_exclusions() if callable(get_exclusions) else []
+    exclusions: list[dict[str, Any]] = []
+    for bundle in active_table.all_bundles().values():
+        if bundle.model_type == "embedding" or active_table.is_model_retired(bundle.model_id):
+            continue
+        get_exclusions = getattr(bundle.route_table, "get_route_exclusions", None)
+        if callable(get_exclusions):
+            exclusions.extend(get_exclusions())
+    return exclusions
+
+
+def published_provider_status(
+    app_services: Any | None,
+    router_exec: Any | None,
+) -> dict[str, dict[str, Any]]:
+    """Return provider health snapshot merged with route exclusions from ``LiveRoutingTable``."""
+    active_table = resolve_active_live_routing_table(app_services, router_exec)
+    if active_table is None:
+        get_status = getattr(router_exec, "get_provider_status", None)
+        return get_status() if callable(get_status) else {}
+    health_registry = getattr(router_exec, "_health_registry", None) or getattr(
+        router_exec, "endpoint_health_registry", None
+    )
+    status: dict[str, dict[str, Any]] = (
+        health_registry.snapshot()
+        if health_registry is not None and callable(getattr(health_registry, "snapshot", None))
+        else {}
+    )
+    for fact in published_route_exclusions(app_services, router_exec):
+        entry = status.setdefault(fact["endpoint_id"], {})
+        models = entry.setdefault("excluded_from_models", [])
+        if fact["model_id"] not in models:
+            models.append(fact["model_id"])
+        reasons = entry.setdefault("exclusion_reasons", [])
+        for reason in fact["reasons"]:
+            if reason not in reasons:
+                reasons.append(reason)
+    for entry in status.values():
+        if "excluded_from_models" in entry:
+            entry["excluded_from_models"].sort()
+            entry["exclusion_reasons"].sort()
+    return status
+
+
+def log_published_route_weight_divergence(
+    router_exec: Any | None,
+    *,
+    live_table: LiveRoutingTable | None = None,
+) -> None:
+    """Log weight-divergence warnings across all published chat models."""
+    if live_table is not None and (live_table.has_published_history or live_table.has_any_bundle()):
+        for bundle in live_table.all_bundles().values():
+            if bundle.model_type == "embedding" or live_table.is_model_retired(bundle.model_id):
+                continue
+            report = getattr(bundle.route_table, "log_route_weight_divergence", None)
+            if callable(report):
+                report()
+        return
+    report = getattr(router_exec, "log_route_weight_divergence", None)
+    if callable(report):
+        report()

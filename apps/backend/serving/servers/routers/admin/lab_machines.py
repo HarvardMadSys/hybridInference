@@ -62,6 +62,7 @@ from serving.config.lab_machines import (
     encode_document,
 )
 from serving.http import read_at_most
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     LabMachineBatchItem,
     LabMachineItem,
@@ -236,14 +237,38 @@ class _LabRoute:
 
 def _lab_routes(services: Any) -> dict[str, list[_LabRoute]]:
     """Map each machine id a published route names to its lab routes, in route order."""
-    routes = getattr(getattr(services, "router", None), "routes", None)
+    router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        found: dict[str, list[_LabRoute]] = defaultdict(list)
+        for bundle in active_table.all_bundles().values():
+            if (
+                bundle.model_type == "embedding"
+                or active_table.is_model_retired(bundle.model_id)
+                or not getattr(bundle.route, "published", True)
+            ):
+                continue
+            route_keys = frozenset({bundle.model_id, *bundle.aliases})
+            for entry in getattr(bundle.route, "adapters", None) or ():
+                adapter = entry[0]
+                machine_id = lab_machine_for_adapter(adapter)
+                if machine_id is not None:
+                    found[machine_id].append(
+                        _LabRoute(
+                            model_id=bundle.model_id,
+                            adapter=adapter,
+                            route_keys=route_keys,
+                        )
+                    )
+        return dict(found)
+    routes = getattr(router, "routes", None)
     if not isinstance(routes, dict):
         return {}
     items = list(routes.items())
     keys: dict[str, set[str]] = defaultdict(set)
     for route_key, route in items:
         keys[getattr(route, "canonical_model_id", None) or route_key].add(route_key)
-    found: dict[str, list[_LabRoute]] = defaultdict(list)
+    found = defaultdict(list)
     seen: set[str] = set()
     for route_key, route in items:
         canonical = getattr(route, "canonical_model_id", None) or route_key
@@ -311,15 +336,42 @@ def _key_origins(
     base URL.
     """
     found: dict[str, set[_Origin]] = defaultdict(set)
-    routes = getattr(getattr(services, "router", None), "routes", None)
-    if isinstance(routes, dict):
-        # Aliases share their model's route: each route once.
-        for route in {id(route): route for route in list(routes.values())}.values():
-            for adapter in _catalog_adapters(route):
+    router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        reconciler = getattr(services, "routing_reconciler", None)
+        catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
+        for seed in catalog_seeds.values():
+            if seed.model_type == "embedding" or active_table.is_model_retired(seed.model_id):
+                continue
+            for r_seed in seed.routes:
+                machine_id = lab_machine_for_adapter(r_seed.adapter)
+                origin = _origin(getattr(r_seed.adapter.config, "base_url", None))
+                if machine_id is not None and origin is not None:
+                    found[machine_id].add(origin)
+        for bundle in active_table.all_bundles().values():
+            if (
+                bundle.model_type == "embedding"
+                or bundle.origin == "runtime"
+                or bundle.model_id in catalog_seeds
+                or active_table.is_model_retired(bundle.model_id)
+            ):
+                continue
+            for adapter in _catalog_adapters(bundle.route):
                 machine_id = lab_machine_for_adapter(adapter)
                 origin = _origin(getattr(adapter.config, "base_url", None))
                 if machine_id is not None and origin is not None:
                     found[machine_id].add(origin)
+    else:
+        routes = getattr(router, "routes", None)
+        if isinstance(routes, dict):
+            # Aliases share their model's route: each route once.
+            for route in {id(route): route for route in list(routes.values())}.values():
+                for adapter in _catalog_adapters(route):
+                    machine_id = lab_machine_for_adapter(adapter)
+                    origin = _origin(getattr(adapter.config, "base_url", None))
+                    if machine_id is not None and origin is not None:
+                        found[machine_id].add(origin)
     for machine_id, machine_routes in lab_routes.items():
         for lab_route in machine_routes:
             origin = _origin(getattr(lab_route.adapter.config, "base_url", None))
@@ -355,7 +407,10 @@ def _route_item(services: Any, lab_route: _LabRoute) -> LabMachineRouteItem:
     resolver = getattr(router, "batch_route_resolver", None)
     route_id = route_id_for_adapter(lab_route.adapter)
     served = lab_routes_served(
-        router, getattr(services, "model_router_registry", None), lab_route.model_id
+        router,
+        getattr(services, "model_router_registry", None),
+        lab_route.model_id,
+        app_services=services,
     )
     return LabMachineRouteItem(
         model_id=lab_route.model_id,

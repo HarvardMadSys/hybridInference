@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.deps import (
     get_router,
     get_services,
@@ -23,15 +24,27 @@ async def admin_get_routing(
 ) -> dict[str, Any]:
     """Return all routing information for an authenticated administrator."""
     routing_info = {}
-    for model_id, route in router_exec.routes.items():
-        routing_info[model_id] = [
-            {
-                "provider": adapter.config.provider,
-                "base_url": adapter.config.base_url,
-                "weight": f"{weight * 100:.0f}%",
-            }
-            for adapter, weight in route.adapters
-        ]
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    if snapshot is not None:
+        for model_id, view in snapshot.chat_entries():
+            routing_info[model_id] = [
+                {
+                    "provider": ep.config.provider,
+                    "base_url": ep.config.base_url,
+                    "weight": f"{ep.configured_weight * 100:.0f}%",
+                }
+                for ep in view.active_endpoints
+            ]
+    else:
+        for model_id, route in router_exec.routes.items():
+            routing_info[model_id] = [
+                {
+                    "provider": adapter.config.provider,
+                    "base_url": adapter.config.base_url,
+                    "weight": f"{weight * 100:.0f}%",
+                }
+                for adapter, weight in route.adapters
+            ]
 
     response: dict[str, Any] = {
         "routes": routing_info,

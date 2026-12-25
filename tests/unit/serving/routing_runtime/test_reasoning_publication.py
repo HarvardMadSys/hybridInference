@@ -18,7 +18,8 @@ from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.routing_runtime.seeding import capture_catalog_inputs
 from serving.servers import bootstrap
 from serving.servers.routers.admin.provider_routes import _reasoning_coverage
-from serving.servers.routers.models import _build_model_list_async
+from serving.servers.routers.internal_lookups import _aliases_for
+from serving.servers.routers.models import _build_model_list_async, _format_anthropic_model_list
 from tests.fixtures.routing_runtime import (
     ALIAS,
     MODEL_ID,
@@ -63,11 +64,27 @@ async def _assert_catalog(services, levels, *, strict=True):
         services.router, {}, user_ctx={"role": "free"}, app_services=services
     )
     listed = {model.id: model.reasoning for model in listing.data}
-    efforts, defaults = agent_model_reasoning(services.router, [MODEL_ID])
+    snapshot = services.live_routing_table.readonly_snapshot()
+    visible = await agent_visible_models(
+        services.router, user_ctx={"role": "free"}, routing_snapshot=snapshot
+    )
+    efforts, defaults = agent_model_reasoning(services.router, visible, routing_snapshot=snapshot)
+    anthropic = await _format_anthropic_model_list(
+        services.router, user_ctx={"role": "free"}, app_services=services
+    )
+    by_id = {m["id"]: m for m in anthropic["data"]}
+    assert visible == ([MODEL_ID] if levels else [])
+    assert set(by_id) == set(listed) == set(visible)
+    aliases = _aliases_for(services.router, visible, routing_snapshot=snapshot)
+    assert aliases == ({ALIAS: MODEL_ID} if strict and levels else {})
     if not levels:
         assert MODEL_ID not in listed and ALIAS not in listed
         assert not efforts and not defaults
         return
+    effort = by_id[MODEL_ID]["capabilities"]["effort"]
+    assert "none" not in effort
+    offered = {k for k, v in effort.items() if k != "supported" and v["supported"]}
+    assert offered == set(levels) - {"none"}
     expected = {"supported_efforts": levels}
     if strict:
         expected["default_effort"] = "max"
@@ -88,6 +105,7 @@ async def test_reserved_reasoning_catalog_and_alias_respect_admin_scope(monkeypa
     services, _, store, rec = _world()
     await rec.reconcile_all(op_store=store, start_managed=False)
     router = services.router
+    snapshot = rec.readonly_snapshot()
     admin = {"role": "admin", "authenticated": True}
     for user, denial in [
         ({"role": "admin"}, None),
@@ -102,10 +120,10 @@ async def test_reserved_reasoning_catalog_and_alias_respect_admin_scope(monkeypa
         ({**admin, "disabled_models": [MODEL_ID]}, ModelAccessDenial.DISABLED),
     ]:
         listing = await _build_model_list_async(router, {}, user_ctx=user, app_services=services)
-        visible = await agent_visible_models(router, user_ctx=user)
+        visible = await agent_visible_models(router, user_ctx=user, routing_snapshot=snapshot)
         expected = [MODEL_ID] if denial is None else []
         assert [model.id for model in listing.data] == visible == expected
-        efforts, defaults = agent_model_reasoning(router, visible)
+        efforts, defaults = agent_model_reasoning(router, visible, routing_snapshot=snapshot)
         if expected:
             assert efforts == {MODEL_ID: ["none", "max"]}
             assert defaults == {MODEL_ID: "max"}
@@ -149,7 +167,11 @@ async def test_auto_boot_accepts_a_level_served_by_one_endpoint(reconcile, caplo
     assert (
         catalog[ALIAS].reasoning_efforts == catalog[MODEL_ID].reasoning_efforts == {"none", "max"}
     )
-    for intent, endpoint in [(ReasoningIntent(), "deep"), (ReasoningIntent("off"), "fast")]:
+    for intent, endpoint in [
+        (ReasoningIntent(), "deep"),
+        (ReasoningIntent("effort", "max"), "deep"),
+        (ReasoningIntent("off"), "fast"),
+    ]:
         selected, execution = await auto.select_with_checkout(
             "auto-fast",
             RequestFeatures(prompt_tokens=1, turn=TurnKind.NEW_TURN),
@@ -258,6 +280,35 @@ async def test_removed_route_only_contributes_after_restore():
     await _assert_catalog(services, ["none", "max"])
     assert _registered_catalog_from_snapshot(restored)[ALIAS].reasoning_efforts == {"none", "max"}
     assert _registered_catalog_from_snapshot(removed)[ALIAS].reasoning_efforts == {"max"}
+
+
+@pytest.mark.asyncio
+async def test_strict_alias_visibility_matches_checkout_after_role_change():
+    services, db, store, rec = _world()
+    db.visibility_overrides[MODEL_ID] = "pro"
+    db.bump(MODEL_ID)
+    await rec.reconcile_all(op_store=store, start_managed=False)
+    snapshot = rec.readonly_snapshot()
+    auto = _startup(services, rec)
+    router = services.router
+    for user, denial in [
+        ({"role": "free"}, ModelAccessDenial.ROLE),
+        ({"role": "pro", "disabled_models": [MODEL_ID]}, ModelAccessDenial.DISABLED),
+        ({"role": "pro", "key_allowed_models": []}, ModelAccessDenial.OUTSIDE_KEY),
+        ({"role": "pro", "key_allowed_models": [MODEL_ID]}, None),
+    ]:
+        visible = await agent_visible_models(router, user_ctx=user, routing_snapshot=snapshot)
+        listing = await _build_model_list_async(router, {}, user_ctx=user, app_services=services)
+        assert [m.id for m in listing.data] == visible == ([MODEL_ID] if denial is None else [])
+        aliases = _aliases_for(router, visible, routing_snapshot=snapshot)
+        assert aliases == ({ALIAS: MODEL_ID} if denial is None else {})
+        reachable = await auto.reachable("auto-fast", router, user, None, routing_snapshot=snapshot)
+        assert set(reachable) == set(aliases)
+        if denial is None:
+            assert reachable[ALIAS].info.reasoning_efforts == {"none", "max"}
+        async with checkout_model(ALIAS, router_exec=router, app_services=services) as execution:
+            assert execution.canonical_model_id == MODEL_ID
+            assert await execution.check_access(user) is denial
 
 
 @pytest.mark.asyncio

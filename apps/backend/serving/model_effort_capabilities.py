@@ -141,6 +141,9 @@ def model_reasoning(route: Any) -> ModelReasoning:
     policy = getattr(route, "reasoning_policy", None)
     if policy is not None:
         return ModelReasoning(list(policy.supported_efforts), policy)
+    active_endpoints = getattr(route, "active_endpoints", None)
+    if active_endpoints is not None:
+        return ModelReasoning(model_effort_domain(active_endpoints), None)
     entries = getattr(route, "adapters", None) or ()
     return ModelReasoning(model_effort_domain(a for a, _ in entries), None)
 

@@ -353,7 +353,7 @@ async def get_pricing_lookup(
         return services.pricing_lookup
     from serving.servers.routers.completions_cost import PricingLookup as _PL
 
-    return _PL(router=services.router)
+    return _PL(router=services.router, live_table=getattr(services, "live_routing_table", None))
 
 
 async def get_cost_tracker(
@@ -373,7 +373,9 @@ async def get_cost_tracker(
         PricingLookup as _PL,
     )
 
-    pricing = services.pricing_lookup or _PL(router=services.router)
+    pricing = services.pricing_lookup or _PL(
+        router=services.router, live_table=getattr(services, "live_routing_table", None)
+    )
     return _CT(op_store=services.operational_store, pricing=pricing)
 
 

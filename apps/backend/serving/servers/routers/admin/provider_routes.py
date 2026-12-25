@@ -48,7 +48,12 @@ from serving.config.route_states import ENABLED, RouteState
 from serving.config.settings import VALID_ROLES
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
-from serving.model_effort_capabilities import adapter_effort_domain, can_map_effort, model_reasoning
+from serving.model_effort_capabilities import (
+    ModelReasoning,
+    adapter_effort_domain,
+    can_map_effort,
+    model_reasoning,
+)
 from serving.reserved_models import reserved_for
 from serving.routing_runtime.compiler import (
     preserved_openrouter_pricing_from_prior as _runtime_preserved_openrouter_pricing,
@@ -91,6 +96,7 @@ from serving.routing_runtime.snapshot import (
     model_strategy_setting_key as _model_strategy_setting_key,
     normalize_runtime_model_capabilities as _normalize_runtime_model_capabilities,
     normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
+    thaw_value as _thaw_value,
 )
 from serving.routing_runtime.specs import (
     EndpointSpec,
@@ -117,6 +123,7 @@ from serving.routing_runtime.specs import (
     validate_route_for_strategy as _runtime_validate_route_for_strategy,
     validate_route_type_for_strategy as _runtime_validate_route_type_for_strategy,
 )
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
     CreateProviderRouteRequest,
@@ -189,7 +196,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 
     from routing.model_router_registry import ModelRouterRegistry
-    from serving.model_effort_capabilities import ModelReasoning
     from serving.routing_runtime.bundle import PublishedModelBundle
     from serving.routing_runtime.reasoning import CompiledReasoningPolicy
 
@@ -336,7 +342,51 @@ class PreparedRouteCandidateEdit:
         return None if endpoint_id == self.route_id else endpoint_id
 
 
+def _live_bundle_for(services: Any, model_id: str) -> Any | None:
+    """Return the active non-retired ``PublishedModelBundle`` for *model_id*, if any."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is None:
+        return None
+    bundle = active_table.resolve(model_id)
+    if bundle is None or active_table.is_model_retired(bundle.model_id):
+        return None
+    return bundle
+
+
+def _live_chat_routes(services: Any) -> dict[str, Any]:
+    """Return canonical chat routes from ``LiveRoutingTable`` when active, else ``router.routes``."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        return {
+            bundle.model_id: bundle.route
+            for bundle in active_table.all_bundles().values()
+            if bundle.model_type != "embedding"
+            and not active_table.is_model_retired(bundle.model_id)
+        }
+    routes = getattr(getattr(services, "router", None), "routes", None)
+    return routes if isinstance(routes, dict) else {}
+
+
+def _live_chat_route(services: Any, model_id: str, default: Any = None) -> Any:
+    """Return the live chat ``RouteConfig`` for *model_id* from ``LiveRoutingTable`` when active."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return default
+        return bundle.route
+    routes = getattr(getattr(services, "router", None), "routes", None)
+    return routes.get(model_id, default) if isinstance(routes, dict) else default
+
+
 def _strategy_for_model(services: AppServices, model_id: str) -> str:
+    bundle = _live_bundle_for(services, model_id)
+    if bundle is not None and bundle.model_type != "embedding":
+        return bundle.strategy
     registry = services.model_router_registry
     if registry is None:
         return "fixed"
@@ -344,6 +394,13 @@ def _strategy_for_model(services: AppServices, model_id: str) -> str:
 
 
 def _nimbus_uses_routewise(services: AppServices, model_id: str) -> bool:
+    bundle = _live_bundle_for(services, model_id)
+    if bundle is not None and bundle.model_type != "embedding":
+        return bool(
+            bundle.strategy == "nimbus"
+            and isinstance(bundle.nimbus_params, Mapping)
+            and bundle.nimbus_params.get("routewise") is not None
+        )
     registry = services.model_router_registry
     return registry is not None and registry.nimbus_uses_routewise(model_id)
 
@@ -375,9 +432,21 @@ def committed_model_strategy(
     stored_strategy: str | None,
 ) -> str | None:
     """Resolve the model's committed strategy from PostgreSQL settings before worker memory."""
-    routes = getattr(getattr(services, "router", None), "routes", None)
-    route = routes.get(model_id) if isinstance(routes, dict) else None
-    is_runtime = route is None or _is_runtime_created_route(route)
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        reconciler = getattr(services, "routing_reconciler", None)
+        catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
+        bundle = _live_bundle_for(services, model_id)
+        if model_id in catalog_seeds:
+            is_runtime = False
+        elif bundle is not None:
+            is_runtime = bundle.origin == "runtime"
+        else:
+            is_runtime = True
+    else:
+        routes = getattr(getattr(services, "router", None), "routes", None)
+        route = routes.get(model_id) if isinstance(routes, dict) else None
+        is_runtime = route is None or _is_runtime_created_route(route)
     configured = (
         _configured_strategy_for_model(services, model_id)
         if getattr(services, "router", None) is not None
@@ -525,7 +594,9 @@ def _routes_routewise_would_take_in_full(
     table RouteWise itself reads: weight overrides and disabled routes and
     providers applied. A ratio, because the table may hold renormalised weights.
     """
-    snapshot_for_transition = getattr(services.router, "snapshot_for_transition", None)
+    bundle = _live_bundle_for(services, model_id)
+    target_router = bundle.route_table if bundle is not None else services.router
+    snapshot_for_transition = getattr(target_router, "snapshot_for_transition", None)
     if not callable(snapshot_for_transition):
         return []
     adapters: tuple[tuple[Any, float], ...] = ()
@@ -751,7 +822,10 @@ def _batch_fields(services, model_id: str, route_id: str, adapter) -> dict[str, 
     choice = resolver.choice(model_id, route_id) if resolver is not None else None
     default = default_batch_allowed(adapter)
     lab_routes = not is_lab_route(adapter) or lab_routes_served(
-        services.router, getattr(services, "model_router_registry", None), model_id
+        services.router,
+        getattr(services, "model_router_registry", None),
+        model_id,
+        app_services=services,
     )
     return {
         "batch_allowed": route_batch_allowed(resolver, model_id, adapter, lab_routes=lab_routes),
@@ -762,6 +836,16 @@ def _batch_fields(services, model_id: str, route_id: str, adapter) -> dict[str, 
 
 def _usable_route_ids(services, model_id: str, route) -> set[str]:
     """Return the routes selection can pick for a model: effective weight above 0."""
+    bundle = _live_bundle_for(services, model_id)
+    if bundle is not None and bundle.model_type != "embedding":
+        effective = bundle.route_table.effective_route_for_model(model_id)
+        if effective is None:
+            return set()
+        return {
+            route_id_for_adapter(adapter)
+            for adapter, weight in effective.adapters
+            if float(weight) > 0
+        }
     iter_routes = getattr(services.router, "iter_effective_routes", None)
     if callable(iter_routes):
         for effective in iter_routes():
@@ -835,6 +919,17 @@ def _route_index_for_id(entries: list[tuple[object, float, str]], route_id: str)
 
 
 def _validate_canonical_route(services, model_id: str):
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or bundle.model_id != model_id
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+        return bundle.route
     route = services.router.routes.get(model_id)
     if route is None or not _is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
@@ -842,6 +937,10 @@ def _validate_canonical_route(services, model_id: str):
 
 
 def _model_exists(services, model_id: str) -> bool:
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        return bundle is not None and not active_table.is_model_retired(bundle.model_id)
     return services.router.routes.get(model_id) is not None
 
 
@@ -855,8 +954,9 @@ def _validate_new_model_id(services, model_id: str) -> str:
 
 
 def _split_model_route_path(services, model_route_path: str) -> tuple[str, str, Any]:
-    for model_id in sorted(services.router.routes, key=len, reverse=True):
-        route = services.router.routes[model_id]
+    routes = _live_chat_routes(services)
+    for model_id in sorted(routes, key=len, reverse=True):
+        route = routes[model_id]
         prefix = f"{model_id}/"
         if _is_canonical_model(model_id, route) and model_route_path.startswith(prefix):
             route_id = model_route_path[len(prefix) :]
@@ -2300,14 +2400,24 @@ def _same_route_destination(
 
 def _catalog_route_destination(services, model_id: str, route_id: str) -> tuple[str, str] | None:
     """The upstream provider and Base URL the catalog gives config route *route_id*, if any."""
-    routes = getattr(getattr(services, "router", None), "routes", None)
-    route = routes.get(model_id) if isinstance(routes, dict) else None
-    if route is None:
-        return None
-    baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    for adapter, _weight, endpoint_id in (
-        _raw_route_entries(route) if baseline is None else baseline
-    ):
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        reconciler = getattr(services, "routing_reconciler", None)
+        seed = (getattr(reconciler, "catalog_seeds", None) or {}).get(model_id)
+        if seed is None:
+            return None
+        baseline_iter = [
+            (r_seed.adapter, float(r_seed.yaml_weight), r_seed.endpoint_id)
+            for r_seed in seed.routes
+        ]
+    else:
+        routes = getattr(getattr(services, "router", None), "routes", None)
+        route = routes.get(model_id) if isinstance(routes, dict) else None
+        if route is None:
+            return None
+        baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
+        baseline_iter = _raw_route_entries(route) if baseline is None else baseline
+    for adapter, _weight, endpoint_id in baseline_iter:
         if _route_id_for_entry(adapter, endpoint_id) == route_id and not _is_runtime_candidate(
             adapter
         ):
@@ -3575,11 +3685,12 @@ class _RoutePublication:
     reasoning: ModelReasoning
     coverage: ModelReasoningCoverage | None
     overrides: dict[str, dict[str, Any]]
+    strategy: str
+    remote_strategy: Literal["fixed", "routewise"] | None
 
     @classmethod
     def capture(cls, services: AppServices, model_id: str, route: Any) -> _RoutePublication:
-        table = getattr(services, "live_routing_table", None)
-        bundle = table.resolve(model_id) if table is not None else None
+        bundle = _live_bundle_for(services, model_id)
         if bundle is not None and bundle.route is route:
             return cls.from_bundle(bundle)
         # A separately injected route must not borrow another publication's state.
@@ -3589,11 +3700,52 @@ class _RoutePublication:
     def from_bundle(cls, bundle: PublishedModelBundle) -> _RoutePublication:
         # Publication precedes retirement of the old router and synchronization
         # of the shared resolvers. Only the bundle's own views match its policy.
-        return cls._from_route(bundle.route_table, bundle.model_id, bundle.route)
+        return cls._from_route(bundle.route_table, bundle.model_id, bundle.route, bundle=bundle)
 
     @classmethod
-    def _from_route(cls, source: Any, model_id: str, route: Any) -> _RoutePublication:
-        reasoning = model_reasoning(route)
+    def _from_route(
+        cls,
+        source: Any,
+        model_id: str,
+        route: Any,
+        *,
+        bundle: PublishedModelBundle | None = None,
+    ) -> _RoutePublication:
+        if bundle is not None and getattr(bundle, "reasoning_policy", None) is not None:
+            policy = bundle.reasoning_policy
+            reasoning = ModelReasoning(list(policy.supported_efforts), policy)
+        else:
+            reasoning = model_reasoning(route)
+        raw_overrides = (
+            bundle.capability_overrides
+            if bundle is not None
+            else (getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {})
+        )
+        overrides = {str(k): dict(_thaw_value(v)) for k, v in raw_overrides.items()}
+        if bundle is not None:
+            strategy = bundle.strategy
+            remote_strategy: Literal["fixed", "routewise"] | None = (
+                None
+                if strategy != "nimbus"
+                else (
+                    "routewise"
+                    if isinstance(bundle.nimbus_params, Mapping)
+                    and bundle.nimbus_params.get("routewise") is not None
+                    else "fixed"
+                )
+            )
+        else:
+            registry = getattr(source, "model_router_registry", None)
+            strategy = registry.get_router_name(model_id) if registry is not None else "fixed"
+            remote_strategy = (
+                None
+                if strategy != "nimbus"
+                else (
+                    "routewise"
+                    if registry is not None and registry.nimbus_uses_routewise(model_id)
+                    else "fixed"
+                )
+            )
         live = _raw_route_entries(route)
         entries = (*live, *_removed_baseline_entries(route, live))
         # A disable keeps the configured weight. A zero weight need not be a
@@ -3610,7 +3762,9 @@ class _RoutePublication:
             ),
             reasoning=reasoning,
             coverage=_reasoning_coverage(route, reasoning.policy) if reasoning.policy else None,
-            overrides=dict(getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}),
+            overrides=overrides,
+            strategy=strategy,
+            remote_strategy=remote_strategy,
         )
 
 
@@ -3695,9 +3849,9 @@ async def _route_row(
             published = list(policy.bindings[endpoint_id].contract.levels)
     overrides = publication.overrides
     saved_override = overrides.get(route_id)
-    removed_has_override = bool(removed and isinstance(saved_override, dict))
+    removed_has_override = bool(removed and isinstance(saved_override, Mapping))
     if removed_has_override:
-        capabilities = dict(saved_override)
+        capabilities = dict(_thaw_value(saved_override))
         if capabilities.get(EFFORT_MAP_FIELD) is None and baseline.get(EFFORT_MAP_FIELD):
             capabilities[EFFORT_MAP_FIELD] = dict(baseline[EFFORT_MAP_FIELD])
     if overrides.get(route_id, {}).get(EFFORT_MAP_FIELD) and EFFORT_MAP_FIELD in capabilities:
@@ -3720,8 +3874,8 @@ async def _route_row(
     )
     return ProviderRouteItem(
         model_id=model_id,
-        strategy=strategy,
-        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
+        strategy=publication.strategy,
+        remote_strategy=publication.remote_strategy,
         configured_strategy=_configured_strategy_for_model(services, model_id),
         route_id=route_id,
         route_type=_route_type(adapter),
@@ -3779,7 +3933,6 @@ async def _build_routes_for_model(
     overrides: dict[str, dict[str, Any]],
     key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> list[ProviderRouteItem]:
-    strategy = _strategy_for_model(services, model_id)
     key_lists = {} if key_lists is None else key_lists
     rows: list[ProviderRouteItem] = []
     for index, (adapter, yaml_weight, endpoint_id) in enumerate(publication.entries):
@@ -3793,7 +3946,7 @@ async def _build_routes_for_model(
                 op_store,
                 publication=publication,
                 model_id=model_id,
-                strategy=strategy,
+                strategy=publication.strategy,
                 route_id=route_id,
                 adapter=adapter,
                 yaml_weight=float(yaml_weight),
@@ -3968,11 +4121,10 @@ async def list_provider_routes(
     route = _validate_canonical_route(services, model_id)
     publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
         model_id=model_id,
-        strategy=strategy,
-        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
+        strategy=publication.strategy,
+        remote_strategy=publication.remote_strategy,
         configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
@@ -4006,7 +4158,7 @@ async def list_all_provider_routes(
     key_lists: dict[tuple[str, str], Any] = {}
     publications = {
         model_id: _RoutePublication.capture(services, model_id, route)
-        for model_id, route in sorted(services.router.routes.items())
+        for model_id, route in sorted(_live_chat_routes(services).items())
         if _is_canonical_model(model_id, route)
     }
     for model_id, publication in publications.items():
@@ -4366,10 +4518,10 @@ async def update_provider_route_strategy(
                 refresh_error=refresh_error,
             )
 
-        async def persist_and_reconcile_strategy() -> None:
+        async def persist_and_reconcile_strategy() -> _RoutePublication:
             await _commit_in_transaction(op_store, write_strategy, snapshot=snapshot)
             await _reload_committed_exclusions(services)
-            await _refresh_committed_model_write(
+            bundle = await _refresh_committed_model_write(
                 services,
                 op_store,
                 model_id,
@@ -4377,17 +4529,23 @@ async def update_provider_route_strategy(
                 audit_on_refresh_failure=audit_strategy,
             )
             await audit_strategy()
+            if bundle is None:
+                return _RoutePublication.capture(
+                    services,
+                    model_id,
+                    _validate_canonical_route(services, model_id),
+                )
+            return _RoutePublication.from_bundle(bundle)
 
-        await _finish_router_transition_on_cancellation(persist_and_reconcile_strategy())
-    route = _validate_canonical_route(services, model_id)
+        publication = await _finish_router_transition_on_cancellation(
+            persist_and_reconcile_strategy()
+        )
 
-    publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
         model_id=model_id,
-        strategy=strategy,
-        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
+        strategy=publication.strategy,
+        remote_strategy=publication.remote_strategy,
         configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
@@ -4673,7 +4831,7 @@ async def create_provider_route_model(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=candidate.route_id,
         adapter=published_adapter,
         yaml_weight=published_weight,
@@ -4915,7 +5073,7 @@ async def create_provider_route_candidate(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=candidate.route_id,
         adapter=candidate.adapter,
         yaml_weight=candidate.weight,
@@ -5286,7 +5444,7 @@ async def update_provider_route_candidate(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=candidate.adapter,
         yaml_weight=edit.old_weight,
@@ -5524,7 +5682,7 @@ async def _change_route_capabilities(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -5815,7 +5973,7 @@ async def update_provider_route(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=update.adapter,
         yaml_weight=context.old_weight,
@@ -5983,7 +6141,7 @@ async def delete_provider_route_override(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=restored_adapter,
         yaml_weight=restored_weight,
@@ -6036,7 +6194,7 @@ async def _delete_unserved_candidate(
     that simply has not yet synced onto this worker still passes full DB-backed
     offload and calibration preflight before any write.
     """
-    route = services.router.routes[model_id]
+    route = _validate_canonical_route(services, model_id)
     snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
     if _offload_route_id(model_id, snapshot) == route_id:
         raise HTTPException(
@@ -6142,7 +6300,7 @@ async def delete_provider_route_candidate(
                         actor=actor,
                     )
                 )
-                route = services.router.routes.get(model_id, route)
+                route = _live_chat_route(services, model_id, route)
                 return await _list_model_routes_response(services, op_store, model_id, route)
         current_adapter = current_entries[_route_index_for_id(current_entries, route_id)][0]
         if not _is_runtime_candidate(current_adapter):
@@ -6351,18 +6509,18 @@ async def delete_provider_route_candidate(
 
     if deleting_model:
         return await _gone_model_response(services, op_store, model_id)
-    route = services.router.routes.get(model_id, route)
+    route = _live_chat_route(services, model_id, route)
     return await _list_model_routes_response(services, op_store, model_id, route)
 
 
 async def _list_model_routes_response(services, op_store, model_id: str, route):
     publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
         model_id=model_id,
-        strategy=strategy,
-        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
+        strategy=publication.strategy,
+        remote_strategy=publication.remote_strategy,
+        configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
@@ -6560,7 +6718,7 @@ async def update_provider_route_state(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -6638,7 +6796,7 @@ async def update_provider_route_batch(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -6704,6 +6862,8 @@ async def _remove_model_from_catalog(
 
 def _drop_model_aliases(services, model_id: str, route) -> None:
     """Drop alias route-table entries that still point at a removed model."""
+    if resolve_active_live_routing_table(services, getattr(services, "router", None)) is not None:
+        return
     routes = services.router.routes
     emb_routes = getattr(services.router, "embedding_routes", None)
     keys = [
@@ -7054,7 +7214,7 @@ async def remove_config_provider_route(
                 model_id,
                 audit_on_refresh_failure=audit_remove,
             )
-            live_route = services.router.routes.get(model_id, route)
+            live_route = _live_chat_route(services, model_id, route)
             served = getattr(live_route, REMOVED_ENTRIES_ATTR, None)
             if served is None:
                 served = {}
@@ -7064,7 +7224,7 @@ async def remove_config_provider_route(
 
         await _finish_router_transition_on_cancellation(persist_and_remove())
 
-    route = services.router.routes.get(model_id, route)
+    route = _live_chat_route(services, model_id, route)
     return await _list_model_routes_response(services, op_store, model_id, route)
 
 
@@ -7270,30 +7430,37 @@ async def restore_config_provider_route(
                 model_id,
                 audit_on_refresh_failure=audit_restore,
             )
-            live_route = services.router.routes.get(model_id, route)
+            live_route = _live_chat_route(services, model_id, route)
             (getattr(live_route, REMOVED_ENTRIES_ATTR, None) or {}).pop(route_id, None)
             await audit_restore()
 
         await _finish_router_transition_on_cancellation(persist_and_restore())
 
-    route = services.router.routes.get(model_id, route)
+    route = _live_chat_route(services, model_id, route)
     return await _list_model_routes_response(services, op_store, model_id, route)
 
 
 async def reconcile_live_routes_from_store(services, op_store) -> None:
     """Publish complete model policies after a restore without exposing a cloud-only interim."""
-    routes = getattr(getattr(services, "router", None), "routes", None)
-    if not isinstance(routes, dict):
-        return
-
     reconciler = services.routing_reconciler
     sync = getattr(services, "routing_sync", None)
-    local = (
-        set(reconciler.live_table.all_bundles())
-        | set(reconciler.catalog_seeds)
-        | {mid for mid, route in routes.items() if _is_canonical_model(mid, route)}
-        | {PROVIDERS_SCOPE, ROUTEWISE_DEFAULTS_SCOPE}
-    )
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        local = (
+            set(reconciler.live_table.all_bundles())
+            | set(reconciler.catalog_seeds)
+            | {PROVIDERS_SCOPE, ROUTEWISE_DEFAULTS_SCOPE}
+        )
+    else:
+        routes = getattr(getattr(services, "router", None), "routes", None)
+        if not isinstance(routes, dict):
+            return
+        local = (
+            set(reconciler.live_table.all_bundles())
+            | set(reconciler.catalog_seeds)
+            | {mid for mid, route in routes.items() if _is_canonical_model(mid, route)}
+            | {PROVIDERS_SCOPE, ROUTEWISE_DEFAULTS_SCOPE}
+        )
     if sync is not None:
         services.routing_retry_models.update(local)
         applied = await sync.refresh()
@@ -7308,9 +7475,16 @@ async def reconcile_live_routes_from_store(services, op_store) -> None:
 def nimbus_model_defaults(services, model_id: str) -> dict:
     """Seed the inline editor from catalog settings without inventing a cloud SLO."""
     _validate_canonical_route(services, model_id)
+    bundle = _live_bundle_for(services, model_id)
     registry = _require_model_router_registry(services)
-    params = registry.get_nimbus_params(model_id) or {}
-    strategy = registry.get_router_name(model_id)
+    if bundle is not None and bundle.model_type != "embedding":
+        params = dict(bundle.nimbus_params) if isinstance(bundle.nimbus_params, Mapping) else {}
+        if not params:
+            params = registry.get_nimbus_params(model_id) or {}
+        strategy = bundle.strategy
+    else:
+        params = registry.get_nimbus_params(model_id) or {}
+        strategy = registry.get_router_name(model_id)
     return {
         "active": strategy == "nimbus",
         "cloud_ttft": params.get("cloud_ttft"),
@@ -7342,12 +7516,20 @@ async def _strategy_view(
 ) -> tuple[AppServices, list[tuple[Any, str]]]:
     """Prepare this model's committed cloud routes privately via ``RoutingReconciler``."""
     model_id = snapshot.model_id
-    route = services.router.routes.get(model_id)
+    bundle = _live_bundle_for(services, model_id)
+    route = (
+        bundle.route
+        if bundle is not None and bundle.model_type != "embedding"
+        else _live_chat_route(services, model_id)
+    )
     if route is not None:
         _validate_canonical_route(services, model_id)
     elif not snapshot.candidates:
         raise HTTPException(404, f"Unknown model: {model_id}")
-    runtime = route is None or _is_runtime_created_route(route)
+    if bundle is not None:
+        runtime = bundle.origin == "runtime"
+    else:
+        runtime = route is None or _is_runtime_created_route(route)
     strategy = snapshot.settings.get(_model_strategy_setting_key(model_id))
     if runtime and (
         strategy not in MODEL_ROUTER_STRATEGIES
@@ -7378,6 +7560,8 @@ async def _strategy_view(
     view = replace(
         services,
         router=table,
+        live_routing_table=None,
+        routing_reconciler=None,
         model_router_registry=_require_model_router_registry(services).for_validation(table),
         weight_override_resolver=snapshot.weights,
         route_state_resolver=snapshot.states,
@@ -7400,7 +7584,9 @@ async def validate_nimbus_model(
     """Check the complete proposed model privately via ``RoutingReconciler`` preflight."""
     from routing.nimbus import NimbusRoutingError
 
-    live_routes = services.router.routes
+    live_routes = _live_chat_routes(services)
+    reconciler = getattr(services, "routing_reconciler", None)
+    catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
     created_for_view: list[tuple[Any, str]] = []
     validation_services = services
     if snapshot is not None:
@@ -7417,9 +7603,15 @@ async def validate_nimbus_model(
             for other_id, other_route in live_routes.items():
                 if not _is_canonical_model(other_id, other_route):
                     continue
+                seed = catalog_seeds.get(other_id)
+                seed_entries = (
+                    [(rs.adapter, float(rs.yaml_weight), rs.endpoint_id) for rs in seed.routes]
+                    if seed is not None
+                    else (getattr(other_route, BASELINE_ENTRIES_ATTR, None) or [])
+                )
                 for adapter, _, _ in [
                     *_raw_route_entries(other_route),
-                    *(getattr(other_route, BASELINE_ENTRIES_ATTR, None) or []),
+                    *seed_entries,
                 ]:
                     if _nimbus_engine(adapter) and other_id == model_id:
                         continue

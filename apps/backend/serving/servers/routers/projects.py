@@ -214,6 +214,8 @@ async def create_project(
             embedding_adapters=embedding_adapters,
             model_visibility_resolver=model_visibility_resolver,
             op_store=op_store,
+            services=getattr(getattr(request, "app", None), "state", None)
+            and getattr(request.app.state, "services", None),
         )
     project_id = f"proj_{secrets.token_urlsafe(18)}"
     try:
@@ -323,6 +325,8 @@ async def update_project(
             embedding_adapters=embedding_adapters,
             model_visibility_resolver=model_visibility_resolver,
             op_store=op_store,
+            services=getattr(getattr(request, "app", None), "state", None)
+            and getattr(request.app.state, "services", None),
         )
     if "allowed_models" in changes:
         changes["allowed_models"] = allowed_models

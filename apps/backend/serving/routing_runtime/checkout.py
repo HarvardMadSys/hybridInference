@@ -503,15 +503,15 @@ def checkout_model(
     live_table = resolve_live_routing_table(app_services, router_exec)
     bound_bundle: PublishedModelBundle | None = None
     bundle_lease: Any | None = None
+    wrong_model_type = False
     routes = getattr(router_exec, "routes", None)
     if live_table is not None:
         cand_bundle, cand_lease = live_table.acquire(lookup_key)
         if cand_bundle is not None and cand_lease is not None:
-            if (
-                cand_bundle.model_type != "embedding"
-                and isinstance(routes, dict)
-                and routes.get(lookup_key) is cand_bundle.route
-            ):
+            if cand_bundle.model_type == "embedding":
+                wrong_model_type = True
+                cand_lease.release()
+            elif isinstance(routes, dict) and routes.get(lookup_key) is cand_bundle.route:
                 bound_bundle = cand_bundle
                 bundle_lease = cand_lease
             else:
@@ -520,7 +520,11 @@ def checkout_model(
     route = (
         bound_bundle.route
         if bound_bundle is not None
-        else (routes.get(lookup_key) if isinstance(routes, dict) else None)
+        else (
+            None
+            if wrong_model_type
+            else (routes.get(lookup_key) if isinstance(routes, dict) else None)
+        )
     )
     return BoundRequestExecution(
         requested_model=model_id,
@@ -547,13 +551,16 @@ def checkout_embedding_model(
     live_table = resolve_live_routing_table(app_services, router_exec)
     bound_bundle: PublishedModelBundle | None = None
     bundle_lease: Any | None = None
+    wrong_model_type = False
     embedding_routes = getattr(router_exec, "embedding_routes", None)
     if live_table is not None:
         cand_bundle, cand_lease = live_table.acquire(model_id)
         if cand_bundle is not None and cand_lease is not None:
-            if (
-                cand_bundle.model_type == "embedding"
-                and cand_bundle.embedding_adapter is not None
+            if cand_bundle.model_type != "embedding":
+                wrong_model_type = True
+                cand_lease.release()
+            elif (
+                cand_bundle.embedding_adapter is not None
                 and embedding_adapters.get(model_id) is cand_bundle.embedding_adapter
                 and isinstance(embedding_routes, dict)
                 and embedding_routes.get(model_id) is cand_bundle.route
@@ -566,12 +573,16 @@ def checkout_embedding_model(
     route = (
         bound_bundle.route
         if bound_bundle is not None
-        else (embedding_routes.get(model_id) if isinstance(embedding_routes, dict) else None)
+        else (
+            None
+            if wrong_model_type
+            else (embedding_routes.get(model_id) if isinstance(embedding_routes, dict) else None)
+        )
     )
     adapter = (
         bound_bundle.embedding_adapter
         if bound_bundle is not None
-        else embedding_adapters.get(model_id)
+        else (None if wrong_model_type else embedding_adapters.get(model_id))
     )
     return BoundRequestExecution(
         requested_model=model_id,

@@ -58,7 +58,11 @@ from routing.model_selection import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
-from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.model_access import (
+    model_access_denial,
+    model_view_access_denial,
+    route_canonical_model_id,
+)
 from serving.protocols.reasoning import ReasoningIntent
 from serving.protocols.text_completions import completion_model, is_completion_model
 from serving.routing_runtime.checkout import (
@@ -385,6 +389,8 @@ class AutoMode:
         features: RequestFeatures | None = None,
         intent: ReasoningIntent | None = None,
         app_services: Any | None = None,
+        routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
+        model_view_lookup: Callable[[str], Any | None] | None = None,
     ) -> dict[str, _Reachable]:
         """Return the tier's models this caller may use, by the names candidates use.
 
@@ -397,6 +403,52 @@ class AutoMode:
         profile = self.config.resolve(requested)
         if profile is None:
             return {}
+        if (
+            (routing_snapshot is not None or model_view_lookup is not None)
+            and features is None
+            and intent is None
+        ):
+            reachable_from_snapshot: dict[str, _Reachable] = {}
+            for model_id in dict.fromkeys(candidate.model_id for candidate in profile.candidates):
+                if routing_snapshot is not None:
+                    view = routing_snapshot.resolve_chat_or_completion(model_id)
+                else:
+                    assert model_view_lookup is not None
+                    candidate_view = model_view_lookup(model_id)
+                    view = (
+                        candidate_view
+                        if candidate_view is not None and candidate_view.model_type != "embedding"
+                        else None
+                    )
+                if (
+                    view is None
+                    or not view.active_endpoints
+                    or view.model_type == "completion"
+                    or is_completion_model(ep.config for ep in view.active_endpoints)
+                ):
+                    continue
+                denial = await model_view_access_denial(
+                    view,
+                    user_ctx,
+                    visibility_resolver=visibility_resolver,
+                    grant_scope=grant_scope,
+                )
+                if denial is not None:
+                    continue
+                entries_eps = view.eligible_endpoints or view.active_endpoints
+                info = candidate_info(_endpoint_configs(entries_eps))
+                if view.reasoning_policy is not None:
+                    available = {ep.endpoint_id for ep in entries_eps}
+                    levels = frozenset(
+                        level
+                        for level in view.reasoning_policy.supported_efforts
+                        if view.reasoning_policy.endpoints[level] & available
+                    )
+                    info = replace(info, reasoning_efforts=levels)
+                reachable_from_snapshot[model_id] = _Reachable(
+                    view.model_id, info, bool(view.eligible_endpoints)
+                )
+            return reachable_from_snapshot
         live_table = resolve_live_routing_table(app_services, router_exec)
         reachable: dict[str, _Reachable] = {}
         by_model: dict[str, list[Candidate]] = {}

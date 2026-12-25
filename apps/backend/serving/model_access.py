@@ -417,3 +417,49 @@ async def model_access_denial(
     if grant_scope and is_model_outside_grant_scope(canonical, user_ctx):
         return ModelAccessDenial.OUTSIDE_GRANT
     return None
+
+
+async def model_view_access_denial(
+    view: Any,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+    grant_scope: bool = True,
+) -> ModelAccessDenial | None:
+    """Return why ``user_ctx`` may not use the model projected by ``view``, or None.
+
+    Applies the same access predicate as :func:`model_access_denial` and
+    :meth:`serving.routing_runtime.checkout.BoundRequestExecution.check_access`
+    directly against an immutable :class:`~serving.routing_runtime.view.PublishedModelView`.
+    """
+    if not getattr(view, "published", True):
+        return ModelAccessDenial.UNPUBLISHED
+    canonical = view.model_id
+    if is_model_reserved_from(canonical, user_ctx):
+        return ModelAccessDenial.RESERVED
+    if not is_model_reserved_for(canonical, user_ctx):
+        caller_role = (user_ctx or {}).get("role") or "free"
+        if view.effective_required_role is not None:
+            required = view.effective_required_role
+        else:
+            required = view.declared_required_role
+            if visibility_resolver is not None:
+                required = await visibility_resolver.get_effective_required_role(
+                    canonical, required
+                )
+        gate_role = getattr(view, "security_gate_required_role", None)
+        if not has_role(caller_role, required) or (
+            gate_role is not None and not has_role(caller_role, gate_role)
+        ):
+            return ModelAccessDenial.ROLE
+    if is_model_disabled_for_user(canonical, user_ctx):
+        return ModelAccessDenial.DISABLED
+    if is_model_outside_key_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_KEY
+    if is_model_outside_project_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_PROJECT
+    if is_model_outside_tag_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_TAG
+    if grant_scope and is_model_outside_grant_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_GRANT
+    return None

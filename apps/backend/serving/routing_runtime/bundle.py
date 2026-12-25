@@ -370,33 +370,52 @@ class LiveRoutingTable:
             for adapter in adapters:
                 self._baseline_adapter_ids.discard(id(adapter))
 
+    def _can_register_alias_locked(self, canonical_model_id: str, alias: str) -> bool:
+        return (
+            bool(alias)
+            and alias != canonical_model_id
+            and alias not in self._bundles
+            and alias not in self._retired_models
+            and not self.security_gate.is_canonical_model_retired(alias)
+            and self.security_gate.can_register_alias(canonical_model_id, alias)
+        )
+
     def canonical_model_id(self, model_or_alias: str) -> str:
         """Resolve an alias to its canonical model id if published."""
         with self._lock:
-            if model_or_alias in self._bundles:
+            if model_or_alias in self._bundles or model_or_alias in self._retired_models:
                 return model_or_alias
             return self._alias_to_canonical.get(model_or_alias, model_or_alias)
 
     def resolve(self, model_or_alias: str) -> PublishedModelBundle | None:
         """Return the currently published bundle for *model_or_alias* without acquiring a lease."""
         with self._lock:
+            if self.is_model_retired(model_or_alias):
+                return None
             bundle = self._bundles.get(model_or_alias)
             if bundle is not None:
-                return bundle
+                return None if self.is_model_retired(bundle.model_id) else bundle
             canonical = self._alias_to_canonical.get(model_or_alias)
-            return self._bundles.get(canonical) if canonical is not None else None
+            if canonical is None:
+                return None
+            bundle = self._bundles.get(canonical)
+            if bundle is None or self.is_model_retired(bundle.model_id):
+                return None
+            return bundle
 
     def acquire(
         self, model_or_alias: str
     ) -> tuple[PublishedModelBundle, _BundleLease] | tuple[None, None]:
         """Atomically look up *model_or_alias* and acquire an in-flight lease before return."""
         with self._lock:
+            if self.is_model_retired(model_or_alias):
+                return None, None
             bundle = self._bundles.get(model_or_alias)
             if bundle is None:
                 canonical = self._alias_to_canonical.get(model_or_alias)
                 if canonical is not None:
                     bundle = self._bundles.get(canonical)
-            if bundle is None:
+            if bundle is None or self.is_model_retired(bundle.model_id):
                 return None, None
             lease = bundle._try_acquire_active_lease()
             if lease is None:
@@ -411,6 +430,11 @@ class LiveRoutingTable:
         if policy is not None:
             return stricter_role(bundle.required_role, policy.required_role)
         return bundle.required_role
+
+    def has_any_bundle(self) -> bool:
+        """Return whether at least one bundle is currently published without copying ``_bundles``."""
+        with self._lock:
+            return bool(self._bundles)
 
     def all_bundles(self) -> dict[str, PublishedModelBundle]:
         """Return a shallow snapshot of ``{canonical_model_id: PublishedModelBundle}``."""
@@ -456,6 +480,8 @@ class LiveRoutingTable:
         with self._lock:
             if model_or_alias in self._retired_models:
                 return True
+            if model_or_alias in self._bundles:
+                return self.security_gate.is_canonical_model_retired(model_or_alias)
             canonical = self._alias_to_canonical.get(model_or_alias)
             if canonical is not None and canonical in self._retired_models:
                 return True
@@ -997,12 +1023,32 @@ class LiveRoutingTable:
                         previous_owner_to_stop = relinquished_owner
 
             self._retired_models.discard(bundle.model_id)
+            if self.security_gate.is_canonical_model_retired(bundle.model_id):
+                allowed_rids = (
+                    frozenset(ep.spec.route_id for ep in bundle.endpoints if not ep.spec.disabled)
+                    if bundle.endpoints
+                    else None
+                )
+                disabled_rids = frozenset(
+                    ep.spec.route_id for ep in bundle.endpoints if ep.spec.disabled
+                )
+                self.security_gate.clear_retirement_on_publish(
+                    bundle.model_id,
+                    stamp=bundle.stamp,
+                    aliases=(),
+                    required_role=bundle.required_role,
+                    allowed_route_ids=allowed_rids,
+                    disabled_route_ids=disabled_rids,
+                )
             self._alias_to_canonical.pop(bundle.model_id, None)
             self._bundles[bundle.model_id] = bundle
             self._bump_model_generation_locked(bundle.model_id)
+            registered_aliases: list[str] = []
             for alias in bundle.aliases:
-                if alias != bundle.model_id:
+                if self._can_register_alias_locked(bundle.model_id, alias):
                     self._alias_to_canonical[alias] = bundle.model_id
+                    registered_aliases.append(alias)
+            self.security_gate.replace_aliases(bundle.model_id, tuple(registered_aliases))
 
             if services is not None:
                 self._mirror_publish_to_services_locked(
@@ -1061,9 +1107,20 @@ class LiveRoutingTable:
                 b.model_id == canonical_model_id for b in self._retiring_bundles
             ):
                 self._routewise_states.pop(canonical_model_id, None)
+            owned_aliases = (
+                tuple(
+                    alias
+                    for alias in previous.aliases
+                    if alias != canonical_model_id
+                    and alias not in self._bundles
+                    and self._alias_to_canonical.get(alias) == canonical_model_id
+                )
+                if previous is not None
+                else ()
+            )
             self.security_gate.mark_model_retired(
                 canonical_model_id,
-                aliases=previous.aliases if previous is not None else (),
+                aliases=owned_aliases,
             )
             if previous is not None:
                 for alias in previous.aliases:
@@ -1112,42 +1169,62 @@ class LiveRoutingTable:
             with shared_router._lock:
                 if previous is not None:
                     for old_alias in previous.aliases:
-                        if old_alias != bundle.model_id:
-                            shared_router.routes.pop(old_alias, None)
-                            shared_router.embedding_routes.pop(old_alias, None)
+                        if old_alias != bundle.model_id and old_alias not in self._bundles:
+                            if shared_router.routes.get(old_alias) is previous.route:
+                                shared_router.routes.pop(old_alias, None)
+                            if shared_router.embedding_routes.get(old_alias) is previous.route:
+                                shared_router.embedding_routes.pop(old_alias, None)
                 if bundle.model_type == "embedding":
                     shared_router.routes.pop(bundle.model_id, None)
                     if bundle.embedding_adapter is not None:
                         shared_router.embedding_routes[bundle.model_id] = bundle.route
                         for alias in bundle.aliases:
-                            shared_router.embedding_routes[alias] = bundle.route
+                            if self._alias_to_canonical.get(alias) == bundle.model_id:
+                                shared_router.embedding_routes[alias] = bundle.route
                     else:
                         shared_router.embedding_routes.pop(bundle.model_id, None)
                 else:
                     shared_router.embedding_routes.pop(bundle.model_id, None)
                     shared_router.routes[bundle.model_id] = bundle.route
                     for alias in bundle.aliases:
-                        shared_router.routes[alias] = bundle.route
+                        if self._alias_to_canonical.get(alias) == bundle.model_id:
+                            shared_router.routes[alias] = bundle.route
 
+        emb_map = getattr(services, "embedding_adapters", None)
         if bundle.model_type == "embedding":
-            emb_map = getattr(services, "embedding_adapters", None)
             if emb_map is None and bundle.embedding_adapter is not None:
                 emb_map = {}
                 services.embedding_adapters = emb_map
             if isinstance(emb_map, dict):
                 if previous is not None:
                     for old_alias in previous.aliases:
-                        emb_map.pop(old_alias, None)
+                        if (
+                            old_alias != bundle.model_id
+                            and old_alias not in self._bundles
+                            and emb_map.get(old_alias) is previous.embedding_adapter
+                        ):
+                            emb_map.pop(old_alias, None)
                 if bundle.embedding_adapter is not None:
                     emb_map[bundle.model_id] = bundle.embedding_adapter
                     for alias in bundle.aliases:
-                        emb_map[alias] = bundle.embedding_adapter
+                        if self._alias_to_canonical.get(alias) == bundle.model_id:
+                            emb_map[alias] = bundle.embedding_adapter
                 else:
                     emb_map.pop(bundle.model_id, None)
+        elif isinstance(emb_map, dict):
+            emb_map.pop(bundle.model_id, None)
 
         prior_cached_router: Any | None = None
         registry = getattr(services, "model_router_registry", None)
         if (
+            registry is not None
+            and bundle.model_type == "embedding"
+            and isinstance(getattr(registry, "_alias_to_model", None), dict)
+            and isinstance(getattr(registry, "_cache", None), dict)
+        ):
+            registry._alias_to_model.pop(bundle.model_id, None)
+            registry._cache.pop(bundle.model_id, None)
+        elif (
             registry is not None
             and bundle.model_type != "embedding"
             and isinstance(getattr(registry, "_router_overrides", None), dict)
@@ -1174,9 +1251,19 @@ class LiveRoutingTable:
                 registry._router_overrides[bundle.model_id] = bundle.strategy
                 registry._nimbus_overrides.pop(bundle.model_id, None)
 
+            if previous is not None:
+                for old_alias in previous.aliases:
+                    if (
+                        old_alias != bundle.model_id
+                        and old_alias not in self._bundles
+                        and registry._alias_to_model.get(old_alias) == bundle.model_id
+                    ):
+                        registry._alias_to_model.pop(old_alias, None)
+                        registry._cache.pop(old_alias, None)
+
             registry._alias_to_model.pop(bundle.model_id, None)
             for alias in bundle.aliases:
-                if alias != bundle.model_id:
+                if self._alias_to_canonical.get(alias) == bundle.model_id:
                     registry._alias_to_model[alias] = bundle.model_id
             registry._invalidate_router_cache(bundle.model_id)
             cached_router = (
@@ -1190,7 +1277,8 @@ class LiveRoutingTable:
             )
             registry._cache[bundle.model_id] = cached_router
             for alias in bundle.aliases:
-                registry._cache[alias] = cached_router
+                if self._alias_to_canonical.get(alias) == bundle.model_id:
+                    registry._cache[alias] = cached_router
 
         managed = getattr(services, "managed_routers", None)
         if isinstance(managed, list):
@@ -1227,14 +1315,25 @@ class LiveRoutingTable:
                 shared_router.routes.pop(canonical_model_id, None)
                 shared_router.embedding_routes.pop(canonical_model_id, None)
                 for alias in aliases:
-                    shared_router.routes.pop(alias, None)
-                    shared_router.embedding_routes.pop(alias, None)
+                    if alias not in self._bundles and self._alias_to_canonical.get(alias) is None:
+                        if previous is None or shared_router.routes.get(alias) is previous.route:
+                            shared_router.routes.pop(alias, None)
+                        if (
+                            previous is None
+                            or shared_router.embedding_routes.get(alias) is previous.route
+                        ):
+                            shared_router.embedding_routes.pop(alias, None)
 
         emb_map = getattr(services, "embedding_adapters", None)
         if isinstance(emb_map, dict):
             emb_map.pop(canonical_model_id, None)
             for alias in aliases:
-                emb_map.pop(alias, None)
+                if (
+                    alias not in self._bundles
+                    and self._alias_to_canonical.get(alias) is None
+                    and (previous is None or emb_map.get(alias) is previous.embedding_adapter)
+                ):
+                    emb_map.pop(alias, None)
 
         registry = getattr(services, "model_router_registry", None)
         if registry is not None:
@@ -1245,8 +1344,13 @@ class LiveRoutingTable:
                 getattr(registry, "_cache", None), dict
             ):
                 for alias in aliases:
-                    registry._alias_to_model.pop(alias, None)
-                    registry._cache.pop(alias, None)
+                    if (
+                        alias not in self._bundles
+                        and self._alias_to_canonical.get(alias) is None
+                        and registry._alias_to_model.get(alias) in (None, canonical_model_id)
+                    ):
+                        registry._alias_to_model.pop(alias, None)
+                        registry._cache.pop(alias, None)
 
         managed = getattr(services, "managed_routers", None)
         if isinstance(managed, list):

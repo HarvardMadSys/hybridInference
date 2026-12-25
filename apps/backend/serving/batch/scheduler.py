@@ -98,6 +98,7 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
+    _make_model_view_lookup,
     canonical_model_id,
     request_cost_estimate,
     scope_concurrency_limits,
@@ -961,9 +962,18 @@ class BatchScheduler:
     def _canonical(self, model_id: str) -> str:
         """Return the canonical id interactive load is counted under for *model_id*."""
         router = getattr(self._services, "router", None)
-        embeddings = getattr(self._services, "embedding_adapters", None)
+        view_lookup = _make_model_view_lookup(self._services, router)
+        embeddings = (
+            None if view_lookup is not None else getattr(self._services, "embedding_adapters", None)
+        )
         return (
-            canonical_model_id(model_id, router=router, embedding_adapters=embeddings) or model_id
+            canonical_model_id(
+                model_id,
+                router=router,
+                embedding_adapters=embeddings,
+                model_view_lookup=view_lookup,
+            )
+            or model_id
         )
 
     def _cooling_down(self, model_id: str, now: float) -> bool:
@@ -1602,13 +1612,19 @@ class BatchScheduler:
             raw = json.dumps(body).encode()
         except Exception:
             raw = None
+        router = getattr(self._services, "router", None)
+        view_lookup = _make_model_view_lookup(self._services, router)
+        embeddings = (
+            None if view_lookup is not None else getattr(self._services, "embedding_adapters", None)
+        )
         return request_cost_estimate(
             raw,
             body,
             [model_id],
             surface=target,
-            router=getattr(self._services, "router", None),
-            embedding_adapters=getattr(self._services, "embedding_adapters", None),
+            router=router,
+            embedding_adapters=embeddings,
+            model_view_lookup=view_lookup,
         )
 
     def _dispatch_body(self, item: dict[str, Any], entry: _InFlight, target: str) -> Any:
