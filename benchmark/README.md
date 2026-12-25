@@ -131,11 +131,11 @@ uv run python -m benchmark.common.contention --workers 2 --accounting shared --o
   `/__bench__/progress`, and `/__bench__/samples`. Missing worker snapshots,
   duplicate PIDs, generation mismatches, or accounting-mode mismatches invalidate
   the trial (`valid=false`).
-- **Deterministic anti-aliased distribution**: The Go engine distributes short
-  requests across worker ports by request index and long streams by virtual-user
-  index while rotating account indices (`(seq // W + seq % W) % K`) so an
-  account is not pinned to a single PID when `gcd(W, K) > 1`. Single-worker
-  runs (`W=1`) keep exact legacy `seq % K` assignment.
+- **Deterministic anti-aliased distribution**: The Go engine preserves exact
+  single-worker account sequencing (`seq % K` for open-loop requests and
+  `slotID % K` for closed-loop long streams) on every finite window while
+  rotating target worker ports with a coprime cycle stride so workers stay
+  balanced and accounts are not pinned to a single PID when `gcd(W, K) > 1`.
 - **Exact aggregation**: White-box latencies (`event_loop_lag_ms`,
   `request_pool_timings`) are merged from raw `piecewise-v1` bucket histograms
   before computing percentiles (never averaged P99s). Cluster queue depth and

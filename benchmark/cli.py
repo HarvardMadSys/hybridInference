@@ -281,6 +281,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             single_project=args.single_project,
             analytics=args.analytics,
             cases=args.cases,
+            contention_checks=args.contention_checks,
             price_per_million=base.data.price_per_million,
         )
         return (
@@ -394,6 +395,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             single_project=args.single_project,
             analytics=args.analytics,
             cases=args.cases,
+            contention_checks=args.contention_checks,
             price_per_million="1",
         ),
         routing=RoutingSpec(router=args.router),
@@ -498,6 +500,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if run_contention:
         from benchmark.common.contention import run_contention_suite
+        from benchmark.common.report import (
+            _aggregate_run_verdict,
+            _atomic_write_json,
+            _atomic_write_text,
+            render_summary_markdown,
+        )
 
         top_spec = specs[-1]
         assert top_spec.observability.output_dir is not None
@@ -515,6 +523,37 @@ def main(argv: list[str] | None = None) -> int:
             allow_stale_engine=top_spec.deployment.allow_stale_engine,
             output_path=out_root / "contention_checks.json",
         )
+        # Fold contention_checks into manifest.json, trial.json, and summary.md without clobbering
+        # already-written timeline.ndjson or histograms.json.
+        target_bundle_dir = top_spec.observability.output_dir
+        manifest_path = target_bundle_dir / "manifest.json"
+        trial_path = target_bundle_dir / "trial.json"
+        if manifest_path.is_file() and trial_path.is_file():
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            trial_doc = json.loads(trial_path.read_text(encoding="utf-8"))
+            manifest_doc["contention_checks"] = cont_res
+            trials_list = list(trial_doc.get("trials") or [])
+            overall_verdict = _aggregate_run_verdict(
+                trials_list,
+                scenario=str(manifest_doc.get("scenario", "streaming")),
+                calibration=manifest_doc.get("calibration"),
+                calibration_status=manifest_doc.get("calibration_status"),
+                disconnect_check=manifest_doc.get("disconnect_check"),
+                contention_checks=cont_res,
+            )
+            trial_doc["verdict"] = overall_verdict
+            trial_doc["contention_checks"] = cont_res
+            _atomic_write_json(manifest_path, manifest_doc)
+            _atomic_write_json(trial_path, trial_doc)
+            _atomic_write_text(
+                target_bundle_dir / "summary.md",
+                render_summary_markdown(
+                    manifest_doc,
+                    trials_list,
+                    overall_verdict,
+                    disconnect_check=manifest_doc.get("disconnect_check"),
+                ),
+            )
         if not cont_res["all_passed"]:
             return 1
 

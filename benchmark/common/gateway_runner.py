@@ -214,6 +214,8 @@ class _BenchTelemetry:
         self._generation = int(generation)
         self._config_version = config_version
         self._ready_at_unix_ms: int | None = None
+        self._reset_seq = 0
+        self._snapshot_seq = 0
         self._lag_hist = _LatencyHistogram()
         self._request_pool_tel = _PoolTelemetry()
         self._general_pool_tel = _PoolTelemetry()
@@ -244,6 +246,8 @@ class _BenchTelemetry:
             "accounting_mode": accounting_mode,
             "ready_at_unix_ms": self._ready_at_unix_ms,
             "allowed_cpus": allowed_cpus,
+            "reset_seq": self._reset_seq,
+            "snapshot_seq": self._snapshot_seq,
         }
 
     def record_database_busy(self) -> None:
@@ -344,6 +348,7 @@ class _BenchTelemetry:
             self._task = None
 
     def reset(self, app: Any | None = None) -> None:
+        self._reset_seq += 1
         self._lag_hist.reset()
         self._gc_counts = [0, 0, 0]
         self._gc_total_by_gen = [0.0, 0.0, 0.0]
@@ -367,6 +372,7 @@ class _BenchTelemetry:
     def snapshot(self, app: Any) -> dict[str, Any]:
         from serving.http import AsyncHTTPClient
 
+        self._snapshot_seq += 1
         self._sample_peaks(app)
         now_u, now_m = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
         user_s = max(0.0, now_u.ru_utime - self._base_usage.ru_utime)

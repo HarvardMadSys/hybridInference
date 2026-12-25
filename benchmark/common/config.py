@@ -159,6 +159,7 @@ class DataSpec:
     single_project: bool = False
     analytics: bool = False
     cases: bool = False
+    contention_checks: bool = False
     price_per_million: str = "1"
 
 

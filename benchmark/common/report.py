@@ -134,6 +134,8 @@ def build_reproduce_command(spec: RunSpec) -> str:
         args.append("--store-full-content")
     if data.single_project:
         args.append("--single-project")
+    if data.contention_checks:
+        args.append("--contention-checks")
     args.extend(["--router", rout.router])
     args.extend(["--protocol", traf.protocol])
     if dep.cpu_plan is not None and not dep.cpu_plan.shared:
@@ -318,6 +320,59 @@ def _window_drift_reason(
             f"(configured={configured_s:.2f}s,actual={observed_s:.2f}s,tol={tolerance_pct:.1f}%)"
         )
     return None
+
+
+def _validate_worker_window_durations(
+    worker_entries: list[dict[str, Any]],
+    *,
+    configured_window_s: float,
+    window_tolerance_pct: float = 1.0,
+    barrier_skew_ms: float | None = None,
+    check_mode: str = "regression",
+) -> list[str]:
+    """Validate every worker's individual telemetry window duration and cross-worker alignment."""
+    reasons: list[str] = []
+    observed_walls: list[float] = []
+    for w in worker_entries:
+        wid = str(w.get("worker_id", "unknown"))
+        ru = w.get("rusage") if isinstance(w.get("rusage"), dict) else {}
+        wall_raw = ru.get("wall_sec")
+        if not isinstance(wall_raw, (int, float)) or isinstance(wall_raw, bool) or wall_raw <= 0:
+            reasons.append(f"missing_worker_window_duration:{wid}")
+            continue
+        wall_f = float(wall_raw)
+        observed_walls.append(wall_f)
+        drift = _window_drift_reason(
+            configured_window_s,
+            wall_f,
+            label=f"worker_{wid}",
+            tolerance_pct=window_tolerance_pct,
+        )
+        if drift is not None:
+            reasons.append(drift)
+        if check_mode == "acceptance" and wall_f < 3600.0:
+            reasons.append(f"target_worker_duration_s:{wid}({wall_f:.3f}<3600)")
+
+    if len(observed_walls) >= 2 and configured_window_s > 0:
+        min_w, max_w = min(observed_walls), max(observed_walls)
+        spread = max_w - min_w
+        allowed_spread = max(0.25, configured_window_s * (window_tolerance_pct / 100.0))
+        if spread > allowed_spread:
+            reasons.append(
+                f"worker_window_spread(min={min_w:.3f}s,max={max_w:.3f}s,"
+                f"spread={spread:.3f}s>allowed={allowed_spread:.3f}s)"
+            )
+
+    if isinstance(barrier_skew_ms, (int, float)) and not isinstance(barrier_skew_ms, bool):
+        allowed_skew_ms = max(
+            250.0,
+            min(2000.0, configured_window_s * 1000.0 * (window_tolerance_pct / 100.0)),
+        )
+        if float(barrier_skew_ms) > allowed_skew_ms:
+            reasons.append(
+                f"telemetry_barrier_skew({float(barrier_skew_ms):.1f}ms>{allowed_skew_ms:.1f}ms)"
+            )
+    return reasons
 
 
 def _evaluate_steady_queue_backlog(
@@ -643,11 +698,17 @@ def _evaluate_streaming_verdict(
             if has_exact_frames
             else (delivered_fps >= 40000.0)
         )
+        min_tel_wall_raw = (telemetry.get("rusage") or {}).get("min_wall_sec")
+        min_tel_wall = (
+            float(min_tel_wall_raw)
+            if isinstance(min_tel_wall_raw, (int, float)) and min_tel_wall_raw > 0
+            else tel_wall
+        )
         exact_dur_ok = (
             (measured_ns_raw >= 3600 * 1_000_000_000)
             if has_exact_window_ns
             else (load_dur >= 3600.0)
-        ) and (tel_wall is None or tel_wall >= 3600.0)
+        ) and (min_tel_wall is None or min_tel_wall >= 3600.0)
         strict_ok = (
             valid
             and delivery_pass
@@ -708,6 +769,10 @@ def _build_worker_entries_and_cluster(
     telemetry_barrier_skew_ms: float | None,
     win_start: float | None = None,
     win_end: float | None = None,
+    synchronized_rss_snapshots: list[tuple[float, dict[str, float | None]]] | None = None,
+    synchronized_queue_snapshots: list[tuple[float, dict[str, int | None]]] | None = None,
+    expected_reset_seqs: dict[str, int] | None = None,
+    post_drain_workers_telemetry: dict[str, dict[str, Any] | None] | None = None,
 ) -> tuple[
     list[dict[str, Any]], dict[str, Any], dict[str, Any], dict[str, Any], float | None, list[str]
 ]:
@@ -720,17 +785,37 @@ def _build_worker_entries_and_cluster(
             snapshots_by_worker=workers_telemetry or {},
             expected_accounting_mode=expected_accounting_mode,
             expected_config_version=expected_config_version,
+            expected_reset_seqs=expected_reset_seqs,
+            stage="window",
+            require_config_version=expected_config_version is not None,
         )
         val_reasons.extend(validation["reasons"])
+        if post_drain_workers_telemetry is not None:
+            post_val = validate_worker_snapshots(
+                expected_workers=expected_workers,
+                snapshots_by_worker=post_drain_workers_telemetry,
+                expected_accounting_mode=expected_accounting_mode,
+                expected_config_version=expected_config_version,
+                expected_reset_seqs=expected_reset_seqs,
+                stage="post_drain",
+                require_config_version=expected_config_version is not None,
+            )
+            val_reasons.extend(post_val["reasons"])
 
     valid_tels = {
         wid: tel for wid, tel in (workers_telemetry or {}).items() if isinstance(tel, dict)
     }
+    expected_wids = (
+        [str(w["worker_id"]) for w in expected_workers] if expected_workers is not None else None
+    )
     agg = aggregate_worker_telemetry(
         per_worker_telemetry=valid_tels,
         per_worker_rss=workers_rss,
         per_worker_rss_timelines=workers_rss_timelines,
         per_worker_queue_timelines=workers_queue_timelines,
+        synchronized_rss_snapshots=synchronized_rss_snapshots,
+        synchronized_queue_snapshots=synchronized_queue_snapshots,
+        expected_worker_ids=expected_wids,
         per_worker_warmup_idle_rss=workers_warmup_idle_rss,
         win_start=win_start,
         win_end=win_end,
@@ -748,6 +833,8 @@ def _build_worker_entries_and_cluster(
         roster = roster_by_id.get(wid) or {}
         w_rss = (workers_rss or {}).get(wid) or {}
         lag_obj = tel.get("event_loop_lag_ms") or {}
+        cpu_raw = (tel.get("rusage") or {}).get("cpu_percent")
+        lag_p99_raw = lag_obj.get("p99")
         worker_entries.append(
             {
                 "worker_id": wid,
@@ -755,17 +842,23 @@ def _build_worker_entries_and_cluster(
                 "generation": ident.get("generation", roster.get("generation", 1)),
                 "config_version": ident.get("config_version", roster.get("config_version")),
                 "accounting_mode": ident.get("accounting_mode", roster.get("accounting_mode")),
+                "reset_seq": ident.get("reset_seq"),
                 "assigned_cpus": roster.get("assigned_cpus", ident.get("allowed_cpus")),
-                "cpu_percent": float((tel.get("rusage") or {}).get("cpu_percent", 0.0)),
+                "cpu_percent": float(cpu_raw)
+                if isinstance(cpu_raw, (int, float)) and not isinstance(cpu_raw, bool)
+                else None,
                 "rusage": dict(tel.get("rusage") or {}),
                 "event_loop_lag_ms": dict(lag_obj),
-                "event_loop_lag_p99_ms": float(lag_obj.get("p99", 0.0)),
+                "event_loop_lag_p99_ms": float(lag_p99_raw)
+                if isinstance(lag_p99_raw, (int, float)) and not isinstance(lag_p99_raw, bool)
+                else None,
                 "event_loop_lag_histogram": tel.get("event_loop_lag_histogram"),
                 "rss": dict(w_rss),
                 "warmup_idle_rss_mb": (workers_warmup_idle_rss or {}).get(wid),
                 "db_pools": dict(tel.get("db_pools") or {}),
                 "log_queue": dict(tel.get("log_queue") or {}),
                 "load": (per_worker_load or {}).get(wid),
+                "telemetry_present": wid in valid_tels,
             }
         )
 
@@ -843,6 +936,10 @@ def build_streaming_trial_record(
     telemetry_barrier_skew_ms: float | None = None,
     win_start: float | None = None,
     win_end: float | None = None,
+    synchronized_rss_snapshots: list[tuple[float, dict[str, float | None]]] | None = None,
+    synchronized_queue_snapshots: list[tuple[float, dict[str, int | None]]] | None = None,
+    expected_reset_seqs: dict[str, int] | None = None,
+    post_drain_workers_telemetry: dict[str, dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Convert one streaming trial into the unified versioned ``trial.json`` structure."""
     cluster_block: dict[str, Any] | None = None
@@ -871,6 +968,10 @@ def build_streaming_trial_record(
             else load.get("telemetry_barrier_skew_ms"),
             win_start=win_start,
             win_end=win_end,
+            synchronized_rss_snapshots=synchronized_rss_snapshots,
+            synchronized_queue_snapshots=synchronized_queue_snapshots,
+            expected_reset_seqs=expected_reset_seqs,
+            post_drain_workers_telemetry=post_drain_workers_telemetry,
         )
         if not eff_telemetry:
             eff_telemetry = telemetry
@@ -882,8 +983,18 @@ def build_streaming_trial_record(
         eff_telemetry = telemetry
         eff_rss = rss
         eff_idle_rss = warmup_idle_rss_mb
-        cpu_pct = float((telemetry.get("rusage") or {}).get("cpu_percent", 0.0))
-        lag_p99 = float((telemetry.get("event_loop_lag_ms") or {}).get("p99", 0.0))
+        cpu_raw = (telemetry.get("rusage") or {}).get("cpu_percent")
+        cpu_pct = (
+            float(cpu_raw)
+            if isinstance(cpu_raw, (int, float)) and not isinstance(cpu_raw, bool)
+            else None
+        )
+        lag_raw = (telemetry.get("event_loop_lag_ms") or {}).get("p99")
+        lag_p99 = (
+            float(lag_raw)
+            if isinstance(lag_raw, (int, float)) and not isinstance(lag_raw, bool)
+            else None
+        )
         ident = telemetry.get("worker") if isinstance(telemetry.get("worker"), dict) else {}
         worker_entries = [
             {
@@ -916,6 +1027,19 @@ def build_streaming_trial_record(
         else load.get("duration_sec", 0.0)
     )
     cfg_dur = configured_window_s if configured_window_s is not None else actual_dur
+    if workers_telemetry is not None or expected_workers is not None:
+        worker_val_reasons.extend(
+            _validate_worker_window_durations(
+                worker_entries,
+                configured_window_s=cfg_dur,
+                window_tolerance_pct=window_tolerance_pct,
+                barrier_skew_ms=telemetry_barrier_skew_ms
+                if telemetry_barrier_skew_ms is not None
+                else load.get("telemetry_barrier_skew_ms"),
+                check_mode=check_mode,
+            )
+        )
+        worker_val_reasons = list(dict.fromkeys(worker_val_reasons))
     tel_wall_raw = (eff_telemetry.get("rusage") or {}).get("wall_sec")
     tel_wall = (
         round(float(tel_wall_raw), 4)
@@ -939,6 +1063,11 @@ def build_streaming_trial_record(
         if verdict["target_pass"] is not None:
             verdict["target_pass"] = False
         verdict["legacy_pass"] = False
+        if any(
+            r.startswith(("duplicate_worker_write:", "duplicate_worker_cancel:"))
+            for r in worker_val_reasons
+        ):
+            verdict["accounted"] = False
         verdict["reasons"] = list(dict.fromkeys([*worker_val_reasons, *verdict["reasons"]]))
 
     missing_reasons = list(memory["missing_reasons"])
@@ -968,6 +1097,8 @@ def build_streaming_trial_record(
             "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
             "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
             "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
+            "per_worker_evidence": audit.get("per_worker_evidence"),
+            "worker_coverage": audit.get("worker_coverage"),
         }
     else:
         missing_reasons.append("streaming_reconciliation_not_enabled")
@@ -1062,9 +1193,13 @@ def build_throughput_trial_record(
     seconds = float(raw_report.get("seconds", 0.0))
 
     workers_tel = raw_report.get("gateway_by_worker")
+    workers_post_tel = raw_report.get("post_drain_gateway_by_worker")
     workers_rss = raw_report.get("rss_by_worker")
     workers_rss_tl = raw_report.get("rss_series_by_worker")
     workers_q_tl = raw_report.get("queue_series_by_worker")
+    sync_rss_snaps = raw_report.get("synchronized_rss_snapshots")
+    sync_q_snaps = raw_report.get("synchronized_queue_snapshots")
+    exp_reset_seqs = raw_report.get("expected_reset_seqs")
     workers_idle_rss = raw_report.get("warmup_idle_rss_by_worker")
     per_worker_load = (raw_report.get("meta") or {}).get("per_worker_counts")
     worker_val_errs = raw_report.get("worker_validation_errors")
@@ -1096,7 +1231,23 @@ def build_throughput_trial_record(
             telemetry_barrier_skew_ms=barrier_skew_ms,
             win_start=0.0,
             win_end=seconds,
+            synchronized_rss_snapshots=sync_rss_snaps if isinstance(sync_rss_snaps, list) else None,
+            synchronized_queue_snapshots=sync_q_snaps if isinstance(sync_q_snaps, list) else None,
+            expected_reset_seqs=exp_reset_seqs if isinstance(exp_reset_seqs, dict) else None,
+            post_drain_workers_telemetry=workers_post_tel
+            if isinstance(workers_post_tel, dict)
+            else None,
         )
+        worker_val_reasons.extend(
+            _validate_worker_window_durations(
+                worker_entries,
+                configured_window_s=seconds,
+                window_tolerance_pct=window_tolerance_pct,
+                barrier_skew_ms=barrier_skew_ms,
+                check_mode=check_mode,
+            )
+        )
+        worker_val_reasons = list(dict.fromkeys(worker_val_reasons))
         if eff_gw:
             gw = eff_gw
         if eff_rss.get("sample_count", 0) > 0:
@@ -1104,8 +1255,18 @@ def build_throughput_trial_record(
         if eff_idle_rss is not None:
             warmup_idle_rss_mb = eff_idle_rss
     else:
-        cpu_pct = float((gw.get("rusage") or {}).get("cpu_percent", 0.0))
-        lag_p99 = float((gw.get("event_loop_lag_ms") or {}).get("p99", 0.0))
+        cpu_raw = (gw.get("rusage") or {}).get("cpu_percent")
+        cpu_pct = (
+            float(cpu_raw)
+            if isinstance(cpu_raw, (int, float)) and not isinstance(cpu_raw, bool)
+            else None
+        )
+        lag_raw = (gw.get("event_loop_lag_ms") or {}).get("p99")
+        lag_p99 = (
+            float(lag_raw)
+            if isinstance(lag_raw, (int, float)) and not isinstance(lag_raw, bool)
+            else None
+        )
         ident = gw.get("worker") if isinstance(gw.get("worker"), dict) else {}
         worker_entries = [
             {
@@ -1249,6 +1410,11 @@ def build_throughput_trial_record(
 
     if worker_val_reasons:
         valid = False
+        if any(
+            r.startswith(("duplicate_worker_write:", "duplicate_worker_cancel:"))
+            for r in worker_val_reasons
+        ):
+            accounted = False
         reasons = list(dict.fromkeys([*worker_val_reasons, *reasons]))
 
     delivery_pass = valid and (ok == scheduled) and (dropped == 0)
@@ -1274,7 +1440,11 @@ def build_throughput_trial_record(
     win_ms = (go_win_s or seconds) * 1000.0
     tp_queue_samples: list[int] = []
     for pt in raw_report.get("timeline") or []:
-        if isinstance(pt, dict) and float(pt.get("elapsed_ms", 0)) <= win_ms:
+        if (
+            isinstance(pt, dict)
+            and pt.get("phase") != "drain"
+            and float(pt.get("elapsed_ms", 0)) < win_ms
+        ):
             q_val = (pt.get("logs") or {}).get("queued")
             if isinstance(q_val, int) and not isinstance(q_val, bool):
                 tp_queue_samples.append(q_val)
@@ -1398,6 +1568,8 @@ def build_throughput_trial_record(
             "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
             "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
             "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
+            "per_worker_evidence": audit.get("per_worker_evidence"),
+            "worker_coverage": audit.get("worker_coverage"),
         },
         "verdict": {
             "valid": valid,
@@ -1503,6 +1675,7 @@ def _aggregate_run_verdict(
     calibration: dict[str, Any] | None = None,
     calibration_status: str | None = None,
     disconnect_check: dict[str, Any] | None = None,
+    contention_checks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     disc_status, disc_record = _normalize_disconnect_check(scenario, disconnect_check)
     disc_reasons = (
@@ -1513,6 +1686,19 @@ def _aggregate_run_verdict(
     disconnect_pass: bool | None = (
         True if disc_status == "passed" else (False if disc_status == "failed" else None)
     )
+    contention_pass: bool | None = None
+    contention_reasons: list[str] = []
+    if isinstance(contention_checks, dict):
+        contention_pass = bool(contention_checks.get("all_passed", False))
+        if not contention_pass:
+            failed_cases = [
+                str(k)
+                for k, v in (contention_checks.get("cases") or {}).items()
+                if isinstance(v, dict) and not v.get("passed", False)
+            ]
+            contention_reasons.append(
+                f"contention_checks:failed({','.join(failed_cases) or 'unknown'})"
+            )
     if not trials:
         return {
             "valid": False,
@@ -1520,9 +1706,14 @@ def _aggregate_run_verdict(
             "accounted": None,
             "target_pass": None,
             "disconnect_pass": disconnect_pass,
+            "contention_pass": contention_pass,
             "reasons": list(
                 dict.fromkeys(
-                    ["no_trials_recorded", *(f"disconnect_check:{r}" for r in disc_reasons)]
+                    [
+                        "no_trials_recorded",
+                        *(f"disconnect_check:{r}" for r in disc_reasons),
+                        *contention_reasons,
+                    ]
                 )
             ),
         }
@@ -1547,7 +1738,7 @@ def _aggregate_run_verdict(
         cal_missing_or_skipped = calibration_status == "skipped_uncalibrated" or calibration is None
         if cal_missing_or_skipped:
             extra_target_reasons.append("target_requires_direct_calibration")
-        if any(v is False for v in tgt_vals) or cal_missing_or_skipped:
+        if any(v is False for v in tgt_vals) or cal_missing_or_skipped or contention_pass is False:
             target_pass: bool | None = False
         elif all(v is True for v in tgt_vals):
             target_pass = bool(valid and disc_status != "failed")
@@ -1562,6 +1753,7 @@ def _aggregate_run_verdict(
                 *cal_reasons,
                 *extra_target_reasons,
                 *(f"disconnect_check:{r}" for r in disc_reasons),
+                *contention_reasons,
                 *(
                     f"{t['trial_id']}:{r}"
                     for t in trials
@@ -1576,6 +1768,7 @@ def _aggregate_run_verdict(
         "accounted": accounted,
         "target_pass": target_pass,
         "disconnect_pass": disconnect_pass,
+        "contention_pass": contention_pass,
         "reasons": reasons,
     }
 
@@ -1653,12 +1846,33 @@ def render_summary_markdown(
     ]
     if scenario == "streaming" and "disconnect_pass" in overall_verdict:
         verdict_parts.append(f"disconnect_pass=`{overall_verdict['disconnect_pass']}`")
+    if overall_verdict.get("contention_pass") is not None:
+        verdict_parts.append(f"contention_pass=`{overall_verdict['contention_pass']}`")
     lines.extend(["- **Overall Verdict**: " + ", ".join(verdict_parts), ""])
+
+    if isinstance(manifest.get("contention_checks"), dict):
+        cc = manifest["contention_checks"]
+        lines.append(
+            f"- **Contention Checks**: all_passed=`{cc.get('all_passed')}`, "
+            f"workers={cc.get('workers')}, accounting=`{cc.get('accounting_mode')}`"
+        )
+        lines.append("")
 
     if manifest.get("calibration"):
         cal = manifest["calibration"]
         lines.append(f"**Calibration (Direct Baseline)**: `{json.dumps(cal, sort_keys=True)}`")
         lines.append("")
+
+    def _safe_cpu_total(t_obj: dict[str, Any]) -> float | None:
+        cl = t_obj.get("cluster") or {}
+        if isinstance(cl.get("cluster_cpu_percent"), (int, float)):
+            return float(cl["cluster_cpu_percent"])
+        ws = [
+            float(w["cpu_percent"])
+            for w in (t_obj.get("workers") or [])
+            if isinstance(w, dict) and isinstance(w.get("cpu_percent"), (int, float))
+        ]
+        return round(sum(ws), 2) if ws else None
 
     if manifest["scenario"] == "streaming":
         lines.extend(
@@ -1670,13 +1884,7 @@ def render_summary_markdown(
         for t in trials:
             s = t["streaming"] or {}
             m = t["memory"] or {}
-            workers = t.get("workers") or [{}]
-            cluster = t.get("cluster") or {}
-            cpu_tot = float(
-                cluster.get("cluster_cpu_percent")
-                if cluster.get("cluster_cpu_percent") is not None
-                else sum(float(w.get("cpu_percent", 0.0)) for w in workers)
-            )
+            cpu_tot = _safe_cpu_total(t)
             v = t["verdict"]
             v_str = (
                 f"valid={v['valid']}, deliv={v['delivery_pass']}, "
@@ -1686,9 +1894,9 @@ def render_summary_markdown(
                 f"| `{t['trial_id']}` | {s.get('concurrency', 0)} | "
                 f"{s.get('avg_active_streams', 0.0):.1f}/{s.get('peak_active_streams', 0)} | "
                 f"{s.get('delivered_frames_per_sec', 0.0):,.1f} | "
-                f"{(s.get('added_ttft_ms') or {}).get('p99', 0.0):.2f} | "
-                f"{(s.get('itl_ms') or {}).get('p99', 0.0):.2f} | "
-                f"{cpu_tot:.1f}% | "
+                f"{_fmt_opt((s.get('added_ttft_ms') or {}).get('p99'))} | "
+                f"{_fmt_opt((s.get('itl_ms') or {}).get('p99'))} | "
+                f"{_fmt_opt(cpu_tot, suffix='%', digits=1)} | "
                 f"{_fmt_opt(m.get('warmup_idle_rss_mb'))} | "
                 f"{_fmt_opt(m.get('steady_rss_avg_mb'))}/{_fmt_opt(m.get('steady_rss_peak_mb'))} | "
                 f"{_fmt_opt(m.get('incremental_rss_per_active_stream_kb'))} | {v_str} |"
@@ -1703,13 +1911,7 @@ def render_summary_markdown(
         for t in trials:
             s = t["short"] or {}
             m = t["memory"] or {}
-            workers = t.get("workers") or [{}]
-            cluster = t.get("cluster") or {}
-            cpu_tot = float(
-                cluster.get("cluster_cpu_percent")
-                if cluster.get("cluster_cpu_percent") is not None
-                else sum(float(w.get("cpu_percent", 0.0)) for w in workers)
-            )
+            cpu_tot = _safe_cpu_total(t)
             v = t["verdict"]
             v_str = (
                 f"valid={v['valid']}, deliv={v['delivery_pass']}, "
@@ -1721,7 +1923,7 @@ def render_summary_markdown(
                 f"{s.get('goodput', 0.0):.1f} | "
                 f"{_fmt_opt((s.get('e2e_ms') or {}).get('p99'))} | "
                 f"{_fmt_opt((s.get('added_ms') or {}).get('p99'))} | "
-                f"{cpu_tot:.1f}% | "
+                f"{_fmt_opt(cpu_tot, suffix='%', digits=1)} | "
                 f"{_fmt_opt(m.get('warmup_idle_rss_mb'))} | "
                 f"{_fmt_opt(m.get('steady_rss_avg_mb'))}/{_fmt_opt(m.get('steady_rss_peak_mb'))} | "
                 f"{_fmt_opt(m.get('incremental_rss_per_active_stream_kb'))} | {v_str} |"
@@ -1730,14 +1932,22 @@ def render_summary_markdown(
     mw_lines: list[str] = []
     for t in trials:
         workers = t.get("workers") or []
+        pwe = (t.get("audit") or {}).get("per_worker_evidence") or {}
         if len(workers) > 1 or (t.get("cluster") is not None and len(workers) >= 1):
             for w in workers:
+                wid = str(w.get("worker_id"))
+                ev = pwe.get(wid) if isinstance(pwe, dict) else None
+                ev_str = (
+                    f"{ev.get('writes', 0)}/{ev.get('charges', 0)}"
+                    if isinstance(ev, dict)
+                    else "n/a"
+                )
                 mw_lines.append(
-                    f"| `{t['trial_id']}` | `{w.get('worker_id')}` | `{w.get('pid')}` | "
+                    f"| `{t['trial_id']}` | `{wid}` | `{w.get('pid')}` | "
                     f"`{w.get('generation', 1)}` | `{w.get('accounting_mode')}` | "
-                    f"{float(w.get('cpu_percent', 0.0)):.1f}% | "
+                    f"{_fmt_opt(w.get('cpu_percent'), suffix='%', digits=1)} | "
                     f"{_fmt_opt(w.get('event_loop_lag_p99_ms'))} | "
-                    f"{_fmt_opt((w.get('rss') or {}).get('peak_mb'))} |"
+                    f"{_fmt_opt((w.get('rss') or {}).get('peak_mb'))} | {ev_str} |"
                 )
     if mw_lines:
         lines.extend(
@@ -1745,8 +1955,8 @@ def render_summary_markdown(
                 "",
                 "## Per-Worker Telemetry",
                 "",
-                "| Trial | Worker | PID | Gen | Accounting | CPU% | LoopLag P99 (ms) | Peak RSS (MiB) |",
-                "|---|---|---:|---:|---|---:|---:|---:|",
+                "| Trial | Worker | PID | Gen | Accounting | CPU% | LoopLag P99 (ms) | Peak RSS (MiB) | Writes/Charges |",
+                "|---|---|---:|---:|---|---:|---:|---:|---:|",
                 *mw_lines,
             ]
         )
@@ -1822,6 +2032,7 @@ def write_run_bundle(
         calibration=manifest_out.get("calibration"),
         calibration_status=manifest_out.get("calibration_status"),
         disconnect_check=disc_record,
+        contention_checks=manifest_out.get("contention_checks"),
     )
     timelines = timelines or {}
     histograms = histograms or {}

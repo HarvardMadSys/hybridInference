@@ -33,7 +33,7 @@ from benchmark.common.cluster import (
     MultiRssPoller,
     ResourceScope,
     WorkerCluster,
-    aggregate_concurrent_peaks,
+    aggregate_synchronized_peaks,
     aggregate_worker_telemetry,
     apply_cpu_affinity,
     merge_worker_probe_samples,
@@ -207,17 +207,26 @@ _OMIT_ZERO_LOAD_FLAGS = frozenset({"drain_timeout_sec", "disconnect_count"})
 
 
 class _ClusterQueueDepthPoller:
-    """Poll ``/__bench__/progress`` across all workers on one monotonic clock."""
+    """Poll ``/__bench__/progress`` across all workers as synchronized ticks on one clock."""
 
-    def __init__(self, cluster: WorkerCluster, *, interval_sec: float = 1.0) -> None:
+    def __init__(
+        self,
+        cluster: WorkerCluster,
+        *,
+        interval_sec: float = 1.0,
+        expected_accounting_mode: str | None = None,
+    ) -> None:
         self._cluster = cluster
-        self._interval_sec = max(0.25, interval_sec)
+        self._interval_sec = max(0.05, interval_sec)
+        self._expected_accounting_mode = expected_accounting_mode
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._t0 = 0.0
         self._samples: dict[str, list[tuple[float, int]]] = {
             w.worker_id: [] for w in cluster.workers
         }
+        self._snapshots: list[tuple[float, dict[str, int | None]]] = []
+        self._validation_errors: list[str] = []
 
     def start(self) -> None:
         self._t0 = time.monotonic()
@@ -225,15 +234,33 @@ class _ClusterQueueDepthPoller:
         self._thread.start()
 
     def _run(self) -> None:
+        roster = self._cluster.expected_roster()
         while not self._stop.wait(self._interval_sec):
             elapsed = time.monotonic() - self._t0
-            progs, _errs, _skew = self._cluster.progress_all()
-            for wid, prog in progs.items():
+            progs, errs, _skew = self._cluster.progress_all(phase="steady")
+            for wid, err in errs.items():
+                self._validation_errors.append(f"progress:worker_error:{wid}({err})")
+            val = validate_worker_snapshots(
+                expected_workers=roster,
+                snapshots_by_worker=progs,
+                expected_accounting_mode=self._expected_accounting_mode,
+                stage="progress",
+            )
+            if not val["valid"]:
+                self._validation_errors.extend(val["reasons"])
+            snap: dict[str, int | None] = {}
+            for w in self._cluster.workers:
+                prog = progs.get(w.worker_id)
                 if not isinstance(prog, dict):
+                    snap[w.worker_id] = None
                     continue
                 queued = (prog.get("logs") or {}).get("queued")
                 if isinstance(queued, int) and not isinstance(queued, bool):
-                    self._samples[wid].append((elapsed, queued))
+                    self._samples[w.worker_id].append((elapsed, queued))
+                    snap[w.worker_id] = queued
+                else:
+                    snap[w.worker_id] = None
+            self._snapshots.append((elapsed, snap))
 
     def stop(
         self, *, win_start: float, win_end: float
@@ -245,9 +272,20 @@ class _ClusterQueueDepthPoller:
             wid: [(ts, q) for ts, q in pts if win_start <= ts < win_end]
             for wid, pts in self._samples.items()
         }
-        aligned = aggregate_concurrent_peaks(in_win, bucket_sec=1.0)
+        aligned = aggregate_synchronized_peaks(
+            self._snapshots,
+            expected_worker_ids=[w.worker_id for w in self._cluster.workers],
+            win_start=win_start,
+            win_end=win_end,
+        )
         totals = [round(pt["total"]) for pt in aligned["timeline"]]
         return totals, in_win
+
+    def synchronized_snapshots(self) -> list[tuple[float, dict[str, int | None]]]:
+        return list(self._snapshots)
+
+    def validation_errors(self) -> list[str]:
+        return list(dict.fromkeys(self._validation_errors))
 
 
 def _wait_idle_cluster(
@@ -264,13 +302,24 @@ def _wait_idle_cluster(
     last_progs: dict[str, Any] = {}
     last_tels: dict[str, Any] = {}
     last_err: str | None = None
+    roster = cluster.expected_roster()
     while True:
         try:
             last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=2.0)
             if last_mock.get("active_streams") == 0:
-                last_progs, p_errs, _ = cluster.progress_all()
+                last_progs, p_errs, _ = cluster.progress_all(phase="drain")
                 last_tels, t_errs, _ = cluster.telemetry_all()
-                if not p_errs and not t_errs:
+                p_val = validate_worker_snapshots(
+                    expected_workers=roster,
+                    snapshots_by_worker=last_progs,
+                    stage="idle_progress",
+                )
+                t_val = validate_worker_snapshots(
+                    expected_workers=roster,
+                    snapshots_by_worker=last_tels,
+                    stage="idle_telemetry",
+                )
+                if not p_errs and not t_errs and p_val["valid"] and t_val["valid"]:
                     all_ready = True
                     for w in cluster.workers:
                         prog = last_progs.get(w.worker_id) or {}
@@ -309,7 +358,10 @@ def _wait_idle_cluster(
                         }
                     last_err = None
                 else:
-                    last_err = f"progress_errs={p_errs}, tel_errs={t_errs}"
+                    last_err = (
+                        f"progress_errs={p_errs}, tel_errs={t_errs}, "
+                        f"p_val={p_val['reasons']}, t_val={t_val['reasons']}"
+                    )
             else:
                 last_err = None
         except OSError as exc:
@@ -467,10 +519,22 @@ def _aggregate_trials(
             [float(t["load"]["delivered_frames_per_sec"]) for t in trials]
         ),
         "cpu_percent": _spread(
-            [float(t["telemetry"].get("rusage", {}).get("cpu_percent", 0.0)) for t in trials]
+            [
+                float(v)
+                for t in trials
+                if isinstance(
+                    (v := t["telemetry"].get("rusage", {}).get("cpu_percent")), (int, float)
+                )
+            ]
         ),
         "loop_lag_p99_ms": _spread(
-            [float(t["telemetry"].get("event_loop_lag_ms", {}).get("p99", 0.0)) for t in trials]
+            [
+                float(v)
+                for t in trials
+                if isinstance(
+                    (v := t["telemetry"].get("event_loop_lag_ms", {}).get("p99")), (int, float)
+                )
+            ]
         ),
         "error_rate": _spread([float(t["load"]["error_rate"]) for t in trials]),
     }
@@ -545,39 +609,51 @@ def _evaluate_trial(
 
     hints: list[str] = []
     if reasons:
-        cpu_pct = float(tel.get("rusage", {}).get("cpu_percent", 0.0))
-        lag_p99 = float(tel.get("event_loop_lag_ms", {}).get("p99", 0.0))
+        cpu_raw = tel.get("rusage", {}).get("cpu_percent")
+        cpu_pct = float(cpu_raw) if isinstance(cpu_raw, (int, float)) else None
+        lag_raw = tel.get("event_loop_lag_ms", {}).get("p99")
+        lag_p99 = float(lag_raw) if isinstance(lag_raw, (int, float)) else None
         db = tel.get("db_pools", {})
-        req_in, req_max = (
-            int(db.get("peak_request_in_use", 0)),
-            int((db.get("request_pool") or {}).get("max_size", 0)),
-        )
+        peak_req_raw = db.get("peak_request_in_use")
+        req_in = int(peak_req_raw) if isinstance(peak_req_raw, (int, float)) else None
+        req_max = int((db.get("request_pool") or {}).get("max_size", 0))
         busy_503 = int(db.get("database_busy_errors", 0))
         rt = db.get("request_pool_timings") or {}
-        w, h, rtt = (
-            float((rt.get(k) or {}).get("p99", 0.0))
-            for k in ("acquire_wait_ms", "hold_time_ms", "sql_exec_ms")
-        )
+
+        def _opt_p99(k: str) -> float:
+            raw = (rt.get(k) or {}).get("p99")
+            return float(raw) if isinstance(raw, (int, float)) else 0.0
+
+        w, h, rtt = (_opt_p99(k) for k in ("acquire_wait_ms", "hold_time_ms", "sql_exec_ms"))
         gc_info = tel.get("gc", {})
-        gc_max = float(gc_info.get("pause_ms_max", 0.0))
+        gc_max = float(gc_info.get("pause_ms_max", 0.0) or 0.0)
         g2_max = (
-            float(gc_info["gen2"].get("pause_ms_max", 0.0))
+            float(gc_info["gen2"].get("pause_ms_max", 0.0) or 0.0)
             if isinstance(gc_info.get("gen2"), dict)
             else 0.0
         )
-        if cpu_pct >= 85.0:
-            hints.append(f"single-worker CPU saturated ({cpu_pct:.1f}%)")
-        if lag_p99 >= 20.0:
+        per_w_peaks = db.get("per_worker_peak_request_in_use")
+        is_multi = isinstance(per_w_peaks, dict) and len(per_w_peaks) > 1
+        if cpu_pct is not None:
+            if is_multi:
+                w_cnt = len(per_w_peaks)
+                if cpu_pct >= 85.0 * w_cnt:
+                    hints.append(
+                        f"multi-worker cluster CPU saturated ({cpu_pct:.1f}% across {w_cnt} workers)"
+                    )
+            elif cpu_pct >= 85.0:
+                hints.append(f"single-worker CPU saturated ({cpu_pct:.1f}%)")
+        if lag_p99 is not None and lag_p99 >= 20.0:
             hints.append(f"event-loop lag elevated (P99={lag_p99:.1f}ms)")
         if busy_503 > 0:
             hints.append(
                 f"DatabaseBusyError 503s={busy_503} (client-observed PG req_pool wait={w:.1f}ms, hold={h:.1f}ms, query_rtt={rtt:.1f}ms)"
             )
-        elif req_max > 0 and req_in >= req_max and w >= 20.0:
+        elif req_in is not None and req_max > 0 and req_in >= req_max and w >= 20.0:
             hints.append(
                 f"PG request_pool saturated ({req_in}/{req_max}, client-observed wait={w:.1f}ms, hold={h:.1f}ms, query_rtt={rtt:.1f}ms)"
             )
-        elif req_max > 0 and req_in >= req_max:
+        elif req_in is not None and req_max > 0 and req_in >= req_max:
             hints.append(f"PG request_pool hit max ({req_in}/{req_max})")
         if gc_max >= 20.0:
             hints.append(f"GC pause spike (max={gc_max:.1f}ms, gen2_max={g2_max:.1f}ms)")
@@ -705,9 +781,13 @@ def format_markdown_report(report: dict[str, Any]) -> str:
             else "n/a (0)"
         )
         pt = (tel.get("db_pools") or {}).get("request_pool_timings")
+
+        def _fmt_num(val: Any, fmt: str = ".1f", default: str = "n/a") -> str:
+            return format(float(val), fmt) if isinstance(val, (int, float)) else default
+
         pg_cell = (
             "/".join(
-                f"{float((pt.get(k) or {}).get('p99', 0.0)):.1f}"
+                _fmt_num((pt.get(k) or {}).get("p99"), ".1f")
                 for k in ("acquire_wait_ms", "hold_time_ms", "sql_exec_ms")
             )
             if isinstance(pt, dict)
@@ -719,14 +799,18 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         elif gci.get("enabled") is False:
             gc_cell = "off"
         elif isinstance(gci.get("gen2"), dict):
-            gc_cell = f"{float(gci.get('pause_ms_max', 0.0)):.1f}/{float(gci['gen2'].get('pause_ms_max', 0.0)):.1f} (g2={int(gci['gen2'].get('runs', 0))})"
+            gc_cell = f"{_fmt_num(gci.get('pause_ms_max'), '.1f')}/{_fmt_num(gci['gen2'].get('pause_ms_max'), '.1f')} (g2={int(gci['gen2'].get('runs', 0))})"
         else:
-            gc_cell = f"{float(gci.get('pause_ms_max', 0.0)):.1f}"
+            gc_cell = _fmt_num(gci.get("pause_ms_max"), ".1f")
         busy = int((tel.get("db_pools") or {}).get("database_busy_errors", 0))
+        cpu_str = _fmt_num((tel.get("rusage") or {}).get("cpu_percent"), ".1f")
+        cpu_disp = f"{cpu_str}%" if cpu_str != "n/a" else "n/a"
+        rss_peak_str = _fmt_num(rss.get("peak_mb"), ".1f")
+        lag_p99_str = _fmt_num((tel.get("event_loop_lag_ms") or {}).get("p99"), ".2f")
         lines.append(
             f"| {c} |{pv} {ld['avg_active_streams']:.1f}/{ld['peak_active_streams']} | {ld.get('streams_completed', 0)}/{ld.get('requests_started', 0)} | "
-            f"{ttft} | {ld['itl_ms']['p99']:.2f} | {ld['delivered_frames_per_sec']:,.1f} | {tel['rusage']['cpu_percent']:.1f}% | "
-            f"{rss['peak_mb']:.1f} | {tel['event_loop_lag_ms']['p99']:.2f} | {pg_cell} | {gc_cell} | {busy}/{ld['error_rate'] * 100:.2f}% |"
+            f"{ttft} | {ld['itl_ms']['p99']:.2f} | {ld['delivered_frames_per_sec']:,.1f} | {cpu_disp} | "
+            f"{rss_peak_str} | {lag_p99_str} | {pg_cell} | {gc_cell} | {busy}/{ld['error_rate'] * 100:.2f}% |"
         )
         errs, inv, dto = (
             ld.get("error_reasons") or {},
@@ -770,9 +854,20 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
 
 def _wait_backend_drain_cluster(
-    cluster: WorkerCluster, mock_url: str, *, timeout_sec: float = 45.0
+    cluster: WorkerCluster,
+    mock_url: str,
+    *,
+    expected_accounting_mode: str | None = None,
+    expected_config_version: str | None = None,
+    expected_reset_seqs: dict[str, int] | None = None,
+    timeout_sec: float = 45.0,
 ) -> tuple[
-    dict[str, dict[str, Any] | None], dict[str, Any], dict[str, dict[str, Any] | None], float, bool
+    dict[str, dict[str, Any] | None],
+    dict[str, Any],
+    dict[str, dict[str, Any] | None],
+    float,
+    bool,
+    list[str],
 ]:
     """Wait until all workers' logs, ledgers, reservations, HTTP/DB pools, and mock streams converge."""
     t0 = time.monotonic()
@@ -780,10 +875,22 @@ def _wait_backend_drain_cluster(
     last_progs: dict[str, dict[str, Any] | None] = {}
     last_mock: dict[str, Any] = {}
     last_tels: dict[str, dict[str, Any] | None] = {}
+    roster = cluster.expected_roster()
+    last_val_errs: list[str] = []
     while True:
-        last_progs, p_errs, _ = cluster.progress_all()
+        last_progs, p_errs, _ = cluster.progress_all(phase="drain")
         last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=5.0)
-        if not p_errs and last_mock.get("active_streams") == 0:
+        p_val = validate_worker_snapshots(
+            expected_workers=roster,
+            snapshots_by_worker=last_progs,
+            expected_accounting_mode=expected_accounting_mode,
+            stage="progress_drain",
+        )
+        last_val_errs = [
+            *(f"progress_drain:worker_error:{wid}({err})" for wid, err in p_errs.items()),
+            *p_val["reasons"],
+        ]
+        if not p_errs and p_val["valid"] and last_mock.get("active_streams") == 0:
             progs_ready = True
             for w in cluster.workers:
                 p = last_progs.get(w.worker_id) or {}
@@ -798,7 +905,20 @@ def _wait_backend_drain_cluster(
                     break
             if progs_ready:
                 last_tels, t_errs, _ = cluster.telemetry_all()
-                if not t_errs:
+                t_val = validate_worker_snapshots(
+                    expected_workers=roster,
+                    snapshots_by_worker=last_tels,
+                    expected_accounting_mode=expected_accounting_mode,
+                    expected_config_version=expected_config_version,
+                    expected_reset_seqs=expected_reset_seqs,
+                    stage="post_drain",
+                    require_config_version=expected_config_version is not None,
+                )
+                last_val_errs = [
+                    *(f"post_drain:worker_error:{wid}({err})" for wid, err in t_errs.items()),
+                    *t_val["reasons"],
+                ]
+                if not t_errs and t_val["valid"]:
                     tels_ready = True
                     for w in cluster.workers:
                         tel = last_tels.get(w.worker_id) or {}
@@ -819,11 +939,34 @@ def _wait_backend_drain_cluster(
                             last_tels,
                             round(time.monotonic() - t0, 4),
                             False,
+                            [],
                         )
         if time.monotonic() >= deadline:
             if not last_tels:
-                last_tels, _, _ = cluster.telemetry_all()
-            return last_progs, last_mock, last_tels, round(time.monotonic() - t0, 4), True
+                last_tels, t_errs, _ = cluster.telemetry_all()
+                t_val = validate_worker_snapshots(
+                    expected_workers=roster,
+                    snapshots_by_worker=last_tels,
+                    expected_accounting_mode=expected_accounting_mode,
+                    expected_config_version=expected_config_version,
+                    expected_reset_seqs=expected_reset_seqs,
+                    stage="post_drain",
+                    require_config_version=expected_config_version is not None,
+                )
+                last_val_errs.extend(
+                    [
+                        *(f"post_drain:worker_error:{wid}({err})" for wid, err in t_errs.items()),
+                        *t_val["reasons"],
+                    ]
+                )
+            return (
+                last_progs,
+                last_mock,
+                last_tels,
+                round(time.monotonic() - t0, 4),
+                True,
+                list(dict.fromkeys(last_val_errs)),
+            )
         time.sleep(0.05)
 
 
@@ -850,19 +993,32 @@ def _finish_streaming_trial_audit_cluster(
     request_probe: str | None,
     window_tel_by_worker: dict[str, dict[str, Any] | None],
     expected_accounting_mode: str,
+    expected_config_version: str | None = None,
+    expected_reset_seqs: dict[str, int] | None = None,
+    window_ms: float | None = None,
     mock_dropped_timings: int | None = None,
     mock_dropped_events: int | None = None,
 ) -> tuple[dict[str, Any], float, dict[str, dict[str, Any] | None], list[str]]:
     """Drain all workers, read single shared DB snapshot, merge probe samples, and reconcile."""
-    progs, mock_stats, post_tels, backend_drain_s, timed_out = _wait_backend_drain_cluster(
-        cluster, mock_url
+    progs, mock_stats, post_tels, backend_drain_s, timed_out, drain_val_errs = (
+        _wait_backend_drain_cluster(
+            cluster,
+            mock_url,
+            expected_accounting_mode=expected_accounting_mode,
+            expected_config_version=expected_config_version,
+            expected_reset_seqs=expected_reset_seqs,
+        )
     )
     samples_by_worker, sample_errs, _ = cluster.samples_all()
-    val_errs: list[str] = [f"worker_samples_error:{wid}({err})" for wid, err in sample_errs.items()]
+    val_errs: list[str] = [
+        *drain_val_errs,
+        *(f"worker_samples_error:{wid}({err})" for wid, err in sample_errs.items()),
+    ]
     merged_samples, probe_val_errs = merge_worker_probe_samples(
         samples_by_worker,
         expected_workers=cluster.expected_roster(),
         expected_accounting_mode=expected_accounting_mode,
+        window_ms=window_ms,
     )
     val_errs.extend(probe_val_errs)
 
@@ -1352,7 +1508,11 @@ def run_from_spec(
                             cluster.pids_by_worker, interval_sec=obs.sample_interval_sec
                         )
                         poller.start()
-                        q_poller = _ClusterQueueDepthPoller(cluster, interval_sec=1.0)
+                        q_poller = _ClusterQueueDepthPoller(
+                            cluster,
+                            interval_sec=obs.sample_interval_sec,
+                            expected_accounting_mode=data.accounting_mode,
+                        )
                         q_poller.start()
                         tel_flag_kwargs: dict[str, Any] = (
                             {"telemetry_url": cluster.urls[0]}
@@ -1377,14 +1537,39 @@ def run_from_spec(
                         rss_by_worker, rss_series_by_worker = poller.stop(
                             win_start=exp.ramp_sec, win_end=exp.ramp_sec + exp.duration_sec
                         )
+                        sync_rss_snaps = poller.synchronized_snapshots()
                         queue_samples, queue_series_by_worker = q_poller.stop(
                             win_start=exp.ramp_sec, win_end=exp.ramp_sec + exp.duration_sec
                         )
+                        sync_q_snaps = q_poller.synchronized_snapshots()
+                        reset_tel_by_worker = ld.pop("reset_telemetry_by_worker", None)
                         tel_single = ld.pop("window_telemetry", None)
                         tel_by_worker_raw = ld.pop("window_telemetry_by_worker", None)
                         post_tel_single = ld.pop("post_drain_telemetry", None)
                         _ = ld.pop("post_drain_telemetry_by_worker", None)
                         load_timeline = ld.pop("timeline", None) or []
+
+                        stage_val_errs: list[str] = list(q_poller.validation_errors())
+                        expected_reset_seqs: dict[str, int] | None = None
+                        if isinstance(reset_tel_by_worker, dict) and reset_tel_by_worker:
+                            reset_val = validate_worker_snapshots(
+                                expected_workers=cluster.expected_roster(),
+                                snapshots_by_worker=reset_tel_by_worker,
+                                expected_accounting_mode=data.accounting_mode,
+                                expected_config_version=spec.routing.config_version,
+                                stage="reset",
+                                require_config_version=True,
+                            )
+                            stage_val_errs.extend(reset_val["reasons"])
+                            expected_reset_seqs = {
+                                wid: int(r["worker"]["reset_seq"])
+                                for wid, r in reset_tel_by_worker.items()
+                                if isinstance(r, dict)
+                                and isinstance(r.get("worker"), dict)
+                                and isinstance(r["worker"].get("reset_seq"), int)
+                            }
+                        else:
+                            stage_val_errs.append("reset:missing_reset_telemetry_by_worker")
 
                         win_tels: dict[str, dict[str, Any] | None] = {}
                         if isinstance(tel_by_worker_raw, dict) and tel_by_worker_raw:
@@ -1407,6 +1592,9 @@ def run_from_spec(
                             snapshots_by_worker=win_tels,
                             expected_accounting_mode=data.accounting_mode,
                             expected_config_version=spec.routing.config_version,
+                            expected_reset_seqs=expected_reset_seqs,
+                            stage="window",
+                            require_config_version=True,
                         )
                         valid_win_tels = {k: v for k, v in win_tels.items() if isinstance(v, dict)}
                         agg_win = aggregate_worker_telemetry(
@@ -1414,6 +1602,9 @@ def run_from_spec(
                             per_worker_rss=rss_by_worker,
                             per_worker_rss_timelines=rss_series_by_worker,
                             per_worker_queue_timelines=queue_series_by_worker,
+                            synchronized_rss_snapshots=sync_rss_snaps,
+                            synchronized_queue_snapshots=sync_q_snaps,
+                            expected_worker_ids=[w.worker_id for w in cluster.workers],
                             per_worker_warmup_idle_rss=idle_rss_by_worker,
                             win_start=exp.ramp_sec,
                             win_end=exp.ramp_sec + exp.duration_sec,
@@ -1443,28 +1634,33 @@ def run_from_spec(
                                 request_probe=effective_probe,
                                 window_tel_by_worker=win_tels,
                                 expected_accounting_mode=data.accounting_mode,
+                                expected_config_version=spec.routing.config_version,
+                                expected_reset_seqs=expected_reset_seqs,
+                                window_ms=exp.duration_sec * 1000.0,
                                 mock_dropped_timings=ld.get("mock_dropped_timings"),
                                 mock_dropped_events=ld.get("mock_dropped_events"),
                             )
                         )
+                        all_stage_errs = list(dict.fromkeys([*stage_val_errs, *probe_val_errs]))
                         valid_post_tels = {
                             k: v for k, v in final_post_tels.items() if isinstance(v, dict)
                         }
                         agg_post = (
-                            aggregate_worker_telemetry(per_worker_telemetry=valid_post_tels)[
-                                "combined_telemetry"
-                            ]
+                            aggregate_worker_telemetry(
+                                per_worker_telemetry=valid_post_tels,
+                                expected_worker_ids=[w.worker_id for w in cluster.workers],
+                            )["combined_telemetry"]
                             if valid_post_tels
                             else (post_tel_single if isinstance(post_tel_single, dict) else None)
                         )
-                        if not snap_val["valid"] or probe_val_errs:
+                        if not snap_val["valid"] or all_stage_errs:
                             ld["valid_run"] = False
                             ld["invalid_reasons"] = list(
                                 dict.fromkeys(
                                     [
                                         *(ld.get("invalid_reasons") or []),
                                         *snap_val["reasons"],
-                                        *probe_val_errs,
+                                        *all_stage_errs,
                                     ]
                                 )
                             )
@@ -1506,10 +1702,14 @@ def run_from_spec(
                                 expected_accounting_mode=data.accounting_mode,
                                 expected_config_version=spec.routing.config_version,
                                 per_worker_load=ld.get("per_worker"),
-                                worker_validation_errors=probe_val_errs,
+                                worker_validation_errors=all_stage_errs,
                                 telemetry_barrier_skew_ms=ld.get("telemetry_barrier_skew_ms"),
                                 win_start=exp.ramp_sec,
                                 win_end=exp.ramp_sec + exp.duration_sec,
+                                synchronized_rss_snapshots=sync_rss_snaps,
+                                synchronized_queue_snapshots=sync_q_snaps,
+                                expected_reset_seqs=expected_reset_seqs,
+                                post_drain_workers_telemetry=final_post_tels,
                             )
                         )
                         t_rows = [{"stage": "rss", **pt} for pt in poller.timeline()]

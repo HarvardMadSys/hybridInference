@@ -1207,8 +1207,10 @@ type loadReport struct {
 	Timeline                   []loadTimelinePoint           `json:"timeline,omitempty"`
 	WindowTelemetry            json.RawMessage               `json:"window_telemetry,omitempty"`
 	PostDrainTelemetry         json.RawMessage               `json:"post_drain_telemetry,omitempty"`
+	ResetTelemetryByWorker     map[string]json.RawMessage    `json:"reset_telemetry_by_worker,omitempty"`
 	WindowTelemetryByWorker    map[string]json.RawMessage    `json:"window_telemetry_by_worker,omitempty"`
 	PostDrainTelemetryByWorker map[string]json.RawMessage    `json:"post_drain_telemetry_by_worker,omitempty"`
+	TelemetryResetSkewMs       float64                       `json:"telemetry_reset_skew_ms,omitempty"`
 	TelemetryBarrierSkewMs     float64                       `json:"telemetry_barrier_skew_ms,omitempty"`
 	PerWorker                  map[string]*workerLoadSummary `json:"per_worker,omitempty"`
 }
@@ -1235,17 +1237,49 @@ func validateLoopbackOrigin(rawURL string) error {
 	return nil
 }
 
-// antiAliasedAccountIndex maps a logical slot/sequence to an account index so that
-// with W == 1 it matches legacy (seq % K) exactly, while with W > 1 every account
-// rotates evenly across all W workers even when gcd(W, K) > 1.
-func antiAliasedAccountIndex(seq, workerCount, keyCount int) int {
-	if keyCount <= 1 {
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	if a < 0 {
+		return -a
+	}
+	return a
+}
+
+// cycleStrideForWorkers finds the smallest s >= 0 such that gcd(K+s, W) == 1.
+// With accountIdx = i % K kept IDENTICAL to single-worker (W=1) on every finite prefix,
+// targetWorkerIndex(i, W, K) = (i + (i/K)*s) % W balances workers in every cycle AND
+// rotates every account across all W workers without pinning even when gcd(K, W) > 1.
+func cycleStrideForWorkers(workerCount, keyCount int) int {
+	if workerCount <= 1 || keyCount <= 1 {
 		return 0
 	}
-	if workerCount <= 1 {
-		return seq % keyCount
+	for s := 0; s < workerCount; s++ {
+		if gcdInt(keyCount+s, workerCount) == 1 {
+			return s
+		}
 	}
-	return (seq/workerCount + seq%workerCount) % keyCount
+	return 1
+}
+
+func targetWorkerIndex(seq, workerCount, keyCount int) int {
+	if workerCount <= 1 {
+		return 0
+	}
+	if keyCount <= 1 {
+		return seq % workerCount
+	}
+	s := cycleStrideForWorkers(workerCount, keyCount)
+	return (seq + (seq/keyCount)*s) % workerCount
+}
+
+func targetWorkerIndexForStream(slotID, streamSeq, workerCount, keyCount int) int {
+	if workerCount <= 1 {
+		return 0
+	}
+	base := targetWorkerIndex(slotID, workerCount, keyCount)
+	return (base + (streamSeq - 1)) % workerCount
 }
 
 func readKeysFile(path string) ([]string, error) {
@@ -1317,10 +1351,11 @@ func runDisconnectCheck(
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			targetIdx := idx % len(endpoints)
-			accountIdx := antiAliasedAccountIndex(idx, len(endpoints), len(keys))
+			targetIdx := targetWorkerIndex(idx, len(endpoints), len(keys))
+			accountIdx := 0
 			var key string
 			if len(keys) > 0 {
+				accountIdx = idx % len(keys)
 				key = keys[accountIdx]
 			}
 			req, err := newStreamRequest(ctx, endpoints[targetIdx], key, model, fmt.Sprintf("disc-w%d-%d", targetIdx, idx), frames, intervalMs, "cancel check")
@@ -1823,32 +1858,39 @@ func runLoad(args []string) error {
 	}
 	defer ctrl.CloseIdleConnections()
 
-	resetAllTelemetry := func() error {
+	resetAllTelemetry := func() (map[string]json.RawMessage, float64, error) {
 		if len(telBases) == 0 {
-			return nil
+			return nil, 0, nil
 		}
+		t0 := time.Now()
 		var wg sync.WaitGroup
+		raws := make([]json.RawMessage, len(telBases))
 		errs := make([]string, len(telBases))
 		for idx, base := range telBases {
 			wg.Add(1)
 			go func(i int, u string) {
 				defer wg.Done()
-				if err := doJSON(ctrl, http.MethodPost, u+"/__bench__/reset", nil); err != nil {
+				if err := doJSON(ctrl, http.MethodPost, u+"/__bench__/reset", &raws[i]); err != nil {
 					errs[i] = fmt.Sprintf("w%d:%v", i, err)
 				}
 			}(idx, base)
 		}
 		wg.Wait()
+		skewMs := round3(float64(time.Since(t0).Microseconds()) / 1000.0)
+		out := make(map[string]json.RawMessage, len(telBases))
 		var nonEmpty []string
-		for _, e := range errs {
-			if e != "" {
-				nonEmpty = append(nonEmpty, e)
+		for i := range telBases {
+			wid := fmt.Sprintf("w%d", i)
+			if errs[i] != "" {
+				nonEmpty = append(nonEmpty, errs[i])
+			} else {
+				out[wid] = raws[i]
 			}
 		}
 		if len(nonEmpty) > 0 {
-			return errors.New(strings.Join(nonEmpty, "; "))
+			return out, skewMs, errors.New(strings.Join(nonEmpty, "; "))
 		}
-		return nil
+		return out, skewMs, nil
 	}
 
 	snapshotAllTelemetry := func() (map[string]json.RawMessage, float64, error) {
@@ -1890,8 +1932,10 @@ func runLoad(args []string) error {
 	measureDur := time.Duration(*durationSec * float64(time.Second))
 	drainDur := time.Duration(effectiveDrain * float64(time.Second))
 	var telResetErr, telSnapErr error
+	var resetTelByWorker map[string]json.RawMessage
+	var resetSkewMs float64
 	if len(telBases) > 0 && rampDur == 0 {
-		telResetErr = resetAllTelemetry()
+		resetTelByWorker, resetSkewMs, telResetErr = resetAllTelemetry()
 	}
 
 	tStart := time.Now()
@@ -1947,7 +1991,7 @@ func runLoad(args []string) error {
 			defer bgWG.Done()
 			if rampDur > 0 {
 				time.Sleep(time.Until(tMeasureStart))
-				telResetErr = resetAllTelemetry()
+				resetTelByWorker, resetSkewMs, telResetErr = resetAllTelemetry()
 			}
 			time.Sleep(time.Until(tMeasureEnd))
 			actualMeasureDurNs.Store(time.Since(tMeasureStart).Nanoseconds())
@@ -2052,19 +2096,14 @@ func runLoad(args []string) error {
 					return
 				}
 			}
-			targetIdx := workerID % len(endpoints)
-			baseAccIdx := antiAliasedAccountIndex(workerID, len(endpoints), len(keys))
+			accountIdx := 0
+			var key string
+			if len(keys) > 0 {
+				accountIdx = workerID % len(keys)
+				key = keys[accountIdx]
+			}
 			for seq := 1; time.Now().Before(tMeasureEnd); seq++ {
-				accountIdx := 0
-				var key string
-				if len(keys) > 0 {
-					if len(endpoints) > 1 {
-						accountIdx = (baseAccIdx + (seq - 1)) % len(keys)
-					} else {
-						accountIdx = baseAccIdx
-					}
-					key = keys[accountIdx]
-				}
+				targetIdx := targetWorkerIndexForStream(workerID, seq, len(endpoints), len(keys))
 				if st.executeOneStream(workerID, targetIdx, seq, accountIdx, key) {
 					return
 				}
@@ -2237,8 +2276,9 @@ func runLoad(args []string) error {
 		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
 		MockAfterDrain: mockAfter, Timeline: timelinePoints,
 		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
+		ResetTelemetryByWorker:  resetTelByWorker,
 		WindowTelemetryByWorker: windowTelByWorker, PostDrainTelemetryByWorker: postDrainTelByWorker,
-		TelemetryBarrierSkewMs: barrierSkewMs, PerWorker: perWorkerOut,
+		TelemetryResetSkewMs: resetSkewMs, TelemetryBarrierSkewMs: barrierSkewMs, PerWorker: perWorkerOut,
 	})
 }
 
@@ -2361,8 +2401,8 @@ func runRequests(args []string) error {
 	for i := range rows {
 		a := &rows[i]
 		a.ID = fmt.Sprintf("%s-%d", *prefix, i)
-		a.WorkerIndex = i % len(targetOrigins)
-		a.Account = antiAliasedAccountIndex(i, len(targetOrigins), len(keys))
+		a.Account = i % len(keys)
+		a.WorkerIndex = targetWorkerIndex(i, len(targetOrigins), len(keys))
 		a.Plan = int64(i) * 1000000 / int64(*rate)
 		time.Sleep(time.Until(start.Add(time.Duration(a.Plan) * time.Microsecond)))
 		if active.Load() >= int64(*maxActive) {

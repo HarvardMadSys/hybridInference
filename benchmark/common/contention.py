@@ -3,18 +3,25 @@
 Exercises real multi-process gateway clusters (``topology="ports"``) against an isolated
 PostgreSQL database and loopback Go mock upstream to verify:
 
-1. Every worker PID reports the configured accounting mode (``shared`` or ``local``).
-2. Under ``shared`` accounting, global budget/quota reservations (user daily quota,
-   project daily budget, key daily budget) enforce limits across distinct worker PIDs
-   with mathematically verified simultaneous overlap at the Mock upstream, zero oversell,
-   zero leaked reservations, and post-release re-admission on every PID.
-3. Under ``local`` accounting, limits are explicitly reported as ``process_local`` rather
-   than misrepresented as global guarantees.
-4. User-level and project-level concurrency limits (``UserConcurrencyLimiter``) are
-   separately isolated so neither masks the other, explicitly reported as ``process_local``
-   (matching ``serving/servers/concurrency.py``), and verified to release cleanly after
-   completion and after mid-stream client disconnect so the exact same account can
-   re-acquire a slot on the exact same worker PID.
+1. Every worker PID reports the configured accounting mode (``shared`` or ``local``),
+   distinct PID, generation, and config version across startup, begin, progress, and drain.
+2. Official ``PostgresOperationalStore`` APIs configure user daily quota (``account_quotas``),
+   key daily budget (``api_keys.budget_daily_usd``), project daily budget, and user/project
+   concurrency caps, verified via ``get_auth_context_with_spend`` before traffic starts.
+3. Under ``shared`` accounting, global budget/quota reservations enforce limits across
+   distinct worker PIDs with deterministic two-phase simultaneous overlap at Mock + DB,
+   exact 429 error code/scope validation, zero oversell, full per-ID/per-PID log/charge/
+   counter reconciliation, zero leaked reservations, and post-release re-acquire on every PID.
+4. Under ``local`` accounting, each PID enforces its own process-local budget cap while
+   aggregate admitted count across W PIDs explicitly reports ``process_local`` scope.
+5. User-level and project-level concurrency limits (``UserConcurrencyLimiter``) are
+   independently isolated so neither masks the other, explicitly reported as ``process_local``,
+   and verified with exact 429 error code/scope, full per-ID reconciliation, and post-release
+   re-acquire.
+6. Mid-stream client disconnect under ``max_concurrent_requests=1`` proves the held stream
+   actively blocks a same-PID challenger with 429 ``concurrency_limit_exceeded`` (zero
+   upstream/charge), then verifies cancel, upstream close, 499 estimated billing/log,
+   reservation release, same-PID re-acquire, and final slot release.
 """
 
 from __future__ import annotations
@@ -24,11 +31,11 @@ import asyncio
 import json
 import os
 import secrets
-import sys
 import tempfile
 import time
 from collections import Counter
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +47,7 @@ from benchmark.common.cluster import (
     ResourceScope,
     WorkerCluster,
     apply_cpu_affinity,
+    merge_worker_probe_samples,
     resolve_go_engine,
     validate_worker_snapshots,
 )
@@ -55,18 +63,82 @@ from benchmark.common.reconcile import snapshot_counters
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+# Standard non-streaming synthetic request cost at price_per_million="1":
+# 16 prompt tokens + 1 completion token = 17 tokens -> 17 micro_usd.
+STANDARD_CHAT_COST_MICRO_USD = 17
+
+
+def parse_429_reason(body: str | Mapping[str, Any] | None) -> dict[str, Any]:
+    """Parse a gateway HTTP 429 JSON response into normalized ``(code, scope, window)``."""
+    parsed: Any = body
+    if isinstance(body, str):
+        try:
+            parsed = json.loads(body) if body.strip() else None
+        except json.JSONDecodeError:
+            parsed = None
+    if not isinstance(parsed, Mapping):
+        return {"code": None, "scope": None, "window": None, "raw_valid_json": False}
+
+    detail = parsed.get("detail")
+    if isinstance(detail, Mapping):
+        if detail.get("code") == "budget_exceeded":
+            return {
+                "code": "budget_exceeded",
+                "scope": detail.get("scope"),
+                "window": detail.get("window"),
+                "raw_valid_json": True,
+            }
+        err = detail.get("error")
+        if isinstance(err, Mapping) and err.get("code") == "concurrency_limit_exceeded":
+            return {
+                "code": "concurrency_limit_exceeded",
+                "scope": err.get("scope") or "user",
+                "window": None,
+                "raw_valid_json": True,
+            }
+    if parsed.get("code") == "budget_exceeded":
+        return {
+            "code": "budget_exceeded",
+            "scope": parsed.get("scope"),
+            "window": parsed.get("window"),
+            "raw_valid_json": True,
+        }
+    err_top = parsed.get("error")
+    if isinstance(err_top, Mapping) and err_top.get("code") == "concurrency_limit_exceeded":
+        return {
+            "code": "concurrency_limit_exceeded",
+            "scope": err_top.get("scope") or "user",
+            "window": None,
+            "raw_valid_json": True,
+        }
+    return {"code": None, "scope": None, "window": None, "raw_valid_json": True}
+
+
+def matches_expected_429(
+    reply: Mapping[str, Any],
+    *,
+    expected_code: str,
+    expected_scope: str,
+    expected_window: str | None = None,
+) -> bool:
+    """Return True only when a 429 reply carries the exact expected code, scope, and window."""
+    if int(reply.get("status", 0)) != 429:
+        return False
+    parsed = reply.get("parsed_429")
+    if not isinstance(parsed, Mapping):
+        parsed = parse_429_reason(reply.get("body_json") or reply.get("body"))
+    if parsed.get("code") != expected_code:
+        return False
+    if parsed.get("scope") != expected_scope:
+        return False
+    return not (expected_window is not None and parsed.get("window") != expected_window)
+
 
 def compute_interval_overlap(
     events: Sequence[Mapping[str, Any]],
     request_worker_map: Mapping[str, tuple[str, int]],
 ) -> dict[str, Any]:
-    """Compute exact sweep-line overlap count and simultaneous distinct-PID overlap from Mock events.
-
-    Each Mock event spans ``[received_unix_us, received_unix_us + max(1, end_us)]`` on one
-    host monotonic/wall clock inside the single Mock process. A positive simultaneous
-    overlap across ``>= 2`` distinct worker PIDs proves that requests admitted on different
-    processes overlapped in-flight rather than executing serially or pinning to one PID.
-    """
+    """Compute exact sweep-line overlap count and simultaneous distinct-PID overlap from Mock events."""
     sweep: list[tuple[int, int, str, int | None]] = []
     admitted_by_worker: Counter[str] = Counter()
     admitted_pids: set[int] = set()
@@ -87,8 +159,6 @@ def compute_interval_overlap(
         event_count += 1
         admitted_by_worker[wid] += 1
         admitted_pids.add(pid)
-        # Process departures (-1) before arrivals (+1) at the same timestamp so touching
-        # sequential intervals are NOT counted as overlapping.
         sweep.append((start_us, 1, wid, pid))
         sweep.append((end_us, -1, wid, pid))
 
@@ -118,6 +188,261 @@ def compute_interval_overlap(
     }
 
 
+def audit_contention_wave(
+    *,
+    replies: Sequence[Mapping[str, Any]],
+    mock_events: Sequence[Mapping[str, Any]],
+    logs: Sequence[Mapping[str, Any]],
+    samples: Mapping[str, Any] | None,
+    before_counters: Mapping[tuple[str, ...], tuple[int, int]],
+    after_counters: Mapping[tuple[str, ...], tuple[int, int]],
+    entity_by_bid: Mapping[str, tuple[str, int, str]],
+    expected_429_code: str | None = None,
+    expected_429_scope: str | None = None,
+    expected_429_window: str | None = None,
+    expected_cost_by_bid: Mapping[str, int] | None = None,
+    default_cost_micro_usd: int = STANDARD_CHAT_COST_MICRO_USD,
+    probe_validation_errors: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Reconcile every logical request ID across HTTP, Mock, api_logs, probe PID, and DB counters."""
+    issues: Counter[str] = Counter()
+    for err in probe_validation_errors:
+        issues[f"probe:{err}"] += 1
+
+    mock_by_bid: dict[str, list[Mapping[str, Any]]] = {}
+    for ev in mock_events:
+        if not isinstance(ev, Mapping):
+            continue
+        bid = str(ev.get("bench_id") or "")
+        mock_by_bid.setdefault(bid, []).append(ev)
+
+    logs_by_bid: dict[str, list[Mapping[str, Any]]] = {}
+    for row in logs:
+        if not isinstance(row, Mapping):
+            continue
+        bid = str(row.get("client") or "")
+        logs_by_bid.setdefault(bid, []).append(row)
+
+    sample_map = dict(samples or {})
+    writes_map = sample_map.get("writes") if isinstance(sample_map.get("writes"), Mapping) else {}
+    charges_map = (
+        sample_map.get("charges") if isinstance(sample_map.get("charges"), Mapping) else {}
+    )
+    id_map = (
+        sample_map.get("request_id_map")
+        if isinstance(sample_map.get("request_id_map"), Mapping)
+        else {}
+    )
+    worker_attr = (
+        sample_map.get("worker_attribution")
+        if isinstance(sample_map.get("worker_attribution"), Mapping)
+        else {}
+    )
+    write_worker_by_rid = (
+        worker_attr.get("write_worker_by_rid")
+        if isinstance(worker_attr.get("write_worker_by_rid"), Mapping)
+        else {}
+    )
+    map_workers_by_cid = (
+        worker_attr.get("map_workers_by_cid")
+        if isinstance(worker_attr.get("map_workers_by_cid"), Mapping)
+        else {}
+    )
+    charge_workers_by_cid = (
+        worker_attr.get("charge_workers_by_cid")
+        if isinstance(worker_attr.get("charge_workers_by_cid"), Mapping)
+        else {}
+    )
+    if worker_attr.get("duplicate_worker_writes"):
+        issues["duplicate_worker_write"] += len(worker_attr["duplicate_worker_writes"])
+    if worker_attr.get("duplicate_worker_cancels"):
+        issues["duplicate_worker_cancel"] += len(worker_attr["duplicate_worker_cancels"])
+
+    expected_counts: Counter[tuple[str, str]] = Counter()
+    expected_amounts: Counter[tuple[str, str]] = Counter()
+    per_worker_admitted: Counter[str] = Counter()
+    per_worker_rejected_429: Counter[str] = Counter()
+    seen_bids: set[str] = set()
+    wrong_429_samples: list[dict[str, Any]] = []
+
+    for r in replies:
+        bid = str(r.get("bench_id") or "")
+        wid = str(r.get("worker_id") or "")
+        wpid = r.get("worker_pid")
+        status = int(r.get("status", 0))
+        if not bid or bid in seen_bids:
+            issues["invalid_or_duplicate_bench_id"] += 1
+            continue
+        seen_bids.add(bid)
+
+        evs = mock_by_bid.pop(bid, [])
+        lrows = logs_by_bid.pop(bid, [])
+        obs_charges = charges_map.get(bid) or []
+        mapped_rids = id_map.get(bid) or []
+        entity = entity_by_bid.get(bid)
+
+        if status == 200:
+            per_worker_admitted[wid] += 1
+            exp_cost = (
+                int(expected_cost_by_bid[bid])
+                if expected_cost_by_bid is not None and bid in expected_cost_by_bid
+                else default_cost_micro_usd
+            )
+            if len(evs) != 1:
+                issues["admitted_upstream_attempt_count"] += 1
+            elif int(evs[0].get("status", 0)) != 200 or evs[0].get("outcome") != "ok":
+                issues["admitted_upstream_status"] += 1
+
+            if len(lrows) != 1:
+                issues["admitted_missing_or_dup_log"] += 1
+            else:
+                row = lrows[0]
+                if int(row.get("status_code") or 0) != 200:
+                    issues["admitted_log_status"] += 1
+                if int(row.get("amount") or 0) != exp_cost:
+                    issues["admitted_log_cost_mismatch"] += 1
+                if entity is not None:
+                    uid, kid, proj = entity
+                    if (
+                        str(row.get("user_id") or "") != uid
+                        or str(row.get("kid") or "") != str(kid)
+                        or (proj and str(row.get("project_id") or "") != proj)
+                    ):
+                        issues["admitted_log_identity_mismatch"] += 1
+                rid = str(row.get("request_id") or "")
+                if not rid or rid not in writes_map:
+                    issues["admitted_missing_write_ack"] += 1
+                elif write_worker_by_rid.get(rid) and write_worker_by_rid.get(rid) != wid:
+                    issues["admitted_write_worker_mismatch"] += 1
+                if mapped_rids and rid not in mapped_rids:
+                    issues["admitted_request_id_mismatch"] += 1
+
+            if not mapped_rids or len(mapped_rids) != 1:
+                issues["admitted_missing_request_id_map"] += 1
+            map_ws = set(map_workers_by_cid.get(bid) or ())
+            if map_ws and map_ws != {wid}:
+                issues["admitted_map_worker_mismatch"] += 1
+
+            if len(obs_charges) != 1:
+                issues["admitted_missing_or_dup_charge"] += 1
+            else:
+                ch = obs_charges[0]
+                ch_amt = int(ch.get("amount") or 0) if isinstance(ch, Mapping) else -1
+                if ch_amt != exp_cost:
+                    issues["admitted_charge_amount_mismatch"] += 1
+                if isinstance(ch, Mapping) and entity is not None:
+                    uid, kid, proj = entity
+                    if str(ch.get("user_id") or "") != uid or str(
+                        ch.get("api_key_id") or ""
+                    ) != str(kid):
+                        issues["admitted_charge_identity_mismatch"] += 1
+                    if proj and str(ch.get("project_id") or "") != proj:
+                        issues["admitted_charge_identity_mismatch"] += 1
+                    if wpid is not None and ch.get("worker_pid") not in (None, wpid):
+                        issues["admitted_charge_pid_mismatch"] += 1
+            charge_ws = set(charge_workers_by_cid.get(bid) or ())
+            if charge_ws and charge_ws != {wid}:
+                issues["admitted_charge_worker_mismatch"] += 1
+
+            if entity is not None:
+                uid, kid, proj = entity
+                for scope_key in (
+                    ("user", uid),
+                    ("key", str(kid)),
+                    ("scope", f"{proj}d:"),
+                    ("scope", f"{proj}m:"),
+                ):
+                    expected_counts[scope_key] += 1
+                    expected_amounts[scope_key] += exp_cost
+
+        elif status == 429:
+            per_worker_rejected_429[wid] += 1
+            if (
+                expected_429_code is not None
+                and expected_429_scope is not None
+                and not matches_expected_429(
+                    r,
+                    expected_code=expected_429_code,
+                    expected_scope=expected_429_scope,
+                    expected_window=expected_429_window,
+                )
+            ):
+                issues["wrong_429_reason"] += 1
+                wrong_429_samples.append(
+                    {
+                        "bench_id": bid,
+                        "worker_id": wid,
+                        "expected": {
+                            "code": expected_429_code,
+                            "scope": expected_429_scope,
+                            "window": expected_429_window,
+                        },
+                        "observed": r.get("parsed_429")
+                        or parse_429_reason(r.get("body_json") or r.get("body")),
+                    }
+                )
+            if evs:
+                issues["rejected_reached_upstream"] += len(evs)
+            if obs_charges:
+                issues["rejected_charged"] += len(obs_charges)
+            for row in lrows:
+                if int(row.get("status_code") or 0) != 429 or int(row.get("amount") or 0) != 0:
+                    issues["rejected_billed_or_wrong_log_status"] += 1
+        else:
+            issues["unexpected_http_status"] += 1
+            if evs:
+                issues["unexpected_status_upstream"] += len(evs)
+
+    if mock_by_bid:
+        issues["unexpected_upstream_attempt"] += sum(len(v) for v in mock_by_bid.values())
+    for leftover_bid, leftover_rows in logs_by_bid.items():
+        if any(
+            int(row.get("status_code") or 0) == 200 or int(row.get("amount") or 0) != 0
+            for row in leftover_rows
+        ):
+            issues["unexpected_billed_log"] += len(leftover_rows)
+        elif leftover_bid:
+            issues["unexpected_log_row"] += len(leftover_rows)
+
+    # Exact DB counter delta check across user, key, and project day/month scopes.
+    observed_deltas: dict[tuple[str, str], tuple[int, int]] = {}
+    for k in before_counters.keys() | after_counters.keys():
+        n1, c1 = after_counters.get(k, (0, 0))
+        n0, c0 = before_counters.get(k, (0, 0))
+        dn, dc = n1 - n0, c1 - c0
+        if dn < 0 or dc < 0:
+            issues["negative_counter_delta"] += 1
+        if dn != 0 or dc != 0:
+            observed_deltas[(k[0], k[1])] = (dn, dc)
+
+    for k in observed_deltas.keys() | expected_counts.keys():
+        obs = observed_deltas.get(k, (0, 0))
+        exp = (expected_counts[k], expected_amounts[k])
+        if obs != exp:
+            issues[f"{k[0]}_counter_mismatch"] += 1
+
+    expected_total_micro_usd = sum(v for k, v in expected_amounts.items() if k[0] == "user")
+    charged_total_micro_usd = sum(c for k, (_, c) in observed_deltas.items() if k[0] == "user")
+    key_delta_micro_usd = sum(c for k, (_, c) in observed_deltas.items() if k[0] == "key")
+    project_daily_delta_micro_usd = sum(
+        c for k, (_, c) in observed_deltas.items() if k[0] == "scope" and k[1].endswith("d:")
+    )
+
+    return {
+        "passed": len(issues) == 0,
+        "issues": dict(issues),
+        "wrong_429_samples": wrong_429_samples[:5],
+        "expected_micro_usd": expected_total_micro_usd,
+        "charged_micro_usd": charged_total_micro_usd,
+        "key_delta_micro_usd": key_delta_micro_usd,
+        "project_daily_delta_micro_usd": project_daily_delta_micro_usd,
+        "per_worker_admitted": dict(sorted(per_worker_admitted.items())),
+        "per_worker_rejected_429": dict(sorted(per_worker_rejected_429.items())),
+        "upstream_events": len(mock_events),
+        "logs_count": len(logs),
+    }
+
+
 def evaluate_shared_budget_case(
     *,
     name: str,
@@ -130,25 +455,69 @@ def evaluate_shared_budget_case(
     reservations_after: int,
     reacquire_results: Sequence[Mapping[str, Any]],
     worker_count: int,
+    expected_429_scope: str = "account",
+    expected_429_window: str = "day",
+    wave_audit: Mapping[str, Any] | None = None,
+    reacquire_audit: Mapping[str, Any] | None = None,
+    settled_ok: bool = True,
+    reacquire_settled_ok: bool = True,
+    reacquire_reservations_after: int = 0,
+    expected_worker_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a multi-worker user/project/key budget contention scenario."""
+    """Evaluate a multi-worker user/project/key budget contention scenario with strict evidence."""
     status_counts = Counter(int(r.get("status", 0)) for r in replies)
     admitted = status_counts.get(200, 0)
     rejected_429 = status_counts.get(429, 0)
     other_errors = sum(c for code, c in status_counts.items() if code not in (200, 429))
     issues: dict[str, Any] = {}
 
+    if not settled_ok:
+        issues["main_wave_settle_failed"] = True
+    if not reacquire_settled_ok:
+        issues["reacquire_wave_settle_failed"] = True
     if other_errors > 0:
         issues["unexpected_http_status"] = {
             str(k): v for k, v in sorted(status_counts.items()) if k not in (200, 429)
         }
     if reservations_after != 0:
         issues["leaked_reservations"] = reservations_after
+    if reacquire_reservations_after != 0:
+        issues["leaked_reacquire_reservations"] = reacquire_reservations_after
+
+    # Verify exact 429 reason on every rejected reply even if caller did not pass wave_audit.
+    bad_429 = [
+        r.get("bench_id")
+        for r in replies
+        if int(r.get("status", 0)) == 429
+        and not matches_expected_429(
+            r,
+            expected_code="budget_exceeded",
+            expected_scope=expected_429_scope,
+            expected_window=expected_429_window,
+        )
+    ]
+    if bad_429:
+        issues["wrong_429_reason"] = len(bad_429)
+
+    # Verify post-release re-acquire succeeded on EVERY worker PID.
+    reacq_wids = {
+        str(r.get("worker_id")) for r in reacquire_results if int(r.get("status", 0)) == 200
+    }
     reacquire_ok = bool(reacquire_results) and all(
         int(r.get("status", 0)) == 200 for r in reacquire_results
     )
+    if expected_worker_ids is not None and not all(w in reacq_wids for w in expected_worker_ids):
+        reacquire_ok = False
     if not reacquire_ok:
         issues["post_release_reacquire_failed"] = list(reacquire_results)
+
+    if wave_audit is not None:
+        if not wave_audit.get("passed"):
+            issues["wave_audit_failed"] = dict(wave_audit.get("issues") or {})
+        if admitted > 0 and int(wave_audit.get("charged_micro_usd", 0)) <= 0:
+            issues["zero_charged_for_admitted"] = int(wave_audit.get("charged_micro_usd", 0))
+    if reacquire_audit is not None and not reacquire_audit.get("passed"):
+        issues["reacquire_audit_failed"] = dict(reacquire_audit.get("issues") or {})
 
     if accounting_mode == "shared":
         scope = "global_shared_reservation"
@@ -162,15 +531,20 @@ def evaluate_shared_budget_case(
                 "admitted": admitted,
                 "expected": expected_global_cap,
             }
-        if rejected_429 != len(replies) - admitted:
+        if rejected_429 != len(replies) - admitted or rejected_429 < 1:
             issues["unexpected_rejection_count"] = {
                 "rejected_429": rejected_429,
                 "expected": len(replies) - admitted,
             }
-        if spent_delta_micro_usd > limit_micro_usd:
-            issues["spent_exceeds_limit_micro_usd"] = {
+        if spent_delta_micro_usd <= 0 or spent_delta_micro_usd > limit_micro_usd:
+            issues["spent_out_of_bounds_micro_usd"] = {
                 "spent": spent_delta_micro_usd,
                 "limit": limit_micro_usd,
+            }
+        if int(overlap.get("matched_events", 0)) != admitted:
+            issues["upstream_admitted_count_mismatch"] = {
+                "matched_events": overlap.get("matched_events"),
+                "admitted": admitted,
             }
         if worker_count >= 2 and expected_global_cap >= 2:
             if int(overlap.get("max_overlap_count", 0)) < 2:
@@ -178,16 +552,51 @@ def evaluate_shared_budget_case(
             if int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
                 issues["no_cross_pid_overlap"] = dict(overlap)
     else:
-        # Local accounting enforces per-process reservations only; never claim global guarantee.
+        # Local accounting enforces per-process cap independently on each PID.
         scope = "process_local"
-        if admitted <= 0:
-            issues["zero_admissions"] = 0
+        exp_wids = (
+            list(expected_worker_ids)
+            if expected_worker_ids is not None
+            else sorted({str(r.get("worker_id")) for r in replies if r.get("worker_id")})
+        )
+        adm_by_w: dict[str, int] = dict.fromkeys(exp_wids, 0)
+        rej_by_w: dict[str, int] = dict.fromkeys(exp_wids, 0)
+        for r in replies:
+            wid = str(r.get("worker_id", ""))
+            st = int(r.get("status", 0))
+            if st == 200:
+                adm_by_w[wid] = adm_by_w.get(wid, 0) + 1
+            elif st == 429:
+                rej_by_w[wid] = rej_by_w.get(wid, 0) + 1
+        for wid in exp_wids:
+            if adm_by_w.get(wid, 0) != expected_global_cap:
+                issues[f"local_per_worker_admitted_mismatch:{wid}"] = {
+                    "admitted": adm_by_w.get(wid, 0),
+                    "expected": expected_global_cap,
+                }
+            if rej_by_w.get(wid, 0) < 1:
+                issues[f"local_missing_429:{wid}"] = rej_by_w.get(wid, 0)
+        if int(overlap.get("matched_events", 0)) != admitted:
+            issues["upstream_admitted_count_mismatch"] = {
+                "matched_events": overlap.get("matched_events"),
+                "admitted": admitted,
+            }
+        if len(exp_wids) >= 2 and int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
+            issues["no_cross_pid_overlap"] = dict(overlap)
+        if spent_delta_micro_usd <= 0:
+            issues["zero_spent_delta"] = spent_delta_micro_usd
 
     return {
         "case": name,
         "accounting_mode": accounting_mode,
         "enforcement_scope": scope,
         "expected_global_cap": expected_global_cap if accounting_mode == "shared" else None,
+        "expected_per_worker_cap": expected_global_cap if accounting_mode != "shared" else None,
+        "expected_429": {
+            "code": "budget_exceeded",
+            "scope": expected_429_scope,
+            "window": expected_429_window,
+        },
         "limit_micro_usd": limit_micro_usd,
         "total_sent": len(replies),
         "admitted": admitted,
@@ -196,8 +605,13 @@ def evaluate_shared_budget_case(
         "overlap": dict(overlap),
         "spent_delta_micro_usd": spent_delta_micro_usd,
         "reservations_after": reservations_after,
+        "reacquire_reservations_after": reacquire_reservations_after,
+        "settled_ok": settled_ok,
+        "reacquire_settled_ok": reacquire_settled_ok,
         "reacquire_all_ok": reacquire_ok,
         "reacquire_results": list(reacquire_results),
+        "wave_audit": dict(wave_audit) if wave_audit is not None else None,
+        "reacquire_audit": dict(reacquire_audit) if reacquire_audit is not None else None,
         "passed": len(issues) == 0,
         "issues": issues,
     }
@@ -213,11 +627,17 @@ def evaluate_process_local_concurrency_case(
     reservations_after: int,
     reacquire_results: Sequence[Mapping[str, Any]],
     expected_worker_ids: Sequence[str],
+    wave_audit: Mapping[str, Any] | None = None,
+    reacquire_audit: Mapping[str, Any] | None = None,
+    settled_ok: bool = True,
+    reacquire_settled_ok: bool = True,
+    reacquire_reservations_after: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a process-local user or project concurrency cap across W worker PIDs."""
     admitted_per_worker: dict[str, int] = dict.fromkeys(expected_worker_ids, 0)
     rejected_per_worker: dict[str, int] = dict.fromkeys(expected_worker_ids, 0)
     other_errors = 0
+    bad_429 = 0
 
     for r in replies:
         wid = str(r.get("worker_id", ""))
@@ -226,12 +646,24 @@ def evaluate_process_local_concurrency_case(
             admitted_per_worker[wid] = admitted_per_worker.get(wid, 0) + 1
         elif status == 429:
             rejected_per_worker[wid] = rejected_per_worker.get(wid, 0) + 1
+            if not matches_expected_429(
+                r,
+                expected_code="concurrency_limit_exceeded",
+                expected_scope=dimension,
+            ):
+                bad_429 += 1
         else:
             other_errors += 1
 
     issues: dict[str, Any] = {}
+    if not settled_ok:
+        issues["main_wave_settle_failed"] = True
+    if not reacquire_settled_ok:
+        issues["reacquire_wave_settle_failed"] = True
     if other_errors > 0:
         issues["unexpected_http_errors"] = other_errors
+    if bad_429 > 0:
+        issues["wrong_429_reason"] = bad_429
     for wid in expected_worker_ids:
         if admitted_per_worker[wid] > per_worker_cap:
             issues[f"concurrency_cap_exceeded:{wid}"] = {
@@ -245,55 +677,294 @@ def evaluate_process_local_concurrency_case(
             }
         if rejected_per_worker[wid] < 1:
             issues[f"missing_429_rejection:{wid}"] = rejected_per_worker[wid]
+
+    total_admitted = sum(admitted_per_worker.values())
+    if int(overlap.get("matched_events", 0)) != total_admitted:
+        issues["upstream_admitted_count_mismatch"] = {
+            "matched_events": overlap.get("matched_events"),
+            "admitted": total_admitted,
+        }
     if len(expected_worker_ids) >= 2 and int(overlap.get("max_overlap_distinct_pids", 0)) < 2:
         issues["no_cross_pid_overlap"] = dict(overlap)
     if reservations_after != 0:
         issues["leaked_reservations"] = reservations_after
-    reacquire_ok = bool(reacquire_results) and all(
-        int(r.get("status", 0)) == 200 for r in reacquire_results
+    if reacquire_reservations_after != 0:
+        issues["leaked_reacquire_reservations"] = reacquire_reservations_after
+
+    reacq_wids = {
+        str(r.get("worker_id")) for r in reacquire_results if int(r.get("status", 0)) == 200
+    }
+    reacquire_ok = (
+        bool(reacquire_results)
+        and all(int(r.get("status", 0)) == 200 for r in reacquire_results)
+        and all(w in reacq_wids for w in expected_worker_ids)
     )
     if not reacquire_ok:
         issues["post_release_reacquire_failed"] = list(reacquire_results)
+
+    if wave_audit is not None and not wave_audit.get("passed"):
+        issues["wave_audit_failed"] = dict(wave_audit.get("issues") or {})
+    if reacquire_audit is not None and not reacquire_audit.get("passed"):
+        issues["reacquire_audit_failed"] = dict(reacquire_audit.get("issues") or {})
 
     return {
         "case": name,
         "dimension": dimension,
         "enforcement_scope": "process_local",
+        "expected_429": {"code": "concurrency_limit_exceeded", "scope": dimension},
         "per_worker_cap": per_worker_cap,
         "admitted_per_worker": admitted_per_worker,
         "rejected_429_per_worker": rejected_per_worker,
         "overlap": dict(overlap),
         "reservations_after": reservations_after,
+        "reacquire_reservations_after": reacquire_reservations_after,
+        "settled_ok": settled_ok,
+        "reacquire_settled_ok": reacquire_settled_ok,
         "reacquire_all_ok": reacquire_ok,
         "reacquire_results": list(reacquire_results),
+        "wave_audit": dict(wave_audit) if wave_audit is not None else None,
+        "reacquire_audit": dict(reacquire_audit) if reacquire_audit is not None else None,
+        "passed": len(issues) == 0,
+        "issues": issues,
+    }
+
+
+def evaluate_disconnect_slot_release_case(
+    *,
+    per_worker_results: Sequence[Mapping[str, Any]],
+    expected_worker_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Evaluate per-PID cap=1 in-flight block, mid-stream cancel, slot release, and re-acquire."""
+    issues: dict[str, Any] = {}
+    by_wid = {str(r.get("worker_id")): dict(r) for r in per_worker_results}
+    for wid in expected_worker_ids:
+        rec = by_wid.get(wid)
+        if rec is None:
+            issues[f"missing_worker_disconnect_check:{wid}"] = True
+            continue
+        w_issues: list[str] = []
+        if int(rec.get("frames_before_cancel", 0)) < 2:
+            w_issues.append(f"frames_before_cancel={rec.get('frames_before_cancel')}")
+        blocked = rec.get("inflight_block_reply") or {}
+        if not matches_expected_429(
+            blocked,
+            expected_code="concurrency_limit_exceeded",
+            expected_scope="user",
+        ):
+            w_issues.append(
+                f"inflight_cap1_not_enforced(status={blocked.get('status')},parsed={blocked.get('parsed_429')})"
+            )
+        if int(rec.get("inflight_block_upstream_events", 0)) != 0:
+            w_issues.append("inflight_block_reached_upstream")
+        if int(rec.get("inflight_block_charges", 0)) != 0:
+            w_issues.append("inflight_block_charged")
+        if not rec.get("disconnect_settled_ok"):
+            w_issues.append("disconnect_settle_failed")
+        if int(rec.get("mock_disconnects", 0)) < 1:
+            w_issues.append("missing_mock_disconnect")
+        if int(rec.get("mock_active_after", -1)) != 0:
+            w_issues.append(f"mock_active_after={rec.get('mock_active_after')}")
+        if int(rec.get("disconnect_reservations_after", -1)) != 0:
+            w_issues.append(
+                f"disconnect_reservations_after={rec.get('disconnect_reservations_after')}"
+            )
+        if not rec.get("disconnect_log_verified"):
+            w_issues.append("disconnect_log_or_billing_mismatch")
+        reacq = rec.get("reacquire_reply") or {}
+        if int(reacq.get("status", 0)) != 200:
+            w_issues.append(f"reacquire_status={reacq.get('status')}")
+        if not rec.get("reacquire_settled_ok"):
+            w_issues.append("reacquire_settle_failed")
+        if int(rec.get("reacquire_reservations_after", -1)) != 0:
+            w_issues.append(
+                f"reacquire_reservations_after={rec.get('reacquire_reservations_after')}"
+            )
+        if not (rec.get("reacquire_audit") or {}).get("passed"):
+            w_issues.append("reacquire_audit_failed")
+        post = rec.get("post_reacquire_probe_reply") or {}
+        if int(post.get("status", 0)) != 200:
+            w_issues.append(f"post_reacquire_slot_leaked(status={post.get('status')})")
+        if not rec.get("post_reacquire_settled_ok"):
+            w_issues.append("post_reacquire_settle_failed")
+        if int(rec.get("post_reacquire_reservations_after", -1)) != 0:
+            w_issues.append(
+                f"post_reacquire_reservations_after={rec.get('post_reacquire_reservations_after')}"
+            )
+        if not (rec.get("post_reacquire_audit") or {}).get("passed"):
+            w_issues.append("post_reacquire_audit_failed")
+        if w_issues:
+            issues[wid] = w_issues
+            rec["passed"] = False
+        else:
+            rec["passed"] = True
+
+    return {
+        "case": "disconnect_slot_release_per_worker",
+        "dimension": "user_concurrency_and_stream_cancel",
+        "enforcement_scope": "process_local",
+        "per_worker": [by_wid[w] for w in expected_worker_ids if w in by_wid],
         "passed": len(issues) == 0,
         "issues": issues,
     }
 
 
 async def _wait_cluster_settled(
-    cluster: WorkerCluster, mock_url: str, timeout_s: float = 20.0
-) -> bool:
-    deadline = time.monotonic() + timeout_s
+    cluster: WorkerCluster,
+    mock_url: str,
+    *,
+    expected_accounting_mode: str,
+    expected_config_version: str = "v1",
+    expect_ledger_activity: bool = False,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Wait until Mock and EVERY worker PID pass strict drain, ledger, pool, and identity checks."""
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    roster = cluster.expected_roster()
+    last_errors: list[str] = []
+    last_progs: dict[str, Any] = {}
+    last_tels: dict[str, Any] = {}
+    last_mock: dict[str, Any] = {}
+
     while time.monotonic() < deadline:
-        mock_st = await asyncio.to_thread(
+        errors: list[str] = []
+        last_mock = await asyncio.to_thread(
             harness._http_json, f"{mock_url}/__mock__/stats", timeout=5.0
         )
-        if mock_st.get("active_streams") == 0 and mock_st.get("in_flight", 0) == 0:
-            progs, errs, _ = await asyncio.to_thread(cluster.progress_all)
-            if not errs and all(
-                isinstance(p, dict)
-                and p.get("reserved") == 0
-                and (p.get("logs") or {}).get("finished") is True
-                and all(
-                    isinstance(lg, dict) and lg.get("finished") is True
-                    for lg in (p.get("ledgers") or [])
+        if last_mock.get("active_streams", 0) != 0 or last_mock.get("in_flight", 0) != 0:
+            errors.append(
+                f"mock_not_idle(active={last_mock.get('active_streams')},in_flight={last_mock.get('in_flight')})"
+            )
+        else:
+            last_progs, p_errs, _ = await asyncio.to_thread(cluster.progress_all, phase="drain")
+            for wid, err in p_errs.items():
+                errors.append(f"progress_error:{wid}({err})")
+            p_val = validate_worker_snapshots(
+                expected_workers=roster,
+                snapshots_by_worker=last_progs,
+                expected_accounting_mode=expected_accounting_mode,
+                stage="settle_progress",
+            )
+            errors.extend(p_val["reasons"])
+            if not errors:
+                for w in cluster.workers:
+                    p = last_progs.get(w.worker_id) or {}
+                    logs_obj = p.get("logs")
+                    if not (isinstance(logs_obj, dict) and logs_obj.get("finished") is True):
+                        errors.append(f"logs_not_finished:{w.worker_id}")
+                    if p.get("reserved") != 0:
+                        errors.append(f"reserved_nonzero:{w.worker_id}={p.get('reserved')}")
+                    ledgers = p.get("ledgers")
+                    if not isinstance(ledgers, list):
+                        errors.append(f"missing_ledgers:{w.worker_id}")
+                    else:
+                        for lg in ledgers:
+                            if not (
+                                isinstance(lg, dict)
+                                and lg.get("finished") is True
+                                and lg.get("confirmed") is True
+                            ):
+                                errors.append(f"ledger_unconfirmed:{w.worker_id}")
+                if expect_ledger_activity:
+                    total_ledgers = sum(
+                        len((last_progs.get(w.worker_id) or {}).get("ledgers") or [])
+                        for w in cluster.workers
+                    )
+                    if total_ledgers == 0:
+                        errors.append("no_active_ledgers")
+
+            if not errors:
+                last_tels, t_errs, _ = await asyncio.to_thread(cluster.telemetry_all)
+                for wid, err in t_errs.items():
+                    errors.append(f"telemetry_error:{wid}({err})")
+                t_val = validate_worker_snapshots(
+                    expected_workers=roster,
+                    snapshots_by_worker=last_tels,
+                    expected_accounting_mode=expected_accounting_mode,
+                    expected_config_version=expected_config_version,
+                    stage="settle_telemetry",
+                    require_config_version=True,
                 )
-                for p in progs.values()
-            ):
-                return True
+                errors.extend(t_val["reasons"])
+                if not errors:
+                    for w in cluster.workers:
+                        tel = last_tels.get(w.worker_id) or {}
+                        lq = tel.get("log_queue") or {}
+                        if lq.get("qsize") != 0:
+                            errors.append(f"log_qsize_nonzero:{w.worker_id}={lq.get('qsize')}")
+                        if (
+                            int(lq.get("dropped_window", 0)) > 0
+                            or int(lq.get("failed_window", 0)) > 0
+                        ):
+                            errors.append(f"log_queue_drop_or_fail:{w.worker_id}")
+                        up_acq = (tel.get("upstream_http") or {}).get("acquired")
+                        if up_acq not in (0, None):
+                            errors.append(f"upstream_http_leaked:{w.worker_id}={up_acq}")
+                        req_in = ((tel.get("db_pools") or {}).get("request_pool") or {}).get(
+                            "in_use"
+                        )
+                        if req_in not in (0, None):
+                            errors.append(f"request_pool_leaked:{w.worker_id}={req_in}")
+
+        if not errors:
+            return {
+                "settled": True,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+                "errors": [],
+                "mock_stats": last_mock,
+            }
+        last_errors = errors
         await asyncio.sleep(0.05)
+
+    return {
+        "settled": False,
+        "elapsed_s": round(time.monotonic() - t0, 4),
+        "errors": list(dict.fromkeys(last_errors)),
+        "mock_stats": last_mock,
+    }
+
+
+async def _wait_for_active_holders(
+    *,
+    mock_url: str,
+    pool: asyncpg.Pool,
+    expected_in_flight: int,
+    check_db_reservations: bool = False,
+    expected_db_reservations: int = 0,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Wait until holders are actively held at Mock (and in DB spend_reservations when shared)."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        st = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/stats", timeout=2.0)
+        if int(st.get("in_flight", 0)) >= expected_in_flight:
+            if not check_db_reservations:
+                return True
+            async with pool.acquire() as conn:
+                res_cnt = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+            if res_cnt >= expected_db_reservations:
+                return True
+        await asyncio.sleep(0.02)
     return False
+
+
+async def _fetch_logs_since(pool: asyncpg.Pool, last_log_id: int) -> list[dict[str, Any]]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT request_id, user_id,
+            key_id AS col_key_id,
+            project_id AS col_project_id,
+            metadata->>'api_key_id' AS kid,
+            metadata->>'project_id' AS project_id,
+            coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
+            status_code, round(cost_usd * 1000000)::bigint AS amount,
+            prompt_tokens, completion_tokens,
+            coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated
+            FROM api_logs
+            WHERE id > $1""",
+            last_log_id,
+        )
+        return [dict(r) for r in rows]
 
 
 async def _send_chat_request(
@@ -328,12 +999,14 @@ async def _send_chat_request(
             timeout=aiohttp.ClientTimeout(total=15.0),
         ) as resp:
             raw = await resp.text()
+            parsed_429 = parse_429_reason(raw) if resp.status == 429 else None
             return {
                 "bench_id": bench_id,
                 "worker_id": worker_id,
                 "worker_pid": worker_pid,
                 "status": resp.status,
-                "body_snippet": raw[:160] if resp.status != 200 else "",
+                "parsed_429": parsed_429,
+                "body_snippet": raw[:240] if resp.status != 200 else "",
             }
     except Exception as exc:
         return {
@@ -343,6 +1016,79 @@ async def _send_chat_request(
             "status": -1,
             "error": repr(exc),
         }
+
+
+async def _run_and_audit_reacquire(
+    *,
+    session: aiohttp.ClientSession,
+    pool: asyncpg.Pool,
+    cluster: WorkerCluster,
+    mock_url: str,
+    accounting_mode: str,
+    prefix: str,
+    key_by_worker: Sequence[tuple[Any, str, tuple[str, int, str]]],
+) -> tuple[list[dict[str, Any]], dict[str, Any], bool, int]:
+    """Run one post-release re-acquire request per worker PID and fully audit it."""
+    await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
+    await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
+    async with pool.acquire() as conn:
+        before_c = await snapshot_counters(conn, bucketed=False)
+        last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+
+    replies: list[dict[str, Any]] = []
+    entity_by_bid: dict[str, tuple[str, int, str]] = {}
+    for w, raw_key, entity in key_by_worker:
+        bid = f"{prefix}-{w.worker_id}"
+        entity_by_bid[bid] = entity
+        replies.append(
+            await _send_chat_request(
+                session,
+                worker_id=w.worker_id,
+                worker_pid=w.pid,
+                worker_url=w.url,
+                api_key=raw_key,
+                bench_id=bid,
+            )
+        )
+        # FastAPI runs reservation.release() in its dependency finally-block right after sending
+        # the HTTP response; wait briefly for that release so sequential per-PID re-acquire
+        # probes do not race each other when remaining budget is just above 1x min reservation.
+        rel_deadline = time.monotonic() + 3.0
+        while time.monotonic() < rel_deadline:
+            async with pool.acquire() as conn:
+                if int(await conn.fetchval("SELECT count(*) FROM spend_reservations")) == 0:
+                    break
+            await asyncio.sleep(0.01)
+    settle = await _wait_cluster_settled(
+        cluster,
+        mock_url,
+        expected_accounting_mode=accounting_mode,
+        expect_ledger_activity=True,
+    )
+    drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
+    s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
+    merged_samples, probe_errs = merge_worker_probe_samples(
+        s_by_w,
+        expected_workers=cluster.expected_roster(),
+        expected_accounting_mode=accounting_mode,
+    )
+    all_probe_errs = [*(f"samples_err:{k}({v})" for k, v in s_errs.items()), *probe_errs]
+    logs = await _fetch_logs_since(pool, last_id)
+    async with pool.acquire() as conn:
+        after_c = await snapshot_counters(conn, bucketed=False)
+        res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+
+    audit = audit_contention_wave(
+        replies=replies,
+        mock_events=drained.get("events") or [],
+        logs=logs,
+        samples=merged_samples,
+        before_counters=before_c,
+        after_counters=after_c,
+        entity_by_bid=entity_by_bid,
+        probe_validation_errors=all_probe_errs,
+    )
+    return replies, audit, bool(settle["settled"]), res_after
 
 
 async def _exercise_contention_cases(
@@ -383,6 +1129,7 @@ async def _exercise_contention_cases(
     dummy_pw = "$2b$04$benchmarkplaceholderhashvalue000000000000000000000000"
     workers = cluster.workers
     w_count = len(workers)
+    expected_wids = [w.worker_id for w in workers]
 
     async def _create_user_and_key(
         tag: str,
@@ -392,6 +1139,8 @@ async def _exercise_contention_cases(
         key_budget_daily_usd: float | None = None,
         project_id: str | None = None,
         existing_uid: str | None = None,
+        expected_project_budget_daily_usd: float | None = None,
+        expected_project_max_concurrent: int | None = None,
     ) -> tuple[str, int, str, str]:
         if existing_uid is None:
             uid = generate_ulid()
@@ -403,49 +1152,225 @@ async def _exercise_contention_cases(
                 email_verified=True,
                 status="active",
             )
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET max_concurrent_requests = $1, quota_daily_cost_usd = $2 WHERE id = $3",
-                    max_concurrent,
-                    quota_daily_usd,
-                    uid,
-                )
+            await op_store.update_user_fields(uid, max_concurrent_requests=max_concurrent)
         else:
             uid = existing_uid
+
         raw_key = generate_api_key()
+        k_hash = hash_api_key(raw_key)
+        k_prefix = raw_key[:12]
         await op_store.create_key(
-            key_hash=hash_api_key(raw_key),
-            key_prefix=raw_key[:12],
+            key_hash=k_hash,
+            key_prefix=k_prefix,
             user_id=uid,
+            account_id=uid,
             user_name=f"cont-{tag}",
-            quota_daily_cost_usd=quota_daily_usd,
+            quota_daily_cost_usd=Decimal(str(quota_daily_usd)),
             api_key_encrypted=encrypt_api_key(raw_key),
             name=f"cont-key-{tag}",
             project_id=project_id,
+            inherit_account_quota=(existing_uid is not None),
         )
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, project_id FROM api_keys WHERE key_hash = $1",
-                hash_api_key(raw_key),
+        if key_budget_daily_usd is not None:
+            updated = await op_store.update_key_settings(
+                uid, k_prefix, {"budget_daily_usd": Decimal(str(key_budget_daily_usd))}
             )
-            kid = int(row["id"])
-            pid_str = str(row["project_id"])
-            if key_budget_daily_usd is not None:
-                await conn.execute(
-                    "UPDATE api_keys SET budget_daily_usd = $1 WHERE id = $2",
-                    key_budget_daily_usd,
-                    kid,
+            if updated is None:
+                raise RuntimeError(f"failed to apply key budget_daily_usd for {k_prefix}")
+
+        # Verify effective limits through the exact production auth-context lookup.
+        ctx = await op_store.get_auth_context_with_spend(k_hash)
+        if ctx is None:
+            raise RuntimeError(
+                f"created key {k_prefix} not visible via get_auth_context_with_spend"
+            )
+        kid = int(ctx["id"])
+        pid_str = str(ctx["project_id"])
+        if existing_uid is None:
+            eff_daily = float(ctx["quota_daily_cost_usd"])
+            if abs(eff_daily - quota_daily_usd) > 1e-6:
+                raise RuntimeError(
+                    f"effective account quota_daily_cost_usd mismatch for {tag}: "
+                    f"expected {quota_daily_usd}, got {eff_daily}"
                 )
+            if max_concurrent is not None and ctx["max_concurrent_requests"] != max_concurrent:
+                raise RuntimeError(
+                    f"effective max_concurrent_requests mismatch for {tag}: "
+                    f"expected {max_concurrent}, got {ctx['max_concurrent_requests']}"
+                )
+        if key_budget_daily_usd is not None:
+            eff_kb = float(ctx["budget_daily_usd"])
+            if abs(eff_kb - key_budget_daily_usd) > 1e-6:
+                raise RuntimeError(
+                    f"effective key budget_daily_usd mismatch for {tag}: "
+                    f"expected {key_budget_daily_usd}, got {eff_kb}"
+                )
+        if expected_project_budget_daily_usd is not None:
+            eff_pb = float(ctx["project_budget_daily_usd"])
+            if abs(eff_pb - expected_project_budget_daily_usd) > 1e-6:
+                raise RuntimeError(
+                    f"effective project_budget_daily_usd mismatch for {tag}: "
+                    f"expected {expected_project_budget_daily_usd}, got {eff_pb}"
+                )
+        if (
+            expected_project_max_concurrent is not None
+            and ctx["project_max_concurrent_requests"] != expected_project_max_concurrent
+        ):
+            raise RuntimeError(
+                f"effective project_max_concurrent_requests mismatch for {tag}: "
+                f"expected {expected_project_max_concurrent}, got {ctx['project_max_concurrent_requests']}"
+            )
         return uid, kid, pid_str, raw_key
+
+    async def _run_budget_case(
+        *,
+        case_name: str,
+        cap: int,
+        limit_micro_usd: int,
+        expected_429_scope: str,
+        spent_counter_key: tuple[str, str],
+        holder_plan: list[tuple[Any, str, tuple[str, int, str]]],
+        challenger_plan: list[tuple[Any, str, tuple[str, int, str]]],
+        reacquire_plan: list[tuple[Any, str, tuple[str, int, str]]],
+        session: aiohttp.ClientSession,
+    ) -> dict[str, Any]:
+        await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
+        await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
+        async with pool.acquire() as conn:
+            before_c = await snapshot_counters(conn, bucketed=False)
+            last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+
+        req_map: dict[str, tuple[str, int]] = {}
+        entity_by_bid: dict[str, tuple[str, int, str]] = {}
+
+        # Phase A: Launch deterministic holders pinned across distinct PIDs and wait until all
+        # holders are actively held at Mock (and in DB spend_reservations for shared mode).
+        holder_tasks = []
+        for idx, (w, raw_key, entity) in enumerate(holder_plan):
+            bid = f"cont-{case_name}-h{idx}"
+            req_map[bid] = (w.worker_id, w.pid)
+            entity_by_bid[bid] = entity
+            holder_tasks.append(
+                asyncio.create_task(
+                    _send_chat_request(
+                        session,
+                        worker_id=w.worker_id,
+                        worker_pid=w.pid,
+                        worker_url=w.url,
+                        api_key=raw_key,
+                        bench_id=bid,
+                        tags="[hold_ms:1000]",
+                    )
+                )
+            )
+        await _wait_for_active_holders(
+            mock_url=mock_url,
+            pool=pool,
+            expected_in_flight=len(holder_plan),
+            check_db_reservations=(accounting_mode == "shared"),
+            expected_db_reservations=len(holder_plan),
+            timeout_s=5.0,
+        )
+
+        # Phase B: Fire challengers across ALL worker PIDs while holders hold overlapping slots.
+        challenger_tasks = []
+        for idx, (w, raw_key, entity) in enumerate(challenger_plan):
+            bid = f"cont-{case_name}-c{idx}"
+            req_map[bid] = (w.worker_id, w.pid)
+            entity_by_bid[bid] = entity
+            challenger_tasks.append(
+                asyncio.create_task(
+                    _send_chat_request(
+                        session,
+                        worker_id=w.worker_id,
+                        worker_pid=w.pid,
+                        worker_url=w.url,
+                        api_key=raw_key,
+                        bench_id=bid,
+                    )
+                )
+            )
+
+        replies = list(await asyncio.gather(*holder_tasks, *challenger_tasks))
+        settle = await _wait_cluster_settled(
+            cluster,
+            mock_url,
+            expected_accounting_mode=accounting_mode,
+            expect_ledger_activity=True,
+        )
+        drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
+        s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
+        merged_samples, probe_errs = merge_worker_probe_samples(
+            s_by_w,
+            expected_workers=cluster.expected_roster(),
+            expected_accounting_mode=accounting_mode,
+        )
+        all_probe_errs = [*(f"samples_err:{k}({v})" for k, v in s_errs.items()), *probe_errs]
+        logs = await _fetch_logs_since(pool, last_id)
+        async with pool.acquire() as conn:
+            after_c = await snapshot_counters(conn, bucketed=False)
+            res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+
+        overlap = compute_interval_overlap(drained.get("events") or [], req_map)
+        spent_delta = (
+            after_c.get(spent_counter_key, (0, 0))[1] - before_c.get(spent_counter_key, (0, 0))[1]
+        )
+        wave_audit = audit_contention_wave(
+            replies=replies,
+            mock_events=drained.get("events") or [],
+            logs=logs,
+            samples=merged_samples,
+            before_counters=before_c,
+            after_counters=after_c,
+            entity_by_bid=entity_by_bid,
+            expected_429_code="budget_exceeded",
+            expected_429_scope=expected_429_scope,
+            expected_429_window="day",
+            probe_validation_errors=all_probe_errs,
+        )
+
+        # Phase C: Post-release re-acquire on EVERY worker PID + full reconciliation.
+        reacq_replies, reacq_audit, reacq_settled, reacq_res_after = await _run_and_audit_reacquire(
+            session=session,
+            pool=pool,
+            cluster=cluster,
+            mock_url=mock_url,
+            accounting_mode=accounting_mode,
+            prefix=f"cont-{case_name}-reacq",
+            key_by_worker=reacquire_plan,
+        )
+        return evaluate_shared_budget_case(
+            name=case_name,
+            accounting_mode=accounting_mode,
+            expected_global_cap=cap,
+            limit_micro_usd=limit_micro_usd,
+            replies=replies,
+            overlap=overlap,
+            spent_delta_micro_usd=spent_delta,
+            reservations_after=res_after,
+            reacquire_results=reacq_replies,
+            worker_count=w_count,
+            expected_429_scope=expected_429_scope,
+            expected_429_window="day",
+            wave_audit=wave_audit,
+            reacquire_audit=reacq_audit,
+            settled_ok=bool(settle["settled"]),
+            reacquire_settled_ok=reacq_settled,
+            reacquire_reservations_after=reacq_res_after,
+            expected_worker_ids=expected_wids,
+        )
 
     results: dict[str, Any] = {}
     try:
-        # 0. Verify per-PID accounting mode and distinct PIDs upfront.
+        # 0. Verify per-PID accounting mode, distinct PIDs, generation, and config_version.
         tels, tel_errs, _ = await asyncio.to_thread(cluster.telemetry_all)
         roster_val = validate_worker_snapshots(
             expected_workers=cluster.expected_roster(),
             snapshots_by_worker=tels,
             expected_accounting_mode=accounting_mode,
+            expected_config_version="v1",
+            stage="startup_check",
+            require_config_version=True,
         )
         results["worker_accounting_mode_check"] = {
             "passed": roster_val["valid"] and not tel_errs,
@@ -458,75 +1383,34 @@ async def _exercise_contention_cases(
 
         async with aiohttp.ClientSession() as session:
             # ------------------------------------------------------------------
-            # 1. User daily quota contention across distinct PIDs (Global in shared)
+            # 1. User daily quota contention (cap=3, $0.03 daily quota)
             # ------------------------------------------------------------------
-            u1_uid, _u1_kid, _u1_proj, u1_key = await _create_user_and_key(
+            u1_uid, u1_kid, u1_proj, u1_key = await _create_user_and_key(
                 "user-quota", quota_daily_usd=0.03, max_concurrent=50
             )
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            async with pool.acquire() as conn:
-                before_c = await snapshot_counters(conn, bucketed=False)
-            req_map: dict[str, tuple[str, int]] = {}
-            tasks = []
-            total_reqs = max(8, w_count * 4)
-            # Cap = 3 ($0.03 / $0.01 min reservation). Use barrier(3) + hold_ms so admitted
-            # requests across distinct PIDs overlap simultaneously at Mock.
-            tags = "[barrier:uq3:3:900][hold_ms:300]"
-            for idx in range(total_reqs):
-                w = workers[idx % w_count]
-                bid = f"cont-uq-{idx}"
-                req_map[bid] = (w.worker_id, w.pid)
-                tasks.append(
-                    _send_chat_request(
-                        session,
-                        worker_id=w.worker_id,
-                        worker_pid=w.pid,
-                        worker_url=w.url,
-                        api_key=u1_key,
-                        bench_id=bid,
-                        tags=tags,
-                    )
-                )
-            replies = await asyncio.gather(*tasks)
-            await _wait_cluster_settled(cluster, mock_url)
-            drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            overlap = compute_interval_overlap(drained.get("events") or [], req_map)
-            async with pool.acquire() as conn:
-                after_c = await snapshot_counters(conn, bucketed=False)
-                res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            spent_delta = (
-                after_c.get(("user", u1_uid), (0, 0))[1] - before_c.get(("user", u1_uid), (0, 0))[1]
+            u1_entity = (u1_uid, u1_kid, u1_proj)
+            u1_holders = (
+                [(workers[i % w_count], u1_key, u1_entity) for i in range(3)]
+                if accounting_mode == "shared"
+                else [(w, u1_key, u1_entity) for w in workers for _ in range(3)]
             )
-            # Post-release re-acquire on EVERY worker PID (actual cost ~51 micro_usd << $0.03).
-            reacq = [
-                await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=u1_key,
-                    bench_id=f"cont-uq-reacq-{w.worker_id}",
-                )
-                for w in workers
-            ]
-            await _wait_cluster_settled(cluster, mock_url)
-            results["user_daily_quota"] = evaluate_shared_budget_case(
-                name="user_daily_quota",
-                accounting_mode=accounting_mode,
-                expected_global_cap=3,
+            u1_challengers = [(w, u1_key, u1_entity) for w in workers for _ in range(2)]
+            u1_reacq = [(w, u1_key, u1_entity) for w in workers]
+            results["user_daily_quota"] = await _run_budget_case(
+                case_name="user_daily_quota",
+                cap=3,
                 limit_micro_usd=30_000,
-                replies=replies,
-                overlap=overlap,
-                spent_delta_micro_usd=spent_delta,
-                reservations_after=res_after,
-                reacquire_results=reacq,
-                worker_count=w_count,
+                expected_429_scope="account",
+                spent_counter_key=("user", u1_uid),
+                holder_plan=u1_holders,
+                challenger_plan=u1_challengers,
+                reacquire_plan=u1_reacq,
+                session=session,
             )
 
             # ------------------------------------------------------------------
-            # 2. Project daily budget contention (distinct keys sharing one project,
-            #    generous user quota/concurrency so user limits never mask project)
+            # 2. Project daily budget contention (cap=3, $0.03 project daily budget,
+            #    distinct keys sharing one project, generous user quota & concurrency)
             # ------------------------------------------------------------------
             p_owner_uid = generate_ulid()
             await op_store.create_user(
@@ -537,213 +1421,247 @@ async def _exercise_contention_cases(
                 email_verified=True,
                 status="active",
             )
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET max_concurrent_requests = 50, quota_daily_cost_usd = 100000 WHERE id = $1",
-                    p_owner_uid,
-                )
+            await op_store.update_user_fields(p_owner_uid, max_concurrent_requests=50)
             proj_id = f"proj_b_{secrets.token_hex(4)}"
             await op_store.create_project(
                 project_id=proj_id,
                 user_id=p_owner_uid,
                 name="Contention Project Budget",
-                budget_daily_usd=0.03,
+                budget_daily_usd=Decimal("0.03"),
             )
-            proj_keys: list[str] = []
+            proj_keys: list[tuple[str, tuple[str, int, str]]] = []
             for k_idx in range(max(4, w_count * 2)):
-                _, _, _, k_raw = await _create_user_and_key(
+                uid_k, kid_k, pid_k, k_raw = await _create_user_and_key(
                     f"proj-b-k{k_idx}",
                     existing_uid=p_owner_uid,
+                    quota_daily_usd=100000.0,
                     project_id=proj_id,
+                    expected_project_budget_daily_usd=0.03,
                 )
-                proj_keys.append(k_raw)
+                if k_idx == 0:
+                    # Explicitly set account daily quota to 100000 so user quota never masks project.
+                    await op_store.update_key(p_owner_uid, quota_daily_cost_usd=Decimal("100000"))
+                proj_keys.append((k_raw, (uid_k, kid_k, pid_k)))
 
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            async with pool.acquire() as conn:
-                before_c = await snapshot_counters(conn, bucketed=False)
-            req_map = {}
-            tasks = []
-            tags = "[barrier:pb3:3:900][hold_ms:300]"
-            for idx in range(total_reqs):
-                w = workers[idx % w_count]
-                # Anti-aliased key rotation so every key hits multiple PIDs.
-                k_raw = proj_keys[(idx // w_count + idx % w_count) % len(proj_keys)]
-                bid = f"cont-pb-{idx}"
-                req_map[bid] = (w.worker_id, w.pid)
-                tasks.append(
-                    _send_chat_request(
-                        session,
-                        worker_id=w.worker_id,
-                        worker_pid=w.pid,
-                        worker_url=w.url,
-                        api_key=k_raw,
-                        bench_id=bid,
-                        tags=tags,
+            pb_holders = (
+                [
+                    (
+                        workers[i % w_count],
+                        proj_keys[i % len(proj_keys)][0],
+                        proj_keys[i % len(proj_keys)][1],
                     )
-                )
-            replies = await asyncio.gather(*tasks)
-            await _wait_cluster_settled(cluster, mock_url)
-            drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            overlap = compute_interval_overlap(drained.get("events") or [], req_map)
-            async with pool.acquire() as conn:
-                after_c = await snapshot_counters(conn, bucketed=False)
-                res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            spent_delta = (
-                after_c.get(("scope", f"{proj_id}d:"), (0, 0))[1]
-                - before_c.get(("scope", f"{proj_id}d:"), (0, 0))[1]
+                    for i in range(3)
+                ]
+                if accounting_mode == "shared"
+                else [
+                    (
+                        w,
+                        proj_keys[(wi * 3 + s) % len(proj_keys)][0],
+                        proj_keys[(wi * 3 + s) % len(proj_keys)][1],
+                    )
+                    for wi, w in enumerate(workers)
+                    for s in range(3)
+                ]
             )
-            reacq = [
-                await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=proj_keys[idx % len(proj_keys)],
-                    bench_id=f"cont-pb-reacq-{w.worker_id}",
+            pb_challengers = [
+                (
+                    w,
+                    proj_keys[(wi + s) % len(proj_keys)][0],
+                    proj_keys[(wi + s) % len(proj_keys)][1],
                 )
-                for idx, w in enumerate(workers)
+                for wi, w in enumerate(workers)
+                for s in range(2)
             ]
-            await _wait_cluster_settled(cluster, mock_url)
-            results["project_daily_budget"] = evaluate_shared_budget_case(
-                name="project_daily_budget",
-                accounting_mode=accounting_mode,
-                expected_global_cap=3,
+            pb_reacq = [
+                (w, proj_keys[wi % len(proj_keys)][0], proj_keys[wi % len(proj_keys)][1])
+                for wi, w in enumerate(workers)
+            ]
+            results["project_daily_budget"] = await _run_budget_case(
+                case_name="project_daily_budget",
+                cap=3,
                 limit_micro_usd=30_000,
-                replies=replies,
-                overlap=overlap,
-                spent_delta_micro_usd=spent_delta,
-                reservations_after=res_after,
-                reacquire_results=reacq,
-                worker_count=w_count,
+                expected_429_scope="project",
+                spent_counter_key=("scope", f"{proj_id}d:"),
+                holder_plan=pb_holders,
+                challenger_plan=pb_challengers,
+                reacquire_plan=pb_reacq,
+                session=session,
             )
 
             # ------------------------------------------------------------------
-            # 3. Key daily budget contention across distinct PIDs (Global in shared)
+            # 3. Key daily budget contention (cap=2, $0.02 key daily budget)
             # ------------------------------------------------------------------
-            _k_uid, k_kid, _k_proj, k_raw = await _create_user_and_key(
+            k_uid, k_kid, k_proj, k_raw = await _create_user_and_key(
                 "key-budget",
                 quota_daily_usd=100000.0,
                 max_concurrent=50,
                 key_budget_daily_usd=0.02,
             )
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            async with pool.acquire() as conn:
-                before_c = await snapshot_counters(conn, bucketed=False)
-            req_map = {}
-            tasks = []
-            tags = "[barrier:kb2:2:900][hold_ms:300]"
-            for idx in range(max(6, w_count * 3)):
-                w = workers[idx % w_count]
-                bid = f"cont-kb-{idx}"
-                req_map[bid] = (w.worker_id, w.pid)
-                tasks.append(
-                    _send_chat_request(
-                        session,
-                        worker_id=w.worker_id,
-                        worker_pid=w.pid,
-                        worker_url=w.url,
-                        api_key=k_raw,
-                        bench_id=bid,
-                        tags=tags,
-                    )
-                )
-            replies = await asyncio.gather(*tasks)
-            await _wait_cluster_settled(cluster, mock_url)
-            drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            overlap = compute_interval_overlap(drained.get("events") or [], req_map)
-            async with pool.acquire() as conn:
-                after_c = await snapshot_counters(conn, bucketed=False)
-                res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            spent_delta = (
-                after_c.get(("key", str(k_kid)), (0, 0))[1]
-                - before_c.get(("key", str(k_kid)), (0, 0))[1]
+            k_entity = (k_uid, k_kid, k_proj)
+            kb_holders = (
+                [(workers[i % w_count], k_raw, k_entity) for i in range(2)]
+                if accounting_mode == "shared"
+                else [(w, k_raw, k_entity) for w in workers for _ in range(2)]
             )
-            reacq = [
-                await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=k_raw,
-                    bench_id=f"cont-kb-reacq-{w.worker_id}",
-                )
-                for w in workers
-            ]
-            await _wait_cluster_settled(cluster, mock_url)
-            results["key_daily_budget"] = evaluate_shared_budget_case(
-                name="key_daily_budget",
-                accounting_mode=accounting_mode,
-                expected_global_cap=2,
+            kb_challengers = [(w, k_raw, k_entity) for w in workers for _ in range(2)]
+            kb_reacq = [(w, k_raw, k_entity) for w in workers]
+            results["key_daily_budget"] = await _run_budget_case(
+                case_name="key_daily_budget",
+                cap=2,
                 limit_micro_usd=20_000,
-                replies=replies,
-                overlap=overlap,
-                spent_delta_micro_usd=spent_delta,
-                reservations_after=res_after,
-                reacquire_results=reacq,
-                worker_count=w_count,
+                expected_429_scope="key",
+                spent_counter_key=("key", str(k_kid)),
+                holder_plan=kb_holders,
+                challenger_plan=kb_challengers,
+                reacquire_plan=kb_reacq,
+                session=session,
             )
 
             # ------------------------------------------------------------------
-            # 4. User concurrency cap (explicitly process_local per serving contract)
+            # 4 & 5. Process-local concurrency caps (user cap=2, project cap=2)
             # ------------------------------------------------------------------
-            _uc_uid, _uc_kid, _uc_proj, uc_key = await _create_user_and_key(
-                "user-conc", quota_daily_usd=100000.0, max_concurrent=2
-            )
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            req_map = {}
-            tasks = []
-            # Send 3 concurrent requests to EACH worker PID (2 admitted + 1 rejected per PID).
-            tags = f"[barrier:uc_all:{2 * w_count}:900][hold_ms:350]"
-            for w in workers:
-                for slot in range(3):
-                    bid = f"cont-uc-{w.worker_id}-{slot}"
+            async def _run_concurrency_case(
+                *,
+                case_name: str,
+                dimension: str,
+                per_worker_cap: int,
+                holder_plan: list[tuple[Any, str, tuple[str, int, str]]],
+                challenger_plan: list[tuple[Any, str, tuple[str, int, str]]],
+                reacquire_plan: list[tuple[Any, str, tuple[str, int, str]]],
+            ) -> dict[str, Any]:
+                await asyncio.to_thread(
+                    harness._http_json, f"{mock_url}/__mock__/reset", method="POST"
+                )
+                await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
+                async with pool.acquire() as conn:
+                    before_c = await snapshot_counters(conn, bucketed=False)
+                    last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+
+                req_map: dict[str, tuple[str, int]] = {}
+                entity_by_bid: dict[str, tuple[str, int, str]] = {}
+                h_tasks = []
+                for idx, (w, raw_key, entity) in enumerate(holder_plan):
+                    bid = f"cont-{case_name}-h{idx}"
                     req_map[bid] = (w.worker_id, w.pid)
-                    tasks.append(
-                        _send_chat_request(
-                            session,
-                            worker_id=w.worker_id,
-                            worker_pid=w.pid,
-                            worker_url=w.url,
-                            api_key=uc_key,
-                            bench_id=bid,
-                            tags=tags,
+                    entity_by_bid[bid] = entity
+                    h_tasks.append(
+                        asyncio.create_task(
+                            _send_chat_request(
+                                session,
+                                worker_id=w.worker_id,
+                                worker_pid=w.pid,
+                                worker_url=w.url,
+                                api_key=raw_key,
+                                bench_id=bid,
+                                tags="[hold_ms:1000]",
+                            )
                         )
                     )
-            replies = await asyncio.gather(*tasks)
-            await _wait_cluster_settled(cluster, mock_url)
-            drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            overlap = compute_interval_overlap(drained.get("events") or [], req_map)
-            async with pool.acquire() as conn:
-                res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            reacq = [
-                await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=uc_key,
-                    bench_id=f"cont-uc-reacq-{w.worker_id}",
+                await _wait_for_active_holders(
+                    mock_url=mock_url,
+                    pool=pool,
+                    expected_in_flight=len(holder_plan),
+                    check_db_reservations=False,
+                    timeout_s=5.0,
                 )
-                for w in workers
-            ]
-            await _wait_cluster_settled(cluster, mock_url)
-            results["user_concurrency"] = evaluate_process_local_concurrency_case(
-                name="user_concurrency",
+                c_tasks = []
+                for idx, (w, raw_key, entity) in enumerate(challenger_plan):
+                    bid = f"cont-{case_name}-c{idx}"
+                    req_map[bid] = (w.worker_id, w.pid)
+                    entity_by_bid[bid] = entity
+                    c_tasks.append(
+                        asyncio.create_task(
+                            _send_chat_request(
+                                session,
+                                worker_id=w.worker_id,
+                                worker_pid=w.pid,
+                                worker_url=w.url,
+                                api_key=raw_key,
+                                bench_id=bid,
+                            )
+                        )
+                    )
+                replies = list(await asyncio.gather(*h_tasks, *c_tasks))
+                settle = await _wait_cluster_settled(
+                    cluster,
+                    mock_url,
+                    expected_accounting_mode=accounting_mode,
+                    expect_ledger_activity=True,
+                )
+                drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
+                s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
+                merged_samples, probe_errs = merge_worker_probe_samples(
+                    s_by_w,
+                    expected_workers=cluster.expected_roster(),
+                    expected_accounting_mode=accounting_mode,
+                )
+                all_probe_errs = [
+                    *(f"samples_err:{k}({v})" for k, v in s_errs.items()),
+                    *probe_errs,
+                ]
+                logs = await _fetch_logs_since(pool, last_id)
+                async with pool.acquire() as conn:
+                    after_c = await snapshot_counters(conn, bucketed=False)
+                    res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+
+                overlap = compute_interval_overlap(drained.get("events") or [], req_map)
+                wave_audit = audit_contention_wave(
+                    replies=replies,
+                    mock_events=drained.get("events") or [],
+                    logs=logs,
+                    samples=merged_samples,
+                    before_counters=before_c,
+                    after_counters=after_c,
+                    entity_by_bid=entity_by_bid,
+                    expected_429_code="concurrency_limit_exceeded",
+                    expected_429_scope=dimension,
+                    probe_validation_errors=all_probe_errs,
+                )
+                (
+                    reacq_replies,
+                    reacq_audit,
+                    reacq_settled,
+                    reacq_res_after,
+                ) = await _run_and_audit_reacquire(
+                    session=session,
+                    pool=pool,
+                    cluster=cluster,
+                    mock_url=mock_url,
+                    accounting_mode=accounting_mode,
+                    prefix=f"cont-{case_name}-reacq",
+                    key_by_worker=reacquire_plan,
+                )
+                return evaluate_process_local_concurrency_case(
+                    name=case_name,
+                    dimension=dimension,
+                    per_worker_cap=per_worker_cap,
+                    replies=replies,
+                    overlap=overlap,
+                    reservations_after=res_after,
+                    reacquire_results=reacq_replies,
+                    expected_worker_ids=expected_wids,
+                    wave_audit=wave_audit,
+                    reacquire_audit=reacq_audit,
+                    settled_ok=bool(settle["settled"]),
+                    reacquire_settled_ok=reacq_settled,
+                    reacquire_reservations_after=reacq_res_after,
+                )
+
+            # 4. User concurrency cap=2 per worker
+            uc_uid, uc_kid, uc_proj, uc_key = await _create_user_and_key(
+                "user-conc", quota_daily_usd=100000.0, max_concurrent=2
+            )
+            uc_entity = (uc_uid, uc_kid, uc_proj)
+            results["user_concurrency"] = await _run_concurrency_case(
+                case_name="user_concurrency",
                 dimension="user",
                 per_worker_cap=2,
-                replies=replies,
-                overlap=overlap,
-                reservations_after=res_after,
-                reacquire_results=reacq,
-                expected_worker_ids=[w.worker_id for w in workers],
+                holder_plan=[(w, uc_key, uc_entity) for w in workers for _ in range(2)],
+                challenger_plan=[(w, uc_key, uc_entity) for w in workers],
+                reacquire_plan=[(w, uc_key, uc_entity) for w in workers],
             )
 
-            # ------------------------------------------------------------------
-            # 5. Project concurrency cap (explicitly process_local, generous user cap)
-            # ------------------------------------------------------------------
+            # 5. Project concurrency cap=2 per worker (user cap=50 so user never masks project)
             pc_owner_uid = generate_ulid()
             await op_store.create_user(
                 user_id=pc_owner_uid,
@@ -753,11 +1671,7 @@ async def _exercise_contention_cases(
                 email_verified=True,
                 status="active",
             )
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET max_concurrent_requests = 50, quota_daily_cost_usd = 100000 WHERE id = $1",
-                    pc_owner_uid,
-                )
+            await op_store.update_user_fields(pc_owner_uid, max_concurrent_requests=50)
             pc_proj_id = f"proj_c_{secrets.token_hex(4)}"
             await op_store.create_project(
                 project_id=pc_proj_id,
@@ -765,171 +1679,223 @@ async def _exercise_contention_cases(
                 name="Contention Project Concurrency",
                 max_concurrent_requests=2,
             )
-            pc_keys: list[str] = []
+            pc_keys: list[tuple[str, tuple[str, int, str]]] = []
             for k_idx in range(3 * w_count):
-                _, _, _, k_raw = await _create_user_and_key(
+                uid_k, kid_k, pid_k, k_raw = await _create_user_and_key(
                     f"proj-c-k{k_idx}",
                     existing_uid=pc_owner_uid,
+                    quota_daily_usd=100000.0,
                     project_id=pc_proj_id,
+                    expected_project_max_concurrent=2,
                 )
-                pc_keys.append(k_raw)
-
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            req_map = {}
-            tasks = []
-            tags = f"[barrier:pc_all:{2 * w_count}:900][hold_ms:350]"
-            k_cursor = 0
-            for w in workers:
-                for slot in range(3):
-                    bid = f"cont-pc-{w.worker_id}-{slot}"
-                    req_map[bid] = (w.worker_id, w.pid)
-                    tasks.append(
-                        _send_chat_request(
-                            session,
-                            worker_id=w.worker_id,
-                            worker_pid=w.pid,
-                            worker_url=w.url,
-                            api_key=pc_keys[k_cursor],
-                            bench_id=bid,
-                            tags=tags,
-                        )
-                    )
-                    k_cursor += 1
-            replies = await asyncio.gather(*tasks)
-            await _wait_cluster_settled(cluster, mock_url)
-            drained = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            overlap = compute_interval_overlap(drained.get("events") or [], req_map)
-            async with pool.acquire() as conn:
-                res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            reacq = [
-                await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=pc_keys[idx],
-                    bench_id=f"cont-pc-reacq-{w.worker_id}",
-                )
-                for idx, w in enumerate(workers)
-            ]
-            await _wait_cluster_settled(cluster, mock_url)
-            results["project_concurrency"] = evaluate_process_local_concurrency_case(
-                name="project_concurrency",
+                if k_idx == 0:
+                    await op_store.update_key(pc_owner_uid, quota_daily_cost_usd=Decimal("100000"))
+                pc_keys.append((k_raw, (uid_k, kid_k, pid_k)))
+            results["project_concurrency"] = await _run_concurrency_case(
+                case_name="project_concurrency",
                 dimension="project",
                 per_worker_cap=2,
-                replies=replies,
-                overlap=overlap,
-                reservations_after=res_after,
-                reacquire_results=reacq,
-                expected_worker_ids=[w.worker_id for w in workers],
+                holder_plan=[
+                    (w, pc_keys[wi * 3 + s][0], pc_keys[wi * 3 + s][1])
+                    for wi, w in enumerate(workers)
+                    for s in range(2)
+                ],
+                challenger_plan=[
+                    (w, pc_keys[wi * 3 + 2][0], pc_keys[wi * 3 + 2][1])
+                    for wi, w in enumerate(workers)
+                ],
+                reacquire_plan=[
+                    (w, pc_keys[wi * 3][0], pc_keys[wi * 3][1]) for wi, w in enumerate(workers)
+                ],
             )
 
             # ------------------------------------------------------------------
-            # 6. Mid-stream disconnect -> same account re-acquires cap=1 slot on same PID
+            # 6. Disconnect slot-release proof (cap=1 per PID):
+            #    hold stream -> verify same-PID 429 block -> cancel stream ->
+            #    verify upstream close + 499 billing/log + release ->
+            #    re-acquire on same PID -> verify final slot release with 2nd probe!
             # ------------------------------------------------------------------
-            _dc_uid, _dc_kid, _dc_proj, dc_key = await _create_user_and_key(
-                "disc-slot", quota_daily_usd=100000.0, max_concurrent=1
+            dc_uid, dc_kid, dc_proj, dc_key = await _create_user_and_key(
+                "disc-cap1", quota_daily_usd=100000.0, max_concurrent=1
             )
-            await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/reset", method="POST")
-            await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
-            disc_checks: list[dict[str, Any]] = []
-            disc_issues: dict[str, Any] = {}
+            dc_entity = (dc_uid, dc_kid, dc_proj)
+            per_worker_disc: list[dict[str, Any]] = []
             for w in workers:
-                bid = f"cont-disc-{w.worker_id}"
-                body = {
-                    "model": harness.BENCH_MODEL_ID,
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": f"[bench_id:{bid}][frames:200][interval_ms:20.0] disconnect slot release",
-                        }
-                    ],
-                }
-                frames_read = 0
-                disc_status = 0
-                async with session.post(
-                    f"{w.url}/v1/chat/completions",
-                    json=body,
-                    headers={
-                        "Authorization": f"Bearer {dc_key}",
-                        "X-Request-ID": bid,
-                        "User-Agent": bid,
-                    },
-                    timeout=aiohttp.ClientTimeout(total=15.0),
-                ) as resp:
-                    disc_status = resp.status
-                    async for raw_line in resp.content:
-                        if raw_line.startswith(b"data:") and b"[000" in raw_line:
-                            frames_read += 1
-                            if frames_read >= 2:
-                                resp.close()
-                                break
-                settled = await _wait_cluster_settled(cluster, mock_url, timeout_s=10.0)
-                reacq_resp = await _send_chat_request(
-                    session,
-                    worker_id=w.worker_id,
-                    worker_pid=w.pid,
-                    worker_url=w.url,
-                    api_key=dc_key,
-                    bench_id=f"cont-disc-reacq-{w.worker_id}",
+                await asyncio.to_thread(
+                    harness._http_json, f"{mock_url}/__mock__/reset", method="POST"
                 )
-                await _wait_cluster_settled(cluster, mock_url, timeout_s=10.0)
-                ok_entry = (
-                    disc_status == 200
-                    and frames_read >= 2
-                    and settled
-                    and reacq_resp.get("status") == 200
+                await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=accounting_mode)
+                async with pool.acquire() as conn:
+                    before_c = await snapshot_counters(conn, bucketed=False)
+                    last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+
+                bid_hold = f"cont-disc-hold-{w.worker_id}"
+                bid_blocked = f"cont-disc-block-{w.worker_id}"
+                frames_seen = 0
+                inflight_block_reply: dict[str, Any] = {}
+                try:
+                    async with session.post(
+                        f"{w.url}/v1/chat/completions",
+                        json={
+                            "model": harness.BENCH_MODEL_ID,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                            "max_tokens": 64,
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": f"[bench_id:{bid_hold}] disconnect cap1 slot test",
+                                }
+                            ],
+                        },
+                        headers={
+                            "Authorization": f"Bearer {dc_key}",
+                            "X-Request-ID": bid_hold,
+                            "User-Agent": bid_hold,
+                        },
+                        timeout=aiohttp.ClientTimeout(total=15.0),
+                    ) as resp:
+                        if resp.status == 200:
+                            async for raw_line in resp.content:
+                                line = raw_line.decode("utf-8", errors="ignore").strip()
+                                if line.startswith("data:") and "[DONE]" not in line:
+                                    frames_seen += 1
+                                    if frames_seen == 1:
+                                        # While bid_hold actively holds the cap=1 slot on PID w,
+                                        # send bid_blocked to the SAME PID w -> must get 429!
+                                        inflight_block_reply = await _send_chat_request(
+                                            session,
+                                            worker_id=w.worker_id,
+                                            worker_pid=w.pid,
+                                            worker_url=w.url,
+                                            api_key=dc_key,
+                                            bench_id=bid_blocked,
+                                        )
+                                    if frames_seen >= 2:
+                                        resp.close()
+                                        break
+                except Exception:
+                    pass
+
+                disc_settle = await _wait_cluster_settled(
+                    cluster,
+                    mock_url,
+                    expected_accounting_mode=accounting_mode,
+                    expect_ledger_activity=True,
                 )
-                if not ok_entry:
-                    disc_issues[w.worker_id] = {
-                        "disc_status": disc_status,
-                        "frames_read": frames_read,
-                        "settled": settled,
-                        "reacquire": reacq_resp,
-                    }
-                disc_checks.append(
+                drained_disc = await asyncio.to_thread(
+                    harness._http_json, f"{mock_url}/__mock__/drain"
+                )
+                s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
+                merged_disc, probe_errs = merge_worker_probe_samples(
+                    s_by_w,
+                    expected_workers=cluster.expected_roster(),
+                    expected_accounting_mode=accounting_mode,
+                )
+                logs_disc = await _fetch_logs_since(pool, last_id)
+                async with pool.acquire() as conn:
+                    after_c = await snapshot_counters(conn, bucketed=False)
+                    disc_res_after = int(
+                        await conn.fetchval("SELECT count(*) FROM spend_reservations")
+                    )
+
+                mock_evs_disc = drained_disc.get("events") or []
+                block_evs = [e for e in mock_evs_disc if e.get("bench_id") == bid_blocked]
+                block_charges = (merged_disc.get("charges") or {}).get(bid_blocked) or []
+                hold_logs = [row for row in logs_disc if row.get("client") == bid_hold]
+                user_delta = (
+                    after_c.get(("user", dc_uid), (0, 0))[1]
+                    - before_c.get(("user", dc_uid), (0, 0))[1]
+                )
+                key_delta = (
+                    after_c.get(("key", str(dc_kid)), (0, 0))[1]
+                    - before_c.get(("key", str(dc_kid)), (0, 0))[1]
+                )
+                hold_attr_ws = set(
+                    (
+                        (merged_disc.get("worker_attribution") or {}).get("cancel_workers_by_cid")
+                        or {}
+                    ).get(bid_hold, [])
+                )
+                disc_log_ok = (
+                    not s_errs
+                    and not probe_errs
+                    and len(hold_logs) == 1
+                    and int(hold_logs[0].get("status_code") or 0) == 499
+                    and bool(hold_logs[0].get("estimated")) is True
+                    and int(hold_logs[0].get("amount") or 0) > 0
+                    and int(hold_logs[0].get("amount") or 0) == user_delta == key_delta
+                    and (not hold_attr_ws or hold_attr_ws == {w.worker_id})
+                )
+
+                # Step 2: Re-acquire slot on the SAME PID w + full audit.
+                (
+                    reacq_replies,
+                    reacq_audit,
+                    reacq_settled,
+                    reacq_res_after,
+                ) = await _run_and_audit_reacquire(
+                    session=session,
+                    pool=pool,
+                    cluster=cluster,
+                    mock_url=mock_url,
+                    accounting_mode=accounting_mode,
+                    prefix=f"cont-disc-reacq-{w.worker_id}",
+                    key_by_worker=[(w, dc_key, dc_entity)],
+                )
+                # Step 3: Post-reacquire probe on the SAME PID w to prove re-acquired slot released.
+                (
+                    post_replies,
+                    post_audit,
+                    post_settled,
+                    post_res_after,
+                ) = await _run_and_audit_reacquire(
+                    session=session,
+                    pool=pool,
+                    cluster=cluster,
+                    mock_url=mock_url,
+                    accounting_mode=accounting_mode,
+                    prefix=f"cont-disc-post-{w.worker_id}",
+                    key_by_worker=[(w, dc_key, dc_entity)],
+                )
+                per_worker_disc.append(
                     {
                         "worker_id": w.worker_id,
                         "worker_pid": w.pid,
-                        "disconnect_http_status": disc_status,
-                        "frames_before_cancel": frames_read,
-                        "settled": settled,
-                        "reacquire_status": reacq_resp.get("status"),
-                        "passed": ok_entry,
+                        "frames_before_cancel": frames_seen,
+                        "inflight_block_reply": inflight_block_reply,
+                        "inflight_block_upstream_events": len(block_evs),
+                        "inflight_block_charges": len(block_charges),
+                        "disconnect_settled_ok": bool(disc_settle["settled"]),
+                        "mock_disconnects": int(drained_disc.get("client_disconnects", 0)),
+                        "mock_active_after": int(drained_disc.get("active_streams", -1)),
+                        "disconnect_reservations_after": disc_res_after,
+                        "disconnect_log_verified": disc_log_ok,
+                        "disconnect_billed_micro_usd": user_delta,
+                        "reacquire_reply": reacq_replies[0] if reacq_replies else {},
+                        "reacquire_settled_ok": reacq_settled,
+                        "reacquire_reservations_after": reacq_res_after,
+                        "reacquire_audit": reacq_audit,
+                        "post_reacquire_probe_reply": post_replies[0] if post_replies else {},
+                        "post_reacquire_settled_ok": post_settled,
+                        "post_reacquire_reservations_after": post_res_after,
+                        "post_reacquire_audit": post_audit,
                     }
                 )
-            drained_dc = await asyncio.to_thread(harness._http_json, f"{mock_url}/__mock__/drain")
-            async with pool.acquire() as conn:
-                dc_res_after = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-            if dc_res_after != 0:
-                disc_issues["leaked_reservations"] = dc_res_after
-            if int(drained_dc.get("active_streams", 0)) != 0:
-                disc_issues["mock_active_streams_after"] = drained_dc.get("active_streams")
-            if int(drained_dc.get("client_disconnects", 0)) < w_count:
-                disc_issues["insufficient_mock_disconnects"] = drained_dc.get("client_disconnects")
-            results["disconnect_slot_release_same_pid"] = {
-                "case": "disconnect_slot_release_same_pid",
-                "enforcement_scope": "process_local_slot_release",
-                "user_max_concurrent_requests": 1,
-                "workers": disc_checks,
-                "mock_active_after": drained_dc.get("active_streams"),
-                "mock_client_disconnects": drained_dc.get("client_disconnects"),
-                "reservations_after": dc_res_after,
-                "passed": len(disc_issues) == 0,
-                "issues": disc_issues,
-            }
+
+            results["disconnect_slot_release_per_worker"] = evaluate_disconnect_slot_release_case(
+                per_worker_results=per_worker_disc,
+                expected_worker_ids=expected_wids,
+            )
     finally:
         await pool.close()
 
-    all_passed = all(bool(v.get("passed")) for v in results.values())
+    all_passed = all(bool(case.get("passed")) for case in results.values())
     return {
         "schema_version": 1,
         "workers": w_count,
         "accounting_mode": accounting_mode,
-        "roster": cluster.expected_roster(),
+        "workers_roster": cluster.expected_roster(),
         "all_passed": all_passed,
         "cases": results,
     }
@@ -940,23 +1906,18 @@ def run_contention_suite(
     workers: int = 2,
     accounting_mode: str = "shared",
     db_mode: str = "private-tmpfs",
-    cpu_plan: Any | None = None,
-    cpu_plan_path: Path | None = None,
+    cpu_plan: Any = None,
     engine_bin: Path | None = None,
     allow_stale_engine: bool = False,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the end-to-end multi-worker shared-state contention suite in an isolated PG15 DB."""
+    """Boot an isolated multi-worker cluster + private PG + Go Mock and run all contention checks."""
     if workers < 2:
-        raise ConfigError(f"contention suite requires workers >= 2 (got {workers})")
-    if accounting_mode not in ("local", "shared"):
+        raise ConfigError("contention suite requires workers >= 2")
+    if accounting_mode not in ("shared", "local"):
         raise ConfigError(f"unsupported accounting_mode {accounting_mode!r}")
 
-    plan = (
-        cpu_plan
-        if cpu_plan is not None
-        else (load_cpu_plan(cpu_plan_path) if cpu_plan_path is not None else auto_shared_cpu_plan())
-    )
+    plan = cpu_plan if cpu_plan is not None else auto_shared_cpu_plan()
     allocation = validate_cpu_plan(
         plan,
         workers=workers,
@@ -966,9 +1927,9 @@ def run_contention_suite(
     gw_cpus = allocation.active_roles.get("gateway", ())
     mock_cpus = allocation.active_roles.get("mock", ())
     pg_cpus = allocation.active_roles.get("postgres", ())
-    api_key_secret, jwt_secret = secrets.token_hex(24), secrets.token_hex(24)
 
-    mock_ns = argparse.Namespace(ttft_ms=10.0, frame_interval_ms=20.0, frames=4)
+    api_key_secret, jwt_secret = secrets.token_hex(24), secrets.token_hex(24)
+    mock_ns = argparse.Namespace(ttft_ms=5.0, frame_interval_ms=25.0, frames=400)
     gw_ns = argparse.Namespace(
         store_full_content=False,
         loop="uvloop",
@@ -1023,6 +1984,7 @@ def run_contention_suite(
                 gw_cpus=gw_cpus,
                 shared_cpus=allocation.shared,
                 expected_accounting_mode=accounting_mode,
+                config_version="v1",
                 scope=scope,
                 db_host=db_handle.host,
                 db_port=db_handle.port,
@@ -1039,18 +2001,17 @@ def run_contention_suite(
                     jwt_secret=jwt_secret,
                 )
             )
-            report["engine"] = engine_info.to_sanitized_dict()
-            report["cpu_allocation"] = allocation.to_dict()
-            if output_path is not None:
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            return report
+
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ``python -m benchmark.common.contention``."""
     p = argparse.ArgumentParser(
-        description="Run multi-worker shared-state contention and overlap verification"
+        description="Run multi-worker shared-state contention and slot-release checks"
     )
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--accounting", choices=("shared", "local"), default="shared")
@@ -1062,19 +2023,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-stale-engine", action="store_true")
     p.add_argument("--output", type=Path, default=None)
     args = p.parse_args(argv)
-    try:
-        report = run_contention_suite(
-            workers=args.workers,
-            accounting_mode=args.accounting,
-            db_mode=args.db_mode,
-            cpu_plan_path=args.cpu_plan,
-            engine_bin=args.engine_bin,
-            allow_stale_engine=args.allow_stale_engine,
-            output_path=args.output,
-        )
-    except ConfigError as exc:
-        print(f"config error: {exc}", file=sys.stderr)
-        return 2
+
+    plan = load_cpu_plan(args.cpu_plan) if args.cpu_plan is not None else None
+    report = run_contention_suite(
+        workers=args.workers,
+        accounting_mode=args.accounting,
+        db_mode=args.db_mode,
+        cpu_plan=plan,
+        engine_bin=args.engine_bin,
+        allow_stale_engine=args.allow_stale_engine,
+        output_path=args.output,
+    )
     print(json.dumps(report, indent=2))
     return 0 if report["all_passed"] else 1
 

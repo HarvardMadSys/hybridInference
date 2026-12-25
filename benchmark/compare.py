@@ -113,12 +113,16 @@ def _diff_metric(
     }
 
 
-def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float:
+def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float | None:
     cluster = trial.get("cluster")
     if isinstance(cluster, dict) and isinstance(cluster.get("cluster_cpu_percent"), (int, float)):
         return float(cluster["cluster_cpu_percent"])
-    workers = trial.get("workers") or []
-    return float(sum(float(w.get("cpu_percent", 0.0)) for w in workers if isinstance(w, dict)))
+    workers = [
+        float(w["cpu_percent"])
+        for w in (trial.get("workers") or [])
+        if isinstance(w, dict) and isinstance(w.get("cpu_percent"), (int, float))
+    ]
+    return float(sum(workers)) if workers else None
 
 
 def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -249,8 +253,8 @@ def compare_runs(
                 unit="ms",
             )
         metrics["cpu_percent"] = _diff_metric(
-            [_trial_cluster_cpu_percent(t) for t in bt],
-            [_trial_cluster_cpu_percent(t) for t in ct],
+            [v for t in bt if (v := _trial_cluster_cpu_percent(t)) is not None],
+            [v for t in ct if (v := _trial_cluster_cpu_percent(t)) is not None],
             direction="lower_is_better",
             unit="pp",
         )
@@ -292,20 +296,71 @@ def compare_runs(
         throughput_metric = (
             "delivered_frames_per_sec" if scenario == "streaming" else "complete_rps"
         )
-        eff_by_key: dict[str, float | None] = {}
+        fixed_ratio_by_key: dict[str, float | None] = {}
         for pair in pairs:
             m = pair["metrics"].get(throughput_metric) or {}
             bm = (m.get("base") or {}).get("median")
             cm = (m.get("candidate") or {}).get("median")
             if isinstance(bm, (int, float)) and bm > 0 and isinstance(cm, (int, float)):
-                eff_by_key[pair["key"]] = round(cm / (scale_factor * bm), 4)
+                fixed_ratio_by_key[pair["key"]] = round(cm / bm, 4)
             else:
-                eff_by_key[pair["key"]] = None
+                fixed_ratio_by_key[pair["key"]] = None
+
+        # Sustainable capacity scaling efficiency requires BOTH sides to be calibrated, valid,
+        # reconciled (accounted=True), and to establish a passing sustainable boundary (where a
+        # higher rung actually breaches or is explicitly marked as a capacity boundary).
+        def _qualified_capacity_boundary(
+            manifest_doc: dict[str, Any], trials_doc: dict[str, Any]
+        ) -> tuple[float | None, str | None]:
+            if manifest_doc.get("calibration_status") != "calibrated":
+                return None, "uncalibrated_run"
+            v_doc = trials_doc.get("verdict") or {}
+            if not v_doc.get("valid"):
+                return None, "invalid_run"
+            if v_doc.get("accounted") is not True:
+                return None, "unaccounted_run"
+            trials_list = trials_doc.get("trials") or []
+            passing_vals: list[float] = []
+            saw_breach = False
+            for t_obj in trials_list:
+                tv = t_obj.get("verdict") or {}
+                if tv.get("valid") and tv.get("delivery_pass") and tv.get("accounted") is True:
+                    if scenario == "streaming":
+                        val = (t_obj.get("streaming") or {}).get("delivered_frames_per_sec")
+                    else:
+                        val = (t_obj.get("short") or {}).get("complete_rps")
+                    if isinstance(val, (int, float)):
+                        passing_vals.append(float(val))
+                elif tv.get("valid"):
+                    saw_breach = True
+            if not passing_vals:
+                return None, "no_passing_qualified_trial"
+            if not saw_breach:
+                return None, "no_capacity_boundary_breach_observed"
+            return max(passing_vals), None
+
+        base_cap, base_cap_reason = _qualified_capacity_boundary(base_manifest, base_trials_doc)
+        cand_cap, cand_cap_reason = _qualified_capacity_boundary(cand_manifest, cand_trials_doc)
+        if base_cap is not None and base_cap > 0 and cand_cap is not None:
+            sustained_eff: float | None = round(cand_cap / (scale_factor * base_cap), 4)
+            cap_reason: str | None = None
+            comp_kind = "qualified_sustainable_capacity_boundary"
+        else:
+            sustained_eff = None
+            cap_reason = f"base:{base_cap_reason or 'ok'},candidate:{cand_cap_reason or 'ok'}"
+            comp_kind = "fixed_workload_ratio_not_capacity_boundary"
+
         scaling_summary = {
+            "comparison_kind": comp_kind,
             "base_workers": base_w,
             "candidate_workers": cand_w,
+            "worker_scale_factor": round(scale_factor, 4),
             "throughput_metric": throughput_metric,
-            "efficiency_by_key": eff_by_key,
+            "fixed_workload_throughput_ratio_by_key": fixed_ratio_by_key,
+            "base_qualified_capacity": base_cap,
+            "candidate_qualified_capacity": cand_cap,
+            "sustainable_capacity_scaling_efficiency": sustained_eff,
+            "capacity_boundary_unavailable_reason": cap_reason,
         }
 
     return {

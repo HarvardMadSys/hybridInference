@@ -327,7 +327,7 @@ def install(
         }
 
     @app.get("/__bench__/progress")
-    async def progress() -> dict[str, Any]:
+    async def progress(phase: str = "steady") -> dict[str, Any]:
         reports = spend_ledger.handoff_report()
         pending = app.state.services.completions_logger.pending()
         reserved = sum(
@@ -341,6 +341,7 @@ def install(
             "pid": os.getpid(),
             "generation": int(generation),
             "mode": mode.current(),
+            "phase": phase,
             "elapsed_ms": (perf_counter_ns() - origin) // 1000000,
             "persisted": len(writes),
             "scheduled": len(writes) + len(enqueued),

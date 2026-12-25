@@ -373,6 +373,74 @@ def _bucket_midpoint_ms(idx: int) -> float:
     return 1000.0 + (idx - _HIST_B1_END + 0.5) * 10.0
 
 
+def _bucket_lower_bound_ms(idx: int) -> float:
+    if idx < _HIST_B0_END:
+        return idx * 0.1
+    if idx < _HIST_B1_END:
+        return 100.0 + (idx - _HIST_B0_END)
+    return 1000.0 + (idx - _HIST_B1_END) * 10.0
+
+
+def _validate_raw_histogram(hist: Any) -> tuple[bool, dict[int, int], int, float, str | None]:
+    """Validate one ``piecewise-v1`` sparse histogram strictly; reject malformed inputs."""
+    if not isinstance(hist, Mapping):
+        return False, {}, 0, 0.0, "missing_raw_histogram"
+    if hist.get("version") != _HIST_VERSION:
+        return False, {}, 0, 0.0, f"invalid_histogram_version:{hist.get('version')!r}"
+    if hist.get("unit") != "ms":
+        return False, {}, 0, 0.0, f"invalid_histogram_unit:{hist.get('unit')!r}"
+    raw_count = hist.get("count")
+    if not isinstance(raw_count, int) or isinstance(raw_count, bool) or raw_count < 0:
+        return False, {}, 0, 0.0, "invalid_histogram_count"
+    raw_max = hist.get("max_ms") if "max_ms" in hist else hist.get("max")
+    if (
+        not isinstance(raw_max, (int, float))
+        or isinstance(raw_max, bool)
+        or not math.isfinite(float(raw_max))
+        or float(raw_max) < 0.0
+    ):
+        return False, {}, 0, 0.0, "invalid_histogram_max"
+    buckets_raw = hist.get("buckets")
+    if not isinstance(buckets_raw, list):
+        return False, {}, 0, 0.0, "invalid_histogram_buckets"
+
+    parsed: dict[int, int] = {}
+    bucket_sum = 0
+    highest_idx = -1
+    for pair in buckets_raw:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return False, {}, 0, 0.0, "malformed_histogram_bucket_entry"
+        idx_raw, cnt_raw = pair
+        if (
+            not isinstance(idx_raw, int)
+            or isinstance(idx_raw, bool)
+            or not isinstance(cnt_raw, int)
+            or isinstance(cnt_raw, bool)
+        ):
+            return False, {}, 0, 0.0, "non_integer_histogram_bucket"
+        if not (0 <= idx_raw < _HIST_LEN) or cnt_raw <= 0:
+            return False, {}, 0, 0.0, f"out_of_range_histogram_bucket:{idx_raw}:{cnt_raw}"
+        if idx_raw in parsed:
+            return False, {}, 0, 0.0, f"duplicate_histogram_bucket:{idx_raw}"
+        parsed[idx_raw] = cnt_raw
+        bucket_sum += cnt_raw
+        if idx_raw > highest_idx:
+            highest_idx = idx_raw
+
+    if bucket_sum != raw_count:
+        return (
+            False,
+            {},
+            0,
+            0.0,
+            f"histogram_count_mismatch(declared={raw_count},sum={bucket_sum})",
+        )
+    max_ms = float(raw_max)
+    if highest_idx >= 0 and max_ms + 1e-6 < _bucket_lower_bound_ms(highest_idx):
+        return False, {}, 0, 0.0, "histogram_max_below_bucket_lower_bound"
+    return True, parsed, raw_count, max_ms, None
+
+
 def merge_piecewise_histograms(
     histograms: Sequence[Mapping[str, Any] | None],
     *,
@@ -380,32 +448,33 @@ def merge_piecewise_histograms(
 ) -> dict[str, Any]:
     """Merge raw ``piecewise-v1`` sparse histograms across workers before computing quantiles.
 
-    Never averages per-worker P99 summaries. When raw buckets are missing from any worker
-    with samples, returns ``merged_from_raw_buckets=False`` with ``p99=None`` and explicit
-    per-worker + worst-worker summaries instead of fabricating an averaged quantile.
+    Never averages per-worker P99 summaries and never silently ignores malformed buckets,
+    mismatched counts, wrong units, or missing max values. When any worker's raw histogram
+    is missing or invalid, degrades cleanly to ``merged_from_raw_buckets=False`` with
+    ``p99=None`` plus per-worker and worst-worker summaries.
     """
-    valid_hists = [
-        h
-        for h in histograms
-        if isinstance(h, Mapping)
-        and h.get("version") == _HIST_VERSION
-        and isinstance(h.get("buckets"), list)
-    ]
-    if len(valid_hists) == len(histograms) and len(valid_hists) > 0:
+    invalid_reasons: list[str] = []
+    parsed_list: list[tuple[dict[int, int], int, float]] = []
+    if len(histograms) > 0:
+        for idx, h in enumerate(histograms):
+            ok, buckets, cnt, h_max, reason = _validate_raw_histogram(h)
+            if not ok:
+                invalid_reasons.append(f"w{idx}:{reason}")
+            else:
+                parsed_list.append((buckets, cnt, h_max))
+    else:
+        invalid_reasons.append("no_histograms_provided")
+
+    if not invalid_reasons and len(parsed_list) == len(histograms):
         merged_buckets: dict[int, int] = {}
         total = 0
         max_ms = 0.0
-        for h in valid_hists:
-            h_max = h.get("max_ms", h.get("max", 0.0))
-            if isinstance(h_max, (int, float)) and float(h_max) > max_ms:
-                max_ms = float(h_max)
-            for pair in h["buckets"]:
-                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    continue
-                idx, cnt = int(pair[0]), int(pair[1])
-                if 0 <= idx < _HIST_LEN and cnt > 0:
-                    merged_buckets[idx] = merged_buckets.get(idx, 0) + cnt
-                    total += cnt
+        for buckets, cnt, h_max in parsed_list:
+            if h_max > max_ms:
+                max_ms = h_max
+            total += cnt
+            for bidx, bcnt in buckets.items():
+                merged_buckets[bidx] = merged_buckets.get(bidx, 0) + bcnt
         if total == 0:
             return {
                 "count": 0,
@@ -452,19 +521,30 @@ def merge_piecewise_histograms(
             },
         }
 
-    # Summary-only fallback: NEVER average P99; emit per-worker summaries + worst value.
+    # Degraded summary-only fallback: NEVER average P99 and NEVER fill missing max with 0.0.
     summaries = [dict(s) for s in (fallback_summaries or ()) if isinstance(s, Mapping)]
-    total_cnt = sum(int(s.get("count", 0)) for s in summaries)
+    total_cnt = sum(
+        int(s["count"])
+        for s in summaries
+        if isinstance(s.get("count"), int) and not isinstance(s.get("count"), bool)
+    )
     p99s = [
         float(s["p99"])
         for s in summaries
-        if int(s.get("count", 0)) > 0 and isinstance(s.get("p99"), (int, float))
+        if isinstance(s.get("count"), int)
+        and int(s["count"]) > 0
+        and isinstance(s.get("p99"), (int, float))
+        and not isinstance(s.get("p99"), bool)
     ]
     maxes = [
         float(s["max"])
         for s in summaries
-        if int(s.get("count", 0)) > 0 and isinstance(s.get("max"), (int, float))
+        if isinstance(s.get("count"), int)
+        and int(s["count"]) > 0
+        and isinstance(s.get("max"), (int, float))
+        and not isinstance(s.get("max"), bool)
     ]
+    has_missing_raw_only = all(r.endswith("missing_raw_histogram") for r in invalid_reasons)
     return {
         "count": total_cnt,
         "p50": None,
@@ -472,74 +552,153 @@ def merge_piecewise_histograms(
         "p99": None,
         "p999": None,
         "worst_p99": round(max(p99s), 3) if p99s else None,
-        "max": round(max(maxes), 3) if maxes else 0.0,
+        "max": round(max(maxes), 3) if maxes else None,
         "per_worker": summaries,
         "merged_from_raw_buckets": False,
-        "reason": "summary_only_no_merged_p99",
+        "reason": "summary_only_no_merged_p99" if has_missing_raw_only else "invalid_raw_histogram",
+        "invalid_histogram_reasons": invalid_reasons,
+    }
+
+
+def aggregate_synchronized_peaks(
+    snapshots: Sequence[tuple[float, Mapping[str, float | int | None]]],
+    *,
+    expected_worker_ids: Sequence[str],
+    win_start: float | None = None,
+    win_end: float | None = None,
+) -> dict[str, Any]:
+    """Compute true concurrent cluster peaks from synchronized multi-worker tick snapshots.
+
+    A snapshot tick contributes to cluster totals ONLY when every expected worker reported
+    a valid numeric sample on that same tick; missing workers are NEVER zero-filled. When
+    no complete synchronized tick exists, cluster peak/avg/end are ``None`` while per-worker
+    peaks are still preserved.
+    """
+    wids = list(expected_worker_ids)
+    per_worker_vals: dict[str, list[float]] = {wid: [] for wid in wids}
+    timeline: list[dict[str, Any]] = []
+    totals: list[float] = []
+    incomplete_ticks = 0
+
+    for ts, snap in snapshots:
+        if win_start is not None and ts < win_start:
+            continue
+        if win_end is not None and ts > win_end:
+            continue
+        tick_vals: dict[str, float] = {}
+        missing_any = False
+        for wid in wids:
+            raw = snap.get(wid)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                fval = float(raw)
+                per_worker_vals[wid].append(fval)
+                tick_vals[wid] = round(fval, 3)
+            else:
+                missing_any = True
+        if missing_any or not wids:
+            incomplete_ticks += 1
+            continue
+        total = round(sum(tick_vals.values()), 3)
+        totals.append(total)
+        timeline.append(
+            {
+                "elapsed_s": round(float(ts), 3),
+                "total": total,
+                "workers": tick_vals,
+            }
+        )
+
+    per_worker_peaks = {
+        wid: (round(max(vals), 3) if vals else None) for wid, vals in per_worker_vals.items()
+    }
+    if not totals:
+        return {
+            "cluster_peak": None,
+            "cluster_avg": None,
+            "cluster_end": None,
+            "sample_buckets": 0,
+            "complete_ticks": 0,
+            "incomplete_ticks": incomplete_ticks,
+            "per_worker_peaks": per_worker_peaks,
+            "timeline": [],
+            "reason": "no_synchronized_complete_samples",
+        }
+    return {
+        "cluster_peak": round(max(totals), 3),
+        "cluster_avg": round(sum(totals) / len(totals), 3),
+        "cluster_end": round(totals[-1], 3),
+        "sample_buckets": len(totals),
+        "complete_ticks": len(totals),
+        "incomplete_ticks": incomplete_ticks,
+        "per_worker_peaks": per_worker_peaks,
+        "timeline": timeline,
+        "reason": None,
     }
 
 
 def aggregate_concurrent_peaks(
     per_worker_series: Mapping[str, Sequence[tuple[float, float | int]]],
     *,
-    bucket_sec: float = 1.0,
+    bucket_sec: float = 0.1,
+    expected_worker_ids: Sequence[str] | None = None,
+    max_skew_sec: float | None = None,
     win_start: float | None = None,
     win_end: float | None = None,
 ) -> dict[str, Any]:
-    """Align per-worker timestamped series onto one shared clock before taking cluster peak.
+    """Align per-worker timestamped series without intra-bucket max-then-sum or zero-filling.
 
-    Summing each worker's independent peak overcounts peaks that occurred at different times.
-    Instead, buckets each worker's samples by ``round(elapsed_s / bucket_sec)``, sums across
-    workers at the same bucket timestamp, and reports the true concurrent cluster peak.
+    Each tick is anchored at observed timestamps; a tick sums across workers ONLY when every
+    expected worker has a sample within ``max_skew_sec`` (default ``min(0.05, bucket_sec/2)``).
+    Never merges two different intra-second timestamps by taking per-worker max first, and
+    never zero-fills a missing worker.
     """
-    step = max(0.05, float(bucket_sec))
-    by_bucket: dict[int, dict[str, float]] = {}
-    per_worker_peaks: dict[str, float] = {}
-    for wid, points in per_worker_series.items():
-        w_vals: list[float] = []
-        for ts, val in points:
+    wids = (
+        list(expected_worker_ids) if expected_worker_ids is not None else sorted(per_worker_series)
+    )
+    if not wids:
+        return aggregate_synchronized_peaks([], expected_worker_ids=[])
+
+    skew = (
+        max(0.0, float(max_skew_sec))
+        if max_skew_sec is not None
+        else min(0.05, max(0.001, float(bucket_sec) / 2.0))
+    )
+    filtered: dict[str, list[tuple[float, float]]] = {}
+    all_ts: set[float] = set()
+    for wid in wids:
+        pts: list[tuple[float, float]] = []
+        for ts, val in per_worker_series.get(wid) or ():
             if win_start is not None and ts < win_start:
                 continue
             if win_end is not None and ts > win_end:
                 continue
-            fval = float(val)
-            w_vals.append(fval)
-            bidx = round(ts / step)
-            slot = by_bucket.setdefault(bidx, {})
-            slot[wid] = max(slot.get(wid, 0.0), fval)
-        per_worker_peaks[wid] = round(max(w_vals), 3) if w_vals else 0.0
+            fts = round(float(ts), 6)
+            pts.append((fts, float(val)))
+            all_ts.add(fts)
+        pts.sort(key=lambda p: p[0])
+        filtered[wid] = pts
 
-    if not by_bucket:
-        return {
-            "cluster_peak": 0.0,
-            "cluster_avg": 0.0,
-            "cluster_end": 0.0,
-            "sample_buckets": 0,
-            "per_worker_peaks": per_worker_peaks,
-            "timeline": [],
-        }
+    sorted_ts = sorted(all_ts)
+    anchors: list[float] = []
+    for ts in sorted_ts:
+        if not anchors or (ts - anchors[-1]) > skew:
+            anchors.append(ts)
 
-    timeline: list[dict[str, Any]] = []
-    totals: list[float] = []
-    for bidx in sorted(by_bucket):
-        workers_at_t = by_bucket[bidx]
-        total = round(sum(workers_at_t.values()), 3)
-        totals.append(total)
-        timeline.append(
-            {
-                "elapsed_s": round(bidx * step, 3),
-                "total": total,
-                "workers": {k: round(v, 3) for k, v in sorted(workers_at_t.items())},
-            }
-        )
-    return {
-        "cluster_peak": round(max(totals), 3),
-        "cluster_avg": round(sum(totals) / len(totals), 3),
-        "cluster_end": round(totals[-1], 3),
-        "sample_buckets": len(totals),
-        "per_worker_peaks": per_worker_peaks,
-        "timeline": timeline,
-    }
+    snapshots: list[tuple[float, dict[str, float | None]]] = []
+    for anchor in anchors:
+        snap: dict[str, float | None] = {}
+        for wid in wids:
+            best_dt: float | None = None
+            best_val: float | None = None
+            for ts, val in filtered[wid]:
+                dt = abs(ts - anchor)
+                if dt <= skew and (best_dt is None or dt < best_dt):
+                    best_dt = dt
+                    best_val = val
+            snap[wid] = best_val
+        snapshots.append((anchor, snap))
+
+    return aggregate_synchronized_peaks(snapshots, expected_worker_ids=wids)
 
 
 def validate_worker_snapshots(
@@ -548,23 +707,32 @@ def validate_worker_snapshots(
     snapshots_by_worker: Mapping[str, Mapping[str, Any] | None],
     expected_accounting_mode: str | None = None,
     expected_config_version: str | None = None,
+    expected_reset_seqs: Mapping[str, int] | None = None,
+    stage: str | None = None,
+    require_config_version: bool = False,
 ) -> dict[str, Any]:
     """Validate that every expected worker replied with distinct PID, right generation, and mode."""
+    pfx = f"{stage}:" if stage else ""
     reasons: list[str] = []
     seen_pids: dict[int, str] = {}
     observed_workers: list[dict[str, Any]] = []
     expected_ids = {str(w["worker_id"]) for w in expected_workers}
 
     for extra_wid in sorted(set(snapshots_by_worker) - expected_ids):
-        reasons.append(f"unexpected_worker_snapshot:{extra_wid}")
+        reasons.append(f"{pfx}unexpected_worker_snapshot:{extra_wid}")
 
     for exp in expected_workers:
         wid = str(exp["worker_id"])
         exp_pid = exp.get("pid")
         exp_gen = int(exp.get("generation", 1))
+        exp_cfg = (
+            expected_config_version
+            if expected_config_version is not None
+            else exp.get("config_version")
+        )
         snap = snapshots_by_worker.get(wid)
         if not isinstance(snap, Mapping):
-            reasons.append(f"missing_worker_telemetry:{wid}")
+            reasons.append(f"{pfx}missing_worker_telemetry:{wid}")
             observed_workers.append(
                 {
                     "worker_id": wid,
@@ -573,6 +741,8 @@ def validate_worker_snapshots(
                     "expected_generation": exp_gen,
                     "observed_generation": None,
                     "accounting_mode": None,
+                    "config_version": None,
+                    "reset_seq": None,
                     "ok": False,
                 }
             )
@@ -580,11 +750,10 @@ def validate_worker_snapshots(
 
         ident = snap.get("worker") if isinstance(snap.get("worker"), Mapping) else None
         if ident is None:
-            # Allow probe payloads that place identity fields at top level.
             if any(k in snap for k in ("pid", "worker_id", "generation", "mode")):
                 ident = snap
             else:
-                reasons.append(f"missing_worker_identity:{wid}")
+                reasons.append(f"{pfx}missing_worker_identity:{wid}")
                 observed_workers.append(
                     {
                         "worker_id": wid,
@@ -593,6 +762,8 @@ def validate_worker_snapshots(
                         "expected_generation": exp_gen,
                         "observed_generation": None,
                         "accounting_mode": None,
+                        "config_version": None,
+                        "reset_seq": None,
                         "ok": False,
                     }
                 )
@@ -603,51 +774,64 @@ def validate_worker_snapshots(
         obs_gen = ident.get("generation")
         obs_mode = ident.get("accounting_mode", ident.get("mode"))
         obs_cfg = ident.get("config_version")
+        obs_reset_seq = ident.get("reset_seq")
 
         worker_ok = True
-        if obs_wid is not None and str(obs_wid) != wid:
-            reasons.append(f"worker_id_mismatch:{wid}(got={obs_wid})")
+        if obs_wid is None or str(obs_wid) != wid:
+            reasons.append(f"{pfx}worker_id_mismatch:{wid}(got={obs_wid})")
             worker_ok = False
         if not isinstance(obs_pid, int) or isinstance(obs_pid, bool) or obs_pid <= 0:
-            reasons.append(f"missing_worker_pid:{wid}")
+            reasons.append(f"{pfx}missing_worker_pid:{wid}")
             worker_ok = False
         else:
             if exp_pid is not None and obs_pid != int(exp_pid):
-                reasons.append(f"worker_pid_mismatch:{wid}(expected={exp_pid},got={obs_pid})")
+                reasons.append(f"{pfx}worker_pid_mismatch:{wid}(expected={exp_pid},got={obs_pid})")
                 worker_ok = False
             if obs_pid in seen_pids:
                 reasons.append(
-                    f"duplicate_worker_pid:{obs_pid}(workers={seen_pids[obs_pid]},{wid})"
+                    f"{pfx}duplicate_worker_pid:{obs_pid}(workers={seen_pids[obs_pid]},{wid})"
                 )
                 worker_ok = False
             else:
                 seen_pids[obs_pid] = wid
         if not isinstance(obs_gen, int) or isinstance(obs_gen, bool):
-            reasons.append(f"missing_worker_generation:{wid}")
+            reasons.append(f"{pfx}missing_worker_generation:{wid}")
             worker_ok = False
         elif obs_gen != exp_gen:
-            reasons.append(f"worker_generation_mismatch:{wid}(expected={exp_gen},got={obs_gen})")
+            reasons.append(
+                f"{pfx}worker_generation_mismatch:{wid}(expected={exp_gen},got={obs_gen})"
+            )
             worker_ok = False
         if expected_accounting_mode is not None:
             if not obs_mode:
-                reasons.append(f"missing_worker_accounting_mode:{wid}")
+                reasons.append(f"{pfx}missing_worker_accounting_mode:{wid}")
                 worker_ok = False
             elif str(obs_mode) != expected_accounting_mode:
                 reasons.append(
-                    f"worker_accounting_mode_mismatch:{wid}"
+                    f"{pfx}worker_accounting_mode_mismatch:{wid}"
                     f"(expected={expected_accounting_mode},got={obs_mode})"
                 )
                 worker_ok = False
-        if (
-            expected_config_version is not None
-            and obs_cfg is not None
-            and str(obs_cfg) != expected_config_version
-        ):
-            reasons.append(
-                f"worker_config_version_mismatch:{wid}"
-                f"(expected={expected_config_version},got={obs_cfg})"
-            )
-            worker_ok = False
+        if exp_cfg is not None:
+            if obs_cfg is None:
+                if require_config_version:
+                    reasons.append(f"{pfx}missing_worker_config_version:{wid}")
+                    worker_ok = False
+            elif str(obs_cfg) != str(exp_cfg):
+                reasons.append(
+                    f"{pfx}worker_config_version_mismatch:{wid}(expected={exp_cfg},got={obs_cfg})"
+                )
+                worker_ok = False
+        if expected_reset_seqs is not None and wid in expected_reset_seqs:
+            exp_seq = expected_reset_seqs[wid]
+            if not isinstance(obs_reset_seq, int) or isinstance(obs_reset_seq, bool):
+                reasons.append(f"{pfx}missing_worker_reset_seq:{wid}")
+                worker_ok = False
+            elif obs_reset_seq != exp_seq:
+                reasons.append(
+                    f"{pfx}worker_reset_seq_mismatch:{wid}(expected={exp_seq},got={obs_reset_seq})"
+                )
+                worker_ok = False
 
         observed_workers.append(
             {
@@ -658,6 +842,7 @@ def validate_worker_snapshots(
                 "observed_generation": obs_gen,
                 "accounting_mode": obs_mode,
                 "config_version": obs_cfg,
+                "reset_seq": obs_reset_seq,
                 "allowed_cpus": ident.get("allowed_cpus"),
                 "ok": worker_ok,
             }
@@ -665,11 +850,24 @@ def validate_worker_snapshots(
 
     return {
         "valid": len(reasons) == 0,
+        "stage": stage,
         "reasons": reasons,
         "expected_count": len(expected_workers),
         "observed_count": sum(1 for w in observed_workers if w["observed_pid"] is not None),
         "distinct_pids": sorted(seen_pids),
         "workers": observed_workers,
+    }
+
+
+def _empty_rss_summary() -> dict[str, Any]:
+    return {
+        "avg_mb": None,
+        "peak_mb": None,
+        "end_mb": None,
+        "all_peak_mb": None,
+        "steady_sample_count": 0,
+        "sample_count": 0,
+        "rss_shared_pages_note": RSS_SHARED_PAGES_NOTE,
     }
 
 
@@ -679,14 +877,40 @@ def aggregate_worker_telemetry(
     per_worker_rss: Mapping[str, Mapping[str, Any]] | None = None,
     per_worker_rss_timelines: Mapping[str, Sequence[tuple[float, float]]] | None = None,
     per_worker_queue_timelines: Mapping[str, Sequence[tuple[float, int]]] | None = None,
+    synchronized_rss_snapshots: Sequence[tuple[float, Mapping[str, float | None]]] | None = None,
+    synchronized_queue_snapshots: Sequence[tuple[float, Mapping[str, int | None]]] | None = None,
+    expected_worker_ids: Sequence[str] | None = None,
     per_worker_warmup_idle_rss: Mapping[str, float | None] | None = None,
     win_start: float | None = None,
     win_end: float | None = None,
 ) -> dict[str, Any]:
-    """Aggregate per-worker white-box telemetry using raw histograms and aligned timelines."""
+    """Aggregate per-worker white-box telemetry using raw histograms and synchronized ticks."""
     wids = sorted(per_worker_telemetry.keys())
+    exp_wids = list(expected_worker_ids) if expected_worker_ids is not None else wids
     if not wids:
-        return {"cluster": {}, "combined_telemetry": {}, "workers": []}
+        empty_rss = _empty_rss_summary()
+        return {
+            "cluster": {
+                "worker_count": 0,
+                "expected_worker_count": len(exp_wids),
+                "total_cpu_sec": None,
+                "cluster_cpu_percent": None,
+                "avg_wall_sec": None,
+                "min_wall_sec": None,
+                "max_wall_sec": None,
+                "merged_event_loop_lag_ms": None,
+                "merged_request_pool_timings": None,
+                "cluster_peak_log_qsize": None,
+                "queue_depth_aligned": None,
+                "cluster_warmup_idle_rss_mb": None,
+                "cluster_rss": empty_rss,
+                "rss_shared_pages_note": RSS_SHARED_PAGES_NOTE,
+                "histograms": {},
+            },
+            "combined_telemetry": {},
+            "cluster_rss": empty_rss,
+            "cluster_warmup_idle_rss_mb": None,
+        }
 
     user_sec = 0.0
     sys_sec = 0.0
@@ -801,53 +1025,114 @@ def aggregate_worker_telemetry(
         for k in ("acquire_wait_ms", "hold_time_ms", "sql_exec_ms")
     }
 
-    if per_worker_queue_timelines:
-        q_peak_info = aggregate_concurrent_peaks(
-            per_worker_queue_timelines, bucket_sec=1.0, win_start=win_start, win_end=win_end
+    if synchronized_queue_snapshots is not None:
+        q_peak_info = aggregate_synchronized_peaks(
+            synchronized_queue_snapshots,
+            expected_worker_ids=exp_wids,
+            win_start=win_start,
+            win_end=win_end,
         )
-        cluster_peak_qsize = round(q_peak_info["cluster_peak"])
+        cluster_peak_qsize: int | None = (
+            round(q_peak_info["cluster_peak"]) if q_peak_info["cluster_peak"] is not None else None
+        )
+    elif per_worker_queue_timelines:
+        q_peak_info = aggregate_concurrent_peaks(
+            per_worker_queue_timelines,
+            expected_worker_ids=exp_wids,
+            win_start=win_start,
+            win_end=win_end,
+        )
+        cluster_peak_qsize = (
+            round(q_peak_info["cluster_peak"]) if q_peak_info["cluster_peak"] is not None else None
+        )
+    elif len(exp_wids) == 1 and len(wids) == 1:
+        q_peak_info = None
+        cluster_peak_qsize = int(
+            (per_worker_telemetry[wids[0]].get("log_queue") or {}).get("peak_qsize", log_qsize_sum)
+        )
     else:
         q_peak_info = None
-        cluster_peak_qsize = log_qsize_sum
+        cluster_peak_qsize = None
 
-    rss_peak_info = (
-        aggregate_concurrent_peaks(
-            per_worker_rss_timelines, bucket_sec=0.5, win_start=win_start, win_end=win_end
+    if synchronized_rss_snapshots is not None:
+        steady_rss_info = aggregate_synchronized_peaks(
+            synchronized_rss_snapshots,
+            expected_worker_ids=exp_wids,
+            win_start=win_start,
+            win_end=win_end,
         )
-        if per_worker_rss_timelines
-        else None
-    )
+        full_rss_info = aggregate_synchronized_peaks(
+            synchronized_rss_snapshots,
+            expected_worker_ids=exp_wids,
+            win_start=None,
+            win_end=None,
+        )
+    elif per_worker_rss_timelines:
+        steady_rss_info = aggregate_concurrent_peaks(
+            per_worker_rss_timelines,
+            expected_worker_ids=exp_wids,
+            win_start=win_start,
+            win_end=win_end,
+        )
+        full_rss_info = aggregate_concurrent_peaks(
+            per_worker_rss_timelines,
+            expected_worker_ids=exp_wids,
+            win_start=None,
+            win_end=None,
+        )
+    else:
+        steady_rss_info = None
+        full_rss_info = None
+
     idle_vals = [
         float(v)
-        for v in (per_worker_warmup_idle_rss or {}).values()
-        if isinstance(v, (int, float)) and v > 0
+        for wid in exp_wids
+        if isinstance((v := (per_worker_warmup_idle_rss or {}).get(wid)), (int, float)) and v > 0
     ]
-    cluster_idle_rss = round(sum(idle_vals), 2) if len(idle_vals) == len(wids) and wids else None
-    if rss_peak_info is not None and rss_peak_info["sample_buckets"] > 0:
+    cluster_idle_rss = (
+        round(sum(idle_vals), 2) if len(idle_vals) == len(exp_wids) and exp_wids else None
+    )
+    if full_rss_info is not None and full_rss_info["complete_ticks"] > 0:
+        has_steady = steady_rss_info is not None and steady_rss_info["complete_ticks"] > 0
+        eff_steady = steady_rss_info if has_steady else full_rss_info
+        assert eff_steady is not None
         cluster_rss_summary: dict[str, Any] = {
-            "avg_mb": round(float(rss_peak_info["cluster_avg"]), 2),
-            "peak_mb": round(float(rss_peak_info["cluster_peak"]), 2),
-            "end_mb": round(float(rss_peak_info["cluster_end"]), 2),
-            "all_peak_mb": round(float(rss_peak_info["cluster_peak"]), 2),
-            "steady_sample_count": int(rss_peak_info["sample_buckets"]),
-            "sample_count": int(rss_peak_info["sample_buckets"]),
+            "avg_mb": round(float(eff_steady["cluster_avg"]), 2)
+            if eff_steady["cluster_avg"] is not None
+            else None,
+            "peak_mb": round(float(eff_steady["cluster_peak"]), 2)
+            if eff_steady["cluster_peak"] is not None
+            else None,
+            "end_mb": round(float(full_rss_info["cluster_end"]), 2)
+            if full_rss_info["cluster_end"] is not None
+            else None,
+            "all_peak_mb": round(float(full_rss_info["cluster_peak"]), 2)
+            if full_rss_info["cluster_peak"] is not None
+            else None,
+            "steady_sample_count": int(steady_rss_info["complete_ticks"])
+            if steady_rss_info is not None
+            else 0,
+            "sample_count": int(full_rss_info["complete_ticks"]),
+            "incomplete_ticks": int(full_rss_info["incomplete_ticks"]),
             "rss_shared_pages_note": RSS_SHARED_PAGES_NOTE,
         }
-    elif per_worker_rss and len(wids) == 1:
+    elif per_worker_rss and len(exp_wids) == 1 and wids[0] in per_worker_rss:
         cluster_rss_summary = {
             **dict(per_worker_rss[wids[0]]),
             "rss_shared_pages_note": RSS_SHARED_PAGES_NOTE,
         }
     else:
-        cluster_rss_summary = {
-            "avg_mb": 0.0,
-            "peak_mb": 0.0,
-            "end_mb": 0.0,
-            "all_peak_mb": 0.0,
-            "steady_sample_count": 0,
-            "sample_count": 0,
-            "rss_shared_pages_note": RSS_SHARED_PAGES_NOTE,
-        }
+        cluster_rss_summary = _empty_rss_summary()
+
+    per_worker_peak_req = {
+        w: int((per_worker_telemetry[w].get("db_pools") or {}).get("peak_request_in_use", 0))
+        for w in wids
+    }
+    per_worker_peak_gen = {
+        w: int((per_worker_telemetry[w].get("db_pools") or {}).get("peak_general_in_use", 0))
+        for w in wids
+    }
+    single_exact = len(exp_wids) == 1 and len(wids) == 1
 
     avg_wall = round(sum(wall_secs) / len(wall_secs), 4) if wall_secs else 0.0
     total_cpu_sec = round(user_sec + sys_sec, 4)
@@ -873,14 +1158,10 @@ def aggregate_worker_telemetry(
         "db_pools": {
             "request_pool": {"in_use": req_in_use_sum, "max_size": req_max_sum},
             "general_pool": {"in_use": gen_in_use_sum, "max_size": gen_max_sum},
-            "peak_request_in_use": sum(
-                int((per_worker_telemetry[w].get("db_pools") or {}).get("peak_request_in_use", 0))
-                for w in wids
-            ),
-            "peak_general_in_use": sum(
-                int((per_worker_telemetry[w].get("db_pools") or {}).get("peak_general_in_use", 0))
-                for w in wids
-            ),
+            "peak_request_in_use": per_worker_peak_req[wids[0]] if single_exact else None,
+            "peak_general_in_use": per_worker_peak_gen[wids[0]] if single_exact else None,
+            "per_worker_peak_request_in_use": per_worker_peak_req,
+            "per_worker_peak_general_in_use": per_worker_peak_gen,
             "database_busy_errors": db_busy_sum,
             "request_pool_timings": {
                 k: {sk: sv for sk, sv in v.items() if sk != "histogram"}
@@ -942,28 +1223,43 @@ def merge_worker_probe_samples(
     *,
     expected_workers: Sequence[Mapping[str, Any]] | None = None,
     expected_accounting_mode: str | None = None,
+    window_ms: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Merge per-worker ``/__bench__/samples`` payloads while validating worker identities."""
+    """Merge per-worker ``/__bench__/samples`` payloads with strict per-request PID attribution.
+
+    Preserves exact ``elapsed_ms`` and phase boundaries (never overwriting steady-state
+    samples with drain-phase points via coarse ``round(elapsed_ms / 1000)`` bucketing),
+    and tracks exact per-request worker ownership for writes, charges, request_id mappings,
+    and cancellations so split-brain or duplicate cross-worker writes fail accounting.
+    """
     validation_reasons: list[str] = []
     if expected_workers is not None:
         val = validate_worker_snapshots(
             expected_workers=expected_workers,
             snapshots_by_worker=samples_by_worker,
             expected_accounting_mode=expected_accounting_mode,
+            stage="samples",
         )
         validation_reasons.extend(val["reasons"])
 
     merged_us: dict[str, list[int]] = {}
     merged_writes: dict[str, int] = {}
+    write_worker_by_rid: dict[str, str] = {}
+    duplicate_worker_writes: list[str] = []
     merged_charges: dict[str, list[dict[str, Any]]] = {}
+    charge_workers_by_cid: dict[str, set[str]] = {}
     merged_id_map: dict[str, list[str]] = {}
+    map_workers_by_cid: dict[str, set[str]] = {}
     merged_busy: list[str] = []
+    busy_workers_by_cid: dict[str, set[str]] = {}
     merged_cancelled: dict[str, dict[str, Any]] = {}
+    cancel_workers_by_cid: dict[str, set[str]] = {}
+    duplicate_worker_cancels: list[str] = []
     unattributed_charges = 0
     detail_enabled = True
     skip_log = False
     per_worker_summary: dict[str, dict[str, Any]] = {}
-    timeline_by_sec: dict[int, dict[str, Any]] = {}
+    per_worker_timelines: dict[str, list[dict[str, Any]]] = {}
 
     for wid in sorted(samples_by_worker.keys()):
         sample = samples_by_worker[wid]
@@ -977,16 +1273,21 @@ def merge_worker_probe_samples(
         w_writes = sample.get("writes") or {}
         if isinstance(w_writes, Mapping):
             for req_id, ts in w_writes.items():
-                if req_id in merged_writes:
-                    validation_reasons.append(f"duplicate_worker_write:{req_id}")
-                merged_writes[str(req_id)] = int(ts)
+                rid = str(req_id)
+                if rid in merged_writes:
+                    duplicate_worker_writes.append(rid)
+                    validation_reasons.append(f"duplicate_worker_write:{rid}")
+                merged_writes[rid] = int(ts)
+                write_worker_by_rid[rid] = wid
         w_charges = sample.get("charges") or {}
         if isinstance(w_charges, Mapping):
-            for cid, entries in w_charges.items():
+            for cid_raw, entries in w_charges.items():
+                cid = str(cid_raw)
                 if isinstance(entries, list):
-                    bucket = merged_charges.setdefault(str(cid), [])
+                    bucket = merged_charges.setdefault(cid, [])
                     for entry in entries:
                         if isinstance(entry, Mapping):
+                            charge_workers_by_cid.setdefault(cid, set()).add(wid)
                             bucket.append(
                                 {
                                     **dict(entry),
@@ -996,17 +1297,29 @@ def merge_worker_probe_samples(
                             )
         w_id_map = sample.get("request_id_map") or {}
         if isinstance(w_id_map, Mapping):
-            for cid, rids in w_id_map.items():
+            for cid_raw, rids in w_id_map.items():
+                cid = str(cid_raw)
                 if isinstance(rids, list):
-                    merged_id_map.setdefault(str(cid), []).extend(str(r) for r in rids)
+                    if rids:
+                        map_workers_by_cid.setdefault(cid, set()).add(wid)
+                    merged_id_map.setdefault(cid, []).extend(str(r) for r in rids)
         w_busy = sample.get("busy") or []
         if isinstance(w_busy, list):
-            merged_busy.extend(str(b) for b in w_busy if b)
+            for b in w_busy:
+                if b:
+                    bs = str(b)
+                    merged_busy.append(bs)
+                    busy_workers_by_cid.setdefault(bs, set()).add(wid)
         w_cancelled = sample.get("cancelled") or {}
         if isinstance(w_cancelled, Mapping):
-            for cid, cinfo in w_cancelled.items():
+            for cid_raw, cinfo in w_cancelled.items():
+                cid = str(cid_raw)
                 if isinstance(cinfo, Mapping):
-                    merged_cancelled[str(cid)] = {
+                    if cid in merged_cancelled:
+                        duplicate_worker_cancels.append(cid)
+                        validation_reasons.append(f"duplicate_worker_cancel:{cid}")
+                    cancel_workers_by_cid.setdefault(cid, set()).add(wid)
+                    merged_cancelled[cid] = {
                         **dict(cinfo),
                         "worker_id": wid,
                         "worker_pid": sample.get("pid"),
@@ -1018,28 +1331,29 @@ def merge_worker_probe_samples(
                     merged_us.setdefault(str(label), []).extend(int(v) for v in vals)
         w_tl = sample.get("timeline") or []
         if isinstance(w_tl, list):
+            cleaned_pts: list[dict[str, Any]] = []
             for pt in w_tl:
                 if not isinstance(pt, Mapping):
                     continue
-                sec_key = round(float(pt.get("elapsed_ms", 0)) / 1000.0)
-                slot = timeline_by_sec.setdefault(
-                    sec_key,
+                ems = int(pt.get("elapsed_ms", 0))
+                phase_raw = pt.get("phase")
+                if phase_raw in ("steady", "drain"):
+                    phase = str(phase_raw)
+                elif window_ms is not None and ems >= window_ms:
+                    phase = "drain"
+                else:
+                    phase = "steady"
+                cleaned_pts.append(
                     {
-                        "elapsed_ms": sec_key * 1000,
-                        "persisted": 0,
-                        "scheduled": 0,
-                        "logs": {"queued": 0},
-                        "reserved": 0,
-                        "workers": {},
-                    },
+                        "elapsed_ms": ems,
+                        "phase": phase,
+                        "persisted": int(pt.get("persisted", 0)),
+                        "scheduled": int(pt.get("scheduled", 0)),
+                        "queued": int((pt.get("logs") or {}).get("queued", 0)),
+                        "reserved": int(pt.get("reserved", 0)),
+                    }
                 )
-                w_queued = int((pt.get("logs") or {}).get("queued", 0))
-                slot["workers"][wid] = {
-                    "persisted": int(pt.get("persisted", 0)),
-                    "scheduled": int(pt.get("scheduled", 0)),
-                    "queued": w_queued,
-                    "reserved": int(pt.get("reserved", 0)),
-                }
+            per_worker_timelines[wid] = cleaned_pts
 
         per_worker_summary[wid] = {
             "worker_id": wid,
@@ -1048,18 +1362,42 @@ def merge_worker_probe_samples(
             "mode": sample.get("mode"),
             "writes_count": len(w_writes) if isinstance(w_writes, Mapping) else 0,
             "requests_mapped": len(w_id_map) if isinstance(w_id_map, Mapping) else 0,
+            "charges_count": sum(len(v) for v in w_charges.values() if isinstance(v, list))
+            if isinstance(w_charges, Mapping)
+            else 0,
             "busy_count": len(w_busy) if isinstance(w_busy, list) else 0,
+            "cancelled_count": len(w_cancelled) if isinstance(w_cancelled, Mapping) else 0,
         }
 
+    # Build phase-preserving synchronized timeline without round(elapsed_ms / 1000) collisions.
+    expected_wids = (
+        [str(w["worker_id"]) for w in expected_workers]
+        if expected_workers is not None
+        else sorted(per_worker_timelines)
+    )
     merged_timeline: list[dict[str, Any]] = []
-    for sec_key in sorted(timeline_by_sec):
-        slot = timeline_by_sec[sec_key]
-        w_map = slot["workers"]
-        slot["persisted"] = sum(v["persisted"] for v in w_map.values())
-        slot["scheduled"] = sum(v["scheduled"] for v in w_map.values())
-        slot["logs"] = {"queued": sum(v["queued"] for v in w_map.values())}
-        slot["reserved"] = sum(v["reserved"] for v in w_map.values())
-        merged_timeline.append(slot)
+    if expected_wids and all(wid in per_worker_timelines for wid in expected_wids):
+        for phase in ("steady", "drain"):
+            by_w_phase = {
+                wid: [p for p in per_worker_timelines[wid] if p["phase"] == phase]
+                for wid in expected_wids
+            }
+            n_rounds = min(len(v) for v in by_w_phase.values()) if by_w_phase else 0
+            for ridx in range(n_rounds):
+                w_map = {wid: by_w_phase[wid][ridx] for wid in expected_wids}
+                max_ems = max(v["elapsed_ms"] for v in w_map.values())
+                merged_timeline.append(
+                    {
+                        "elapsed_ms": max_ems,
+                        "phase": phase,
+                        "round_index": ridx,
+                        "persisted": sum(v["persisted"] for v in w_map.values()),
+                        "scheduled": sum(v["scheduled"] for v in w_map.values()),
+                        "logs": {"queued": sum(v["queued"] for v in w_map.values())},
+                        "reserved": sum(v["reserved"] for v in w_map.values()),
+                        "workers": w_map,
+                    }
+                )
 
     merged = {
         "detail_enabled": detail_enabled,
@@ -1073,26 +1411,41 @@ def merge_worker_probe_samples(
         "busy": merged_busy,
         "cancelled": merged_cancelled,
         "per_worker": per_worker_summary,
+        "worker_attribution": {
+            "write_worker_by_rid": write_worker_by_rid,
+            "map_workers_by_cid": {k: sorted(v) for k, v in map_workers_by_cid.items()},
+            "charge_workers_by_cid": {k: sorted(v) for k, v in charge_workers_by_cid.items()},
+            "busy_workers_by_cid": {k: sorted(v) for k, v in busy_workers_by_cid.items()},
+            "cancel_workers_by_cid": {k: sorted(v) for k, v in cancel_workers_by_cid.items()},
+            "duplicate_worker_writes": duplicate_worker_writes,
+            "duplicate_worker_cancels": duplicate_worker_cancels,
+            "expected_worker_ids": expected_wids,
+        },
     }
     return merged, validation_reasons
 
 
 class MultiRssPoller:
-    """Poll RSS (MiB) of multiple worker PIDs on one shared monotonic clock."""
+    """Poll RSS (MiB) of multiple worker PIDs as synchronized tick snapshots on one clock."""
 
     def __init__(self, pids_by_worker: Mapping[str, int], interval_sec: float = 0.5) -> None:
         self._pids = dict(pids_by_worker)
-        self._interval = max(0.1, float(interval_sec))
+        self._interval = max(0.05, float(interval_sec))
         self._stop = threading.Event()
         self._start_mono = 0.0
         self._samples: dict[str, list[tuple[float, float]]] = {wid: [] for wid in self._pids}
+        self._snapshots: list[tuple[float, dict[str, float | None]]] = []
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _sample_once(self) -> None:
         ts = time.monotonic() - self._start_mono
+        snap: dict[str, float | None] = {}
         for wid, pid in self._pids.items():
-            if (val := harness._sample_rss_mb(pid)) is not None:
+            val = harness._sample_rss_mb(pid)
+            snap[wid] = val
+            if val is not None:
                 self._samples[wid].append((ts, val))
+        self._snapshots.append((ts, snap))
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -1139,6 +1492,10 @@ class MultiRssPoller:
                 "sample_count": len(all_v),
             }
         return summaries, {wid: list(pts) for wid, pts in self._samples.items()}
+
+    def synchronized_snapshots(self) -> list[tuple[float, dict[str, float | None]]]:
+        """Return synchronized per-tick RSS snapshots across all workers."""
+        return list(self._snapshots)
 
     def timeline(self) -> list[dict[str, Any]]:
         """Return flattened timestamped RSS records with worker IDs."""
@@ -1239,7 +1596,16 @@ class WorkerCluster:
                 affinity = apply_cpu_affinity(proc.pid, w_cpus, shared=shared_cpus)
                 tel = harness._http_json(f"{url}/__bench__/telemetry", timeout=10.0)
                 ident = tel.get("worker") if isinstance(tel.get("worker"), Mapping) else {}
+                expected_gen = 1
+                obs_wid = ident.get("worker_id")
                 obs_pid = ident.get("pid")
+                obs_gen = ident.get("generation")
+                obs_mode = ident.get("accounting_mode")
+                obs_cfg = ident.get("config_version")
+                if obs_wid != wid:
+                    raise RuntimeError(
+                        f"worker {wid} worker_id mismatch at startup: got {obs_wid!r}"
+                    )
                 if obs_pid != proc.pid:
                     raise RuntimeError(
                         f"worker {wid} PID mismatch: spawned {proc.pid}, telemetry reported {obs_pid}"
@@ -1247,11 +1613,20 @@ class WorkerCluster:
                 if proc.pid in seen_pids:
                     raise RuntimeError(f"duplicate worker PID detected across cluster: {proc.pid}")
                 seen_pids.add(proc.pid)
-                obs_mode = str(ident.get("accounting_mode") or "unknown")
-                if obs_mode != expected_accounting_mode:
+                if obs_gen != expected_gen:
+                    raise RuntimeError(
+                        f"worker {wid} (pid={proc.pid}) generation mismatch at startup: "
+                        f"expected {expected_gen}, got {obs_gen!r}"
+                    )
+                if str(obs_mode or "") != expected_accounting_mode:
                     raise RuntimeError(
                         f"worker {wid} (pid={proc.pid}) accounting mode mismatch: "
                         f"expected {expected_accounting_mode!r}, got {obs_mode!r}"
+                    )
+                if str(obs_cfg or "") != config_version:
+                    raise RuntimeError(
+                        f"worker {wid} (pid={proc.pid}) config_version mismatch at startup: "
+                        f"expected {config_version!r}, got {obs_cfg!r}"
                     )
                 port = int(url.rsplit(":", 1)[1])
                 handles.append(
@@ -1260,9 +1635,9 @@ class WorkerCluster:
                         url=url,
                         port=port,
                         pid=proc.pid,
-                        generation=int(ident.get("generation", 1)),
-                        config_version=str(ident.get("config_version") or config_version),
-                        accounting_mode=obs_mode,
+                        generation=expected_gen,
+                        config_version=config_version,
+                        accounting_mode=expected_accounting_mode,
                         proc=proc,
                         assigned_cpus=w_cpus,
                         affinity=affinity,
@@ -1324,22 +1699,45 @@ class WorkerCluster:
             expected_workers=self.expected_roster(),
             snapshots_by_worker=res,
             expected_accounting_mode=expected_accounting_mode,
+            stage="begin",
         )
         if not val["valid"]:
             raise RuntimeError(f"worker begin_all validation failed: {val['reasons']}")
         return {k: v for k, v in res.items() if isinstance(v, dict)}
 
-    def reset_all(self) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
-        """Reset white-box telemetry across all workers concurrently."""
-        return self._fanout("/__bench__/reset", method="POST", timeout=15.0)
+    def reset_all(
+        self,
+        *,
+        expected_accounting_mode: str | None = None,
+        expected_config_version: str | None = None,
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
+        """Reset white-box telemetry across all workers concurrently and validate responses."""
+        res, errs, skew = self._fanout("/__bench__/reset", method="POST", timeout=15.0)
+        if not errs and (
+            expected_accounting_mode is not None or expected_config_version is not None
+        ):
+            val = validate_worker_snapshots(
+                expected_workers=self.expected_roster(),
+                snapshots_by_worker=res,
+                expected_accounting_mode=expected_accounting_mode,
+                expected_config_version=expected_config_version,
+                stage="reset",
+                require_config_version=expected_config_version is not None,
+            )
+            if not val["valid"]:
+                for r in val["reasons"]:
+                    errs[r] = "reset_validation_failed"
+        return res, errs, skew
 
     def telemetry_all(self) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
         """Fetch white-box telemetry across all workers concurrently."""
         return self._fanout("/__bench__/telemetry", method="GET", timeout=15.0)
 
-    def progress_all(self) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
+    def progress_all(
+        self, *, phase: str = "steady"
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
         """Fetch log/ledger drain progress across all workers concurrently."""
-        return self._fanout("/__bench__/progress", method="GET", timeout=10.0)
+        return self._fanout(f"/__bench__/progress?phase={phase}", method="GET", timeout=10.0)
 
     def samples_all(self) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], float]:
         """Fetch per-trial probe samples across all workers concurrently."""

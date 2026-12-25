@@ -466,12 +466,27 @@ async def trial(
         last_id = await db.fetchval("SELECT coalesce(max(id), 0) FROM api_logs")
         before = await snapshot(mon, args.db)
     await get(mock + "/__mock__/drain")
+    expected_reset_seqs: dict[str, int] | None = None
     if cluster is not None:
         await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=args.mode)
-        _, reset_errs, _ = await asyncio.to_thread(cluster.reset_all)
+        reset_res, reset_errs, _ = await asyncio.to_thread(
+            cluster.reset_all,
+            expected_accounting_mode=args.mode,
+            expected_config_version=getattr(args, "config_version", "v1"),
+        )
         if reset_errs:
             raise RuntimeError(f"worker reset_all failed: {reset_errs}")
-        rss_multi = MultiRssPoller(cluster.pids_by_worker)
+        expected_reset_seqs = {
+            wid: int(r["worker"]["reset_seq"])
+            for wid, r in reset_res.items()
+            if isinstance(r, dict)
+            and isinstance(r.get("worker"), dict)
+            and isinstance(r["worker"].get("reset_seq"), int)
+        }
+        rss_multi = MultiRssPoller(
+            cluster.pids_by_worker,
+            interval_sec=float(getattr(args, "sample_interval_sec", 0.5)),
+        )
         rss_multi.start()
         rss_single = None
     elif gw is not None:
@@ -534,6 +549,7 @@ async def trial(
         queue_series_by_worker: dict[str, list[tuple[float, int]]] = (
             {w.worker_id: [] for w in cluster.workers} if cluster is not None else {}
         )
+        synchronized_queue_snapshots: list[tuple[float, dict[str, int | None]]] = []
         rss_win_end = None
         go_meta: dict | None = None
         with tempfile.TemporaryFile() as output:
@@ -610,13 +626,36 @@ async def trial(
                             )
                             if len(pg) % 2 == 0:
                                 if cluster is not None:
-                                    progs_tick, _, _ = await asyncio.to_thread(cluster.progress_all)
+                                    progs_tick, p_tick_errs, _ = await asyncio.to_thread(
+                                        cluster.progress_all, phase="steady"
+                                    )
                                     elapsed_q = time.monotonic() - start
-                                    for wid, pt in progs_tick.items():
+                                    for wid, err in p_tick_errs.items():
+                                        worker_val_errors.append(
+                                            f"progress:worker_error:{wid}({err})"
+                                        )
+                                    p_tick_val = validate_worker_snapshots(
+                                        expected_workers=cluster.expected_roster(),
+                                        snapshots_by_worker=progs_tick,
+                                        expected_accounting_mode=args.mode,
+                                        stage="progress",
+                                    )
+                                    worker_val_errors.extend(p_tick_val["reasons"])
+                                    q_snap: dict[str, int | None] = {}
+                                    for w in cluster.workers:
+                                        pt = progs_tick.get(w.worker_id)
                                         if isinstance(pt, dict):
                                             q = (pt.get("logs") or {}).get("queued")
                                             if isinstance(q, int) and not isinstance(q, bool):
-                                                queue_series_by_worker[wid].append((elapsed_q, q))
+                                                queue_series_by_worker[w.worker_id].append(
+                                                    (elapsed_q, q)
+                                                )
+                                                q_snap[w.worker_id] = q
+                                            else:
+                                                q_snap[w.worker_id] = None
+                                        else:
+                                            q_snap[w.worker_id] = None
+                                    synchronized_queue_snapshots.append((elapsed_q, q_snap))
                                 else:
                                     await get(probe + "progress")
                                 if args.analytics:
@@ -664,9 +703,15 @@ async def trial(
                     while True:
                         if cluster is not None:
                             progs_by_worker, p_errs, _ = await asyncio.to_thread(
-                                cluster.progress_all
+                                cluster.progress_all, phase="drain"
                             )
-                            if not p_errs:
+                            p_drain_val = validate_worker_snapshots(
+                                expected_workers=cluster.expected_roster(),
+                                snapshots_by_worker=progs_by_worker,
+                                expected_accounting_mode=args.mode,
+                                stage="progress_drain",
+                            )
+                            if not p_errs and p_drain_val["valid"]:
                                 all_progs_done = True
                                 for w in cluster.workers:
                                     p = progs_by_worker.get(w.worker_id) or {}
@@ -687,7 +732,18 @@ async def trial(
                                     post_tels_by_worker, t_errs, _ = await asyncio.to_thread(
                                         cluster.telemetry_all
                                     )
-                                    if not t_errs:
+                                    t_post_val = validate_worker_snapshots(
+                                        expected_workers=cluster.expected_roster(),
+                                        snapshots_by_worker=post_tels_by_worker,
+                                        expected_accounting_mode=args.mode,
+                                        expected_config_version=getattr(
+                                            args, "config_version", "v1"
+                                        ),
+                                        expected_reset_seqs=expected_reset_seqs,
+                                        stage="post_drain",
+                                        require_config_version=True,
+                                    )
+                                    if not t_errs and t_post_val["valid"]:
                                         all_tels_done = True
                                         for w in cluster.workers:
                                             pt = post_tels_by_worker.get(w.worker_id) or {}
@@ -713,7 +769,10 @@ async def trial(
                                                 valid_post["w0"]
                                                 if len(cluster.workers) == 1 and "w0" in valid_post
                                                 else aggregate_worker_telemetry(
-                                                    per_worker_telemetry=valid_post
+                                                    per_worker_telemetry=valid_post,
+                                                    expected_worker_ids=[
+                                                        w.worker_id for w in cluster.workers
+                                                    ],
                                                 )["combined_telemetry"]
                                             )
                                             progress = (
@@ -800,6 +859,7 @@ async def trial(
                     rss_by_worker, rss_series_by_worker = rss_multi.stop(
                         win_start=0.0, win_end=rss_win_end
                     )
+                    sync_rss_snaps = rss_multi.synchronized_snapshots()
                     rss_timeline = rss_multi.timeline()
                     agg_rss = (
                         rss_by_worker["w0"]
@@ -812,6 +872,8 @@ async def trial(
                             },
                             per_worker_rss=rss_by_worker,
                             per_worker_rss_timelines=rss_series_by_worker,
+                            synchronized_rss_snapshots=sync_rss_snaps,
+                            expected_worker_ids=[w.worker_id for w in cluster.workers],
                             win_start=0.0,
                             win_end=rss_win_end,
                         )["cluster_rss"]
@@ -822,6 +884,7 @@ async def trial(
                     rss_timeline = rss_single.timeline()
                     rss_by_worker = None
                     rss_series_by_worker = None
+                    sync_rss_snaps = None
 
                 if cluster is not None and window_tels_by_worker is not None:
                     snap_val = validate_worker_snapshots(
@@ -829,8 +892,22 @@ async def trial(
                         snapshots_by_worker=window_tels_by_worker,
                         expected_accounting_mode=args.mode,
                         expected_config_version=getattr(args, "config_version", "v1"),
+                        expected_reset_seqs=expected_reset_seqs,
+                        stage="window",
+                        require_config_version=True,
                     )
                     worker_val_errors.extend(snap_val["reasons"])
+                    if post_tels_by_worker is not None:
+                        post_val = validate_worker_snapshots(
+                            expected_workers=cluster.expected_roster(),
+                            snapshots_by_worker=post_tels_by_worker,
+                            expected_accounting_mode=args.mode,
+                            expected_config_version=getattr(args, "config_version", "v1"),
+                            expected_reset_seqs=expected_reset_seqs,
+                            stage="post_drain",
+                            require_config_version=True,
+                        )
+                        worker_val_errors.extend(post_val["reasons"])
 
                 report.update(
                     analytics_ms=distribution(analytics),
@@ -853,6 +930,9 @@ async def trial(
                     report["rss_by_worker"] = rss_by_worker
                     report["rss_series_by_worker"] = rss_series_by_worker
                     report["queue_series_by_worker"] = queue_series_by_worker
+                    report["synchronized_rss_snapshots"] = sync_rss_snaps
+                    report["synchronized_queue_snapshots"] = synchronized_queue_snapshots
+                    report["expected_reset_seqs"] = expected_reset_seqs
                     report["warmup_idle_rss_by_worker"] = getattr(
                         args, "_warmup_idle_rss_by_worker", None
                     )
@@ -875,6 +955,7 @@ async def trial(
                                 s_by_w,
                                 expected_workers=cluster.expected_roster(),
                                 expected_accounting_mode=args.mode,
+                                window_ms=seconds * 1000.0,
                             )
                             worker_val_errors.extend(p_val_errs)
                         else:
@@ -975,7 +1056,11 @@ async def trial(
             for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
         }
         points = (
-            [p for p in (samples.get("timeline") or []) if p["elapsed_ms"] <= seconds * 1000]
+            [
+                p
+                for p in (samples.get("timeline") or [])
+                if p.get("phase") != "drain" and p["elapsed_ms"] < seconds * 1000
+            ]
             if isinstance(samples, dict)
             else []
         )
@@ -1016,7 +1101,13 @@ async def trial(
     disk_report = {
         k: v
         for k, v in report.items()
-        if k not in ("rss_series_by_worker", "queue_series_by_worker")
+        if k
+        not in (
+            "rss_series_by_worker",
+            "queue_series_by_worker",
+            "synchronized_rss_snapshots",
+            "synchronized_queue_snapshots",
+        )
     }
     (args.output / f"{prefix}.json").write_text(json.dumps(disk_report, indent=1))
     print(
@@ -1176,7 +1267,7 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                             dict(
                                 settings=settings,
                                 runtime=runtime,
-                                workers=cluster.expected_roster(),
+                                workers_roster=cluster.expected_roster(),
                                 **{
                                     k: (str(v) if isinstance(v, Path) else v)
                                     for k, v in vars(args).items()
@@ -1418,6 +1509,7 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         workers=dep.workers,
         topology=dep.topology,
         config_version=spec.routing.config_version,
+        sample_interval_sec=obs.sample_interval_sec,
         limit=traf.in_flight_limit,
         slo_ms=traf.slo_ms,
         frames=traf.frames,
