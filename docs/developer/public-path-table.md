@@ -47,9 +47,9 @@ Each entry of `deploy/public-paths.json` has four fields:
 
 A gateway path missing from the manifest must never be reachable from the
 internet: FastAPI's `/docs`, `/redoc` and `/openapi.json`, `/health/deep`,
-`/health/ready`, `/health/model-activity`, and every unlisted `/internal`
-route. The console forwards none of them, and an entry that splits off a prefix
-must keep them out too (rules E1 and E7 in the deployment guide).
+`/health/ready`, and every unlisted `/internal` route. The console forwards
+none of them, and an entry that splits off a prefix must keep them out too
+(rules E1 and E7 in the deployment guide).
 
 The console's routing can't read the manifest (route handlers are files,
 `rewrites()` and `redirects()` compile at build time, the middleware's

@@ -41,7 +41,6 @@ from serving.exceptions import (
     KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
-    PreferencesTooLargeError,
     ProjectNotFoundError,
     SelfDeleteRefused,
 )
@@ -374,10 +373,10 @@ _ADMIN_EMAILS_PROMOTION_SQL = f"action = '{ADMIN_EMAILS_PROMOTION}'"
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
-# select these and never the whole document. Its other entries (the prober
-# layout) are the account holder's to fill, and decoding them on every request,
-# and copying them on every cache hit, would put work in proportion to their
-# size on the event loop each time.
+# select these and never the whole document. An older version let the account
+# holder fill other entries, and decoding them on every request, and copying
+# them on every cache hit, would put work in proportion to their size on the
+# event loop each time.
 _REQUEST_PREFERENCE_KEYS = ("disabled_models", "locale")
 _USER_ROW_PREFERENCES = _preferences_subset("preferences", *_REQUEST_PREFERENCE_KEYS)
 #: With the list of the member's organization (``om``, the membership that
@@ -432,14 +431,13 @@ _USER_SELECT = ", ".join(
 _USER_TAGS_JOIN = user_tags_join("users.id")
 
 # A stored preferences document this large (its stored size, which reading
-# costs nothing) is one written before writes were bounded; a whole-document
-# read takes the request entries alone from it. Far above
-# USER_PREFERENCES_MAX_BYTES, so an administrator's entries added to a full
-# document never push it over.
+# costs nothing) is one an older version wrote; a whole-document read takes the
+# request entries alone from it. Far above USER_PREFERENCES_MAX_BYTES, so an
+# ordinary document never reaches it.
 _PREFERENCES_READ_MAX_BYTES = 4 * USER_PREFERENCES_MAX_BYTES
 
 # The preferences column as a JSON object, whatever an older row holds there
-# (SQL NULL, or a JSON scalar), so a key can be set on it or removed from it.
+# (SQL NULL, or a JSON scalar), so a key can be set on it.
 _PREFERENCES_OBJECT = (
     "(CASE WHEN jsonb_typeof(preferences) = 'object' THEN preferences ELSE '{}'::jsonb END)"
 )
@@ -4657,47 +4655,16 @@ class PostgresOperationalStore(
         coerced = _coerce_user_row(row)
         return coerced["preferences"] if coerced else {}
 
-    async def set_user_preference(
-        self, user_id: str, key: str, value: Any, *, max_total_bytes: int | None = None
-    ) -> bool:
-        """Set one preference key in place, leaving every other key as it is.
-
-        The size bound is in the UPDATE's WHERE, so it is measured on the
-        document as it is when the write lands, other keys' concurrent writes
-        included.
-        """
-        updated = f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true)"
+    async def set_user_preference(self, user_id: str, key: str, value: Any) -> bool:
+        """Set one preference key in place, leaving every other key as it is."""
         async with self._pool.acquire() as conn:
-            if max_total_bytes is None:
-                status = await conn.execute(
-                    f"UPDATE users SET preferences = {updated} WHERE id = $1",
-                    user_id,
-                    key,
-                    json.dumps(value),
-                )
-                return status == "UPDATE 1"
-            written = await conn.fetchval(
-                f"UPDATE users SET preferences = {updated} "
-                f"WHERE id = $1 AND octet_length({updated}::text) <= $4 RETURNING true",
+            status = await conn.execute(
+                f"UPDATE users SET preferences = "
+                f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true) "
+                "WHERE id = $1",
                 user_id,
                 key,
                 json.dumps(value),
-                max_total_bytes,
-            )
-            if written:
-                return True
-            exists = await conn.fetchval("SELECT true FROM users WHERE id = $1", user_id)
-        if exists:
-            raise PreferencesTooLargeError(max_total_bytes)
-        return False
-
-    async def delete_user_preference(self, user_id: str, key: str) -> bool:
-        """Remove one preference key in place, leaving every other key as it is."""
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(
-                f"UPDATE users SET preferences = {_PREFERENCES_OBJECT} - $2::text WHERE id = $1",
-                user_id,
-                key,
             )
         return status == "UPDATE 1"
 

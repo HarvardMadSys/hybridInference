@@ -66,10 +66,11 @@ Row = dict[str, Any]
 """Generic row type returned by store methods (column-name → value)."""
 
 USER_PREFERENCES_MAX_BYTES = 16 * 1024
-"""The most an account holder's own writes may leave in their preferences, as JSON text.
+"""More than an account's preferences take today, as JSON text.
 
-Their saved prober layout, the largest entry, comes to a few KiB even listing
-every model of a deployment of dozens; the language choice is under 100 bytes.
+The models an administrator disabled for the account, the largest entry, come
+to a few KiB even listing every model of a deployment of dozens; the language
+choice is under 100 bytes.
 """
 
 ADMIN_EMAILS_PROMOTION = "admin_emails.promote"
@@ -2472,10 +2473,9 @@ class OperationalStore(ABC):
         """Return the preferences JSONB column for *user_id*, parsed as dict.
 
         A document stored far over :data:`USER_PREFERENCES_MAX_BYTES`, which
-        only a write made before that bound existed can have left, reads as
-        just the entries ``get_user_by_id`` carries: decoding it must not cost
-        more than a bounded one, and the account holder's next save of the
-        oversized entry replaces it.
+        only an older version can have written, reads as just the entries
+        ``get_user_by_id`` carries: decoding it must not cost more than an
+        ordinary one.
         """
 
     # Preferences are written one key at a time, in the database. A whole-column
@@ -2483,23 +2483,8 @@ class OperationalStore(ABC):
     # different key in between, so there is deliberately no such method.
 
     @abstractmethod
-    async def set_user_preference(
-        self, user_id: str, key: str, value: Any, *, max_total_bytes: int | None = None
-    ) -> bool:
-        """Set one preference key atomically; return False when there is no such user.
-
-        With *max_total_bytes*, the write is refused, leaving the row as it
-        was, when the account's whole preferences document would come out
-        larger than that as JSON text: it raises
-        :class:`~serving.exceptions.PreferencesTooLargeError`. Pass it for a
-        value the account holder chose (:data:`USER_PREFERENCES_MAX_BYTES`).
-        An administrator's write passes none, so an account holder cannot
-        block one by filling their own document.
-        """
-
-    @abstractmethod
-    async def delete_user_preference(self, user_id: str, key: str) -> bool:
-        """Remove one preference key atomically; return False when there is no such user."""
+    async def set_user_preference(self, user_id: str, key: str, value: Any) -> bool:
+        """Set one preference key atomically; return False when there is no such user."""
 
     @abstractmethod
     async def set_user_preference_if_newer(
@@ -3495,14 +3480,6 @@ class LogStore(ABC):
         """
 
     # -- analytics -----------------------------------------------------------
-
-    @abstractmethod
-    async def get_model_activity(self, window_minutes: int = 10) -> dict[str, Any]:
-        """Aggregate recent real-user traffic per (model_id, provider).
-
-        Returns dict keyed by ``"model_id::provider"`` with per-route stats.
-        Synthetic probes (``user_id IS NULL``) are excluded.
-        """
 
     @abstractmethod
     async def get_routewise_bootstrap_rows(

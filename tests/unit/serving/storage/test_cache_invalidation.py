@@ -28,7 +28,6 @@ def inner() -> MagicMock:
     store.get_user_by_id = AsyncMock()
     store.get_user_preferences = AsyncMock(return_value={})
     store.set_user_preference = AsyncMock(return_value=True)
-    store.delete_user_preference = AsyncMock(return_value=True)
     store.set_user_preference_if_newer = AsyncMock(return_value={})
     store.revoke_key = AsyncMock()
     store.update_user_fields = AsyncMock()
