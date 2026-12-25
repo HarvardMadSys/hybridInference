@@ -532,6 +532,7 @@ class ExperimentRunner:
             return fork
 
         dispatch: EngineDispatch | MessagesTarget | None = None
+        pair_opened = False
         try:
             dispatch = (
                 MessagesTarget(
@@ -568,40 +569,49 @@ class ExperimentRunner:
             services = shadow_services(
                 self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
             )
+            if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
+                dispatch.release()
+                self._in_flight.release(experiment.experiment_id, plan.target_key)
+                self.counts["registry_full"] += 1
+                return None
+            pair_opened = True
+            self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
+            job = _Shadow(
+                experiment=experiment,
+                key=shadow_id,
+                sample=sample,
+                target_key=plan.target_key,
+                request=request,
+                services=services,
+                dispatch=dispatch,
+                captured_at=time.monotonic(),
+                keep_text=keep_text,
+            )
+            context = shadow_context(
+                experiment_id=experiment.experiment_id,
+                shadow_request_id=shadow_id,
+                role=features.role,
+                priority=priority,
+                primary_context=req_ctx.get() or {},
+            )
+            loop = asyncio.get_running_loop()
+            coro = self._run(job)
+            try:
+                task = loop.create_task(
+                    coro, name=f"experiment:{experiment.experiment_id}", context=context
+                )
+            except BaseException:
+                coro.close()
+                raise
         except BaseException:
+            if pair_opened:
+                self._pairs.discard(shadow_id)
             if dispatch is not None:
                 dispatch.release()
             elif target_lease is not None:
                 target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
-        if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
-            dispatch.release()
-            self._in_flight.release(experiment.experiment_id, plan.target_key)
-            self.counts["registry_full"] += 1
-            return None
-        self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
-        job = _Shadow(
-            experiment=experiment,
-            key=shadow_id,
-            sample=sample,
-            target_key=plan.target_key,
-            request=request,
-            services=services,
-            dispatch=dispatch,
-            captured_at=time.monotonic(),
-            keep_text=keep_text,
-        )
-        context = shadow_context(
-            experiment_id=experiment.experiment_id,
-            shadow_request_id=shadow_id,
-            role=features.role,
-            priority=priority,
-            primary_context=req_ctx.get() or {},
-        )
-        task = asyncio.get_running_loop().create_task(
-            self._run(job), name=f"experiment:{experiment.experiment_id}", context=context
-        )
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1

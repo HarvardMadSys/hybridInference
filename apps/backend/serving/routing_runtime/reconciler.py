@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any
 
 from routing.dependencies import RouterBuildDependencies
@@ -50,7 +51,13 @@ from .provider_specs import (
     warn_of_custom_providers_under_reserved_names,
 )
 from .refresh import model_router_transition_lock, reload_effective_route_resolvers
-from .seeding import CatalogModelSeed, ensure_catalog_seed, seed_from_services
+from .seeding import (
+    CatalogModelInput,
+    CatalogModelSeed,
+    ensure_catalog_seed,
+    seed_from_catalog_inputs,
+    seed_from_services,
+)
 from .snapshot import (
     PROVIDERS_SCOPE,
     ROUTEWISE_DEFAULTS_SCOPE,
@@ -58,6 +65,12 @@ from .snapshot import (
     SnapshotStamp,
     _read_scope,
     model_required_role_setting_key,
+)
+from .view import (
+    CatalogModelBaselineView,
+    CatalogRouteBaselineView,
+    ReadOnlyRoutingSnapshot,
+    build_catalog_baseline_view,
 )
 
 logger = get_logger(__name__)
@@ -76,6 +89,7 @@ class RoutingReconciler:
         *,
         live_table: LiveRoutingTable | None = None,
         adapter_factory: Callable[[str, dict[str, Any]], Any] = _make_adapter,
+        catalog_inputs: Sequence[CatalogModelInput] | None = None,
         seed: bool = True,
     ) -> None:
         """Bind *services* to a single ``LiveRoutingTable`` and seed initial catalog routes."""
@@ -106,6 +120,18 @@ class RoutingReconciler:
                 )
         self._catalog_seeds: dict[str, CatalogModelSeed] = {}
         self._alias_to_catalog: dict[str, str] = {}
+        self._explicit_catalog_inputs: dict[str, CatalogModelInput] | None = None
+        self._explicit_alias_to_catalog: dict[str, str] = {}
+        if catalog_inputs is not None:
+            self._explicit_catalog_inputs = {}
+            for item in catalog_inputs:
+                self._explicit_catalog_inputs[item.model_id] = item
+                for alias in item.aliases:
+                    if alias != item.model_id:
+                        self._explicit_alias_to_catalog[alias] = item.model_id
+        self._retired_catalog_models: set[str] = set()
+        self._retired_catalog_aliases: set[str] = set()
+        self._initial_seed_completed: bool = False
         self._bound_db_keys_lock = threading.Lock()
         self._bound_db_keys_cache: tuple[str, int, frozenset[str]] | None = None
         if seed:
@@ -131,18 +157,97 @@ class RoutingReconciler:
         """Return immutable catalog boot seeds keyed by canonical model id."""
         return self._catalog_seeds
 
+    def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
+        """Return an adapter-free immutable snapshot of live bundles and catalog baselines."""
+        return self.live_table.readonly_snapshot(catalog_seeds=dict(self._catalog_seeds))
+
+    def catalog_baseline_views(self) -> Mapping[str, CatalogModelBaselineView]:
+        """Return adapter-free immutable catalog baseline views keyed by canonical model id."""
+        return MappingProxyType(
+            {
+                mid: build_catalog_baseline_view(seed)
+                for mid, seed in list(self._catalog_seeds.items())
+            }
+        )
+
+    def catalog_route_baseline(
+        self, model_id: str, route_id: str
+    ) -> CatalogRouteBaselineView | None:
+        """Return the immutable boot baseline view for one catalog route, if present."""
+        seed = self._catalog_seeds.get(model_id)
+        if seed is None:
+            return None
+        model_view = build_catalog_baseline_view(seed)
+        for route_view in model_view.routes:
+            if route_view.route_id == route_id:
+                return route_view
+        return None
+
+    def known_canonical_models(self) -> set[str]:
+        """Return all published, seeded, and unretired explicit-catalog canonical model ids."""
+        known = set(self.live_table.all_bundles()) | set(self._catalog_seeds)
+        if self._explicit_catalog_inputs is not None:
+            for mid in self._explicit_catalog_inputs:
+                if mid not in self._retired_catalog_models and not self.live_table.is_model_retired(
+                    mid
+                ):
+                    known.add(mid)
+        return known
+
     def seed_from_services(self) -> None:
         """Capture initial boot catalog routes and publish boot bundles into ``LiveRoutingTable``."""
+        self._initial_seed_completed = True
+        if self._explicit_catalog_inputs is not None:
+            shared_router = getattr(self.services, "router", None)
+            seed_from_catalog_inputs(
+                list(self._explicit_catalog_inputs.values()),
+                shared_router=shared_router if isinstance(shared_router, FixedRouter) else None,
+                live_table=self.live_table,
+                security_gate=self.security_gate,
+                catalog_seeds=self._catalog_seeds,
+                alias_to_catalog=self._alias_to_catalog,
+                retired_models=self._retired_catalog_models,
+                retired_aliases=self._retired_catalog_aliases,
+            )
+            return
         seed_from_services(
             self.services,
             live_table=self.live_table,
             security_gate=self.security_gate,
             catalog_seeds=self._catalog_seeds,
             alias_to_catalog=self._alias_to_catalog,
+            retired_models=self._retired_catalog_models,
+            retired_aliases=self._retired_catalog_aliases,
         )
 
     def _ensure_catalog_seed(self, model_id: str) -> None:
-        """Capture an unseeded catalog route on ``services.router`` lazily before reconciling."""
+        """Capture an unseeded catalog route lazily from explicit inputs or legacy services."""
+        if self._explicit_catalog_inputs is not None:
+            canonical = self._explicit_alias_to_catalog.get(model_id, model_id)
+            if (
+                canonical in self._catalog_seeds
+                or canonical in self._retired_catalog_models
+                or model_id in self._retired_catalog_aliases
+                or self.live_table.resolve(canonical) is not None
+                or self.live_table.is_model_retired(canonical)
+                or self.security_gate.is_model_retired(canonical)
+            ):
+                return
+            item = self._explicit_catalog_inputs.get(canonical)
+            if item is None:
+                return
+            shared_router = getattr(self.services, "router", None)
+            seed_from_catalog_inputs(
+                (item,),
+                shared_router=shared_router if isinstance(shared_router, FixedRouter) else None,
+                live_table=self.live_table,
+                security_gate=self.security_gate,
+                catalog_seeds=self._catalog_seeds,
+                alias_to_catalog=self._alias_to_catalog,
+                retired_models=self._retired_catalog_models,
+                retired_aliases=self._retired_catalog_aliases,
+            )
+            return
         ensure_catalog_seed(
             self.services,
             model_id,
@@ -150,6 +255,8 @@ class RoutingReconciler:
             security_gate=self.security_gate,
             catalog_seeds=self._catalog_seeds,
             alias_to_catalog=self._alias_to_catalog,
+            retired_models=self._retired_catalog_models,
+            retired_aliases=self._retired_catalog_aliases,
         )
 
     def canonical_model_id(self, model_id: str) -> str:
@@ -482,23 +589,48 @@ class RoutingReconciler:
         ``dynamic_keys``, and optionally schedules authoritative recovery via
         ``services.routing_retry_models``.
         """
-        canonical_id = self.canonical_model_id(model_id)
+        if (
+            model_id in self._retired_catalog_models
+            or model_id in self._retired_catalog_aliases
+            or self.live_table.is_model_retired(model_id)
+        ):
+            canonical_id = self._alias_to_catalog.get(
+                model_id, self.live_table.canonical_model_id(model_id)
+            )
+        else:
+            canonical_id = self.canonical_model_id(model_id)
         seed = (
             self._catalog_seeds.pop(canonical_id, None)
             if drop_catalog_seed
             else self._catalog_seeds.get(canonical_id)
         )
+        explicit_item = (
+            self._explicit_catalog_inputs.pop(canonical_id, None)
+            if (drop_catalog_seed and self._explicit_catalog_inputs is not None)
+            else None
+        )
         prior_bundle = self.live_table.resolve(canonical_id)
-        aliases = (
-            prior_bundle.aliases
-            if prior_bundle is not None
-            else (seed.aliases if seed is not None else ())
+        aliases = tuple(
+            dict.fromkeys(
+                (
+                    *(prior_bundle.aliases if prior_bundle is not None else ()),
+                    *(seed.aliases if seed is not None else ()),
+                    *(explicit_item.aliases if explicit_item is not None else ()),
+                )
+            )
         )
         if drop_catalog_seed:
+            self._retired_catalog_models.add(canonical_id)
             for alias in aliases:
                 self._alias_to_catalog.pop(alias, None)
+                self._explicit_alias_to_catalog.pop(alias, None)
+                self._retired_catalog_aliases.add(alias)
             if seed is not None:
                 self.live_table.unregister_baseline_adapters([s.adapter for s in seed.routes])
+            elif explicit_item is not None and explicit_item.baseline_entries:
+                self.live_table.unregister_baseline_adapters(
+                    [adapter for adapter, _w, _eid in explicit_item.baseline_entries]
+                )
             registry = getattr(self.services, "model_router_registry", None)
             if registry is not None and hasattr(registry, "unregister_model"):
                 registry.unregister_model(canonical_id)
@@ -821,7 +953,12 @@ class RoutingReconciler:
                 registry_for_pre = getattr(self.services, "model_router_registry", None)
                 pre_existing_managed = (
                     registry_for_pre.get_cached_router(canonical_id)
-                    if (previous_bundle is None and registry_for_pre is not None)
+                    if (
+                        previous_bundle is None
+                        and registry_for_pre is not None
+                        and self.live_table.model_generation(canonical_id) == 0
+                        and not self.live_table.is_model_retired(canonical_id)
+                    )
                     else None
                 )
                 if bundle is None:
@@ -1023,7 +1160,7 @@ class RoutingReconciler:
         if operational is None:
             return set()
 
-        if not self._catalog_seeds:
+        if not self._catalog_seeds and not self._initial_seed_completed:
             self.seed_from_services()
 
         failed: set[str] = set()

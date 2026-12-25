@@ -1201,11 +1201,18 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
         "list_settings",
     ):
         setattr(store, name, AsyncMock(return_value=[]))
+
+    async def _register_boot_catalog(router, **_kwargs):
+        router.register_route(
+            "m", [(_RouteAdapter("m:first-api"), 1.0), (_RouteAdapter("m:deleted-api"), 1.0)]
+        )
+        return {}, [ModelRegistrationInfo(model_id="m")]
+
     with (
         patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
         patch(
             "serving.servers.bootstrap._init_router_and_models",
-            new=AsyncMock(return_value=({}, [])),
+            new=_register_boot_catalog,
         ),
         patch("serving.servers.bootstrap._apply_routing_manager", return_value=None),
         patch("serving.servers.bootstrap.PostgresOperationalStore", return_value=AsyncMock()),
@@ -1229,9 +1236,6 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     # The pool of this boot is a stub, so the routes are read from a store with rows.
     with_empty_routing_reads(store)
     app_config.attach(RoutingConfigStore(store, catalog_models=["m"]))
-    services.router.register_route(
-        "m", [(_RouteAdapter("m:first-api"), 1.0), (_RouteAdapter("m:deleted-api"), 1.0)]
-    )
     deleted = {"model_id": "m", "route_id": "m:deleted-api", "disabled": False, "removed": True}
     store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
     store.list_provider_route_states_for_model = AsyncMock(return_value=[deleted])
@@ -1240,6 +1244,10 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     assert services.routing_sync.late_route_removals is None
 
     assert [entry[2] for entry in services.router.routes["m"].raw_adapters] == ["m:first-api"]
+    assert [
+        ep.endpoint_id
+        for ep in services.routing_reconciler.readonly_snapshot().models["m"].endpoints
+    ] == ["m:first-api"]
     await bootstrap.shutdown(services)
 
 

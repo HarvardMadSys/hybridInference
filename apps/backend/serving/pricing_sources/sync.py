@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
@@ -23,6 +23,9 @@ from serving.pricing_sources.deepseek import (
     parse_holiday_calendar,
 )
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
 
 logger = get_logger(__name__)
 
@@ -43,18 +46,38 @@ class CalendarNotPublished(ValueError):
     """The optional next-year calendar is not yet published."""
 
 
-def configured_source_models(router: Any, embeddings: Mapping[str, Any] | None) -> set[str]:
+def configured_source_models(
+    router: Any,
+    embeddings: Mapping[str, Any] | None = None,
+    *,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
+) -> set[str]:
     """Find opted-in sources on registered chat and embedding endpoints."""
     models: set[str] = set()
 
-    def collect(adapter: Any) -> None:
-        source = getattr(getattr(adapter, "config", None), "pricing_source", None)
+    def collect_config(cfg: Any) -> None:
+        source = getattr(cfg, "pricing_source", None)
         if isinstance(source, Mapping) and source.get("provider") == "deepseek":
             models.add(source["model"])
+
+    if routing_snapshot is not None:
+        for view in routing_snapshot.models.values():
+            if view.model_type == "embedding":
+                for cfg in view.embedding_backend_configs:
+                    collect_config(cfg)
+            else:
+                for ep in view.active_endpoints:
+                    collect_config(ep.config)
+        return models
+
+    def collect(adapter: Any) -> None:
+        collect_config(getattr(adapter, "config", None))
         for child in getattr(adapter, "_adapters", ()):
             collect(child)
 
     for route in router.routes.values():
+        if not getattr(route, "published", True):
+            continue
         for entry in route.adapters:
             collect(entry[0])
     for adapter in (embeddings or {}).values():

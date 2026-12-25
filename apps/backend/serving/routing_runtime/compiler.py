@@ -97,6 +97,7 @@ from .specs import (
     validate_route_for_strategy,
     validate_route_limits,
 )
+from .view import RemovedRouteRecord
 
 if TYPE_CHECKING:
     from routing.offload import OffloadPolicy
@@ -341,6 +342,11 @@ def _existing_adapters_by_route_and_fp(
             if ep.fingerprint:
                 by_fp[ep.fingerprint] = ep.adapter
     else:
+        if (
+            live_table.is_model_retired(canonical_id)
+            or live_table.model_generation(canonical_id) > 0
+        ):
+            return live_by_route, by_fp
         shared_router = getattr(services, "router", None)
         route = (
             shared_router.routes.get(canonical_id)
@@ -351,6 +357,8 @@ def _existing_adapters_by_route_and_fp(
             for adapter, w, ep_id in route.raw_adapters or [
                 (a, wt, endpoint_id_for_adapter(a)) for a, wt in route.adapters
             ]:
+                if getattr(adapter, "_routing_runtime_closed", False) is True:
+                    continue
                 rid = route_id_for_adapter(adapter) or ep_id
                 live_by_route[rid] = (adapter, float(w), ep_id)
                 meta = getattr(adapter.config, "route_metadata", None) or {}
@@ -1136,12 +1144,43 @@ async def _compile_nimbus_engine_entries(
     return local_unresolved
 
 
+def _removed_record_from_entry(
+    rid: str,
+    adapter: Any,
+    weight: float,
+    endpoint_id: str,
+    *,
+    origin: str = "catalog",
+) -> RemovedRouteRecord:
+    cfg = adapter.config
+    meta = getattr(cfg, "route_metadata", None) or {}
+    upstream = str(meta.get("upstream_provider") or getattr(cfg, "provider", "openai_compat"))
+    return RemovedRouteRecord(
+        route_id=rid,
+        endpoint_id=endpoint_id,
+        weight=float(weight),
+        origin=origin,
+        upstream_provider=upstream,
+        route_provider=str(meta.get("route_provider") or upstream),
+        key_provider=str(meta.get("key_provider") or upstream),
+        base_url=str(getattr(cfg, "base_url", "")),
+        provider_model_id=str(getattr(cfg, "provider_model_id", None) or cfg.id),
+        deployment_type=str(getattr(cfg, "deployment_type", "provider_api")),
+    )
+
+
 def _assemble_bundle_route(
     ctx: _CompileContext,
     ordered_endpoints: Sequence[CompiledEndpoint],
     *,
     nimbus_local_pending: bool,
-) -> tuple[FixedRouter, RouteConfig, Any | None, list[tuple[Any, float, str]]]:
+) -> tuple[
+    FixedRouter,
+    RouteConfig,
+    Any | None,
+    list[tuple[Any, float, str]],
+    dict[str, RemovedRouteRecord],
+]:
     shared_router = getattr(ctx.services, "router", None)
     is_fixed_shared = isinstance(shared_router, FixedRouter)
     bundle_table = FixedRouter(
@@ -1230,14 +1269,71 @@ def _assemble_bundle_route(
     route_cfg.nimbus_local_pending = nimbus_local_pending
     route_cfg._catalog_or_runtime_baseline_role = ctx.required_role
     setattr(route_cfg, CAPABILITY_OVERRIDES_ATTR, ctx.cap_overrides)
+    live_rids = {ep.spec.route_id for ep in ordered_endpoints}
+    catalog_seed_rids = {s.route_id for s in ctx.seed.routes} if ctx.seed is not None else set()
     prior_bundle = ctx.live_table.resolve(ctx.model_id)
+    removed_routes: dict[str, RemovedRouteRecord] = {}
+    if prior_bundle is not None:
+        for rid, rec in prior_bundle.removed_routes.items():
+            st = ctx.snapshot.route_states.get((ctx.model_id, rid))
+            if (
+                rid not in live_rids
+                and st is not None
+                and st.removed
+                and (not catalog_seed_rids or rid in catalog_seed_rids)
+            ):
+                removed_routes[rid] = rec
+        for prior_ep in prior_bundle.endpoints:
+            rid = prior_ep.spec.route_id
+            if rid in live_rids or rid in removed_routes:
+                continue
+            st = ctx.snapshot.route_states.get((ctx.model_id, rid))
+            if st is not None and st.removed:
+                removed_routes[rid] = RemovedRouteRecord(
+                    route_id=rid,
+                    endpoint_id=prior_ep.spec.endpoint_id,
+                    weight=float(prior_ep.spec.weight),
+                    origin=prior_ep.spec.origin,
+                    upstream_provider=prior_ep.spec.upstream_provider,
+                    route_provider=prior_ep.spec.route_provider,
+                    key_provider=prior_ep.spec.key_provider,
+                    base_url=prior_ep.spec.base_url,
+                    provider_model_id=prior_ep.spec.provider_model_id,
+                    deployment_type=prior_ep.spec.deployment_type,
+                )
+    if ctx.seed is not None:
+        for r_seed in ctx.seed.routes:
+            rid = r_seed.route_id
+            if rid in live_rids or rid in removed_routes:
+                continue
+            st = ctx.snapshot.route_states.get((ctx.model_id, rid))
+            if st is not None and st.removed:
+                removed_routes[rid] = _removed_record_from_entry(
+                    rid,
+                    r_seed.adapter,
+                    r_seed.yaml_weight,
+                    r_seed.endpoint_id,
+                    origin="catalog",
+                )
     if prior_bundle is not None:
         prior_removed = getattr(prior_bundle.route, REMOVED_ENTRIES_ATTR, None)
         if isinstance(prior_removed, dict) and prior_removed:
-            live_rids = {ep.spec.route_id for ep in ordered_endpoints}
-            kept_removed = {rid: ent for rid, ent in prior_removed.items() if rid not in live_rids}
+            kept_removed = {
+                rid: ent
+                for rid, ent in prior_removed.items()
+                if rid not in live_rids
+                and (
+                    (st := ctx.snapshot.route_states.get((ctx.model_id, rid))) is not None
+                    and st.removed
+                )
+            }
             if kept_removed:
                 setattr(route_cfg, REMOVED_ENTRIES_ATTR, kept_removed)
+                for rid, ent in kept_removed.items():
+                    if rid not in removed_routes and isinstance(ent, tuple) and len(ent) == 3:
+                        removed_routes[rid] = _removed_record_from_entry(
+                            rid, ent[0], float(ent[1]), str(ent[2]), origin="catalog"
+                        )
     if ctx.seed is not None:
         setattr(
             route_cfg,
@@ -1246,7 +1342,7 @@ def _assemble_bundle_route(
         )
     else:
         setattr(route_cfg, BASELINE_ENTRIES_ATTR, [])
-    return bundle_table, route_cfg, embedding_adapter, raw_triples
+    return bundle_table, route_cfg, embedding_adapter, raw_triples, removed_routes
 
 
 def _build_strategy_router_offline(
@@ -1345,7 +1441,12 @@ def _build_strategy_router_offline(
         )
 
     existing_rw_state = ctx.live_table.routewise_state_for(ctx.model_id)
-    if existing_rw_state is None and registry is not None:
+    if (
+        existing_rw_state is None
+        and registry is not None
+        and ctx.live_table.model_generation(ctx.model_id) == 0
+        and not ctx.live_table.is_model_retired(ctx.model_id)
+    ):
         cached_rw = routewise_router_for(registry.get_cached_router(ctx.model_id))
         if cached_rw is not None and getattr(cached_rw, "runtime_state", None) is not None:
             existing_rw_state = cached_rw.runtime_state
@@ -1659,10 +1760,12 @@ async def _compile_candidate_bundle_inner(
         )
     )
 
-    bundle_table, route_cfg, embedding_adapter, raw_triples = _assemble_bundle_route(
-        ctx,
-        ordered_endpoints,
-        nimbus_local_pending=nimbus_local_pending,
+    bundle_table, route_cfg, embedding_adapter, raw_triples, removed_routes = (
+        _assemble_bundle_route(
+            ctx,
+            ordered_endpoints,
+            nimbus_local_pending=nimbus_local_pending,
+        )
     )
 
     effective_required_role = (
@@ -1734,6 +1837,7 @@ async def _compile_candidate_bundle_inner(
         embedding_adapter=embedding_adapter,
         nimbus_params=ctx.registry_nimbus_params,
         capability_overrides=ctx.cap_overrides,
+        removed_routes=removed_routes,
         nimbus_local_pending=nimbus_local_pending,
     )
     all_unresolved = [*ctx.unresolved, *local_unresolved]

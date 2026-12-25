@@ -13,13 +13,19 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.dependencies import RouterBuildDependencies
 from routing.endpoint_health import EndpointHealthRegistry
+from routing.endpoints import endpoint_id_for_adapter
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter
 from serving.config import nimbus_routes, revisions
 from serving.reserved_models import KEY_APPLICATION_KEY
 from serving.routing_runtime import checkout as runtime_checkout
-from serving.routing_runtime.bundle import LiveRoutingTable
+from serving.routing_runtime.bundle import (
+    BASELINE_ENTRIES_ATTR,
+    CAPABILITY_OVERRIDES_ATTR,
+    REMOVED_ENTRIES_ATTR,
+    LiveRoutingTable,
+)
 from serving.routing_runtime.fence import RoutingSecurityGate
 from serving.routing_runtime.reconciler import RoutingReconciler
 from serving.routing_runtime.snapshot import (
@@ -27,6 +33,7 @@ from serving.routing_runtime.snapshot import (
     ROUTEWISE_DEFAULTS_SCOPE,
     RoutingModelSnapshot,
     SnapshotStamp,
+    thaw_value,
 )
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
@@ -40,6 +47,7 @@ if TYPE_CHECKING:
 
     import pytest
 
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
     from serving.stream import StreamChunk
 
 MODEL_ID = "qwen3-concurrency"
@@ -421,12 +429,16 @@ def bind_versioned_reconciler(
     db: InMemoryVersionedRoutingDB,
     *,
     adapter_factory: Any,
+    catalog_inputs: Any | None = None,
+    seed: bool = True,
 ) -> RoutingReconciler:
     """Attach a ``RoutingReconciler`` whose snapshots and stamp checks read from *db*."""
     reconciler = RoutingReconciler(
         services,
         live_table=services.live_routing_table,
         adapter_factory=adapter_factory,
+        catalog_inputs=catalog_inputs,
+        seed=seed,
     )
 
     async def read_snapshot(
@@ -668,3 +680,135 @@ async def completions_client(
         base_url="http://test",
     ) as client:
         yield client
+
+
+def _leaf_embedding_configs(adapter: Any) -> list[Any]:
+    children = getattr(adapter, "_adapters", None) or getattr(adapter, "backends", None)
+    if children:
+        out: list[Any] = []
+        for child in children:
+            out.extend(_leaf_embedding_configs(child))
+        return out
+    cfg = getattr(adapter, "config", None)
+    return [cfg] if cfg is not None else []
+
+
+def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnlyRoutingSnapshot:
+    """Assert steady-state parity between ``ReadOnlyRoutingSnapshot`` and legacy mirrors.
+
+    Intended strictly for test-only same-version verification while PR 5a keeps
+    legacy mirror writes intact. Also verifies that the read-only snapshot never
+    exposes executable adapters or upstream credentials.
+    """
+    reconciler = services.routing_reconciler
+    live_table = services.live_routing_table
+    snapshot = reconciler.readonly_snapshot()
+
+    assert snapshot.disabled_providers == live_table.security_gate.disabled_providers
+
+    # 1. Adapter-free and secret-free structural invariants.
+    for view in snapshot.models.values():
+        assert not hasattr(view, "router")
+        assert not hasattr(view, "route_table")
+        assert not hasattr(view, "embedding_adapter")
+        for ep in (*view.endpoints, *view.active_endpoints, *view.eligible_endpoints):
+            assert not hasattr(ep, "adapter")
+            assert ep.config.api_key is None
+            assert ep.config.api_keys is None
+            assert not ep.config.extra_headers
+        for cfg in view.embedding_backend_configs:
+            assert cfg.api_key is None
+            assert cfg.api_keys is None
+            assert not cfg.extra_headers
+        for removed_rec in view.removed_routes.values():
+            assert not hasattr(removed_rec, "adapter")
+    for baseline in snapshot.catalog_baselines.values():
+        for route_base in baseline.routes:
+            assert not hasattr(route_base, "adapter")
+            assert route_base.config.api_key is None
+            assert route_base.config.api_keys is None
+            assert not route_base.config.extra_headers
+
+    # 2. Chat / completion parity with services.router.routes and ModelRouterRegistry.
+    chat_map = dict(snapshot.chat_entries())
+    published_chat_routes = {
+        k: r for k, r in services.router.routes.items() if getattr(r, "published", True)
+    }
+    assert set(chat_map) == set(published_chat_routes)
+    registry = services.model_router_registry
+    for key, view in chat_map.items():
+        route = services.router.routes[key]
+        bundle = live_table.resolve(view.model_id)
+        assert bundle is not None
+        assert view.model_id == route.canonical_model_id
+        assert view.admin_only == bool(route.admin_only)
+        expected_declared = route.required_role or ("admin" if route.admin_only else "free")
+        assert view.declared_required_role == expected_declared
+        assert view.effective_required_role == live_table.effective_required_role_for_bundle(bundle)
+        if view.stamp.epoch == "boot":
+            assert view.effective_required_role is None
+        if registry is not None:
+            assert view.strategy == registry.get_router_name(view.model_id)
+        raw_expected = [
+            (eid, float(w))
+            for _a, w, eid in (
+                route.raw_adapters
+                or [(a, wt, endpoint_id_for_adapter(a)) for a, wt in route.adapters]
+            )
+        ]
+        assert [(ep.endpoint_id, ep.configured_weight) for ep in view.endpoints] == raw_expected
+        active_expected = [(endpoint_id_for_adapter(a), float(w)) for a, w in route.adapters]
+        assert [
+            (ep.endpoint_id, ep.configured_weight) for ep in view.active_endpoints
+        ] == active_expected
+        eligible_expected = (
+            []
+            if view.transition_blocked
+            else [
+                endpoint_id_for_adapter(a)
+                for a, _w in bundle.route_table.eligible_adapters(view.model_id)
+            ]
+        )
+        assert [ep.endpoint_id for ep in view.eligible_endpoints] == eligible_expected
+        assert thaw_value(view.capability_overrides) == dict(
+            getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}
+        )
+        mirror_baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
+        if view.origin == "catalog":
+            assert view.model_id in snapshot.catalog_baselines
+            base_view = snapshot.catalog_baselines[view.model_id]
+            assert [(r.endpoint_id, r.yaml_weight) for r in base_view.routes] == [
+                (eid, float(w)) for _a, w, eid in (mirror_baseline or [])
+            ]
+        else:
+            assert view.model_id not in snapshot.catalog_baselines
+            assert mirror_baseline == []
+        mirror_removed = getattr(route, REMOVED_ENTRIES_ATTR, None) or {}
+        assert set(mirror_removed) <= set(view.removed_routes)
+
+    # 3. Embedding parity with services.router.embedding_routes and services.embedding_adapters.
+    emb_map = dict(snapshot.embedding_entries())
+    published_emb_routes = {
+        k: r for k, r in services.router.embedding_routes.items() if getattr(r, "published", True)
+    }
+    assert set(emb_map) == set(published_emb_routes)
+    emb_adapters = services.embedding_adapters
+    if emb_adapters is not None:
+        published_emb_adapters = {
+            k: v for k, v in emb_adapters.items() if k in published_emb_routes
+        }
+        assert set(emb_map) == set(published_emb_adapters)
+    for key, view in emb_map.items():
+        route = services.router.embedding_routes[key]
+        assert view.model_id == route.canonical_model_id
+        assert view.has_embedding_adapter is True
+        assert [(ep.endpoint_id, ep.configured_weight) for ep in view.active_endpoints] == [
+            (endpoint_id_for_adapter(a), float(w)) for a, w in route.adapters
+        ]
+        if emb_adapters is not None and key in emb_adapters:
+            expected_cfgs = _leaf_embedding_configs(emb_adapters[key])
+            assert [
+                (c.id, c.base_url, c.pricing_source) for c in view.embedding_backend_configs
+            ] == [(c.id, c.base_url, c.pricing_source) for c in expected_cfgs]
+
+    return snapshot
