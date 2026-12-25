@@ -11289,7 +11289,8 @@ async def test_off_mode_is_preserved_by_an_older_capability_editor(admin_client)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["disable", "zero"])
-async def test_strict_default_can_go_offline_and_recover(admin_client, operation):
+async def test_strict_default_can_go_offline_and_recover(admin_client, operation, monkeypatch):
+    from serving.config.weight_overrides import WeightOverrideResolver
     from serving.protocols.reasoning import ReasoningIntent
     from serving.routing_runtime.reasoning import ReasoningRefusal
 
@@ -11297,6 +11298,9 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
     _RouteStateTable(client, store, router)
     store.log_admin_action = AsyncMock()
     services = client.app.state.services
+    services.weight_override_resolver = router.weight_override_resolver = WeightOverrideResolver(
+        store
+    )
     model = "minimax-fast"
     for adapter, _ in router.routes[model].adapters:
         cfg = adapter.config
@@ -11317,14 +11321,32 @@ async def test_strict_default_can_go_offline_and_recover(admin_client, operation
 
     table = services.live_routing_table
     original = table.resolve(model)
-    response = await change(True)
-    assert response.status_code == 200, response.text
+    read_configs = store.list_provider_route_configs_for_model.side_effect
+
+    async def refresh_during_list(*args, **kwargs):
+        store.list_provider_route_configs_for_model.side_effect = read_configs
+        response = await change(True)
+        assert response.status_code == 200, response.text
+        return await read_configs(*args, **kwargs)
+
+    monkeypatch.setattr(
+        store.list_provider_route_configs_for_model, "side_effect", refresh_during_list
+    )
+    listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
+    assert listing.status_code == 200, listing.text
+    old = next(row for row in listing.json()["routes"] if row["route_id"] == FEATHERLESS)
+    assert old["reasoning_included"] is True
+    assert "high" in old["model_reasoning_efforts_published"]
+    assert old["disabled"] is False
+    assert old["effective_weight"] > 0
     current = table.resolve(model)
     assert current is not original
     assert model not in services.routing_retry_models
     assert current.reasoning_policy.supported_efforts == ("low",)
     listing = await client.get(f"/admin/routing/provider-routes/{model}", headers=AUTH)
     rows = {row["route_id"]: row for row in listing.json()["routes"]}
+    assert rows[FEATHERLESS]["disabled"] is (operation == "disable")
+    assert (rows[FEATHERLESS]["effective_weight"] == 0) is (operation == "zero")
     assert rows[FEATHERLESS]["reasoning_included"] is False
     assert rows[CHUTES]["reasoning_included"] is True
     for row in rows.values():
@@ -11431,7 +11453,7 @@ async def test_admin_reasoning_rows_hold_one_publication_during_refresh(
         return [row for row in response.json()["routes"] if row["model_id"] == model]
 
     owner, name = (
-        (store, "list_provider_route_configs_for_model")
+        (store.list_provider_route_configs_for_model, "side_effect")
         if operation == "list"
         else (provider_routes, "_api_key_ref")
     )

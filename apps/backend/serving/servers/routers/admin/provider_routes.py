@@ -3492,16 +3492,6 @@ async def _teardown_runtime_model_locked(
     return adapter, float(raw_weight), endpoint_id
 
 
-def _effective_weight(services, model_id: str, raw_weight: float, endpoint_id: str) -> float:
-    resolver = getattr(services, "weight_override_resolver", None)
-    if resolver is None:
-        return float(raw_weight)
-    get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
-    if get_snapshot is None:
-        return float(raw_weight)
-    return float(get_snapshot(model_id).get(endpoint_id, raw_weight))
-
-
 def _quota_state_for_row(services: AppServices, model_id: str, adapter) -> dict[str, Any]:
     if _route_type(adapter) != "quota":
         return {}
@@ -3577,16 +3567,31 @@ class _RoutePublication:
     Stored target edits are read separately: an override may not have applied yet.
     """
 
-    route: Any
+    entries: tuple[tuple[Any, float, str], ...]
+    live_count: int
+    weights: dict[str, float]
+    disabled: frozenset[str]
     reasoning: ModelReasoning
     coverage: ModelReasoningCoverage | None
     overrides: dict[str, dict[str, Any]]
 
     @classmethod
-    def capture(cls, route: Any) -> _RoutePublication:
+    def capture(cls, services: AppServices, model_id: str, route: Any) -> _RoutePublication:
         reasoning = model_reasoning(route)
+        live = _raw_route_entries(route)
+        entries = (*live, *_removed_baseline_entries(route, live))
+        # A disable keeps the configured weight. A zero weight need not be a
+        # disable. Capture both resolvers before any per-row storage reads.
+        resolver = getattr(services, "weight_override_resolver", None)
+        snapshot = getattr(resolver, "get_snapshot_for_model", None)
+        route_ids = (_route_id_for_entry(adapter, eid) for adapter, _, eid in entries)
         return cls(
-            route=route,
+            entries=entries,
+            live_count=len(live),
+            weights=snapshot(model_id) if snapshot is not None else {},
+            disabled=frozenset(
+                rid for rid in route_ids if _route_state(services, model_id, rid).disabled
+            ),
             reasoning=reasoning,
             coverage=_reasoning_coverage(route, reasoning.policy) if reasoning.policy else None,
             overrides=dict(getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}),
@@ -3724,10 +3729,10 @@ async def _route_row(
         **_quota_state_for_row(services, model_id, adapter),
         endpoint_id=endpoint_id,
         yaml_weight=float(yaml_weight),
-        effective_weight=_effective_weight(services, model_id, float(yaml_weight), endpoint_id),
+        effective_weight=float(publication.weights.get(endpoint_id, yaml_weight)),
         source=source,
         override_applied=override_applied,
-        disabled=_route_state(services, model_id, route_id).disabled,
+        disabled=route_id in publication.disabled,
         removed=removed,
         **_batch_fields(services, model_id, route_id, adapter),
         updated_at=stored_override.get("updated_at") if stored_override else None,
@@ -3761,10 +3766,7 @@ async def _build_routes_for_model(
     strategy = _strategy_for_model(services, model_id)
     key_lists = {} if key_lists is None else key_lists
     rows: list[ProviderRouteItem] = []
-    route = publication.route
-    entries = _raw_route_entries(route)
-    removed_entries = _removed_baseline_entries(route, entries)
-    for index, (adapter, yaml_weight, endpoint_id) in enumerate(entries + removed_entries):
+    for index, (adapter, yaml_weight, endpoint_id) in enumerate(publication.entries):
         if _nimbus_engine(adapter):
             # Owned by the Nimbus editor even when inactive.
             continue
@@ -3782,7 +3784,7 @@ async def _build_routes_for_model(
                 endpoint_id=endpoint_id,
                 override_row=overrides.get(route_id),
                 # Listed so it can be restored; it shows its models.yaml target.
-                removed=index >= len(entries),
+                removed=index >= publication.live_count,
                 key_lists=key_lists,
             )
         )
@@ -3948,7 +3950,7 @@ async def list_provider_routes(
         raise HTTPException(status_code=500, detail="Database not configured")
 
     route = _validate_canonical_route(services, model_id)
-    publication = _RoutePublication.capture(route)
+    publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
     strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
@@ -3986,15 +3988,18 @@ async def list_all_provider_routes(
 
     all_rows: list[ProviderRouteItem] = []
     key_lists: dict[tuple[str, str], Any] = {}
-    for model_id, route in sorted(services.router.routes.items()):
-        if not _is_canonical_model(model_id, route):
-            continue
+    publications = {
+        model_id: _RoutePublication.capture(services, model_id, route)
+        for model_id, route in sorted(services.router.routes.items())
+        if _is_canonical_model(model_id, route)
+    }
+    for model_id, publication in publications.items():
         all_rows.extend(
             await _build_routes_for_model(
                 services,
                 op_store,
                 model_id=model_id,
-                publication=_RoutePublication.capture(route),
+                publication=publication,
                 overrides=overrides_by_model.get(model_id, {}),
                 key_lists=key_lists,
             )
@@ -4360,7 +4365,7 @@ async def update_provider_route_strategy(
         await _finish_router_transition_on_cancellation(persist_and_reconcile_strategy())
     route = _validate_canonical_route(services, model_id)
 
-    publication = _RoutePublication.capture(route)
+    publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
     strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
@@ -4641,7 +4646,7 @@ async def create_provider_route_model(
                 )
             )
             await audit_model_create()
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(
             persist_and_reconcile_new_model()
@@ -4883,7 +4888,7 @@ async def create_provider_route_candidate(
                 candidate.route_id,
             )
             await audit_candidate_create()
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, canonical_model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5256,7 +5261,7 @@ async def update_provider_route_candidate(
             if capability_write is not None:
                 _require_served_effort_map(candidate.adapter, capability_write.capabilities)
             await audit_candidate_edit()
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5491,7 +5496,7 @@ async def _change_route_capabilities(
             )
             _require_served_effort_map(adapter, capabilities)
             await cap_write.log(op_store, actor, adapter)
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
         overrides = _rows_by_route_id(
@@ -5784,7 +5789,7 @@ async def update_provider_route(
             if capability_write is not None:
                 _require_served_effort_map(update.adapter, capability_write.capabilities)
             await audit_route_update()
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_install())
 
@@ -5950,7 +5955,7 @@ async def delete_provider_route_override(
             )
             restored = _require_published_entry_for_route(bundle, route_id)
             await audit_override_delete(restored)
-            return restored, _RoutePublication.capture(bundle.route)
+            return restored, _RoutePublication.capture(services, model_id, bundle.route)
 
         restored, publication = await _finish_router_transition_on_cancellation(
             persist_and_restore()
@@ -6335,7 +6340,7 @@ async def delete_provider_route_candidate(
 
 
 async def _list_model_routes_response(services, op_store, model_id: str, route):
-    publication = _RoutePublication.capture(route)
+    publication = _RoutePublication.capture(services, model_id, route)
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
     strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
@@ -6523,7 +6528,7 @@ async def update_provider_route_state(
             )
             await audit_state()
             adapter, raw_weight, endpoint_id = _require_published_entry_for_route(bundle, route_id)
-            return _RoutePublication.capture(bundle.route)
+            return _RoutePublication.capture(services, model_id, bundle.route)
 
         publication = await _finish_router_transition_on_cancellation(persist_and_apply())
 
@@ -6584,7 +6589,7 @@ async def update_provider_route_batch(
         _refuse_removed_route(route, route_id)
         entries = _raw_route_entries(route)
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
-        publication = _RoutePublication.capture(route)
+        publication = _RoutePublication.capture(services, model_id, route)
         previous = resolver.choice(model_id, route_id)
         await op_store.set_provider_route_batch_policy(
             model_id, route_id, batch_allowed=payload.batch_allowed, updated_by=admin_id
