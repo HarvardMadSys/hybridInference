@@ -227,7 +227,7 @@ async def _rows(pool: Any, batch_id: str) -> list[dict[str, Any]]:
     """The batch's items as stored, in id order, JSON columns still encoded."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, custom_id, status, attempts, claimed_by, lease_expires_at, "
+            "SELECT id, custom_id, status, attempts, claimed_by, started_at, lease_expires_at, "
             "next_attempt_at, error FROM batch_items WHERE batch_id = $1 ORDER BY id",
             batch_id,
         )
@@ -825,8 +825,8 @@ async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
     assert (item["user_id"], item["key_hash"]) == ("alice", "hash-of-key")
     stored = (await _rows(pool, created["id"]))[0]
     assert (stored["status"], stored["claimed_by"]) == ("running", "worker-a")
-    lease_left = stored["lease_expires_at"] - datetime.now(UTC)
-    assert timedelta(seconds=100) < lease_left <= timedelta(seconds=120)
+    # The first claim sets both timestamps from the same PostgreSQL now().
+    assert stored["lease_expires_at"] - stored["started_at"] == timedelta(seconds=120)
     batch = await store.get_batch(created["id"])
     assert batch["status"] == "in_progress"
     assert batch["in_progress_at"] is not None
