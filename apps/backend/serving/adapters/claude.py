@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
 from serving.http import mask_sent_keys, stream_post_validated
+from serving.servers.middleware.request_log import loggable_url
 from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -184,7 +185,7 @@ class ClaudeAdapter(BaseAdapter):
             payload, "max_tokens", route_limit=self.config.max_output_length
         )
 
-        logger.debug(f"Starting stream to: {endpoint}")
+        logger.debug(f"Starting stream to: {loggable_url(endpoint)}")
 
         slot = await self._acquire_upstream_slot()
         # What the concurrency limiter is told when the slot goes back. Neutral

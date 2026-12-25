@@ -143,7 +143,7 @@ def _fake_session_with_script(script: list):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["disconnect", "reset", "broken_pipe"])
-async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure):
+async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, caplog, failure):
     """A stale pooled socket fails in the connect phase, before any response
     byte: as a ServerDisconnectedError, or as a ClientOSError when the upstream
     reset it (ECONNRESET) or we wrote into it after a half-close (EPIPE). It
@@ -155,9 +155,11 @@ async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
 
     lines: list[str] = []
-    async for line in client.stream_post("http://example/sse", json={}, mode="sse"):
+    async for line in client.stream_post("http://u:made-up@example/sse", json={}, mode="sse"):
         lines.append(line)
 
+    assert "stream_post http://example/sse; retrying" in caplog.text
+    assert "made-up" not in caplog.text
     assert len(cms) == 2  # first attempt failed, retry succeeded
     assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
     assert cms[1].entered is True and cms[1].exited is True

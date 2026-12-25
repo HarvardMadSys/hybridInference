@@ -29,6 +29,7 @@ from serving.exceptions import (
     is_model_queued_body,
     is_upstream_timeout_body,
 )
+from serving.servers.middleware.request_log import loggable_url
 from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -886,7 +887,9 @@ class AsyncHTTPClient:
                         "attempt": attempt + 1,
                     },
                 )
-                logger.warning("Stale keep-alive socket on stream_post %s; retrying once", url)
+                logger.warning(
+                    "Stale keep-alive socket on stream_post %s; retrying once", loggable_url(url)
+                )
 
         assert resp is not None and cm is not None
 
@@ -943,7 +946,8 @@ class AsyncHTTPClient:
 
         if detected_mode == "sse":
             logger.debug(
-                f"Connected to {url}, status={resp.status}, type={content_type or 'unknown'}"
+                f"Connected to {loggable_url(url)}, status={resp.status}, "
+                f"type={content_type or 'unknown'}"
             )
             logger.debug(f"Response headers: {dict(resp.headers)}")
 

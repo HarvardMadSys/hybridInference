@@ -26,6 +26,7 @@ from serving.protocols.text_completions import (
     TextCompletion,
     chat_chunk_from_engine,
 )
+from serving.servers.middleware.request_log import loggable_url
 from serving.stream import (
     ReusableTimeout,
     StreamChunk,
@@ -755,7 +756,10 @@ class OpenAICompatAdapter(BaseAdapter):
                 provider_label=self._key_pool_provider_label,
             )
 
-        logger.info(f"[OpenAICompat] Initialized for {config.id} at {config.base_url}")
+        # The address may carry a login (user:password@), which no log line shows.
+        logger.info(
+            f"[OpenAICompat] Initialized for {config.id} at {loggable_url(config.base_url)}"
+        )
 
         # Store model ID for per-request processor creation (avoids shared mutable state)
         self._processor_model_id = config.provider_model_id or config.id
@@ -1935,7 +1939,9 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Make request
         url = self._build_url()
-        logger.debug(f"[OpenAICompat] POST {url} model={payload.get('model', '<omitted>')}")
+        logger.debug(
+            f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
+        )
         _log_payload = get_settings().log_full_payload
         try:
             from serving.config.runtime_settings import get_runtime_settings_instance
@@ -2642,7 +2648,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         url = self._build_embeddings_url()
 
-        logger.debug(f"[OpenAICompat] POST {url} model={payload['model']}")
+        logger.debug(f"[OpenAICompat] POST {loggable_url(url)} model={payload['model']}")
 
         return await self._post_with_pool(
             url, payload, max_body_bytes=embeddings_response_limit(input_data)
