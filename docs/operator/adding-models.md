@@ -402,13 +402,55 @@ the route. Keys are public levels: what clients send as `reasoning_effort`,
   client's level.
 - The route always forwards `reasoning_effort`, regardless of
   `supported_params`, and ignores `reasoning_efforts`.
-- No level in the request means none is sent; the gateway adds no default.
+- By default, a request without a level leaves the choice to the upstream.
   Claude Code sends `output_config.effort: high` when its user chose nothing.
 
 Maps are route-only and only on OpenAI-compatible kinds (a configuration error
 on `anthropic`, `claude` or `gemini`). Keys and values are up to 32 letters,
 digits, `_`, `.` or `-`. Admins can also set them in the console
 ([Routing tab](configuration.md#routing-tab)).
+
+### Strict reasoning selection
+
+Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict
+each request to endpoints that support its level. Leave it off during a rolling
+upgrade until all workers support this setting. Every enabled non-lab route
+must use an OpenAI-compatible adapter with a map or matching preset.
+An optional model field, `default_reasoning_effort`, supplies a public level
+when neither the caller nor Auto supplies one. At least one configured non-lab
+route must support it. Disabling its last serving route or setting that
+route's weight to zero keeps the default configured. Requests that rely
+on that default receive 503 until a route returns. Other supported levels remain available.
+
+For example, a route with `"reasoning_effort_map": {"none":"none","high":"xhigh"}`
+accepts Off and High. A second route with only `{"high":"high"}` may serve High
+and cannot take an Off request, even after the first route fails. The public
+catalog still lists the levels shared by all routes.
+
+Declare `none` only after verifying the engine actually disables thinking.
+For endpoints with a different switch, set `reasoning_off_mode` on that route
+or in its capability override. Removing `none` from an Admin mapping
+deactivates the saved switch. Restoring that level reuses the switch.
+Chat also recognizes `chat_template_kwargs.thinking=false` and
+`chat_template_kwargs.enable_thinking=false` as Off. Conflicting
+switches return 400 before dispatch.
+
+| Mode | Upstream control | Nimbus admission |
+|---|---|---|
+| `effort_none` (default) | `reasoning_effort` with the mapped value of `none` | Yes |
+| `template_thinking_false` | `chat_template_kwargs.thinking=false` | Yes |
+| `template_enable_thinking_false` | `chat_template_kwargs.enable_thinking=false` | Yes |
+| `thinking_disabled` | `thinking.type=disabled` | No |
+| `reasoning_disabled` | `reasoning.enabled=false` | No |
+
+A resolved choice replaces conflicting reasoning controls in `extra_body`.
+Other template options stay intact. A level and its input modalities must
+fit the same endpoint within the caller's routing and batch restrictions.
+An unsupported combination returns 400. A temporary outage of the eligible
+endpoints returns 503 before streaming starts. A request already sent
+upstream retains the existing provider error and stream semantics.
+Native budgets and adaptive thinking have no strict effort mapping and
+are refused on strict models.
 
 ### Deployment presets
 

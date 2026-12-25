@@ -1231,14 +1231,9 @@ msgstr ""
 "无论 `supported_params` 如何设置，该路由总会转发 `reasoning_effort`，并忽略 "
 "`reasoning_efforts`。"
 
-#: ../operator/adding-models.md:384
-msgid ""
-"No level in the request means none is sent; the gateway adds no default. "
-"Claude Code sends `output_config.effort: high` when its user chose "
-"nothing."
-msgstr ""
-"请求不带级别时就不发送级别；网关不添加默认值。Claude Code 在用户没有选择时发送 `output_config.effort: "
-"high`。"
+#: ../operator/adding-models.md:398
+msgid "By default, a request without a level leaves the choice to the upstream. Claude Code sends `output_config.effort: high` when its user chose nothing."
+msgstr "默认情况下，请求未指定档位时由上游决定。Claude Code 在用户没有选择时发送 `output_config.effort: high`。"
 
 #: ../operator/adding-models.md:387
 msgid ""
@@ -1250,6 +1245,86 @@ msgstr ""
 "映射只能写在路由上，且只能用于 OpenAI 兼容的 kind（在 `anthropic`、`claude` 或 `gemini` "
 "上属于配置错误）。键和值最多 32 个字符，由字母、数字、`_`、`.` 或 `-` 组成。管理员也可以在控制台中设置（[Routing "
 "标签页](configuration.md#routing-tab)）。"
+
+#: ../operator/adding-models.md:406
+msgid "Strict reasoning selection"
+msgstr "严格模式下的推理档位选择"
+
+#: ../operator/adding-models.md:408
+msgid "Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict each request to endpoints that support its level. Leave it off during a rolling upgrade until all workers support this setting. Every enabled non-lab route must use an OpenAI-compatible adapter with a map or matching preset. An optional model field, `default_reasoning_effort`, supplies a public level when neither the caller nor Auto supplies one. At least one configured non-lab route must support it. Disabling its last serving route or setting that route's weight to zero keeps the default configured. Requests that rely on that default receive 503 until a route returns. Other supported levels remain available."
+msgstr "在 `MODEL_CATALOG` 中把聊天模型的 `strict_reasoning` 设为 `true`，网关就只会选择支持请求档位的端点。滚动升级期间请保持关闭，直到所有工作进程都支持该设置。每条已启用的非实验室路由都必须使用兼容 OpenAI 的适配器，并配置映射或匹配的预设。调用方和 Auto 都没有指定档位时，网关采用模型可选字段 `default_reasoning_effort` 指定的公开档位。至少一条配置中的非实验室路由必须支持该档位。停用最后一条支持默认档位的路由或将其权重设为零后，默认设置会保留。依赖该默认值的请求会收到 503，直到有路由恢复。其他受支持的档位仍然可用。"
+
+#: ../operator/adding-models.md:416
+msgid "For example, a route with `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` accepts Off and High. A second route with only `{\"high\":\"high\"}` may serve High and cannot take an Off request, even after the first route fails. The public catalog still lists the levels shared by all routes."
+msgstr "例如，配置了 `\"reasoning_effort_map\": {\"none\":\"none\",\"high\":\"xhigh\"}` 的路由支持关闭思考和高档推理。另一条仅配置了 `{\"high\":\"high\"}` 的路由可以处理高档请求，即使第一条路由故障，它也不能接手关闭思考的请求。公开目录仍然只列出所有路由都支持的档位。"
+
+#: ../operator/adding-models.md:434
+msgid "Declare `none` only after verifying the engine actually disables thinking. For endpoints with a different switch, set `reasoning_off_mode` on that route or in its capability override. Removing `none` from an Admin mapping deactivates the saved switch. Restoring that level reuses the switch. Chat also recognizes `chat_template_kwargs.thinking=false` and `chat_template_kwargs.enable_thinking=false` as Off. Conflicting switches return 400 before dispatch."
+msgstr "确认引擎确实会关闭思考后再声明 `none`。如果端点使用其他开关，请在该路由或其能力覆盖设置中指定 `reasoning_off_mode`。在 Admin 映射中移除 `none` 后，之前的关闭方式会保留并暂停生效，恢复该档位后会重新使用它。Chat 也接受 `chat_template_kwargs.thinking=false` 和 `chat_template_kwargs.enable_thinking=false` 来关闭思考。如果两个开关冲突，网关会在转发前返回 400。"
+
+#: ../operator/adding-models.md:438
+msgid "Mode"
+msgstr "模式"
+
+#: ../operator/adding-models.md:438
+msgid "Upstream control"
+msgstr "上游控制参数"
+
+#: ../operator/adding-models.md:438
+msgid "Nimbus admission"
+msgstr "Nimbus 准入"
+
+#: ../operator/adding-models.md:440
+msgid "`effort_none` (default)"
+msgstr "`effort_none`（默认）"
+
+#: ../operator/adding-models.md:440
+msgid "`reasoning_effort` with the mapped value of `none`"
+msgstr "将 `reasoning_effort` 设为 `none` 对应的映射值"
+
+#: ../operator/adding-models.md:440
+msgid "Yes"
+msgstr "是"
+
+#: ../operator/adding-models.md:441
+msgid "`template_thinking_false`"
+msgstr "`template_thinking_false`"
+
+#: ../operator/adding-models.md:441
+msgid "`chat_template_kwargs.thinking=false`"
+msgstr "`chat_template_kwargs.thinking=false`"
+
+#: ../operator/adding-models.md:442
+msgid "`template_enable_thinking_false`"
+msgstr "`template_enable_thinking_false`"
+
+#: ../operator/adding-models.md:442
+msgid "`chat_template_kwargs.enable_thinking=false`"
+msgstr "`chat_template_kwargs.enable_thinking=false`"
+
+#: ../operator/adding-models.md:443
+msgid "`thinking_disabled`"
+msgstr "`thinking_disabled`"
+
+#: ../operator/adding-models.md:443
+msgid "`thinking.type=disabled`"
+msgstr "`thinking.type=disabled`"
+
+#: ../operator/adding-models.md:443
+msgid "No"
+msgstr "否"
+
+#: ../operator/adding-models.md:444
+msgid "`reasoning_disabled`"
+msgstr "`reasoning_disabled`"
+
+#: ../operator/adding-models.md:444
+msgid "`reasoning.enabled=false`"
+msgstr "`reasoning.enabled=false`"
+
+#: ../operator/adding-models.md:446
+msgid "A resolved choice replaces conflicting reasoning controls in `extra_body`. Other template options stay intact. A level and its input modalities must fit the same endpoint within the caller's routing and batch restrictions. An unsupported combination returns 400. A temporary outage of the eligible endpoints returns 503 before streaming starts. A request already sent upstream retains the existing provider error and stream semantics. Native budgets and adaptive thinking have no strict effort mapping and are refused on strict models."
+msgstr "网关用解析后的档位替换 `extra_body` 中冲突的推理控制参数，保留其他模板选项。在调用方的路由和批处理限制内，必须有同一个端点同时支持请求的档位和输入模态。组合不受支持时返回 400。符合条件的端点暂时不可用时，在流开始前返回 503。已发送到上游的请求沿用原有的供应商错误和流式处理规则。严格模式没有为原生预算和自适应思考定义档位映射，因此会拒绝这些参数。"
 
 #: ../operator/adding-models.md:392
 msgid "Deployment presets"

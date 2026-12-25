@@ -36,7 +36,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, get_args
 
 import aiohttp
 
@@ -46,6 +46,23 @@ from serving.utils.errors import echoed_value
 EFFORT_PARAM = "reasoning_effort"
 #: The configuration field, on a route and in an admin capability override.
 EFFORT_MAP_FIELD = "reasoning_effort_map"
+ReasoningOffMode = Literal[
+    "effort_none",
+    "template_thinking_false",
+    "template_enable_thinking_false",
+    "thinking_disabled",
+    "reasoning_disabled",
+]
+
+
+def validate_off_mode(mode: str, admission: str | None) -> None:
+    """Nimbus must see the same switch as the engine in its lease request."""
+    if mode not in get_args(ReasoningOffMode):
+        raise ValueError("Unknown reasoning_off_mode")
+    if admission == "nimbus" and mode in ("thinking_disabled", "reasoning_disabled"):
+        raise ValueError("Nimbus cannot forward this reasoning_off_mode to admission")
+
+
 #: A level is a short token: no spaces, no punctuation beyond ``_ . -``.
 _LEVEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
 #: More entries than any provider documents; a longer map is a mistake.
@@ -154,6 +171,25 @@ class EffortContract:
     def mapped(self) -> bool:
         """Whether the route declares the strict public -> upstream contract."""
         return self.upstream is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningBinding:
+    """One endpoint's contract, frozen at publication."""
+
+    contract: EffortContract
+    off_mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedReasoning:
+    """Public level and its immutable bindings carried across all attempts."""
+
+    level: str
+    bindings: Mapping[str, ReasoningBinding]
+
+    def __deepcopy__(self, memo: dict) -> ResolvedReasoning:
+        return self
 
 
 def _legacy_levels(config: Any) -> tuple[str, ...] | None:

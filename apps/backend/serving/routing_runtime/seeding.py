@@ -135,6 +135,8 @@ def declared_capabilities_from_adapter(adapter: Any) -> dict[str, Any] | None:
             "input_modalities": list(cfg.input_modalities or ["text"]),
             "supports_tools": bool(cfg.supports_tools),
         }
+        if getattr(cfg, "reasoning_off_mode", "effort_none") != "effort_none":
+            declared["reasoning_off_mode"] = cfg.reasoning_off_mode
         effort_map = getattr(cfg, "reasoning_effort_map", None)
         if effort_map:
             declared["reasoning_effort_map"] = dict(effort_map)

@@ -173,6 +173,7 @@ def _capability_overrides_map(
             "input_modalities",
             "supports_tools",
             "reasoning_effort_map",
+            "reasoning_off_mode",
         ):
             if field_name in row and row[field_name] is not None:
                 candidate_dict[field_name] = thaw_value(row[field_name])
@@ -490,6 +491,9 @@ def _compile_catalog_entries(ctx: _CompileContext) -> None:
                     forwards = getattr(r_seed.adapter, "forwards_reasoning_effort", False)
                     r_seed.adapter.config.reasoning_effort_map = (
                         dict(base_caps.get("reasoning_effort_map") or {}) if forwards else {}
+                    )
+                    r_seed.adapter.config.reasoning_off_mode = base_caps.get(
+                        "reasoning_off_mode", "effort_none"
                     )
                     r_seed.adapter.config.route_metadata = restored_meta
             validate_route_for_strategy(
@@ -1837,6 +1841,9 @@ async def _compile_candidate_bundle_inner(
         embedding_adapter=embedding_adapter,
         nimbus_params=ctx.registry_nimbus_params,
         capability_overrides=ctx.cap_overrides,
+        reasoning_config=ctx.seed.routes[0].adapter.config
+        if ctx.seed is not None and ctx.seed.routes
+        else None,
         removed_routes=removed_routes,
         nimbus_local_pending=nimbus_local_pending,
     )

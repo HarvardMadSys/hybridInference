@@ -620,8 +620,8 @@ def _controls(body):
     }
 
 
-def _enable_auto_high(gateway):
-    profile = {"candidates": [{"model": "auto-target", "reasoning_effort": "high"}]}
+def _enable_auto(gateway, candidates):
+    profile = {"candidates": candidates}
     gateway.app.state.services.auto_mode = AutoMode(
         parse_auto_config(
             {
@@ -650,7 +650,7 @@ def _intent_request(surface, model, choice, stream):
 @pytest.mark.parametrize("stream", STREAM)
 @pytest.mark.parametrize("choice", [None, "off", "low"])
 async def test_auto_default_only_applies_when_unspecified(gateway, surface, stream, choice):
-    _enable_auto_high(gateway)
+    _enable_auto(gateway, [{"model": "auto-target", "reasoning_effort": "high"}])
     response = await gateway.post(*_intent_request(surface, "auto-intelligence", choice, stream))
     assert response.status_code == 200, response.text
     [sent] = gateway.legacy.bodies
@@ -790,7 +790,7 @@ async def test_off_can_use_an_existing_none_mapping(gateway, surface, stream):
 
 @pytest.mark.asyncio
 async def test_chat_enable_thinking_false_blocks_auto_default(gateway):
-    _enable_auto_high(gateway)
+    _enable_auto(gateway, [{"model": "auto-target", "reasoning_effort": "high"}])
     path, body = _request("chat", "auto-intelligence", None, stream=False)
     body["chat_template_kwargs"] = {"enable_thinking": False, "unrelated": "private"}
     response = await gateway.post(path, body)
@@ -855,3 +855,958 @@ async def test_messages_rejects_conflicts_before_streaming(gateway, extra):
     assert response.json()["error"]["type"] == "invalid_request_error"
     assert "invalid_reasoning" in response.json()["error"]["message"]
     assert not gateway.primary.bodies
+
+
+@pytest.fixture
+def strict_gateway(gateway):
+    """Publish two real adapters with disjoint Max and Off capabilities."""
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    entries = gateway.router.routes["overlap"].adapters
+    for a, _ in entries:
+        a.config.strict_reasoning = True
+        a.config.default_reasoning_effort = "high"
+        a.config.extra_body = {
+            "reasoning_effort": "stale",
+            "thinking": {"type": "enabled"},
+            "reasoning": {"enabled": True},
+            "chat_template_kwargs": {"thinking": True, "enable_thinking": True, "keep": 1},
+        }
+    entries[0][0].config.reasoning_effort_map = {"none": "none", "high": "xhigh"}
+    for a, _ in gateway.router.routes["partial-fallback"].adapters:
+        a.config.strict_reasoning = True
+    services = gateway.app.state.services
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    yield gateway
+    assert all(not b.active_leases for b in services.live_routing_table.all_bundles().values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize(
+    ("choice", "offline", "status", "rows"),
+    [("off", True, 503, 1), ("off", False, 503, 0), ("unavailable", False, 400, 0)],
+)
+async def test_auto_preserves_offline_rejection_logging(
+    strict_gateway, monkeypatch, surface, choice, offline, status, rows
+):
+    from unittest.mock import Mock
+
+    from serving import spend_ledger
+    from serving.observability import detached_tasks
+    from serving.servers.routers.completions_cost import CostTracker
+
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap"}])
+    services = gw.app.state.services
+    services.runtime_settings = RuntimeSettings(_SettingsStore({"log_rejected_requests": True}))
+    bundle = services.live_routing_table.resolve("overlap")
+    # The second endpoint is online only for the early reasoning refusals.
+    admitted = [] if offline else [bundle.route.adapters[1]]
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: admitted)
+    charge = Mock()
+    monkeypatch.setattr(CostTracker, "charge", charge)
+    monkeypatch.setattr(spend_ledger, "charge", charge)
+    pending = []
+    schedule = detached_tasks.rejection_log
+
+    def capture(coro):
+        task = schedule(coro)
+        pending.append(task)
+        return task
+
+    monkeypatch.setattr(detached_tasks, "rejection_log", capture)
+    response = await gw.post(*_intent_request(surface, "auto-intelligence", choice, False))
+    for task in pending:
+        await task
+    await services.completions_logger.stop()
+    assert response.status_code == status, response.text
+    assert "overlap" not in response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+    charge.assert_not_called()
+    writes = services.log_store.log_request.await_args_list
+    assert len(writes) == rows, response.text
+    if rows:
+        row = writes[0].kwargs
+        assert row["model_id"] == "auto-intelligence"
+        assert row["status_code"] == 503
+        assert row["usage"] is None and row.get("pricing") is None
+        assert not row.get("cost_usd")
+    code = "reasoning_unavailable" if status == 503 else "unsupported_reasoning"
+    assert code in response.text
+    if surface == "chat" and status == 503:
+        assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_messages_disabled_wins_over_output_effort(strict_gateway, stream):
+    gw = strict_gateway
+    path, body = _intent_request("messages", "overlap", "off", stream)
+    body["output_config"] = {"effort": "max"}
+    response = await gw.post(path, body)
+    assert response.status_code == 200, response.text
+    assert gw.primary.efforts() == ["none"]
+    assert not gw.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("level", [None, "off", "low", "high", "max", "unavailable"])
+async def test_strict_wire_and_scope(strict_gateway, surface, stream, level, monkeypatch):
+    gateway = strict_gateway
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
+    response = await gateway.post(*_intent_request(surface, "overlap", level, stream))
+    if level == "unavailable":
+        assert response.status_code == 400, response.text
+        assert "unsupported_reasoning" in response.text
+        assert not gateway.primary.bodies and not gateway.healthy.bodies
+        return
+    assert response.status_code == 200, response.text
+    if level in ("max", "low"):
+        assert not gateway.primary.bodies
+        [sent] = gateway.healthy.bodies
+        expected = level
+    else:
+        assert not gateway.healthy.bodies
+        [sent] = gateway.primary.bodies
+        expected = "none" if level == "off" else "xhigh"
+    assert _controls(sent) == {"reasoning_effort": expected, "chat_template_kwargs": {"keep": 1}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_failure_does_not_retry_an_incapable_provider(strict_gateway, surface, stream):
+    gw = strict_gateway
+    response = await gw.post(*_request(surface, "partial-fallback", "max", stream=stream))
+    assert gw.down.efforts() == ["max"]
+    assert not gw.healthy.bodies
+    assert response.status_code in (500, 502, 503), response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_strict_stopped_default_does_not_downgrade_or_block_low(gateway, surface):
+    from serving.config.weight_overrides import WeightOverrideResolver
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    gw = gateway
+    first, second = (adapter.config for adapter, _ in gw.router.routes["overlap"].adapters)
+    for cfg in (first, second):
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+    second.reasoning_effort_map = {"low": "low"}
+    gw.router.weight_override_resolver = WeightOverrideResolver(None)
+    gw.router.weight_override_resolver.set_override("overlap", first.endpoint_id, 0.0)
+    services = gw.app.state.services
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    policy = services.live_routing_table.resolve("overlap").reasoning_policy
+    assert policy.supported_efforts == ("low",)
+    assert policy.default_effort == "high"
+    for level in (None, "high"):
+        response = await gw.post(*_request(surface, "overlap", level, stream=True))
+        assert response.status_code == 503, response.text
+        assert "reasoning_unavailable" in response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+    response = await gw.post(*_request(surface, "overlap", "low", stream=True))
+    assert response.status_code == 200, response.text
+    assert gw.healthy.efforts() == ["low"]
+    assert not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_composed_cloud_opens_after_preflight(gateway, monkeypatch, stream):
+    """Only the cloud supports Max. Losing it between admission and draw costs nothing."""
+    from contextvars import Context
+    from unittest.mock import Mock
+
+    from routing.hybrid import HybridRouter
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.routing_runtime.reconciler import RoutingReconciler
+    from serving.servers.hybrid_composition import HybridFixedRouterFactory
+
+    gw = gateway
+    local, cloud = (a.config for a, _ in gw.router.routes["overlap"].adapters)
+    local.strict_reasoning = cloud.strict_reasoning = True
+    local.deployment_type = "self_hosted"
+    cloud.deployment_type = "provider_api"
+    services = gw.app.state.services
+    registry = services.model_router_registry = ModelRouterRegistry(
+        {"overlap": {"router": "fixed", "router_params": {"hybrid_composition": True}}},
+        shared_fixed_router=gw.router,
+    )
+    health = gw.router.endpoint_health_registry
+    registry.set_hybrid_router_factory(
+        HybridFixedRouterFactory(registry=registry, health_registry=health)
+    )
+    registry.get_router("overlap")
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    bundle = services.live_routing_table.resolve("overlap")
+    assert isinstance(bundle.router, HybridRouter)
+    draw = bundle.router.policy.select_backend
+    snapshots = []
+
+    def open_then_draw(*args, routing_options, **kwargs):
+        assert routing_options.endpoint_scope == {cloud.endpoint_id}
+        assert bundle.router.policy.compute.endpoint_health_registry is health
+        # Failures from a single authenticated caller cannot trip the breaker.
+        background = Context()
+        for _ in range(20):
+            background.run(health.record_failure, cloud.endpoint_id, reason="test")
+        assert not health.allow_request(cloud.endpoint_id)
+        assert health.allow_request(local.endpoint_id)
+        snapshots.append(health.snapshot())
+        return draw(*args, routing_options=routing_options, **kwargs)
+
+    monkeypatch.setattr(bundle.router.policy, "select_backend", open_then_draw)
+    tracker = Mock()
+    gw.app.dependency_overrides[completions.get_cost_tracker] = lambda: tracker
+    response = await gw.post(*_request("chat", "overlap", "max", stream=stream))
+    assert response.status_code == 503, (response.text, gw.primary.efforts(), gw.healthy.efforts())
+    assert "reasoning_unavailable" in response.text
+    assert response.headers["retry-after"] == "5"
+    assert not gw.primary.bodies and not gw.healthy.bodies
+    assert snapshots == [health.snapshot()]
+    tracker.charge.assert_not_called()
+    assert not bundle.active_leases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_strict_unavailable_before_dispatch(strict_gateway, surface, monkeypatch):
+    gw = strict_gateway
+    table = gw.app.state.services.live_routing_table
+    bundle = table.all_bundles()["overlap"]
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [])
+    response = await gw.post(*_request(surface, "overlap", "max", stream=True))
+    assert response.status_code == 503, response.text
+    assert "reasoning_unavailable" in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize(
+    "mode, control",
+    [
+        ("effort_none", {"reasoning_effort": "disabled"}),
+        ("template_thinking_false", {"chat_template_kwargs": {"thinking": False}}),
+        ("template_enable_thinking_false", {"chat_template_kwargs": {"enable_thinking": False}}),
+        ("thinking_disabled", {"thinking": {"type": "disabled"}}),
+        ("reasoning_disabled", {"reasoning": {"enabled": False}}),
+    ],
+)
+async def test_strict_catalog_off_mode(gateway, surface, stream, mode, control):
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    register_models_text(
+        gateway.router,
+        f"""
+models:
+  - id: switch
+    name: switch
+    strict_reasoning: true
+    default_reasoning_effort: none
+    context_length: 32768
+    max_output_length: 4096
+    extra_body:
+      thinking: {{type: enabled}}
+      reasoning: {{enabled: true}}
+      reasoning_effort: high
+      chat_template_kwargs: {{thinking: true, enable_thinking: true}}
+    route:
+      - kind: vllm
+        base_url: {gateway.primary.url}
+        reasoning_effort_map: [[none, disabled], [high, xhigh]]
+        reasoning_off_mode: {mode}
+""",
+    )
+    services = gateway.app.state.services
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    cfg = gateway.router.routes["switch"].adapters[0][0].config
+    for choice in (None, "off", "high"):
+        response = await gateway.post(*_intent_request(surface, "switch", choice, stream))
+        assert response.status_code == 200, response.text
+        sent = gateway.primary.bodies[-1]
+        assert _controls(sent) == ({"reasoning_effort": "xhigh"} if choice == "high" else control)
+    assert cfg.extra_body["chat_template_kwargs"] == {"thinking": True, "enable_thinking": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_strict_batch_checks_each_item_and_rechecks_dispatch(strict_gateway, surface):
+    from serving.batch.dispatch import dispatch_item
+    from serving.batch.profiles import PROFILES
+    from serving.batch.targets import AdmissionContext, check_item
+
+    gw = strict_gateway
+    services = gw.app.state.services
+    ctx = AdmissionContext(
+        USER,
+        gw.router.routes,
+        services,
+        services.model_visibility_resolver,
+        None,
+        profile=PROFILES["2023-06-01"],
+    )
+    levels = ["max", "unknown", "off"]
+    if surface == "messages":
+        levels.append("off-with-output-effort")
+    for level in levels:
+        if level == "off-with-output-effort":
+            _, body = _intent_request(surface, "overlap", "off", False)
+            body["output_config"] = {"effort": "max"}
+        else:
+            _, body = _intent_request(surface, "overlap", level, False)
+        canonical, problem = await check_item(surface, body, ctx)
+        if level == "unknown":
+            assert problem is not None and problem.code == "unsupported_reasoning"
+        else:
+            assert canonical == "overlap", problem
+        outcome = await dispatch_item(
+            app=gw.app,
+            services=services,
+            user_ctx=USER,
+            body=body,
+            target=surface,
+            batch_id="test-batch",
+            item_id=4,
+            attempt=1,
+            protocol_profile="2023-06-01",
+        )
+        assert outcome.status_code == (400 if level == "unknown" else 200), outcome
+    assert gw.healthy.efforts() == ["max"]
+    assert gw.primary.efforts() == (["none", "none"] if surface == "messages" else ["none"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+async def test_strict_media_and_effort_must_share_an_endpoint(strict_gateway, surface):
+    gw = strict_gateway
+    gw.router.routes["overlap"].adapters[1][0].config.input_modalities = ["text", "image"]
+    path, body = _intent_request(surface, "overlap", "off", False)
+    image = (
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}}
+        if surface == "messages"
+        else {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+    )
+    body["messages"][0]["content"] = [image]
+    response = await gw.post(path, body)
+    assert response.status_code == 400 and "unsupported_reasoning" in response.text, response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+
+
+@pytest.mark.asyncio
+async def test_strict_admin_pin_cannot_override_effort(strict_gateway):
+    gw = strict_gateway
+    gw.app.dependency_overrides[verify_api_key] = lambda: {**USER, "is_admin": True}
+    path, body = _request("chat", "overlap", "max", stream=False)
+    pin = gw.router.routes["overlap"].adapters[0][0].config.endpoint_id
+    async with AsyncClient(transport=ASGITransport(app=gw.app), base_url="http://test") as client:
+        response = await client.post(path, json=body, headers={"X-Route-Pin": pin})
+    assert response.status_code == 400 and "unsupported_reasoning" in response.text, response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_strict_snapshot_keeps_bindings_even_when_config_changes(strict_gateway, surface):
+    gw = strict_gateway
+    config = gw.router.routes["overlap"].adapters[0][0].config
+    config.reasoning_effort_map.clear()
+    config.reasoning_off_mode = "thinking_disabled"
+    response = await gw.post(*_intent_request(surface, "overlap", "off", True))
+    assert response.status_code == 200, response.text
+    assert gw.primary.efforts() == ["none"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("choice", [None, "off", "max"])
+async def test_strict_nimbus_lease_and_spill(gateway, monkeypatch, surface, stream, choice):
+    await _check_nimbus_spill(gateway, monkeypatch, surface, stream, choice)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["off", None])
+async def test_strict_playground_messages_waits_for_nimbus(gateway, monkeypatch, choice):
+    _mount_playground(gateway)
+    await _check_nimbus_spill(gateway, monkeypatch, "messages", True, choice, playground=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize(
+    "control",
+    [{"type": "enabled"}, {"type": "enabled", "budget_tokens": 1024}, {"type": "adaptive"}],
+)
+async def test_strict_native_thinking_cannot_fall_back_to_the_default(
+    strict_gateway, surface, stream, control
+):
+    gw = strict_gateway
+    path, body = _request(surface, "overlap", None, stream=stream)
+    body.update(thinking=control, max_tokens=2048)
+    response = await gw.post(path, body)
+    assert response.status_code == 400, response.text
+    assert "unsupported_reasoning" in response.text
+    assert not gw.primary.bodies and not gw.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("refusal", ["circuit", "target"])
+async def test_strict_messages_nimbus_cloud_refusal_before_first_frame(
+    gateway, monkeypatch, stream, refusal
+):
+    from routing.backends import FixedCloudBackend
+    from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+
+    exc = AllCircuitsOpenError if refusal == "circuit" else TargetUnavailableError
+    cloud_scopes = []
+
+    async def refuse(*args, routing_options, **kwargs):
+        cloud_scopes.append(routing_options.endpoint_scope)
+        raise exc("private endpoint details")
+
+    async def refuse_stream(*args, **kwargs):
+        await refuse(*args, **kwargs)
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(FixedCloudBackend, "chat_completion", refuse)
+    monkeypatch.setattr(FixedCloudBackend, "stream_chat_completion", refuse_stream)
+    await _check_nimbus_spill(
+        gateway, monkeypatch, "messages", stream, "high", cloud_scopes=cloud_scopes
+    )
+
+
+async def _check_nimbus_spill(
+    gateway, monkeypatch, surface, stream, choice, *, playground=False, cloud_scopes=None
+):
+    from contextlib import asynccontextmanager
+
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.adapters import nimbus_lease
+    from serving.adapters.upstream_limiter import EngineDeclined
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    local, cloud = (a.config for a, _ in gateway.router.routes["overlap"].adapters)
+    for cfg in (local, cloud):
+        cfg.strict_reasoning = True
+        cfg.default_reasoning_effort = "high"
+    local.admission = "nimbus"
+    local.admission_lease_socket = "/run/nimbus/test.sock"
+    local.deployment_type = "self_hosted"
+    local.reasoning_effort_map = {"none": "none", "high": "xhigh"}
+    local.reasoning_off_mode = "template_thinking_false"
+    cloud.deployment_type = "provider_api"
+    cloud.reasoning_effort_map = {"high": "medium", "max": "max"}
+    calls = []
+
+    class Declining:
+        async def acquire(self, **kw):
+            calls.append(_controls(kw))
+            if surface == "messages" and choice is None:
+                # The retired version must remain forkable through the stream
+                # owner (or the buffered execution) until cloud spill finishes.
+                assert _publish_low_only(gateway) is original
+                assert original.retired and original.active_leases
+            raise EngineDeclined("declined_at_cutoff", ttft_left_ms=300)
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        yield Declining()
+
+    monkeypatch.setattr(nimbus_lease, "lease_connection", connect)
+    services = gateway.app.state.services
+    registry = services.model_router_registry = ModelRouterRegistry(
+        {
+            "overlap": {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}},
+            }
+        },
+        shared_fixed_router=gateway.router,
+    )
+    owner = registry.get_router("overlap")
+    await owner.start()
+    try:
+        services.routing_reconciler = RoutingReconciler(services)
+        services.live_routing_table = services.routing_reconciler.live_table
+        original = services.live_routing_table.resolve("overlap")
+        path, body = _intent_request(surface, "overlap", choice, stream)
+        response = await gateway.post("/internal/playground/messages" if playground else path, body)
+        assert not gateway.primary.bodies
+        if cloud_scopes is not None:
+            assert calls == [{"reasoning_effort": "xhigh"}]
+            assert cloud_scopes == [{cloud.endpoint_id}]
+            assert not gateway.healthy.bodies
+            assert response.status_code == 503, response.text
+            assert response.headers["retry-after"] == "5"
+            error = response.json()["error"]
+            assert error["type"] == "overloaded_error"
+            assert "reasoning_unavailable" in error["message"]
+            assert "private endpoint details" not in response.text
+        elif choice == "off":
+            assert calls == [{"chat_template_kwargs": {"thinking": False}}]
+            assert not gateway.healthy.bodies
+            assert response.status_code == 503, response.text
+            assert "reasoning_unavailable" in response.text
+            if playground:
+                assert response.json()["error"]["type"] == "overloaded_error"
+        else:
+            assert response.status_code == 200, response.text
+            if playground:
+                assert response.text.count("event: message_start") == 1
+            assert calls == ([] if choice == "max" else [{"reasoning_effort": "xhigh"}])
+            assert gateway.healthy.efforts() == ["max" if choice == "max" else "medium"]
+        assert not original.active_leases
+        assert not services.live_routing_table.all_bundles()["overlap"].active_leases
+    finally:
+        await owner.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_routewise_scope(gateway, surface, stream):
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    for adapter, _ in gateway.router.routes["overlap"].adapters:
+        adapter.config.strict_reasoning = True
+    services = gateway.app.state.services
+    registry = services.model_router_registry = ModelRouterRegistry(
+        {"overlap": {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=gateway.router,
+    )
+    registry.get_router("overlap")
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    response = await gateway.post(*_request(surface, "overlap", "max", stream=stream))
+    assert response.status_code == 200, response.text
+    assert not gateway.primary.bodies and gateway.healthy.efforts() == ["max"]
+    assert not services.live_routing_table.all_bundles()["overlap"].active_leases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_strict_auto_skips_a_model_without_off(strict_gateway, surface):
+    gateway = strict_gateway
+    _enable_auto(gateway, [{"model": "partial-fallback"}, {"model": "overlap"}])
+    response = await gateway.post(*_intent_request(surface, "auto-intelligence", "off", False))
+    assert response.status_code == 200, response.text
+    assert gateway.primary.efforts() == ["none"]
+    assert not gateway.down.bodies and not gateway.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("choice", [None, "off"])
+async def test_strict_auto_default_supported_by_one_endpoint(strict_gateway, surface, choice):
+    gateway = strict_gateway
+    _enable_auto(gateway, [{"model": "overlap", "reasoning_effort": "max"}])
+    response = await gateway.post(*_intent_request(surface, "auto-intelligence", choice, False))
+    assert response.status_code == 200, response.text
+    assert gateway.primary.efforts() == (["none"] if choice == "off" else [])
+    assert gateway.healthy.efforts() == ([] if choice == "off" else ["max"])
+
+
+@pytest.fixture
+def playground_gateway(strict_gateway):
+    _mount_playground(strict_gateway)
+    return strict_gateway
+
+
+def _mount_playground(gateway):
+    from serving.servers.routers import playground
+
+    app = gateway.app
+    app.include_router(playground.router)
+    app.dependency_overrides[playground._require_internal] = lambda: USER
+    app.dependency_overrides[playground.get_current_user] = lambda: USER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("level", [None, "off", "max"])
+async def test_strict_playground_wire(playground_gateway, surface, level, monkeypatch):
+    gw = playground_gateway
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
+    _, body = _intent_request(surface, "overlap", level, True)
+    if surface == "chat":
+        body.pop("stream")
+        if level == "off":
+            body.pop("thinking")
+            body["reasoning_effort"] = "none"
+    response = await gw.post(f"/internal/playground/{surface}", body)
+    assert response.status_code == 200, response.text
+    [sent] = gw.primary.bodies + gw.healthy.bodies
+    assert bool(gw.healthy.bodies) == (level == "max")
+    expected = {None: "xhigh", "off": "none", "max": "max"}[level]
+    assert _controls(sent) == {"reasoning_effort": expected, "chat_template_kwargs": {"keep": 1}}
+
+
+def _publish_low_only(gw):
+    """Replace overlap with a new route that cannot serve Max or Off."""
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    router = FixedRouter()
+    register_models_text(
+        router, _models_document(gw.primary.url, gw.down.url, gw.healthy.url, gw.legacy.url)
+    )
+    for adapter, _ in router.routes["overlap"].adapters:
+        adapter.config.strict_reasoning = True
+        adapter.config.default_reasoning_effort = "low"
+        adapter.config.reasoning_effort_map = {"low": "low"}
+    replacement = RoutingReconciler(AppServices(router=router)).live_table.resolve("overlap")
+    services = gw.app.state.services
+    return services.live_routing_table.publish(replacement, services=services)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("choice", [None, "off"])
+async def test_strict_auto_rechecks_before_committing_session(
+    strict_gateway, monkeypatch, surface, choice
+):
+    from serving import auto_mode
+
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": e} for e in ("max", "low")])
+    sessions = gw.app.state.services.auto_mode.sessions
+    saved = []
+    monkeypatch.setattr(sessions, "put", lambda key, state: saved.append(state.candidate))
+    checkout = auto_mode.checkout_model
+    attempts = []
+
+    def publish_then_checkout(model, **kwargs):
+        if not attempts:
+            _publish_low_only(gw)
+        attempts.append(model)
+        return checkout(model, **kwargs)
+
+    monkeypatch.setattr(auto_mode, "checkout_model", publish_then_checkout)
+    response = await gw.post(*_intent_request(surface, "auto-intelligence", choice, False))
+    if choice == "off":
+        assert response.status_code == 400, response.text
+        assert "unsupported_reasoning" in response.text
+        assert attempts == ["overlap"]
+        assert not saved and not gw.primary.bodies and not gw.healthy.bodies
+        return
+    assert response.status_code == 200, response.text
+    assert attempts == ["overlap", "overlap"]
+    assert [candidate.reasoning_effort for candidate in saved] == ["low"]
+    assert gw.primary.efforts() + gw.healthy.efforts() == ["low"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["publish", "refuse", "cancel", "explicit"])
+async def test_strict_messages_rebind_owns_its_effort_and_lease(gateway, monkeypatch, stage):
+    import asyncio
+
+    from serving.routing_runtime.checkout import BoundRequestExecution
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    gw = gateway
+    source = gw.router.routes["mapped"].adapters[0][0].config
+    source.supported_params = ["reasoning_effort", "max_tokens"]
+    source.strict_reasoning = True
+    source.default_reasoning_effort = "low"
+    for adapter, _ in gw.router.routes["overlap"].adapters:
+        adapter.config.strict_reasoning = True
+        adapter.config.default_reasoning_effort = "max"
+    services = gw.app.state.services
+    services.routing_reconciler = RoutingReconciler(services)
+    live = services.live_routing_table = services.routing_reconciler.live_table
+    original = live.resolve("mapped")
+    target = live.resolve("overlap")
+    checked = []
+
+    async def enabled():
+        return True
+
+    check = BoundRequestExecution.check_access
+
+    async def during_validation(execution, *args, **kwargs):
+        if execution.bundle is target:
+            checked.append(execution.canonical_model_id)
+            assert original.active_leases == target.active_leases == 1
+            if stage == "cancel":
+                raise asyncio.CancelledError
+            if stage == "refuse":
+                from serving.model_access import ModelAccessDenial
+
+                return ModelAccessDenial.ROLE
+            assert _publish_low_only(gw) is target
+        return await check(execution, *args, **kwargs)
+
+    monkeypatch.setattr(BoundRequestExecution, "check_access", during_validation)
+    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", "overlap")
+    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", enabled)
+    path, body = _request(
+        "messages", "mapped", "high" if stage == "explicit" else None, stream=False
+    )
+    if stage == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await gw.post(path, body)
+        assert not gw.primary.bodies and not gw.healthy.bodies
+    else:
+        response = await gw.post(path, body)
+        assert response.status_code == 200, response.text
+        if stage == "publish":
+            assert not gw.primary.bodies
+            assert gw.healthy.efforts() == ["max"]
+            assert gw.healthy.bodies[0]["max_tokens"] == 512
+        else:
+            assert not gw.healthy.bodies
+            assert gw.primary.efforts() == ["xhigh" if stage == "explicit" else "high"]
+            assert gw.primary.bodies[0]["max_tokens"] == 64
+    assert checked == ([] if stage == "explicit" else ["overlap"])
+    assert original.active_leases == target.active_leases == 0
+    assert not live.resolve("overlap").active_leases
+
+
+@pytest.mark.asyncio
+async def test_strict_playground_registration_failure_closes_stream(
+    playground_gateway, monkeypatch
+):
+    from serving.servers.routers import playground
+
+    gw = playground_gateway
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    serve = playground.serve_messages_http
+
+    class FailedRegistration(list):
+        def append(self, stream):
+            assert bundle.active_leases == 1
+            raise RuntimeError("registration failed")
+
+    async def reject(request, outcome, streams):
+        return await serve(request, outcome, FailedRegistration())
+
+    monkeypatch.setattr(playground, "serve_messages_http", reject)
+    _, body = _request("messages", "overlap", "max", stream=True)
+    with pytest.raises(RuntimeError, match="registration failed"):
+        await gw.post("/internal/playground/messages", body)
+    assert not bundle.active_leases
+    assert not gw.primary.bodies and not gw.healthy.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+@pytest.mark.parametrize("choice", [None, "max"])
+@pytest.mark.parametrize("with_off", [False, True])
+async def test_auto_image_uses_candidate_effort_before_selection(
+    strict_gateway, surface, choice, with_off
+):
+    gw = strict_gateway
+    gw.router.routes["overlap"].adapters[1][0].config.input_modalities = ["text", "image"]
+    candidates = [{"model": "overlap", "reasoning_effort": "max"}]
+    if with_off:
+        candidates.insert(0, {"model": "overlap", "reasoning_effort": "none"})
+    _enable_auto(gw, candidates)
+    path, body = _intent_request(surface, "auto-intelligence", choice, False)
+    body["messages"][0]["content"] = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}}
+        if surface == "messages"
+        else {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+    ]
+    response = await gw.post(path, body)
+    assert response.status_code == 200, response.text
+    assert gw.healthy.efforts() == ["max"]
+    assert not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize("choice,status", [("off", 200), ("max", 503), ("high", 503), ("bad", 400)])
+async def test_strict_pricing_covers_every_possible_fallback(
+    strict_gateway, stream, choice, status
+):
+    gw = strict_gateway
+    gw.router.routes["overlap"].adapters[1][0].config.pricing_source = {"provider": "missing"}
+    response = await gw.post(*_intent_request("chat", "overlap", choice, stream))
+    assert response.status_code == status, response.text
+    assert gw.primary.efforts() == (["none"] if status == 200 else [])
+    assert not gw.healthy.bodies
+    if status == 400:
+        assert "unsupported_reasoning" in response.text
+    if status == 503:
+        assert "pricing" in response.text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize("stream", STREAM)
+async def test_strict_routewise_checks_out_of_scope_reference_before_dispatch(
+    gateway, monkeypatch, surface, stream
+):
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    first, second = (a.config for a, _ in gateway.router.routes["overlap"].adapters)
+    first.strict_reasoning = second.strict_reasoning = True
+    first.reasoning_effort_map = {"none": "none"}
+    second.reasoning_effort_map = {"max": "max"}
+    services = gateway.app.state.services
+    registry = services.model_router_registry = ModelRouterRegistry(
+        {"overlap": {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=gateway.router,
+    )
+    registry.get_router("overlap")
+    services.routing_reconciler = RoutingReconciler(services)
+    services.live_routing_table = services.routing_reconciler.live_table
+    bundle = services.live_routing_table.resolve("overlap")
+    second.pricing_source = {"provider": "missing"}
+
+    def unexpected_commit(*args, **kwargs):
+        pytest.fail("missing RouteWise reference price reached resource commitment")
+
+    monkeypatch.setattr(bundle.router, "_commit_candidate", unexpected_commit)
+    response = await gateway.post(*_intent_request(surface, "overlap", "off", stream))
+    assert response.status_code == 503, response.text
+    assert not gateway.primary.bodies and not gateway.healthy.bodies
+    assert not bundle.active_leases
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", SURFACES)
+@pytest.mark.parametrize(
+    ("level", "status", "code"),
+    [("unavailable", 400, "unsupported_reasoning"), ("off", 503, "reasoning_unavailable")],
+)
+async def test_auto_distinguishes_impossible_effort_from_offline_support(
+    strict_gateway, monkeypatch, surface, level, status, code
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "partial-fallback"}, {"model": "overlap"}])
+    # The only model configured for Off is down. Neither model knows "unavailable".
+    table = gw.app.state.services.live_routing_table.resolve("overlap").route_table
+    eligible = table.eligible_adapters
+
+    def offline(model, **kwargs):
+        return [] if model == "overlap" else eligible(model, **kwargs)
+
+    monkeypatch.setattr(table, "eligible_adapters", offline)
+    response = await gw.post(*_intent_request(surface, "auto-intelligence", level, False))
+    assert response.status_code == status, response.text
+    assert code in response.text
+    assert "partial-fallback" not in response.text and "overlap" not in response.text
+    assert not gw.down.bodies and not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+async def test_auto_offline_tool_capable_level_is_retryable(strict_gateway, monkeypatch):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": level} for level in ("high", "max")])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    first[0].config.supports_tools = False
+    second[0].config.supports_tools = True
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [first])
+    path, body = _request("chat", "auto-intelligence", None, stream=False)
+    body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+    response = await gw.post(path, body)
+    assert response.status_code == 503, response.text
+    assert "reasoning_unavailable" in response.text
+    assert "overlap" not in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_offline", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    ("limit", "detail"), [("tools", "supports tools"), ("context", "too long")]
+)
+async def test_auto_offline_level_still_checks_hard_limits(
+    strict_gateway, monkeypatch, all_offline, explicit, limit, detail
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": level} for level in ("high", "max")])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    # Only the second endpoint maps Max. With an explicit Max, even a
+    # capable High endpoint must not make the request look retryable.
+    first_cfg, second_cfg = first[0].config, second[0].config
+    path, body = _request("chat", "auto-intelligence", "max" if explicit else None, stream=False)
+    if limit == "tools":
+        body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+        first_cfg.supports_tools = explicit
+        second_cfg.supports_tools = False
+    else:
+        body["max_tokens"] = 128
+        if not explicit:
+            first_cfg.context_length = 64
+        second_cfg.context_length = 64
+    admitted = [] if all_offline else [first]
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: admitted)
+    response = await gw.post(path, body)
+    assert response.status_code == 400, response.text
+    assert detail in response.text and "overlap" not in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["tools", "context"])
+async def test_auto_offline_max_recovers_on_the_capable_endpoint(
+    strict_gateway, monkeypatch, limit
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": "high"}])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    path, body = _request("chat", "auto-intelligence", "max", stream=False)
+    if limit == "tools":
+        body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+        first[0].config.supports_tools = False
+        second[0].config.supports_tools = True
+    else:
+        body["max_tokens"] = 128
+        first[0].config.context_length = 64
+    with monkeypatch.context() as patch:
+        patch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [first])
+        response = await gw.post(path, body)
+        assert response.status_code == 503, response.text
+        assert "reasoning_unavailable" in response.text and "overlap" not in response.text
+        assert not gw.healthy.bodies and not gw.primary.bodies
+    response = await gw.post(path, body)
+    assert response.status_code == 200, response.text
+    assert gw.healthy.efforts() == ["max"] and not gw.primary.bodies
+
+
+@pytest.mark.asyncio
+async def test_auto_offline_high_cannot_combine_limits_across_endpoints(
+    strict_gateway, monkeypatch
+):
+    gw = strict_gateway
+    _enable_auto(gw, [{"model": "overlap", "reasoning_effort": "high"}])
+    bundle = gw.app.state.services.live_routing_table.resolve("overlap")
+    first, second = bundle.route.adapters
+    first[0].config.supports_tools = False
+    second[0].config.supports_tools = True
+    window = second[0].config.context_length
+    second[0].config.context_length = 64
+    monkeypatch.setattr(bundle.route_table, "eligible_adapters", lambda *a, **kw: [])
+    path, body = _request("chat", "auto-intelligence", None, stream=False)
+    body["tools"] = [{"type": "function", "function": {"name": "lookup"}}]
+    body["max_tokens"] = 128
+    response = await gw.post(path, body)
+    assert response.status_code == 400, response.text
+    assert "overlap" not in response.text
+    # Now a single High endpoint meets both limits, but it is still offline.
+    second[0].config.context_length = window
+    response = await gw.post(path, body)
+    assert response.status_code == 503, response.text
+    assert "reasoning_unavailable" in response.text
+    assert not gw.healthy.bodies and not gw.primary.bodies

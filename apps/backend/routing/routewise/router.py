@@ -2032,6 +2032,22 @@ class RouteWiseRouter:
             output_price_per_m=pricing.completion,
         )
 
+    def _reference_candidates(self, model_id: str) -> Iterable[RouteProviderCandidate]:
+        """All on-demand routes used by decision metadata and terminal feedback."""
+        entries = self.route_candidates.get(self.canonical_model_id(model_id), ())
+        return (
+            candidate for candidate in entries if candidate.provider_type is ProviderType.ON_DEMAND
+        )
+
+    def require_reference_pricing(self, model_id: str, endpoint_scope: Collection[str]) -> None:
+        """Check model-wide reference prices before a scoped stream can commit its headers."""
+        entries = self.route_candidates.get(self.canonical_model_id(model_id), ())
+        # Nimbus may be constrained to local admission, with no cloud attempt possible.
+        if not any(c.endpoint_id in endpoint_scope for c in entries):
+            return
+        for candidate in self._reference_candidates(model_id):
+            candidate.effective_pricing()
+
     def _cheapest_api_cost(
         self,
         model_id: str,
@@ -2039,16 +2055,13 @@ class RouteWiseRouter:
         prompt_tokens: int,
         output_tokens: float,
     ) -> float | None:
-        model_id = self.canonical_model_id(model_id)
-        entries = self.route_candidates.get(model_id, [])
         costs = [
             self._api_cost_for_pricing(
                 candidate.effective_pricing(),
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
             )
-            for candidate in entries
-            if candidate.provider_type is ProviderType.ON_DEMAND
+            for candidate in self._reference_candidates(model_id)
         ]
         return min(costs) if costs else None
 
@@ -2390,7 +2403,7 @@ class RouteWiseRouter:
     def _decision_metadata(
         self,
         *,
-        model_id: str,
+        api_cost: float | None,
         request_id: str | None,
         prompt_tokens: int,
         prediction: BucketMeanPrediction,
@@ -2401,11 +2414,6 @@ class RouteWiseRouter:
         hedge_plan: HedgePlan | None = None,
     ) -> dict[str, Any]:
         selected_weight = solution.weights.get(selected.endpoint_id, 0.0)
-        api_cost = self._reference_api_cost(
-            model_id,
-            prompt_tokens=prompt_tokens,
-            output_tokens=prediction.tokens,
-        )
         quota_used_fraction, quota_remaining = self._quota_metadata_state(selected)
         selected_quota_source = (
             getattr(self.quota_pools.get(selected.quota_pool), "source", None)
@@ -3079,6 +3087,14 @@ class RouteWiseRouter:
                 if not candidates:
                     return None
                 continue
+            # A scoped solve can omit an on-demand endpoint that still supplies
+            # the model-wide reference. Resolve it before the non-refundable
+            # quota commit, even for callers that bypass HTTP preflight.
+            api_cost = self._reference_api_cost(
+                model_id,
+                prompt_tokens=prompt_tokens,
+                output_tokens=prediction.tokens,
+            )
             reservation = self._commit_candidate(selected)
             if reservation is not None:
                 try:
@@ -3087,7 +3103,7 @@ class RouteWiseRouter:
                         now=now,
                     )
                     metadata = self._decision_metadata(
-                        model_id=model_id,
+                        api_cost=api_cost,
                         request_id=trace.request_id,
                         prompt_tokens=prompt_tokens,
                         prediction=prediction,

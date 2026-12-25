@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -296,6 +297,23 @@ async def _change_route_weight(
             refusal = _zeroing_refusal(view.router, model_id, endpoint_id, overrides, strategy)
             if refusal:
                 raise HTTPException(status_code=400, detail=refusal)
+        elif (
+            overrides.get(endpoint_id, yaml_weight) == 0
+            and getattr(route, "reasoning_policy", None) is not None
+        ):
+            # A stopped strict route may lack an effort map. Re-enabling it
+            # (including by clearing a zero override) must be publishable.
+            proposed_weights = dict(snapshot.weight_overrides)
+            if weight is None:
+                proposed_weights.pop(endpoint_id, None)
+            else:
+                proposed_weights[endpoint_id] = weight
+            await provider_routes._preflight_proposed_snapshot(
+                services,
+                op_store,
+                replace(snapshot, weight_overrides=proposed_weights),
+                strict=False,
+            )
 
         reconciler = services.routing_reconciler
         try:

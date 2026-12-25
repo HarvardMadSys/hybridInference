@@ -21,6 +21,7 @@ ROUTING_RUNTIME_SUBMODULES = (
     "fence",
     "specs",
     "view",
+    "reasoning",
     "bundle",
     "checkout",
     "seeding",

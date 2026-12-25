@@ -1575,6 +1575,8 @@ def _config_capabilities(config) -> dict[str, Any]:
         "input_modalities": list(config.input_modalities or ["text"]),
         "supports_tools": bool(config.supports_tools),
     }
+    if getattr(config, "reasoning_off_mode", "effort_none") != "effort_none":
+        capabilities["reasoning_off_mode"] = config.reasoning_off_mode
     effort_map = getattr(config, EFFORT_MAP_FIELD, None)
     if effort_map:
         capabilities[EFFORT_MAP_FIELD] = dict(effort_map)
@@ -1604,20 +1606,34 @@ def _with_kept_effort_map(
     capabilities: dict[str, Any] | None,
     *,
     sent: bool,
+    strict: bool,
     snapshot: RoutingModelSnapshot,
 ) -> dict[str, Any] | None:
     """``capabilities``, keeping the route's current effort override when the body named none.
 
-    The map is the one optional value of an override. Left out of a save, the
+    The map and switch are optional values of an override. Left out of a save, the
     route keeps the effort setting it has -- its console map if one is set --
     so a client that only knows the four (an older console, a script) never
     clears one. ``null`` asks for the route's own map (models.yaml or its
     creation); a map sets it. The current override is read from *snapshot*,
     not from stale process memory.
     """
-    if sent or capabilities is None:
+    if capabilities is None:
         return capabilities
+    # Only reject an explicitly inconsistent pair. Removing Off while
+    # editing the map must preserve the switch for a future restore.
+    if (
+        strict
+        and capabilities.get("reasoning_off_mode", "effort_none") != "effort_none"
+        and capabilities.get(EFFORT_MAP_FIELD) is not None
+        and "none" not in read_effort_map(capabilities[EFFORT_MAP_FIELD])
+    ):
+        raise HTTPException(status_code=422, detail="reasoning_off_mode requires a none mapping")
     current = _stored_capability_override_from_snapshot(snapshot, route_id) or {}
+    if "reasoning_off_mode" not in capabilities and current.get("reasoning_off_mode"):
+        capabilities = {**capabilities, "reasoning_off_mode": current["reasoning_off_mode"]}
+    if sent:
+        return capabilities
     kept = current.get(EFFORT_MAP_FIELD)
     return {**capabilities, EFFORT_MAP_FIELD: kept} if kept else capabilities
 
@@ -5305,6 +5321,7 @@ def _route_capability_write(
             route_id,
             payload.capabilities.model_dump(exclude_none=True),
             sent=EFFORT_MAP_FIELD in payload.capabilities.model_fields_set,
+            strict=getattr(route, "reasoning_policy", None) is not None,
             snapshot=snapshot,
         )
     )
@@ -5338,7 +5355,11 @@ async def _change_route_capabilities(
         adapter, raw_weight, endpoint_id = entries[_route_index_for_id(entries, route_id)]
         base_snap = await _read_write_snapshot(services, op_store, model_id)
         capabilities = _with_kept_effort_map(
-            route_id, capabilities, sent=effort_map_sent, snapshot=base_snap
+            route_id,
+            capabilities,
+            sent=effort_map_sent,
+            strict=getattr(route, "reasoning_policy", None) is not None,
+            snapshot=base_snap,
         )
         _refuse_unmappable_effort(adapter, capabilities)
         if (

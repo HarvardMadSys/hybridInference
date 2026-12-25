@@ -60,6 +60,34 @@ def block_modality(block: Any) -> str | None:
     return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
 
 
+def message_modalities(body: dict[str, Any]) -> frozenset[str]:
+    """Return the non-text media a Messages body carries, by the gateway's one vocabulary.
+
+    The block types ``CONTENT_BLOCK_MODALITY`` names (an ``image`` block), in a
+    message's content or in a tool result's. A route that declares none of them
+    is not sent the request.
+    """
+    found: set[str] = set()
+
+    def scan(blocks: Any) -> None:
+        if not isinstance(blocks, list):
+            return
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            modality = CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
+            if modality is not None:
+                found.add(modality)
+            if kind == "tool_result":
+                scan(block.get("content"))
+
+    for message in body.get("messages") or ():
+        if isinstance(message, dict):
+            scan(message.get("content"))
+    return frozenset(found)
+
+
 def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
     """Return the set of non-text input modalities chat messages require.
 

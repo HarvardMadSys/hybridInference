@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from routing.endpoints import endpoint_id_for_adapter
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX, is_auto_model_id
 from serving.adapters.anthropic import (
     cache_marker_refusal,
@@ -86,7 +87,13 @@ from serving.protocols.text_completions import (
     serves_text_completions,
     text_completion_refusal,
 )
-from serving.schemas import ChatCompletionRequest, EmbeddingRequest
+from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for
+from serving.schemas import (
+    ChatCompletionRequest,
+    EmbeddingRequest,
+    message_modalities,
+    required_modalities,
+)
 from serving.servers.model_availability import model_not_found_detail
 from serving.storage.batch_store import (
     TARGET_CHAT,
@@ -100,6 +107,8 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from serving.protocols.reasoning import ReasoningIntent
 
 logger = get_logger(__name__)
 
@@ -382,10 +391,17 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
 def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str | None:
     """Why an OpenAI-compatible adapter could not carry *body* faithfully, or None.
 
-    ``adapter``, when given, decides ``output_config.effort``: the effort must
-    be one the adapter's model declares.
+    A translated route must support the requested level. With thinking
+    disabled it needs only the Off switch, regardless of output effort.
     """
     unknown = sorted(set(body) - _TRANSLATED_TOP_LEVEL)
+    off = body.get("thinking") == {"type": "disabled"}
+    if (
+        unknown == ["thinking"]
+        and off
+        and "none" in declared_public_levels(getattr(adapter, "config", None))
+    ):
+        unknown = []
     if unknown:
         return f"{_keys(unknown)}: needs a native Anthropic route"
     problem = _tools_problem(body.get("tools"), translated=True)
@@ -417,7 +433,7 @@ def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str
         if not isinstance(output_config, dict) or set(output_config) - {"effort"}:
             return "output_config: only effort is translated; format needs a native route"
         effort = output_config.get("effort")
-        if adapter is not None and effort is not None:
+        if adapter is not None and effort is not None and not off:
             declared = declared_public_levels(getattr(adapter, "config", None))
             if effort not in declared:
                 return f"output_config.effort {effort!r} is not supported by this model"
@@ -612,20 +628,16 @@ async def _admit_body(target: str, body: Any, ctx: AdmissionContext) -> str:
             raise ItemRejected("invalid_request", problem)
         # Each of these endpoints asks this too, before it picks a route. It names
         # its surfaces as the targets are named.
-        try:
-            parse_reasoning(body, target)
-        except InvalidReasoning as exc:
-            raise ItemRejected("invalid_request", str(exc)) from None
-    if target == TARGET_CHAT:
-        return await _admit_chat(body, ctx)
+        intent = _batch_intent(body, target)
+        if target == TARGET_CHAT:
+            return await _admit_chat(body, ctx, intent)
+        if target == TARGET_MESSAGES:
+            return await _admit_messages(body, ctx, intent)
+        return await _admit_responses(body, ctx, intent)
     if target == TARGET_COMPLETIONS:
         return await _admit_completions(body, ctx)
     if target == TARGET_EMBEDDINGS:
         return await _admit_embeddings(body, ctx)
-    if target == TARGET_MESSAGES:
-        return await _admit_messages(body, ctx)
-    if target == TARGET_RESPONSES:
-        return await _admit_responses(body, ctx)
     raise ItemRejected("invalid_request", f"unsupported batch target {target!r}")
 
 
@@ -649,7 +661,35 @@ async def _cached_route_model(
     return canonical, route
 
 
-async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
+def _batch_intent(body: dict[str, Any], target: str) -> ReasoningIntent:
+    try:
+        return parse_reasoning(body, target)
+    except InvalidReasoning as exc:
+        raise ItemRejected("invalid_request", str(exc)) from None
+
+
+def _reasoning_adapters(route, allowed, intent: ReasoningIntent, modalities):
+    """Check each item, including a cache hit, against the intersection at enqueue time."""
+    policy = policy_for(route)
+    if policy is None:
+        return allowed
+    try:
+        resolved = policy.resolve(intent)
+        if resolved is None:
+            return allowed
+        scope = policy.scope(
+            resolved,
+            route,
+            modalities=modalities,
+            existing=frozenset(endpoint_id_for_adapter(a) for a in allowed),
+            batch=True,
+        )
+    except ReasoningRefusal as exc:
+        raise ItemRejected(exc.code, str(exc), status=exc.status) from exc
+    return [a for a in allowed if endpoint_id_for_adapter(a) in scope]
+
+
+async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent) -> str:
     try:
         chat = ChatCompletionRequest.model_validate(body)
     except ValidationError as exc:
@@ -660,10 +700,16 @@ async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
     if chat.stream:
         raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
     canonical, route = await _cached_route_model(chat.model, ctx, TARGET_CHAT)
+    allowed = _reasoning_adapters(
+        route,
+        _batch_adapters(ctx, canonical, route),
+        intent,
+        required_modalities(body["messages"]),
+    )
     if chat.logprob_token_ids:
         # Refused now, as the item would be when it runs (execute_chat), rather
         # than once its batch has started.
-        refusal = logprob_token_ids_refusal(chat.model, _batch_adapters(ctx, canonical, route))
+        refusal = logprob_token_ids_refusal(chat.model, allowed)
         if refusal is not None:
             raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
     return canonical
@@ -774,7 +820,9 @@ async def resolve_model(target: str, model: Any, ctx: AdmissionContext) -> str:
     raise ItemRejected("invalid_request", f"unsupported batch target {target!r}")
 
 
-async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
+async def _admit_messages(
+    body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent
+) -> str:
     for required in ("model", "messages", "max_tokens"):
         if required not in body:
             raise ItemRejected("invalid_request", f"{required}: Field required", param=required)
@@ -796,6 +844,7 @@ async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
         raise ItemRejected(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(body["model"]), status=400, param="model"
         )
+    allowed = _reasoning_adapters(route, allowed, intent, message_modalities(body))
     problems = [adapter_problem(adapter, body) for adapter in allowed]
     if all(problems):
         raise ItemRejected(
@@ -883,7 +932,9 @@ def _responses_input_problem(value: Any) -> str | None:
     return None
 
 
-async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
+async def _admit_responses(
+    body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent | None = None
+) -> str:
     for refused in ("previous_response_id", "conversation"):
         if body.get(refused) is not None:
             raise ItemRejected(
@@ -975,5 +1026,11 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
             "invalid_request",
             f"body is not a valid Responses request: {summarize_validation_error(exc, chat_body)}",
         ) from None
-    canonical, _route = await _cached_route_model(body.get("model"), ctx, TARGET_RESPONSES)
+    canonical, route = await _cached_route_model(body.get("model"), ctx, TARGET_RESPONSES)
+    _reasoning_adapters(
+        route,
+        _batch_adapters(ctx, canonical, route),
+        intent or _batch_intent(body, TARGET_RESPONSES),
+        required_modalities(chat_body["messages"]),
+    )
     return canonical

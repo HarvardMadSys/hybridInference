@@ -257,3 +257,24 @@ async def test_the_log_row_is_marked_as_a_text_completion_and_keeps_the_prompt_o
     assert row["prompt"][0]["content"] == "Once upon"
     assert TEXT_COMPLETION_PARAM not in row["params"]
     assert row["usage"]["completion_tokens"] == 2
+
+
+@pytest.mark.asyncio
+async def test_text_completion_keeps_engine_scope_without_chat_reasoning_defaults(gw):
+    from serving.routing_runtime.reasoning import CompiledReasoningPolicy
+
+    route = gw.app.state.services.router.routes["mixed"]
+    # Only the chat-only cloud endpoint offers the chat default.
+    route.reasoning_policy = CompiledReasoningPolicy(
+        default_effort="high",
+        supported_efforts=("high",),
+        endpoints={"high": frozenset({"cloud"})},
+        bindings={},
+        enabled=frozenset({"cloud"}),
+    )
+    response = await gw.post({"model": "mixed", "prompt": "Once upon"})
+    assert response.status_code == 200, response.text
+    assert not gw.mixed_cloud.calls
+    [call] = gw.mixed_engine.calls
+    assert "reasoning_effort" not in call["params"]
+    assert "_resolved_reasoning" not in call["params"]

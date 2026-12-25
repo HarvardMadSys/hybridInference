@@ -78,7 +78,13 @@ from .profiles import (
     normalize_tools_for_profile,
     supports_guided_json,
 )
-from .reasoning_effort import EFFORT_PARAM, EffortContract, effort_contract, translate_effort
+from .reasoning_effort import (
+    EFFORT_PARAM,
+    EffortContract,
+    ResolvedReasoning,
+    effort_contract,
+    translate_effort,
+)
 from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
@@ -906,6 +912,11 @@ class OpenAICompatAdapter(BaseAdapter):
             ReasoningEffortRefused: A mapped route was asked for a level it does
                 not declare (400), before any I/O.
         """
+        resolved = params.get("_resolved_reasoning")
+        if isinstance(resolved, ResolvedReasoning):
+            eid = self.config.endpoint_id or self.config.provider
+            contract = resolved.bindings[eid].contract
+            return contract, translate_effort(contract, resolved.level)
         contract = effort_contract(self.config)
         requested = params.get(EFFORT_PARAM)
         if not contract.mapped or requested is None:
@@ -925,6 +936,30 @@ class OpenAICompatAdapter(BaseAdapter):
         before its first await; resolved here when not given.
         """
         contract, upstream_value = effort if effort is not None else self._resolve_effort(params)
+        resolved = params.get("_resolved_reasoning")
+        if isinstance(resolved, ResolvedReasoning):
+            # extra_body is shared across requests. Never mutate its nested template.
+            for key in (EFFORT_PARAM, "thinking", "reasoning"):
+                payload.pop(key, None)
+            raw_template = payload.pop("chat_template_kwargs", None)
+            template = dict(raw_template) if isinstance(raw_template, dict) else {}
+            template.pop("thinking", None)
+            template.pop("enable_thinking", None)
+            binding = resolved.bindings[self.config.endpoint_id or self.config.provider]
+            mode = binding.off_mode if resolved.level == "none" else "effort_none"
+            if mode == "thinking_disabled":
+                payload["thinking"] = {"type": "disabled"}
+            elif mode == "reasoning_disabled":
+                payload["reasoning"] = {"enabled": False}
+            elif mode in ("template_thinking_false", "template_enable_thinking_false"):
+                template["thinking" if mode == "template_thinking_false" else "enable_thinking"] = (
+                    False
+                )
+            else:
+                payload[EFFORT_PARAM] = upstream_value
+            if template:
+                payload["chat_template_kwargs"] = template
+
         # A switch-off can arrive as a thinking control even when this leaf
         # expresses it as an effort. Use this attempt's frozen contract only.
         off_as_effort = (
@@ -964,6 +999,8 @@ class OpenAICompatAdapter(BaseAdapter):
             "parallel_tool_calls",
         )
         for name in passthrough_params:
+            if isinstance(resolved, ResolvedReasoning) and name in (EFFORT_PARAM, "thinking"):
+                continue
             if name == EFFORT_PARAM and contract.mapped:
                 # A mapped route forwards the parameter on its own declaration,
                 # translated once, here, on the adapter about to send it.
@@ -2013,8 +2050,13 @@ class OpenAICompatAdapter(BaseAdapter):
         # the body sends, the route's extra_body included, or a route that
         # reasons unless told not to (hides_reasoning). Then an answer with no
         # reasoning text before it was reasoned out of sight (format_and_yield).
-        reasoning_asked = asks_for_reasoning(
-            payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+        resolved = params.get("_resolved_reasoning")
+        reasoning_asked = (
+            resolved.level != "none"
+            if isinstance(resolved, ResolvedReasoning)
+            else asks_for_reasoning(
+                payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+            )
         )
 
         self._apply_response_format(payload, params, stream=True)

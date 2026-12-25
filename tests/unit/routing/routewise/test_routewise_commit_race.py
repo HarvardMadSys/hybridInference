@@ -278,3 +278,58 @@ async def test_a_commit_the_circuit_refuses_stays_an_admission_refusal(
 
     assert adapter.calls == 0
     assert router.concurrency_pools[_CONCURRENCY_POOL].active == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_scoped_missing_reference_price_never_commits_quota(monkeypatch, streaming):
+    """A model-wide reference can require a price outside the serving scope."""
+    from routing.protocols import RoutingRequestOptions
+    from routing.route_scope import CanonicalEndpointIds
+    from serving.pricing import PricingUnavailableError
+
+    quota = _quota_adapter()
+    reference = _CountingAdapter(
+        ModelConfig(
+            id=_MODEL_ID,
+            name=_MODEL_ID,
+            endpoint_id="reference",
+            provider="api",
+            base_url="https://reference.example/v1",
+            pricing={"prompt": "1", "completion": "2"},
+        )
+    )
+    registry = EndpointHealthRegistry()
+    table = FixedRouter(health_registry=registry)
+    table.register_route(_MODEL_ID, [(quota, 1.0), (reference, 1.0)])
+    router = RouteWiseRouter(
+        route_table=table,
+        config=RouteWiseConfig(
+            budget_alpha=0.0,
+            random_seed=0,
+            routewise_probe_enabled=False,
+            db_bootstrap_enabled=False,
+        ),
+        health_registry=registry,
+    )
+    pool = _ready_quota_pool(router)
+    _forbid_failure_samples(registry, monkeypatch)
+    options = RoutingRequestOptions(endpoint_scope=CanonicalEndpointIds({_QUOTA_ENDPOINT}))
+    reference.config.pricing_source = {"provider": "missing"}
+    assert pool.remaining == 1
+    with pytest.raises(PricingUnavailableError):
+        if streaming:
+            async for _ in router.stream_chat_completion(
+                _MODEL_ID, _MESSAGES, routing_options=options
+            ):
+                pytest.fail("a stream was opened without a reference price")
+        else:
+            await router.chat_completion(_MODEL_ID, _MESSAGES, routing_options=options)
+    assert pool.remaining == 1
+    assert quota.calls == reference.calls == 0
+    # Prove the only eligible candidate was ready and its slot can still be committed.
+    reference.config.pricing_source = None
+    await router.chat_completion(_MODEL_ID, _MESSAGES, routing_options=options)
+    assert pool.remaining == 0
+    assert quota.calls == 1 and reference.calls == 0
