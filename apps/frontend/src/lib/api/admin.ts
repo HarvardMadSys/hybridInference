@@ -2179,7 +2179,6 @@ export interface SignupAllowedDomain {
   is_wildcard: boolean;
   created_at: string | null;
   created_by: string | null;
-  created_by_email: string | null;
 }
 
 interface ListSignupAllowedDomainsResponse {
@@ -4193,19 +4192,6 @@ export async function removeProviderRoute(
     API_BASE,
     providerRoutePath('provider-route-removals', modelId, routeId),
     routeDeletion('POST', password),
-  );
-  return jsonOrThrow<ListProviderRoutesResponse>(resp);
-}
-
-/** Restore a deleted config route, with the edits and weight it had. */
-export async function restoreProviderRoute(
-  modelId: string,
-  routeId: string,
-): Promise<ListProviderRoutesResponse> {
-  const resp = await fetchWithAuth(
-    API_BASE,
-    providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'DELETE' },
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }

@@ -113,7 +113,6 @@ def _row(domain: str, *, is_wildcard: bool = False) -> dict[str, Any]:
         "is_wildcard": is_wildcard,
         "created_at": _NOW,
         "created_by": None,
-        "created_by_email": None,
     }
 
 

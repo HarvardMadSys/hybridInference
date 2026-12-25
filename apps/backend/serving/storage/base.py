@@ -2524,9 +2524,8 @@ class OperationalStore(ABC):
     async def list_signup_allowed_domains(self) -> list[Row]:
         """Return all rows in ``signup_allowed_domains`` ordered by created_at DESC.
 
-        Each row contains: ``domain``, ``is_wildcard``, ``created_at``,
-        ``created_by`` (user id), and ``created_by_email`` (joined from users
-        table; may be None when the creator was deleted or unknown).
+        Each row contains: ``domain``, ``is_wildcard``, ``created_at``, and
+        ``created_by`` (user id).
         """
 
     @abstractmethod

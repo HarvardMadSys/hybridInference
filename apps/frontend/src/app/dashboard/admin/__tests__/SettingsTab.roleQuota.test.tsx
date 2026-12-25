@@ -149,7 +149,6 @@ describe('SettingsTab role quota', () => {
           is_wildcard: false,
           created_at: null,
           created_by: null,
-          created_by_email: null,
         },
       ],
     });

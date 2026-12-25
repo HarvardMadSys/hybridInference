@@ -3841,7 +3841,6 @@ class SignupAllowedDomain(BaseModel):  # type: ignore[no-any-unimported]
     is_wildcard: bool
     created_at: datetime | None = None
     created_by: str | None = None
-    created_by_email: str | None = None
 
 
 class ListSignupAllowedDomainsResponse(BaseModel):  # type: ignore[no-any-unimported]

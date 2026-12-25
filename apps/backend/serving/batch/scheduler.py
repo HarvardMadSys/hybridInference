@@ -470,8 +470,6 @@ class BatchScheduler:
             "running": self._task is not None and not self._task.done(),
             "enabled": self._enabled,
             "draining": self._paused,
-            "items_running": sum(self._running.values()),
-            "models_running": dict(sorted(self._running.items())),
             "model_holds": holds,
             "models_waiting_for_capacity": waiting,
             "probing": sorted(self._queued_probing),

@@ -4730,14 +4730,12 @@ class PostgresOperationalStore(
     # -- signup domain allowlist --------------------------------------------
 
     async def list_signup_allowed_domains(self) -> list[Row]:
-        """Return all allowlist rows joined with the creator's email."""
+        """Return all allowlist rows ordered by creation time descending."""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT d.domain, d.is_wildcard, d.created_at, d.created_by, "
-                "u.email AS created_by_email "
-                "FROM signup_allowed_domains d "
-                "LEFT JOIN users u ON u.id = d.created_by "
-                "ORDER BY d.created_at DESC, d.domain ASC"
+                "SELECT domain, is_wildcard, created_at, created_by "
+                "FROM signup_allowed_domains "
+                "ORDER BY created_at DESC, domain ASC"
             )
         return [dict(r) for r in rows]
 
@@ -4758,17 +4756,7 @@ class PostgresOperationalStore(
                 is_wildcard,
                 created_by,
             )
-        # Backfill creator email so the response shape matches list_*.
-        result = dict(row) if row else {}
-        if result.get("created_by"):
-            async with self._pool.acquire() as conn:
-                creator = await conn.fetchrow(
-                    "SELECT email FROM users WHERE id = $1", result["created_by"]
-                )
-            result["created_by_email"] = creator["email"] if creator else None
-        else:
-            result["created_by_email"] = None
-        return result
+        return dict(row) if row else {}
 
     async def remove_signup_allowed_domain(
         self,

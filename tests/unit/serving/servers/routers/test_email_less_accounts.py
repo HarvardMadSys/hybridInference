@@ -113,7 +113,6 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
             "is_wildcard": kw["is_wildcard"],
             "created_at": _CREATED,
             "created_by": kw["created_by"],
-            "created_by_email": None,
         }
     )
     store.list_users = AsyncMock(
