@@ -480,9 +480,12 @@ async def test_messages_unusable_schema_is_a_400_before_streaming(
         {"type": "object", "$ref": "#/type"},
         {"$ref": "#/custom", "custom": {"$ref": "#/$defs/missing"}},
         {"$ref": "#/custom", "custom": {"properties": None}},
+        {"$ref": "#/custom", "custom": {"type": "invalid"}},
+        {"$ref": "#/custom", "custom": {"properties": {"value": {"required": "name"}}}},
+        {"$ref": "#/custom", "custom": {"$ref": "#/other"}, "other": {"minimum": "zero"}},
     ],
 )
-async def test_messages_unresolved_ref_is_a_400_before_dispatch(
+async def test_messages_invalid_ref_is_a_400_before_dispatch(
     monkeypatch, anthropic_test_client, anthropic_compat_router, stream, schema
 ):
     adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
@@ -496,6 +499,15 @@ async def test_messages_unresolved_ref_is_a_400_before_dispatch(
     assert response.status_code == 400, response.text
     assert "$ref" in response.json()["error"]["message"]
     send.assert_not_called()
+
+
+async def test_messages_accepts_recursive_custom_schema_and_ignores_unreferenced_data():
+    schema = {
+        "$ref": "#/custom",
+        "custom": {"type": "object", "properties": {"next": {"$ref": "#/custom"}}},
+        "metadata": {"type": "invalid"},
+    }
+    assert await structured_output.schema_refusal(schema) is None
 
 
 async def test_messages_accepts_recursive_refs_and_ignores_literal_refs():

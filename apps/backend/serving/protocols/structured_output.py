@@ -884,19 +884,26 @@ def _checked_schema_refusal(text: str) -> str | None:
     schema.pop("$id", None)
     resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
     pending = [schema]
+    targets = []
     seen: set[int] = set()
-    while pending:
-        node = pending.pop()
+    while pending or targets:
+        # Walk all subschemas covered by check_schema before following refs.
+        # An unseen target (e.g. #/custom) needs its own meta-schema check.
+        from_ref = not pending
+        node = targets.pop() if from_ref else pending.pop()
         if isinstance(node, bool) or id(node) in seen:
             continue
         if not isinstance(node, dict):
             return "schema $ref must resolve to a local schema"
         seen.add(id(node))
+        if from_ref:
+            try:
+                Draft202012Validator.check_schema(node, format_checker=None)
+            except (SchemaError, RecursionError, ValueError):
+                return "schema $ref must resolve to a valid JSON Schema (draft 2020-12)"
         try:
-            # A reference can also point outside standard schema positions.
-            # Follow each target once, even for recursive definitions.
             if "$ref" in node:
-                pending.append(resolver.lookup(node["$ref"]).contents)
+                targets.append(resolver.lookup(node["$ref"]).contents)
             pending.extend(DRAFT202012.subresources_of(node))
         except (Unresolvable, ValueError, TypeError, AttributeError):
             return "schema $ref must resolve to a local schema"
