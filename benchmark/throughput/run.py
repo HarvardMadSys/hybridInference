@@ -439,6 +439,86 @@ def reconcile(
     return res
 
 
+def _compute_throughput_rates(
+    *,
+    db_stats: dict[str, Any],
+    seconds: float,
+    logs_count: int,
+    progress: dict[str, Any],
+    samples: dict[str, Any] | None,
+    request_probe: str,
+) -> dict[str, Any]:
+    """Compute DB and steady-window timeline rates while preserving unknown (None) values."""
+    rates: dict[str, Any] = {
+        k: db_stats[k] / seconds for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
+    }
+    raw_timeline = (samples.get("timeline") or []) if isinstance(samples, dict) else []
+    points = [
+        p
+        for p in raw_timeline
+        if isinstance(p, dict)
+        and p.get("phase") != "drain"
+        and isinstance(p.get("elapsed_ms"), (int, float))
+        and not isinstance(p.get("elapsed_ms"), bool)
+        and float(p["elapsed_ms"]) < seconds * 1000.0
+    ]
+    missing_reasons: list[str] = []
+    queue_growth: float | None = None
+    persisted_in_window: float | None = None
+
+    if points:
+        last_pt = points[-1]
+        elapsed_ms = float(last_pt["elapsed_ms"])
+        complete_roster = last_pt.get("complete_roster", True) is not False
+        logs_obj = last_pt.get("logs") if isinstance(last_pt.get("logs"), dict) else {}
+        queued_val = logs_obj.get("queued")
+        persisted_val = last_pt.get("persisted")
+        has_valid_elapsed = elapsed_ms > 0
+        has_valid_queued = (
+            complete_roster
+            and has_valid_elapsed
+            and isinstance(queued_val, (int, float))
+            and not isinstance(queued_val, bool)
+        )
+        has_valid_persisted = (
+            complete_roster
+            and has_valid_elapsed
+            and isinstance(persisted_val, (int, float))
+            and not isinstance(persisted_val, bool)
+        )
+        if has_valid_queued:
+            queue_growth = float(queued_val) * 1000.0 / elapsed_ms
+        elif request_probe != "no-log":
+            missing_reasons.append(
+                "incomplete_steady_timeline_tail"
+                if not complete_roster
+                else "missing_steady_timeline_queued"
+            )
+        if request_probe != "light":
+            if has_valid_persisted:
+                persisted_in_window = float(persisted_val) * 1000.0 / elapsed_ms
+            elif request_probe != "no-log":
+                missing_reasons.append(
+                    "incomplete_steady_timeline_tail"
+                    if not complete_roster
+                    else "missing_steady_timeline_persisted"
+                )
+        if any(p.get("complete_roster") is False for p in points) and request_probe != "no-log":
+            missing_reasons.append("incomplete_steady_timeline_roster")
+
+    rates["enqueue"] = (
+        progress["scheduled"] / seconds
+        if request_probe != "light" and "scheduled" in progress
+        else None
+    )
+    rates["persisted"] = logs_count / seconds
+    rates["queue_growth"] = queue_growth
+    rates["persisted_in_window"] = persisted_in_window
+    if missing_reasons:
+        rates["steady_timeline_missing_reasons"] = list(dict.fromkeys(missing_reasons))
+    return rates
+
+
 async def get(url, method="GET"):
     """Call a local benchmark endpoint without blocking the event loop."""
     return await asyncio.to_thread(base._http_json, url, method=method, timeout=30)
@@ -579,7 +659,8 @@ async def trial(
                                     valid_tels["w0"]
                                     if len(cluster.workers) == 1 and "w0" in valid_tels
                                     else aggregate_worker_telemetry(
-                                        per_worker_telemetry=valid_tels
+                                        per_worker_telemetry=valid_tels,
+                                        expected_worker_ids=[w.worker_id for w in cluster.workers],
                                     )["combined_telemetry"]
                                 )
                             else:
@@ -1060,35 +1141,21 @@ async def trial(
             autovacuum_count,autoanalyze_count,pg_table_size(relid) heap_bytes,pg_indexes_size(relid) index_bytes
             FROM pg_stat_user_tables WHERE relname IN ('api_logs','user_daily_cost','api_key_daily_cost','spend_counters','spend_reservations')""")
         ]
-        report["rates"] = {
-            k: report["db"][k] / seconds
-            for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
-        }
-        points = (
-            [
-                p
-                for p in (samples.get("timeline") or [])
-                if p.get("phase") != "drain" and p["elapsed_ms"] < seconds * 1000
-            ]
-            if isinstance(samples, dict)
-            else []
+        report["rates"] = _compute_throughput_rates(
+            db_stats=report["db"],
+            seconds=seconds,
+            logs_count=len(logs),
+            progress=progress,
+            samples=samples,
+            request_probe=args.request_probe,
         )
-        report["rates"].update(
-            enqueue=(
-                progress["scheduled"] / seconds
-                if args.request_probe != "light" and "scheduled" in progress
-                else None
-            ),
-            persisted=len(logs) / seconds,
-            queue_growth=(points[-1]["logs"]["queued"] * 1000 / points[-1]["elapsed_ms"])
-            if points
-            else None,
-        )
-        report["rates"]["persisted_in_window"] = (
-            points[-1]["persisted"] * 1000 / points[-1]["elapsed_ms"]
-            if points and args.request_probe != "light"
-            else None
-        )
+        if report["rates"].get("steady_timeline_missing_reasons"):
+            report.setdefault("worker_validation_errors", []).extend(
+                report["rates"]["steady_timeline_missing_reasons"]
+            )
+            report["worker_validation_errors"] = list(
+                dict.fromkeys(report["worker_validation_errors"])
+            )
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )

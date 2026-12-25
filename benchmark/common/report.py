@@ -15,6 +15,7 @@ from benchmark.common.cluster import (
     aggregate_worker_telemetry,
     compute_rss_memory_metrics,
     current_git_info,
+    validate_post_drain_snapshot_progression,
     validate_worker_snapshots,
 )
 
@@ -382,6 +383,16 @@ def _validate_worker_window_durations(
     return reasons
 
 
+def _int_metric(mapping: Any, *keys: str) -> int | None:
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
 def _evaluate_steady_queue_backlog(
     log_q_raw: Any,
     queue_depth_samples: list[int] | None,
@@ -400,12 +411,12 @@ def _evaluate_steady_queue_backlog(
     reasons: list[str] = []
     if not isinstance(log_q_raw, dict):
         return False, False, ["missing_log_queue_evidence"]
-    has_drop_fail = ("dropped_window" in log_q_raw or "dropped_total" in log_q_raw) and (
-        "failed_window" in log_q_raw or "failed_total" in log_q_raw
+    has_drop_fail = (
+        _int_metric(log_q_raw, "dropped_window", "dropped_total") is not None
+        and _int_metric(log_q_raw, "failed_window", "failed_total") is not None
     )
-    qsize_raw = log_q_raw.get("qsize")
-    has_qsize = isinstance(qsize_raw, int) and not isinstance(qsize_raw, bool)
-    if not has_drop_fail or not has_qsize:
+    qsize_raw = _int_metric(log_q_raw, "qsize")
+    if not has_drop_fail or qsize_raw is None:
         return False, False, ["missing_log_queue_evidence"]
 
     samples = [
@@ -609,16 +620,18 @@ def _evaluate_streaming_verdict(
     )
     log_q_raw = telemetry.get("log_queue")
     log_q = log_q_raw if isinstance(log_q_raw, dict) else {}
-    log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
-    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+    log_drops_opt = _int_metric(log_q, "dropped_window", "dropped_total")
+    log_failed_opt = _int_metric(log_q, "failed_window", "failed_total")
+    log_drops = log_drops_opt if log_drops_opt is not None else 0
+    log_failed = log_failed_opt if log_failed_opt is not None else 0
     post_lq = (
         post_drain_telemetry.get("log_queue")
         if isinstance(post_drain_telemetry, dict)
         and isinstance(post_drain_telemetry.get("log_queue"), dict)
         else {}
     )
-    post_log_drops = int(post_lq.get("dropped_window", 0))
-    post_log_failed = int(post_lq.get("failed_window", 0))
+    post_log_drops = _int_metric(post_lq, "dropped_window", "dropped_total") or 0
+    post_log_failed = _int_metric(post_lq, "failed_window", "failed_total") or 0
     # Both window and post-drain telemetry measure dropped_window / failed_window
     # cumulatively from the same /__bench__/reset baseline, so take max (never sum).
     total_log_drops = max(log_drops, post_log_drops)
@@ -809,6 +822,13 @@ def _build_worker_entries_and_cluster(
                 require_config_version=expected_config_version is not None,
             )
             val_reasons.extend(post_val["reasons"])
+            val_reasons.extend(
+                validate_post_drain_snapshot_progression(
+                    expected_workers=expected_workers,
+                    window_snapshots_by_worker=workers_telemetry or {},
+                    post_drain_snapshots_by_worker=post_drain_workers_telemetry,
+                )
+            )
 
     valid_tels = {
         wid: tel for wid, tel in (workers_telemetry or {}).items() if isinstance(tel, dict)
@@ -882,14 +902,17 @@ def _build_worker_entries_and_cluster(
         actual_cnt: int | None = None
         if isinstance(audit_per_worker, dict) and isinstance(audit_per_worker.get(wid), dict):
             ev = audit_per_worker[wid]
-            obs_n = max(
-                int(ev.get("mapped_requests", 0)),
-                int(ev.get("writes", 0)),
-                int(ev.get("charges", 0)),
-                int(ev.get("cancellations", 0)),
-                int(ev.get("busy", 0)),
-            )
-            actual_cnt = obs_n
+            raw_handled = ev.get("handled_requests")
+            if isinstance(raw_handled, int) and not isinstance(raw_handled, bool):
+                actual_cnt = raw_handled
+            else:
+                exec_n = max(
+                    int(ev.get("mapped_requests", 0)),
+                    int(ev.get("writes", 0)),
+                    int(ev.get("charges", 0)),
+                    int(ev.get("cancellations", 0)),
+                )
+                actual_cnt = exec_n + int(ev.get("busy", 0))
         if actual_cnt is None:
             w_load = (per_worker_load or {}).get(wid)
             if isinstance(w_load, dict):
@@ -1427,14 +1450,26 @@ def build_throughput_trial_record(
 
     log_q_raw = gw.get("log_queue")
     log_q = log_q_raw if isinstance(log_q_raw, dict) else {}
-    log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
-    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+    log_drops_opt = _int_metric(log_q, "dropped_window", "dropped_total")
+    log_failed_opt = _int_metric(log_q, "failed_window", "failed_total")
+    log_drops = log_drops_opt if log_drops_opt is not None else 0
+    log_failed = log_failed_opt if log_failed_opt is not None else 0
     post_gw = raw_report.get("post_drain_gateway") or {}
     post_lq = post_gw.get("log_queue") if isinstance(post_gw.get("log_queue"), dict) else {}
     # Both window and post-drain snapshots are cumulative from /__bench__/reset; take max.
-    total_log_drops = max(log_drops, int(post_lq.get("dropped_window", 0)))
-    total_log_failed = max(log_failed, int(post_lq.get("failed_window", 0)))
+    total_log_drops = max(log_drops, _int_metric(post_lq, "dropped_window", "dropped_total") or 0)
+    total_log_failed = max(log_failed, _int_metric(post_lq, "failed_window", "failed_total") or 0)
     log_health_ok = (total_log_drops == 0) and (total_log_failed == 0)
+
+    rates_obj = raw_report.get("rates") if isinstance(raw_report.get("rates"), dict) else {}
+    steady_tl_missing = [
+        str(r)
+        for r in (rates_obj.get("steady_timeline_missing_reasons") or ())
+        if isinstance(r, str) and r
+    ]
+    if steady_tl_missing:
+        valid = False
+        reasons.extend(r for r in steady_tl_missing if r not in reasons)
 
     if raw_report.get("drain_error"):
         valid = False
@@ -1559,6 +1594,7 @@ def build_throughput_trial_record(
 
     missing_reasons = list(memory["missing_reasons"])
     missing_reasons.extend(audit.get("missing_evidence") or [])
+    missing_reasons.extend(r for r in steady_tl_missing if r not in missing_reasons)
     if frames == 0:
         missing_reasons.append("non_streaming_short_request_trial")
 

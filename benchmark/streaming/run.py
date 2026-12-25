@@ -500,9 +500,13 @@ def _aggregate_trials(
         if isinstance(agg_tel.get("log_queue"), dict):
             for k in ("dropped_window", "failed_window"):
                 if k in agg_tel["log_queue"]:
-                    agg_tel["log_queue"][k] = max(
-                        int(t["telemetry"].get("log_queue", {}).get(k, 0)) for t in trials
-                    )
+                    vals = [
+                        v
+                        for t in trials
+                        if isinstance((v := t["telemetry"].get("log_queue", {}).get(k)), int)
+                        and not isinstance(v, bool)
+                    ]
+                    agg_tel["log_queue"][k] = max(vals) if len(vals) == len(trials) else None
 
     ratio = 0.98 if mode == "acceptance" else 0.95
     passed = sum(
@@ -576,9 +580,17 @@ def _evaluate_trial(
         float(load["target_frames_per_sec"]),
         float(load["delivered_frames_per_sec"]),
     )
-    log_q = tel.get("log_queue", {})
-    log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
-    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+    log_q = tel.get("log_queue") if isinstance(tel.get("log_queue"), dict) else {}
+    raw_drops = log_q.get("dropped_window")
+    if not isinstance(raw_drops, int) or isinstance(raw_drops, bool):
+        raw_drops = log_q.get("dropped_total")
+    raw_failed = log_q.get("failed_window")
+    if not isinstance(raw_failed, int) or isinstance(raw_failed, bool):
+        raw_failed = log_q.get("failed_total")
+    log_drops = raw_drops if isinstance(raw_drops, int) and not isinstance(raw_drops, bool) else 0
+    log_failed = (
+        raw_failed if isinstance(raw_failed, int) and not isinstance(raw_failed, bool) else 0
+    )
     bad_frames = sum(
         int(load["integrity"].get(k, 0))
         for k in (

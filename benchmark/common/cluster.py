@@ -863,6 +863,101 @@ def validate_worker_snapshots(
     }
 
 
+def validate_post_drain_snapshot_progression(
+    *,
+    expected_workers: Sequence[Mapping[str, Any]],
+    window_snapshots_by_worker: Mapping[str, Mapping[str, Any] | None],
+    post_drain_snapshots_by_worker: Mapping[str, Mapping[str, Any] | None],
+) -> list[str]:
+    """Verify every worker's post-drain snapshot is strictly newer than its window-end snapshot.
+
+    Requires valid ``snapshot_seq`` on both snapshots with ``post_drain.snapshot_seq >
+    window.snapshot_seq`` (does not require ``+1``), and checks that ``reset_seq``, ``pid``,
+    ``generation``, ``accounting_mode``, and ``config_version`` did not drift between the two.
+    """
+    reasons: list[str] = []
+    for exp in expected_workers:
+        wid = str(exp["worker_id"])
+        win_snap = window_snapshots_by_worker.get(wid)
+        post_snap = post_drain_snapshots_by_worker.get(wid)
+        win_ident = (
+            win_snap.get("worker")
+            if isinstance(win_snap, Mapping) and isinstance(win_snap.get("worker"), Mapping)
+            else None
+        )
+        post_ident = (
+            post_snap.get("worker")
+            if isinstance(post_snap, Mapping) and isinstance(post_snap.get("worker"), Mapping)
+            else None
+        )
+        if win_ident is None or post_ident is None:
+            continue
+
+        win_seq = win_ident.get("snapshot_seq")
+        post_seq = post_ident.get("snapshot_seq")
+        win_seq_ok = isinstance(win_seq, int) and not isinstance(win_seq, bool) and win_seq >= 1
+        post_seq_ok = isinstance(post_seq, int) and not isinstance(post_seq, bool) and post_seq >= 1
+        if not win_seq_ok:
+            reasons.append(f"window:missing_worker_snapshot_seq:{wid}")
+        if not post_seq_ok:
+            reasons.append(f"post_drain:missing_worker_snapshot_seq:{wid}")
+        if win_seq_ok and post_seq_ok:
+            if post_seq == win_seq:
+                reasons.append(
+                    f"post_drain:duplicate_worker_snapshot_seq:{wid}"
+                    f"(window={win_seq},post_drain={post_seq})"
+                )
+            elif post_seq < win_seq:
+                reasons.append(
+                    f"post_drain:regressed_worker_snapshot_seq:{wid}"
+                    f"(window={win_seq},post_drain={post_seq})"
+                )
+
+        win_reset = win_ident.get("reset_seq")
+        post_reset = post_ident.get("reset_seq")
+        if (
+            isinstance(win_reset, int)
+            and not isinstance(win_reset, bool)
+            and isinstance(post_reset, int)
+            and not isinstance(post_reset, bool)
+            and win_reset != post_reset
+        ):
+            reasons.append(
+                f"post_drain:reset_seq_changed_since_window:{wid}"
+                f"(window={win_reset},post_drain={post_reset})"
+            )
+        for field_name in ("pid", "generation", "accounting_mode", "config_version"):
+            w_val = win_ident.get(field_name)
+            p_val = post_ident.get(field_name)
+            if w_val is not None and p_val is not None and w_val != p_val:
+                reasons.append(
+                    f"post_drain:{field_name}_changed_since_window:{wid}"
+                    f"(window={w_val},post_drain={p_val})"
+                )
+    return reasons
+
+
+def _sum_expected_worker_int(
+    per_worker_telemetry: Mapping[str, Mapping[str, Any]],
+    expected_worker_ids: Sequence[str],
+    *path: str,
+) -> int | None:
+    """Sum an integer metric across ALL expected workers, returning ``None`` if any is missing."""
+    if not expected_worker_ids:
+        return None
+    total = 0
+    for wid in expected_worker_ids:
+        cur: Any = per_worker_telemetry.get(wid)
+        for key in path:
+            if not isinstance(cur, Mapping):
+                return None
+            cur = cur.get(key)
+        if not isinstance(cur, int) or isinstance(cur, bool):
+            return None
+        total += cur
+    return total
+
+
 def _empty_rss_summary() -> dict[str, Any]:
     return {
         "avg_mb": None,
@@ -945,16 +1040,8 @@ def aggregate_worker_telemetry(
     }
 
     db_busy_sum = 0
-    req_in_use_sum = 0
     req_max_sum = 0
-    gen_in_use_sum = 0
     gen_max_sum = 0
-    log_qsize_sum = 0
-    log_drops_win = 0
-    log_failed_win = 0
-    log_drops_tot = 0
-    log_failed_tot = 0
-    up_acq_sum = 0
     up_limit_sum = 0
     gc_pause_total = 0.0
     gc_pause_max = 0.0
@@ -984,9 +1071,7 @@ def aggregate_worker_telemetry(
         db_busy_sum += int(dbp.get("database_busy_errors", 0))
         rp = dbp.get("request_pool") or {}
         gp = dbp.get("general_pool") or {}
-        req_in_use_sum += int(rp.get("in_use", 0))
         req_max_sum += int(rp.get("max_size", 0))
-        gen_in_use_sum += int(gp.get("in_use", 0))
         gen_max_sum += int(gp.get("max_size", 0))
 
         rpt = dbp.get("request_pool_timings") or {}
@@ -999,15 +1084,7 @@ def aggregate_worker_telemetry(
             gen_pool_hists[k].append(gpt_h.get(k) if isinstance(gpt_h, Mapping) else None)
             gen_pool_sums[k].append(gpt.get(k) if isinstance(gpt, Mapping) else None)
 
-        lq = tel.get("log_queue") or {}
-        log_qsize_sum += int(lq.get("qsize", 0))
-        log_drops_win += int(lq.get("dropped_window", 0))
-        log_failed_win += int(lq.get("failed_window", 0))
-        log_drops_tot += int(lq.get("dropped_total", 0))
-        log_failed_tot += int(lq.get("failed_total", 0))
-
         uh = tel.get("upstream_http") or {}
-        up_acq_sum += int(uh.get("acquired", 0))
         up_limit_sum += int(uh.get("limit", 0))
 
         gci = tel.get("gc") or {}
@@ -1018,6 +1095,30 @@ def aggregate_worker_telemetry(
         if isinstance(gci.get("gen2"), Mapping):
             gc_gen2_runs += int(gci["gen2"].get("runs", 0))
             gc_gen2_max = max(gc_gen2_max, float(gci["gen2"].get("pause_ms_max", 0.0)))
+
+    # Preserve None whenever any expected worker omits a gauge/counter (never zero-fill).
+    req_in_use_sum = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "db_pools", "request_pool", "in_use"
+    )
+    gen_in_use_sum = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "db_pools", "general_pool", "in_use"
+    )
+    log_qsize_sum = _sum_expected_worker_int(per_worker_telemetry, exp_wids, "log_queue", "qsize")
+    log_drops_win = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "log_queue", "dropped_window"
+    )
+    log_failed_win = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "log_queue", "failed_window"
+    )
+    log_drops_tot = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "log_queue", "dropped_total"
+    )
+    log_failed_tot = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "log_queue", "failed_total"
+    )
+    up_acq_sum = _sum_expected_worker_int(
+        per_worker_telemetry, exp_wids, "upstream_http", "acquired"
+    )
 
     merged_lag = merge_piecewise_histograms(lag_hists, fallback_summaries=lag_sums)
     merged_req_pool = {
@@ -1051,8 +1152,9 @@ def aggregate_worker_telemetry(
         )
     elif len(exp_wids) == 1 and len(wids) == 1:
         q_peak_info = None
-        cluster_peak_qsize = int(
-            (per_worker_telemetry[wids[0]].get("log_queue") or {}).get("peak_qsize", log_qsize_sum)
+        raw_pq = (per_worker_telemetry[wids[0]].get("log_queue") or {}).get("peak_qsize")
+        cluster_peak_qsize = (
+            raw_pq if isinstance(raw_pq, int) and not isinstance(raw_pq, bool) else log_qsize_sum
         )
     else:
         q_peak_info = None

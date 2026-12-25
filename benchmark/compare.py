@@ -336,6 +336,7 @@ def compare_runs(
                 return None, "no_trials"
 
             highest_passing_cap: float | None = None
+            highest_passing_repeats = 0
             saw_breach_after_pass = False
             saw_any_breach = False
             for rkey in sorted(rungs):
@@ -375,6 +376,7 @@ def compare_runs(
                     if saw_any_breach:
                         return None, "non_monotone_capacity_rungs"
                     highest_passing_cap = float(statistics.median(pass_vals))
+                    highest_passing_repeats = len(pass_vals)
                 else:
                     saw_any_breach = True
                     if highest_passing_cap is not None:
@@ -382,6 +384,11 @@ def compare_runs(
 
             if highest_passing_cap is None:
                 return None, "no_passing_qualified_trial"
+            if highest_passing_repeats < 3:
+                return (
+                    None,
+                    f"insufficient_passing_repeats_for_capacity_boundary({highest_passing_repeats}<3)",
+                )
             if not saw_breach_after_pass:
                 return None, "no_higher_rung_capacity_breach"
             return round(highest_passing_cap, 4), None

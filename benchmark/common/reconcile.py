@@ -831,6 +831,7 @@ def reconcile_trial(
                 "worker_id": wid,
                 "pid": pw_meta.get("pid"),
                 "planned_requests": 0,
+                "handled_requests": 0,
                 "mapped_requests": 0,
                 "writes": 0,
                 "charges": 0,
@@ -863,6 +864,8 @@ def reconcile_trial(
                 seen_server_req_ids.add(srv_id)
 
     seen_bench_ids: set[str] = set()
+    consumed_write_rids: set[str] = set()
+    consumed_charge_cids: set[str] = set()
     expected_counts: Counter[tuple[str, str]] = Counter()
     expected_amounts: Counter[tuple[str, str]] = Counter()
     expected_bucket_counts: Counter[tuple[str, str, str]] = Counter()
@@ -891,6 +894,11 @@ def reconcile_trial(
             seen_bench_ids.add(uid)
 
         matches = persisted.pop(uid, [])
+        consumed_charge_cids.add(uid)
+        for _mlog in matches:
+            _mrid = str(_mlog.get("request_id") or "")
+            if _mrid and _mrid in writes_map:
+                consumed_write_rids.add(_mrid)
         raw_attempts = upstream_by_id.pop(uid, [])
         attempts = (
             _validate_attempt_sequence(raw_attempts, issues)
@@ -945,6 +953,8 @@ def reconcile_trial(
             for w_obs in busy_ws:
                 _worker_ev(w_obs)["busy"] += 1
             all_obs_ws = map_ws | charge_ws | cancel_ws | busy_ws | write_ws
+            for w_obs in all_obs_ws:
+                _worker_ev(w_obs)["handled_requests"] += 1
             if len(all_obs_ws) > 1:
                 issues["cross_worker_attribution_mismatch"] += 1
                 for w_obs in all_obs_ws:
@@ -1319,6 +1329,16 @@ def reconcile_trial(
         issues["unexpected"] += sum(len(v) for v in persisted.values())
     if upstream_by_id:
         issues["unexpected_upstream_attempt"] += sum(len(v) for v in upstream_by_id.values())
+    if require_probe_evidence and has_writes_map and request_probe not in ("light", None):
+        for extra_rid in writes_map:
+            if str(extra_rid) not in consumed_write_rids:
+                issues["unexpected_probe_write"] += 1
+    if has_charges_map and request_probe not in ("light", None):
+        for extra_cid, extra_chs in charges_map.items():
+            if str(extra_cid) not in consumed_charge_cids:
+                extra_cnt = len(extra_chs) if isinstance(extra_chs, (list, tuple)) else 1
+                if extra_cnt > 0:
+                    issues["unexpected_probe_charge"] += extra_cnt
 
     worker_coverage: dict[str, Any] | None = None
     if worker_attr is not None:
@@ -1327,7 +1347,8 @@ def reconcile_trial(
             wid
             for wid, ev in per_worker_evidence.items()
             if (
-                ev["mapped_requests"]
+                ev["handled_requests"]
+                + ev["mapped_requests"]
                 + ev["writes"]
                 + ev["charges"]
                 + ev["cancellations"]
@@ -1342,7 +1363,8 @@ def reconcile_trial(
         if require_probe_evidence and request_probe == "detail":
             for _wid, ev in per_worker_evidence.items():
                 actual_total = (
-                    ev["mapped_requests"]
+                    ev["handled_requests"]
+                    + ev["mapped_requests"]
                     + ev["writes"]
                     + ev["charges"]
                     + ev["cancellations"]

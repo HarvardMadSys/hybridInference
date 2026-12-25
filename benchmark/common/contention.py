@@ -545,6 +545,37 @@ def audit_contention_wave(
     }
 
 
+def estimate_disconnect_usage_and_cost(
+    hold_prompt_content: str,
+    chars: int,
+    *,
+    max_frames: int = 400,
+    price_per_million: str | Decimal = "1",
+) -> tuple[int, int, int]:
+    """Independently compute expected (prompt_tokens, completion_tokens, micro_usd) for a 499 SSE cancel."""
+    from benchmark.common.reconcile import UsageContract
+    from serving.utils.tokens import (
+        INLINE_ESTIMATE_MAX_CHARS,
+        estimate_prompt_tokens_bounded,
+        estimate_texts_tokens_bounded,
+    )
+
+    prompt_tokens = estimate_prompt_tokens_bounded(
+        [{"role": "user", "content": hold_prompt_content}]
+    )
+    needed_frames = max(int(max_frames), (int(chars) // 8) + 2, 1)
+    frames_text = "".join(f"[{i:06d}]" for i in range(needed_frames))
+    completion_tokens = estimate_texts_tokens_bounded(
+        [frames_text[: int(chars)]], max_chars=INLINE_ESTIMATE_MAX_CHARS
+    )
+    contract = UsageContract.standard_synthetic(
+        frames=needed_frames,
+        price_per_million=price_per_million,
+    )
+    expected_micro_usd = contract.expected_micro_usd(prompt_tokens, completion_tokens)
+    return prompt_tokens, completion_tokens, expected_micro_usd
+
+
 def audit_disconnect_wave(
     *,
     worker_id: str,
@@ -562,6 +593,9 @@ def audit_disconnect_wave(
     reservations_after: int,
     settled_ok: bool,
     probe_validation_errors: Sequence[str] = (),
+    hold_prompt_content: str | None = None,
+    max_frames: int = 400,
+    price_per_million: str | Decimal = "1",
 ) -> dict[str, Any]:
     """Reconcile a mid-stream disconnect wave strictly by hold/blocked bench_id and worker PID."""
     issues: Counter[str] = Counter()
@@ -606,16 +640,26 @@ def audit_disconnect_wave(
 
     hold_evs = mock_by_bid.pop(hold_bench_id, [])
     block_evs = mock_by_bid.pop(blocked_bench_id, [])
+    hold_mock_frames_sent: int | None = None
     if len(hold_evs) != 1:
         issues["hold_upstream_event_count"] += 1
     else:
         hev = hold_evs[0]
-        outcome = str(hev.get("outcome") or "")
+        hev_status = hev.get("status")
+        if not isinstance(hev_status, int) or isinstance(hev_status, bool) or hev_status != 200:
+            issues["hold_upstream_wrong_status"] += 1
+        if hev.get("outcome") != "cancelled":
+            issues["hold_upstream_not_cancelled"] += 1
+        if hev.get("stream") is not True:
+            issues["hold_upstream_not_stream"] += 1
         frames_sent = hev.get("frames_sent")
-        if outcome == "ok" and not hev.get("disconnected"):
-            issues["hold_upstream_not_disconnected"] += 1
-        if isinstance(frames_sent, int) and frames_sent < 1:
-            issues["hold_upstream_zero_frames"] += 1
+        if not isinstance(frames_sent, int) or isinstance(frames_sent, bool) or frames_sent < 1:
+            issues["hold_upstream_missing_or_zero_frames"] += 1
+        else:
+            hold_mock_frames_sent = frames_sent
+        first_us = hev.get("first_content_us")
+        if not isinstance(first_us, int) or isinstance(first_us, bool) or first_us < 0:
+            issues["hold_upstream_missing_first_content"] += 1
     if block_evs:
         issues["blocked_reached_upstream"] += len(block_evs)
     if mock_by_bid:
@@ -669,6 +713,7 @@ def audit_disconnect_wave(
         issues["duplicate_worker_cancel"] += len(worker_attr["duplicate_worker_cancels"])
 
     cancel_rec = cancelled_map.get(hold_bench_id)
+    observed_cancel_chars: int | None = None
     if not isinstance(cancel_rec, Mapping):
         issues["missing_cancel_evidence"] += 1
     else:
@@ -676,10 +721,39 @@ def audit_disconnect_wave(
             issues["cancel_wrong_status"] += 1
         if cancel_rec.get("estimated") is not True:
             issues["cancel_not_estimated"] += 1
+        if cancel_rec.get("usage") is not True:
+            issues["cancel_missing_usage_flag"] += 1
+        chars_raw = cancel_rec.get("chars")
+        if not isinstance(chars_raw, int) or isinstance(chars_raw, bool) or chars_raw <= 0:
+            issues["missing_cancel_chars"] += 1
+        else:
+            observed_cancel_chars = chars_raw
+            if hold_mock_frames_sent is not None and chars_raw > hold_mock_frames_sent * 8:
+                issues["cancel_chars_exceed_mock_frames"] += 1
         if cancel_rec.get("worker_id") != worker_id:
             issues["cancel_worker_mismatch"] += 1
         if cancel_rec.get("worker_pid") != worker_pid:
             issues["cancel_pid_mismatch"] += 1
+
+    resolved_prompt = (
+        hold_prompt_content
+        if hold_prompt_content is not None
+        else f"[bench_id:{hold_bench_id}] disconnect cap1 slot test"
+    )
+    expected_prompt_tokens: int | None = None
+    expected_completion_tokens: int | None = None
+    expected_amount: int | None = None
+    if observed_cancel_chars is not None:
+        (
+            expected_prompt_tokens,
+            expected_completion_tokens,
+            expected_amount,
+        ) = estimate_disconnect_usage_and_cost(
+            resolved_prompt,
+            observed_cancel_chars,
+            max_frames=max_frames,
+            price_per_million=price_per_million,
+        )
     cancel_ws = set(cancel_workers_by_cid.get(hold_bench_id) or ())
     if cancel_ws != {worker_id}:
         issues["cancel_attr_worker_mismatch"] += 1
@@ -720,6 +794,23 @@ def audit_disconnect_wave(
         hold_amount = int(row.get("amount") or 0)
         if hold_amount <= 0:
             issues["hold_log_nonpositive_amount"] += 1
+        if expected_amount is not None:
+            if hold_amount != expected_amount:
+                issues["hold_log_amount_mismatch"] += 1
+            raw_pt = row.get("prompt_tokens")
+            raw_ct = row.get("completion_tokens")
+            if (
+                not isinstance(raw_pt, int)
+                or isinstance(raw_pt, bool)
+                or raw_pt != expected_prompt_tokens
+            ):
+                issues["hold_log_prompt_tokens_mismatch"] += 1
+            if (
+                not isinstance(raw_ct, int)
+                or isinstance(raw_ct, bool)
+                or raw_ct != expected_completion_tokens
+            ):
+                issues["hold_log_completion_tokens_mismatch"] += 1
         col_kid = row.get("col_key_id")
         col_proj = row.get("col_project_id")
         if (
@@ -777,7 +868,10 @@ def audit_disconnect_wave(
             issues["hold_charge_invalid"] += 1
         else:
             ch_amt = int(ch.get("amount") or 0)
-            if hold_amount > 0 and ch_amt != hold_amount:
+            if expected_amount is not None:
+                if ch_amt != expected_amount:
+                    issues["hold_charge_amount_mismatch"] += 1
+            elif hold_amount > 0 and ch_amt != hold_amount:
                 issues["hold_charge_amount_mismatch"] += 1
             if (
                 str(ch.get("user_id") or "") != uid
@@ -796,7 +890,7 @@ def audit_disconnect_wave(
     if charge_ws != {worker_id}:
         issues["hold_charge_attr_worker_mismatch"] += 1
 
-    # 6. Exact DB counter delta match across user, key, and applicable project day/month scopes.
+    # 6. Exact DB counter delta match against independently computed expected amount.
     observed_deltas: dict[tuple[str, str], tuple[int, int]] = {}
     for k in before_counters.keys() | after_counters.keys():
         n1, c1 = after_counters.get(k, (0, 0))
@@ -808,15 +902,33 @@ def audit_disconnect_wave(
             observed_deltas[(k[0], k[1])] = (dn, dc)
 
     expected_deltas: dict[tuple[str, str], tuple[int, int]] = {}
-    if hold_amount > 0:
-        expected_deltas[("user", uid)] = (1, hold_amount)
-        expected_deltas[("key", str(kid))] = (1, hold_amount)
+    if expected_amount is not None and expected_amount > 0:
+        expected_deltas[("user", uid)] = (1, expected_amount)
+        expected_deltas[("key", str(kid))] = (1, expected_amount)
         if proj:
-            expected_deltas[("scope", f"{proj}d:")] = (1, hold_amount)
-            expected_deltas[("scope", f"{proj}m:")] = (1, hold_amount)
-    for k in observed_deltas.keys() | expected_deltas.keys():
-        if observed_deltas.get(k, (0, 0)) != expected_deltas.get(k, (0, 0)):
-            issues[f"{k[0]}_counter_mismatch"] += 1
+            expected_deltas[("scope", f"{proj}d:")] = (1, expected_amount)
+            expected_deltas[("scope", f"{proj}m:")] = (1, expected_amount)
+        for k in observed_deltas.keys() | expected_deltas.keys():
+            if observed_deltas.get(k, (0, 0)) != expected_deltas.get(k, (0, 0)):
+                issues[f"{k[0]}_counter_mismatch"] += 1
+    else:
+        issues["billing_expected_amount_unknown"] += 1
+
+    billing_mismatch_keys = {
+        "hold_log_amount_mismatch",
+        "hold_log_prompt_tokens_mismatch",
+        "hold_log_completion_tokens_mismatch",
+        "hold_charge_amount_mismatch",
+        "user_counter_mismatch",
+        "key_counter_mismatch",
+        "scope_counter_mismatch",
+    }
+    if expected_amount is None:
+        billing_verification_status = "unknown"
+    elif any(k in issues for k in billing_mismatch_keys):
+        billing_verification_status = "mismatch"
+    else:
+        billing_verification_status = "verified"
 
     return {
         "passed": len(issues) == 0,
@@ -826,6 +938,11 @@ def audit_disconnect_wave(
         "hold_bench_id": hold_bench_id,
         "blocked_bench_id": blocked_bench_id,
         "hold_billed_micro_usd": hold_amount,
+        "expected_billed_micro_usd": expected_amount,
+        "expected_prompt_tokens": expected_prompt_tokens,
+        "expected_completion_tokens": expected_completion_tokens,
+        "observed_cancel_chars": observed_cancel_chars,
+        "billing_verification_status": billing_verification_status,
         "observed_deltas": {f"{k[0]}:{k[1]}": list(v) for k, v in sorted(observed_deltas.items())},
         "reservations_after": reservations_after,
     }
@@ -2270,6 +2387,7 @@ async def _exercise_contention_cases(
 
                 bid_hold = f"cont-disc-hold-{w.worker_id}"
                 bid_blocked = f"cont-disc-block-{w.worker_id}"
+                hold_prompt_content = f"[bench_id:{bid_hold}] disconnect cap1 slot test"
                 frames_seen = 0
                 inflight_block_reply: dict[str, Any] = {}
                 try:
@@ -2283,7 +2401,7 @@ async def _exercise_contention_cases(
                             "messages": [
                                 {
                                     "role": "user",
-                                    "content": f"[bench_id:{bid_hold}] disconnect cap1 slot test",
+                                    "content": hold_prompt_content,
                                 }
                             ],
                         },
@@ -2362,6 +2480,9 @@ async def _exercise_contention_cases(
                     reservations_after=disc_res_after,
                     settled_ok=bool(disc_settle["settled"]),
                     probe_validation_errors=all_disc_probe_errs,
+                    hold_prompt_content=hold_prompt_content,
+                    max_frames=400,
+                    price_per_million="1",
                 )
 
                 # Step 2: Re-acquire slot on the SAME PID w + full audit.
