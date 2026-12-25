@@ -2145,3 +2145,412 @@ def test_unified_throughput_db_name_forwarding_default_and_validation(
             managed_database("private-tmpfs", db_name=bad_name),
         ):
             pass
+
+
+@pytest.mark.unit
+def test_streaming_unified_report_records_disconnect_check_states(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Unified streaming bundles record pass/fail/skip disconnect checks without polluting steady metrics."""
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def poll(self) -> int | None:
+            return None
+
+    class _FakePoller:
+        def __init__(self, _pid: int, interval_sec: float = 0.5) -> None:
+            _ = interval_sec
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {
+                "avg_mb": 140.0,
+                "peak_mb": 145.0,
+                "end_mb": 142.0,
+                "all_peak_mb": 145.0,
+                "steady_sample_count": 6,
+                "sample_count": 8,
+            }
+
+        def timeline(self) -> list[dict[str, float]]:
+            return [{"elapsed_s": 1.0, "rss_mb": 140.0}]
+
+    @contextmanager
+    def fake_managed_database(db_mode: str, **kwargs: Any):
+        _ = kwargs
+        yield DatabaseHandle(
+            mode=db_mode,  # type: ignore[arg-type]
+            host="127.0.0.1",
+            port=59997,
+            user="postgres",
+            password="ephemeral-secret-not-global",
+            db_name="hi_bench_disc_test_db",
+            container_id="cid-disc-test",
+        )
+
+    async def fake_seed_db(**kwargs: Any) -> None:
+        Path(kwargs["keys_path"]).write_text("sk-bench-key\n", encoding="utf-8")
+
+    monkeypatch.setattr(streaming_run, "resolve_go_engine", lambda *_a, **_kw: _fake_engine_info())
+    monkeypatch.setattr(streaming_run, "managed_database", fake_managed_database)
+    monkeypatch.setattr(streaming_run, "apply_cpu_affinity", lambda *_a, **_kw: None)
+    monkeypatch.setattr(streaming_run, "_wait_idle", lambda *_a, **_kw: None)
+    monkeypatch.setattr(streaming_run, "sample_idle_rss_mb", lambda _pid: 100.0)
+    monkeypatch.setattr(harness, "raise_nofile_limit", lambda _t=65536: (65536, 65536))
+    monkeypatch.setattr(
+        harness, "_start_mock", lambda *_a, **_kw: (_FakeProc(101), "http://127.0.0.1:18081")
+    )
+    monkeypatch.setattr(
+        harness,
+        "_start_gateway",
+        lambda *_a, **_kw: (
+            _FakeProc(102),
+            "http://127.0.0.1:18082",
+            {"event_loop_class": "uvloop.Loop", "configured_http": "httptools", "gc_enabled": True},
+        ),
+    )
+    monkeypatch.setattr(harness, "_seed_db", fake_seed_db)
+    monkeypatch.setattr(harness, "_terminate", lambda _p: None)
+    monkeypatch.setattr(harness, "_RssPoller", _FakePoller)
+
+    def _run_case(
+        out_dir: Path, *, skip_disconnect: bool, disconnect_payload: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        def fake_run_load(*_a: Any, **flags: Any) -> dict[str, Any]:
+            if flags.get("disconnect_count"):
+                assert disconnect_payload is not None
+                return dict(disconnect_payload)
+            conc = int(flags["concurrency"])
+            dur = float(flags["duration_sec"])
+            load = _sample_streaming_load(
+                conc=conc, avg_active=float(conc), fps=conc * 40.0, duration_sec=dur
+            )
+            load.setdefault("error_count", 0)
+            if flags.get("telemetry_url"):
+                load["window_telemetry"] = _sample_telemetry(cpu_pct=20.0, wall_sec=dur)
+            return load
+
+        monkeypatch.setattr(streaming_run, "_run_load", fake_run_load)
+        argv = ["--suite", "smoke", "--output", str(out_dir)]
+        if skip_disconnect:
+            argv.append("--skip-disconnect")
+        spec, _ = parse_args_to_run_spec(argv)
+        alloc = validate_run_spec(spec)
+        streaming_run.run_from_spec(spec, alloc)
+        manifest, trial_doc = load_run_bundle(out_dir)
+        summary_md = (out_dir / "summary.md").read_text(encoding="utf-8")
+        return manifest, trial_doc, summary_md
+
+    # 1. Failed disconnect check (upstream leak): visible in manifest, trial.json, and summary.md,
+    # flips overall delivery_pass=False without mixing into steady-state trial metrics.
+    fail_dir = tmp_path / "streaming_disc_fail"
+    fail_manifest, fail_trial, fail_summary = _run_case(
+        fail_dir,
+        skip_disconnect=False,
+        disconnect_payload={
+            "requested": 16,
+            "cancelled_after_frame_2": 16,
+            "drain_elapsed_ms": 3001.5,
+            "upstream_released": False,
+            "mock_stats": {"active_streams": 3, "client_disconnects": 13},
+            "errors": [],
+        },
+    )
+    assert fail_manifest["disconnect_check_status"] == "failed"
+    assert fail_manifest["disconnect_check"]["status"] == "failed"
+    assert fail_manifest["disconnect_check"]["passed"] is False
+    assert fail_manifest["disconnect_check"]["skipped"] is False
+    assert fail_manifest["disconnect_check"]["upstream_released"] is False
+    assert fail_trial["disconnect_check"]["status"] == "failed"
+    assert fail_trial["disconnect_check"]["upstream_released"] is False
+    assert fail_trial["disconnect_check"]["mock_stats"]["active_streams"] == 3
+    assert fail_trial["verdict"]["valid"] is True
+    assert fail_trial["verdict"]["delivery_pass"] is False
+    assert fail_trial["verdict"]["disconnect_pass"] is False
+    assert any("disconnect_check" in r for r in fail_trial["verdict"]["reasons"])
+    # Steady-state trial metrics remain completely unmixed.
+    assert fail_trial["trial_count"] == 1
+    assert len(fail_trial["trials"]) == 1
+    assert fail_trial["trials"][0]["phase"] == "steady"
+    assert fail_trial["trials"][0]["verdict"]["delivery_pass"] is True
+    fail_hist = json.loads((fail_dir / "histograms.json").read_text(encoding="utf-8"))
+    assert list(fail_hist["trials"].keys()) == ["c2-r1"]
+    assert len([ln for ln in fail_summary.splitlines() if ln.startswith("| `")]) == 1
+    assert "Disconnect Check" in fail_summary
+    assert "status=`failed`" in fail_summary
+    assert "upstream_released=False" in fail_summary
+    assert "delivery_pass=`False`" in fail_summary
+    assert "disconnect_pass=`False`" in fail_summary
+    assert "Failure & Diagnostic Reasons" in fail_summary
+    assert "disconnect_check" in fail_summary
+
+    # Acceptance mode: a failed disconnect check flips overall target_pass to False
+    # even when the steady-state trial itself has target_pass=True.
+    acc_spec = preset_run_spec("smoke")
+    acc_alloc = validate_run_spec(acc_spec)
+    steady_target_pass_trial = {
+        **fail_trial["trials"][0],
+        "verdict": {
+            "valid": True,
+            "delivery_pass": True,
+            "accounted": True,
+            "target_pass": True,
+            "legacy_pass": True,
+            "reasons": [],
+        },
+    }
+    acc_dir = tmp_path / "streaming_disc_acceptance_fail"
+    acc_manifest = build_manifest(
+        spec=acc_spec,
+        allocation=acc_alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        disconnect_check={
+            "requested": 16,
+            "cancelled_after_frame_2": 16,
+            "drain_elapsed_ms": 120.0,
+            "upstream_released": True,
+            "mock_stats": {"active_streams": 0, "client_disconnects": 16},
+            "errors": ["status=503"],
+        },
+    )
+    acc_root = write_run_bundle(acc_dir, acc_manifest, [steady_target_pass_trial])
+    assert acc_root["disconnect_check"]["status"] == "failed"
+    assert acc_root["verdict"]["valid"] is True
+    assert acc_root["verdict"]["delivery_pass"] is False
+    assert acc_root["verdict"]["target_pass"] is False
+    assert acc_root["verdict"]["disconnect_pass"] is False
+    assert acc_root["trials"][0]["verdict"]["target_pass"] is True
+    assert any("disconnect_check_errors(count=1)" in r for r in acc_root["verdict"]["reasons"])
+
+    # 2. Passed disconnect check: clearly marked passed and keeps overall delivery_pass=True.
+    pass_dir = tmp_path / "streaming_disc_pass"
+    pass_manifest, pass_trial, pass_summary = _run_case(
+        pass_dir,
+        skip_disconnect=False,
+        disconnect_payload={
+            "requested": 16,
+            "cancelled_after_frame_2": 16,
+            "drain_elapsed_ms": 22.4,
+            "upstream_released": True,
+            "mock_stats": {"active_streams": 0, "client_disconnects": 16},
+            "errors": [],
+        },
+    )
+    assert pass_manifest["disconnect_check_status"] == "passed"
+    assert pass_trial["disconnect_check"]["status"] == "passed"
+    assert pass_trial["disconnect_check"]["passed"] is True
+    assert pass_trial["disconnect_check"]["skipped"] is False
+    assert pass_trial["verdict"]["valid"] is True
+    assert pass_trial["verdict"]["delivery_pass"] is True
+    assert pass_trial["verdict"]["disconnect_pass"] is True
+    assert pass_trial["verdict"]["reasons"] == []
+    assert "Disconnect Check" in pass_summary
+    assert "status=`passed`" in pass_summary
+
+    # 3. Skipped disconnect check (--skip-disconnect): clearly distinguished from pass and fail.
+    skip_dir = tmp_path / "streaming_disc_skip"
+    skip_manifest, skip_trial, skip_summary = _run_case(
+        skip_dir,
+        skip_disconnect=True,
+        disconnect_payload=None,
+    )
+    assert skip_manifest["disconnect_check_status"] == "skipped"
+    assert skip_trial["disconnect_check"]["status"] == "skipped"
+    assert skip_trial["disconnect_check"]["passed"] is None
+    assert skip_trial["disconnect_check"]["skipped"] is True
+    assert skip_trial["verdict"]["valid"] is True
+    assert skip_trial["verdict"]["delivery_pass"] is True
+    assert skip_trial["verdict"]["disconnect_pass"] is None
+    assert skip_trial["verdict"]["reasons"] == []
+    assert "Disconnect Check" in skip_summary
+    assert "status=`skipped`" in skip_summary
+
+    # 4. compare_runs still compares steady-state trials cleanly without disconnect-check pollution.
+    cmp_res = compare_runs(pass_dir, fail_dir)
+    assert cmp_res["compatible"] is True
+    assert [p["key"] for p in cmp_res["pairs"]] == ["C=2"]
+
+    # 5. Throughput bundles report disconnect_check_status='not_applicable' and omit streaming disconnect output.
+    tp_spec = preset_run_spec("throughput-smoke")
+    tp_alloc = validate_run_spec(tp_spec)
+    tp_dir = tmp_path / "throughput_no_disc"
+    tp_manifest = build_manifest(
+        spec=tp_spec,
+        allocation=tp_alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        calibration={
+            "scheduled": 50,
+            "ok": 50,
+            "scheduled_rps": 50.0,
+            "sent_rps": 50.0,
+            "scheduler_ms": {"p99": 0.5},
+            "added_ms": {"n": 50},
+        },
+    )
+    tp_trial = build_throughput_trial_record(
+        trial_id="rps10-r1",
+        repeat_index=1,
+        raw_report={
+            "target": 10,
+            "seconds": 3,
+            "prefix": "run0",
+            "drain_s": 0.01,
+            "load": {
+                "scheduled": 30,
+                "sent": 30,
+                "ok": 30,
+                "dropped": 0,
+                "late_writes": 0,
+                "scheduled_rps": 10.0,
+                "sent_rps": 10.0,
+                "complete_rps": 10.0,
+                "cohort_rps": 10.0,
+                "goodput": 10.0,
+                "peak": 1,
+                "e2e_ms": {"n": 30, "p50": 12.0, "p95": 15.0, "p99": 16.0, "max": 18.0},
+                "added_ms": {"n": 30, "p50": 2.0, "p95": 4.0, "p99": 5.0, "max": 6.0},
+                "scheduler_ms": {"n": 30, "p50": 0.1, "p95": 0.2, "p99": 0.3, "max": 0.4},
+                "outcomes": {"200/ok": 30},
+            },
+            "gateway": _sample_telemetry(cpu_pct=5.0, wall_sec=3.0),
+            "rss": {"avg_mb": 120.0, "peak_mb": 120.0, "end_mb": 120.0, "steady_sample_count": 3},
+            "audit": {
+                "issues": {},
+                "rows": 30,
+                "expected_micro_usd": 510,
+                "charged_micro_usd": 510,
+            },
+            "reservations": 0,
+            "accounted": True,
+            "complete": True,
+        },
+        warmup_idle_rss_mb=120.0,
+    )
+    write_run_bundle(tp_dir, tp_manifest, [tp_trial])
+    tp_m, tp_t = load_run_bundle(tp_dir)
+    assert tp_m["disconnect_check_status"] == "not_applicable"
+    assert tp_m["disconnect_check"] is None
+    assert tp_t["disconnect_check"] is None
+    assert tp_t["verdict"]["disconnect_pass"] is None
+    assert "Disconnect Check" not in (tp_dir / "summary.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("check_mode", ["acceptance", "regression"])
+def test_throughput_reproduce_command_preserves_check_mode(tmp_path: Path, check_mode: str) -> None:
+    """Throughput reproduction commands preserve --check and round-trip through CLI and compare_runs."""
+    for label, argv in [
+        ("suite", ["--suite", "throughput-smoke", "--check", check_mode, "--plan-only"]),
+        (
+            "scenario",
+            [
+                "--scenario",
+                "throughput",
+                "--rates",
+                "10",
+                "--warm-sec",
+                "1",
+                "--duration-sec",
+                "3",
+                "--direct-rate",
+                "50",
+                "--direct-seconds",
+                "2",
+                "--check",
+                check_mode,
+                "--plan-only",
+            ],
+        ),
+    ]:
+        spec, _ = parse_args_to_run_spec(argv)
+        alloc = validate_run_spec(spec)
+        assert spec.experiment.check_mode == check_mode
+
+        repro = build_reproduce_command(spec)
+        repro_args = shlex.split(repro.removeprefix('make bench ARGS="').removesuffix('"'))
+        assert "--check" in repro_args
+        assert repro_args[repro_args.index("--check") + 1] == check_mode
+
+        reparsed, _ = parse_args_to_run_spec(repro_args)
+        reparsed_alloc = validate_run_spec(reparsed)
+        assert reparsed.experiment.check_mode == check_mode
+
+        eng = _fake_engine_info()
+        cal = {
+            "scheduled": 50,
+            "ok": 50,
+            "scheduled_rps": 50.0,
+            "sent_rps": 50.0,
+            "scheduler_ms": {"p99": 0.5},
+            "added_ms": {"n": 50},
+        }
+        raw_trial = {
+            "target": 10,
+            "seconds": 3,
+            "prefix": "run0",
+            "drain_s": 0.01,
+            "load": {
+                "scheduled": 30,
+                "sent": 30,
+                "ok": 30,
+                "dropped": 0,
+                "late_writes": 0,
+                "scheduled_rps": 10.0,
+                "sent_rps": 10.0,
+                "complete_rps": 10.0,
+                "cohort_rps": 10.0,
+                "goodput": 10.0,
+                "peak": 1,
+                "e2e_ms": {"n": 30, "p50": 12.0, "p95": 15.0, "p99": 16.0, "max": 18.0},
+                "added_ms": {"n": 30, "p50": 2.0, "p95": 4.0, "p99": 5.0, "max": 6.0},
+                "scheduler_ms": {"n": 30, "p50": 0.1, "p95": 0.2, "p99": 0.3, "max": 0.4},
+                "outcomes": {"200/ok": 30},
+            },
+            "gateway": _sample_telemetry(cpu_pct=5.0, wall_sec=3.0),
+            "rss": {"avg_mb": 120.0, "peak_mb": 120.0, "end_mb": 120.0, "steady_sample_count": 3},
+            "audit": {
+                "issues": {},
+                "rows": 30,
+                "expected_micro_usd": 510,
+                "charged_micro_usd": 510,
+            },
+            "reservations": 0,
+            "accounted": True,
+            "complete": True,
+        }
+        trial_rec = build_throughput_trial_record(
+            trial_id="rps10-r1", repeat_index=1, raw_report=raw_trial, warmup_idle_rss_mb=120.0
+        )
+        orig_dir = tmp_path / f"orig_{label}_{check_mode}"
+        repro_dir = tmp_path / f"repro_{label}_{check_mode}"
+        write_run_bundle(
+            orig_dir,
+            build_manifest(
+                spec=spec,
+                allocation=alloc,
+                engine=eng,
+                database={"mode": "private-tmpfs"},
+                calibration=cal,
+            ),
+            [trial_rec],
+        )
+        write_run_bundle(
+            repro_dir,
+            build_manifest(
+                spec=reparsed,
+                allocation=reparsed_alloc,
+                engine=eng,
+                database={"mode": "private-tmpfs"},
+                calibration=cal,
+            ),
+            [trial_rec],
+        )
+        cmp_res = compare_runs(orig_dir, repro_dir)
+        assert cmp_res["compatible"] is True, cmp_res["mismatches"]

@@ -88,6 +88,7 @@ def build_reproduce_command(spec: RunSpec) -> str:
             args.append("--skip-disconnect")
     elif exp.scenario == "throughput":
         args.extend(["--rates", ",".join(str(r) for r in traf.rates)])
+        args.extend(["--check", exp.check_mode])
         args.extend(["--warm-sec", str(int(exp.warm_sec))])
         args.extend(["--frames", str(traf.frames)])
         args.extend(["--ttft-ms", str(traf.ttft_ms)])
@@ -137,6 +138,80 @@ def build_reproduce_command(spec: RunSpec) -> str:
     return 'make bench ARGS="' + " ".join(args) + '"'
 
 
+def _disconnect_check_failure_reasons(disconnect_check: dict[str, Any]) -> list[str]:
+    """Return diagnostic failure reasons for a streaming mid-stream disconnect check."""
+    reasons: list[str] = []
+    requested = int(disconnect_check.get("requested", 0))
+    cancelled = int(disconnect_check.get("cancelled_after_frame_2", 0))
+    mock_stats = disconnect_check.get("mock_stats")
+    mock_stats_dict = mock_stats if isinstance(mock_stats, dict) else {}
+    active_after = mock_stats_dict.get("active_streams")
+    mock_disconnects = mock_stats_dict.get("client_disconnects")
+    if disconnect_check.get("upstream_released") is not True:
+        reasons.append(
+            "disconnect_check_upstream_not_released("
+            f"cancelled={cancelled}/{requested},"
+            f"mock_disconnects={mock_disconnects},"
+            f"mock_active_after={active_after})"
+        )
+    elif isinstance(active_after, int) and active_after > 0:
+        reasons.append(f"disconnect_check_mock_active_after={active_after}")
+    elif requested > 0 and cancelled < requested:
+        reasons.append(f"disconnect_check_incomplete_cancel({cancelled}/{requested})")
+    errors = disconnect_check.get("errors")
+    if isinstance(errors, list) and errors:
+        reasons.append(f"disconnect_check_errors(count={len(errors)})")
+    return reasons
+
+
+def _normalize_disconnect_check(
+    scenario: str,
+    disconnect_check: dict[str, Any] | None,
+    *,
+    skip_disconnect: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Normalize streaming disconnect-check state into passed, failed, skipped, or not_applicable."""
+    if scenario != "streaming":
+        return "not_applicable", None
+    if isinstance(disconnect_check, dict):
+        if (
+            disconnect_check.get("status") == "skipped"
+            and "upstream_released" not in disconnect_check
+        ):
+            return "skipped", {
+                "status": "skipped",
+                "passed": None,
+                "skipped": True,
+                "reasons": list(disconnect_check.get("reasons") or []),
+            }
+        fail_reasons = _disconnect_check_failure_reasons(disconnect_check)
+        passed = len(fail_reasons) == 0
+        status = "passed" if passed else "failed"
+        mock_stats = disconnect_check.get("mock_stats")
+        errors = disconnect_check.get("errors")
+        return status, {
+            "status": status,
+            "passed": passed,
+            "skipped": False,
+            "requested": int(disconnect_check.get("requested", 0)),
+            "cancelled_after_frame_2": int(disconnect_check.get("cancelled_after_frame_2", 0)),
+            "drain_elapsed_ms": disconnect_check.get("drain_elapsed_ms"),
+            "upstream_released": bool(disconnect_check.get("upstream_released", False)),
+            "mock_stats": dict(mock_stats) if isinstance(mock_stats, dict) else {},
+            "errors": list(errors) if isinstance(errors, list) else [],
+            "reasons": fail_reasons,
+        }
+    skip_reason = (
+        "disconnect_check_skipped_by_flag" if skip_disconnect else "disconnect_check_not_recorded"
+    )
+    return "skipped", {
+        "status": "skipped",
+        "passed": None,
+        "skipped": True,
+        "reasons": [skip_reason],
+    }
+
+
 def build_manifest(
     *,
     spec: RunSpec,
@@ -145,6 +220,7 @@ def build_manifest(
     database: DatabaseHandle | dict[str, Any],
     runtime: dict[str, Any] | None = None,
     calibration: dict[str, Any] | None = None,
+    disconnect_check: dict[str, Any] | None = None,
     rlimit_nofile: tuple[int, int] | None = None,
     git_info: dict[str, Any] | None = None,
     run_id: str | None = None,
@@ -160,6 +236,11 @@ def build_manifest(
         cal_status = "failed"
     else:
         cal_status = "calibrated"
+    disc_status, disc_record = _normalize_disconnect_check(
+        spec.experiment.scenario,
+        disconnect_check,
+        skip_disconnect=spec.traffic.skip_disconnect,
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id
@@ -177,6 +258,8 @@ def build_manifest(
         "reproduce_command": build_reproduce_command(spec),
         "calibration_status": cal_status,
         "calibration": calibration,
+        "disconnect_check_status": disc_status,
+        "disconnect_check": disc_record,
         "thresholds": {
             "check_mode": spec.experiment.check_mode,
             "ttft_p99_budget_ms": spec.experiment.ttft_p99_budget_ms,
@@ -663,18 +746,37 @@ def _aggregate_run_verdict(
     *,
     scenario: str = "streaming",
     calibration: dict[str, Any] | None = None,
+    disconnect_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    disc_status, disc_record = _normalize_disconnect_check(scenario, disconnect_check)
+    disc_reasons = (
+        list(disc_record.get("reasons") or [])
+        if disc_status == "failed" and isinstance(disc_record, dict)
+        else []
+    )
+    disconnect_pass: bool | None = (
+        True if disc_status == "passed" else (False if disc_status == "failed" else None)
+    )
     if not trials:
         return {
             "valid": False,
             "delivery_pass": False,
             "accounted": None,
             "target_pass": None,
-            "reasons": ["no_trials_recorded"],
+            "disconnect_pass": disconnect_pass,
+            "reasons": list(
+                dict.fromkeys(
+                    ["no_trials_recorded", *(f"disconnect_check:{r}" for r in disc_reasons)]
+                )
+            ),
         }
     cal_reasons = _calibration_invalid_reasons(scenario, calibration)
     valid = (len(cal_reasons) == 0) and all(bool(t["verdict"]["valid"]) for t in trials)
-    delivery = valid and all(bool(t["verdict"]["delivery_pass"]) for t in trials)
+    delivery = (
+        valid
+        and (disc_status != "failed")
+        and all(bool(t["verdict"]["delivery_pass"]) for t in trials)
+    )
     acc_vals = [t["verdict"]["accounted"] for t in trials]
     if any(v is False for v in acc_vals):
         accounted: bool | None = False
@@ -687,7 +789,7 @@ def _aggregate_run_verdict(
     if any(v is False for v in tgt_vals):
         target_pass: bool | None = False
     elif all(v is True for v in tgt_vals):
-        target_pass = bool(valid)
+        target_pass = bool(valid and disc_status != "failed")
     else:
         target_pass = None
 
@@ -695,6 +797,7 @@ def _aggregate_run_verdict(
         dict.fromkeys(
             [
                 *cal_reasons,
+                *(f"disconnect_check:{r}" for r in disc_reasons),
                 *(
                     f"{t['trial_id']}:{r}"
                     for t in trials
@@ -708,6 +811,7 @@ def _aggregate_run_verdict(
         "delivery_pass": delivery,
         "accounted": accounted,
         "target_pass": target_pass,
+        "disconnect_pass": disconnect_pass,
         "reasons": reasons,
     }
 
@@ -724,6 +828,8 @@ def render_summary_markdown(
     manifest: dict[str, Any],
     trials: list[dict[str, Any]],
     overall_verdict: dict[str, Any],
+    *,
+    disconnect_check: dict[str, Any] | None = None,
 ) -> str:
     """Render a traceable human-readable ``summary.md`` for a benchmark run."""
     eng = manifest.get("engine") or {}
@@ -731,6 +837,14 @@ def render_summary_markdown(
     db = manifest.get("database") or {}
     git = manifest.get("git") or {}
     cpu = manifest.get("cpu_allocation") or {}
+    scenario = str(manifest.get("scenario", "streaming"))
+    skip_disc = bool(((manifest.get("run_spec") or {}).get("traffic") or {}).get("skip_disconnect"))
+    disc_input = (
+        disconnect_check if disconnect_check is not None else manifest.get("disconnect_check")
+    )
+    disc_status, disc_record = _normalize_disconnect_check(
+        scenario, disc_input, skip_disconnect=skip_disc
+    )
 
     lines = [
         f"# HybridInference Benchmark Report (`{manifest['scenario']}`)",
@@ -746,12 +860,36 @@ def render_summary_markdown(
         f"- **Database**: mode=`{db.get('mode')}`, io_available=`{db.get('io_available')}`, "
         f"device=`{db.get('sampled_device')}`",
         f"- **Calibration**: status=`{manifest.get('calibration_status', 'unknown')}`",
-        f"- **Overall Verdict**: valid=`{overall_verdict['valid']}`, "
-        f"delivery_pass=`{overall_verdict['delivery_pass']}`, "
-        f"accounted=`{overall_verdict['accounted']}`, "
-        f"target_pass=`{overall_verdict['target_pass']}`",
-        "",
     ]
+    if scenario == "streaming":
+        if disc_status in ("passed", "failed") and isinstance(disc_record, dict):
+            ms = disc_record.get("mock_stats") or {}
+            drain_s = _fmt_opt(disc_record.get("drain_elapsed_ms"), suffix="ms", digits=1)
+            lines.append(
+                f"- **Disconnect Check**: status=`{disc_status}` "
+                f"(upstream_released={disc_record.get('upstream_released')}, "
+                f"requested={disc_record.get('requested', 0)}, "
+                f"cancelled={disc_record.get('cancelled_after_frame_2', 0)}, "
+                f"mock_disconnects={ms.get('client_disconnects')}, "
+                f"mock_active_after={ms.get('active_streams')}, "
+                f"drain={drain_s})"
+            )
+        else:
+            skip_reasons = (
+                list(disc_record.get("reasons") or []) if isinstance(disc_record, dict) else []
+            )
+            detail = f" ({', '.join(skip_reasons)})" if skip_reasons else ""
+            lines.append(f"- **Disconnect Check**: status=`skipped`{detail}")
+
+    verdict_parts = [
+        f"valid=`{overall_verdict['valid']}`",
+        f"delivery_pass=`{overall_verdict['delivery_pass']}`",
+        f"accounted=`{overall_verdict['accounted']}`",
+        f"target_pass=`{overall_verdict['target_pass']}`",
+    ]
+    if scenario == "streaming" and "disconnect_pass" in overall_verdict:
+        verdict_parts.append(f"disconnect_pass=`{overall_verdict['disconnect_pass']}`")
+    lines.extend(["- **Overall Verdict**: " + ", ".join(verdict_parts), ""])
 
     if manifest.get("calibration"):
         cal = manifest["calibration"]
@@ -837,6 +975,7 @@ def write_run_bundle(
     *,
     timelines: dict[str, list[dict[str, Any]]] | None = None,
     histograms: dict[str, dict[str, Any]] | None = None,
+    disconnect_check: dict[str, Any] | None = None,
     allow_existing: bool = False,
 ) -> dict[str, Any]:
     """Atomically write the unified versioned report bundle into *output_dir*."""
@@ -845,15 +984,33 @@ def write_run_bundle(
     if not allow_existing and output_dir.exists() and any(output_dir.iterdir()):
         raise ValueError(f"report output directory already exists and is non-empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
+    scenario = str(manifest.get("scenario", "streaming"))
+    skip_disc = bool(((manifest.get("run_spec") or {}).get("traffic") or {}).get("skip_disconnect"))
+    disc_input = (
+        disconnect_check if disconnect_check is not None else manifest.get("disconnect_check")
+    )
+    disc_status, disc_record = _normalize_disconnect_check(
+        scenario, disc_input, skip_disconnect=skip_disc
+    )
+    manifest_out = (
+        {
+            **manifest,
+            "disconnect_check_status": disc_status,
+            "disconnect_check": disc_record,
+        }
+        if disconnect_check is not None or "disconnect_check_status" not in manifest
+        else manifest
+    )
     overall_verdict = _aggregate_run_verdict(
         trials,
-        scenario=str(manifest.get("scenario", "streaming")),
-        calibration=manifest.get("calibration"),
+        scenario=scenario,
+        calibration=manifest_out.get("calibration"),
+        disconnect_check=disc_record,
     )
     timelines = timelines or {}
     histograms = histograms or {}
 
-    _atomic_write_json(output_dir / "manifest.json", manifest)
+    _atomic_write_json(output_dir / "manifest.json", manifest_out)
 
     all_timeline_rows: list[str] = []
     all_histograms: dict[str, Any] = {
@@ -886,10 +1043,11 @@ def write_run_bundle(
 
     root_trial = {
         "schema_version": SCHEMA_VERSION,
-        "run_id": manifest["run_id"],
-        "scenario": manifest["scenario"],
+        "run_id": manifest_out["run_id"],
+        "scenario": manifest_out["scenario"],
         "trial_count": len(trials),
         "verdict": overall_verdict,
+        "disconnect_check": disc_record,
         "trials": trials,
     }
     _atomic_write_json(output_dir / "trial.json", root_trial)
@@ -899,7 +1057,9 @@ def write_run_bundle(
     )
     _atomic_write_json(output_dir / "histograms.json", all_histograms)
 
-    summary_md = render_summary_markdown(manifest, trials, overall_verdict)
+    summary_md = render_summary_markdown(
+        manifest_out, trials, overall_verdict, disconnect_check=disc_record
+    )
     _atomic_write_text(output_dir / "summary.md", summary_md)
     return root_trial
 

@@ -772,6 +772,7 @@ def run_from_spec(
                     database=db_handle,
                     runtime=gw_rt,
                     calibration=direct,
+                    disconnect_check=disc,
                     rlimit_nofile=(soft_fd, hard_fd),
                 )
                 write_run_bundle(
