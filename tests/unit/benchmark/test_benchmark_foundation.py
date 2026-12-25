@@ -730,14 +730,18 @@ def test_streaming_config_fidelity_and_unsupported_flags(
         (["--scenario", "streaming", "--prefill", "1000000", "--plan-only"], "--prefill"),
         (["--scenario", "streaming", "--analytics", "--plan-only"], "--analytics"),
         (["--scenario", "streaming", "--cases", "--plan-only"], "--cases"),
-        (
-            ["--scenario", "streaming", "--request-probe", "detail", "--plan-only"],
-            "--request-probe",
-        ),
     ]:
         spec, _ = parse_args_to_run_spec(argv)
         with pytest.raises(ConfigError, match=match):
             validate_run_spec(spec)
+
+    # Streaming supports --request-probe detail|light|no-log for per-request reconciliation.
+    for probe_mode in ("detail", "light", "no-log"):
+        probe_spec, _ = parse_args_to_run_spec(
+            ["--suite", "smoke", "--request-probe", probe_mode, "--plan-only"]
+        )
+        validate_run_spec(probe_spec)
+        assert probe_spec.observability.request_probe == probe_mode
 
     # Explicit --accounts 1 with --concurrencies 1000 is preserved verbatim; omitted --accounts computes 532 upfront.
     spec_hot, _ = parse_args_to_run_spec(
@@ -1353,7 +1357,7 @@ async def test_throughput_telemetry_and_rss_separated_from_drain(
         ]
     )
 
-    async def _next_counters(_db: Any) -> dict[Any, Any]:
+    async def _next_counters(_db: Any, **_kw: Any) -> dict[Any, Any]:
         return next(counter_seq)
 
     async def _fast_sleep(_sec: float) -> None:
@@ -1364,6 +1368,7 @@ async def test_throughput_telemetry_and_rss_separated_from_drain(
     monkeypatch.setattr(throughput_run, "get", fake_get)
     monkeypatch.setattr(throughput_run, "snapshot", fake_snapshot)
     monkeypatch.setattr(throughput_run, "counters", _next_counters)
+    monkeypatch.setattr(throughput_run, "snapshot_counters", _next_counters)
     monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
 
     args = Namespace(
@@ -2217,6 +2222,48 @@ def test_streaming_unified_report_records_disconnect_check_states(
     monkeypatch.setattr(harness, "_seed_db", fake_seed_db)
     monkeypatch.setattr(harness, "_terminate", lambda _p: None)
     monkeypatch.setattr(harness, "_RssPoller", _FakePoller)
+    monkeypatch.setattr(
+        streaming_run, "_fetch_streaming_owners", lambda _h: [("user-0", 1, "proj-0")]
+    )
+    monkeypatch.setattr(streaming_run, "_begin_streaming_trial_audit", lambda *_a, **_kw: ({}, 0))
+    monkeypatch.setattr(
+        streaming_run,
+        "_finish_streaming_trial_audit",
+        lambda **_kw: (
+            {
+                "accounted": True,
+                "issues": {},
+                "missing_evidence": [],
+                "rows": 128,
+                "expected_logs": 128,
+                "client_requests": 128,
+                "client_ok": 128,
+                "phase_counts": {"window": 128},
+                "upstream_attempts": 128,
+                "upstream_unique_requests": 128,
+                "multi_attempt_requests": 0,
+                "upstream_amplification": 1.0,
+                "expected_micro_usd": 14848,
+                "logged_micro_usd": 14848,
+                "charged_micro_usd": 14848,
+                "key_delta_micro_usd": 14848,
+                "scope_daily_delta_micro_usd": 14848,
+                "scope_monthly_delta_micro_usd": 14848,
+                "reservations_after": 0,
+                "mock_active_after": 0,
+                "client_end_to_commit_ack_ms": {
+                    "n": 128,
+                    "p50": 1.0,
+                    "p95": 2.0,
+                    "p99": 3.0,
+                    "p999": 4.0,
+                    "max": 4.0,
+                },
+            },
+            0.05,
+            _sample_telemetry(cpu_pct=20.0, wall_sec=6.0),
+        ),
+    )
 
     def _run_case(
         out_dir: Path, *, skip_disconnect: bool, disconnect_payload: dict[str, Any] | None

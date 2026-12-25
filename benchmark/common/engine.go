@@ -33,7 +33,7 @@ import (
 )
 
 const (
-	maxTimingsStored = 2_000_000 // safety cap; periodic 5s draining keeps active size tiny
+	maxTimingsStored = 2_000_000 // per-trial safety cap; reset between trials via /__mock__/reset or /__mock__/drain
 	histB0End        = 1000      // [0, 100) ms @ 0.1 ms
 	histB1End        = 1900      // [100, 1000) ms @ 1 ms
 	histBuckets      = 13800     // [1000, 120000] ms @ 10 ms (~110 KiB fixed RAM)
@@ -177,21 +177,6 @@ func extractBracketTag(raw, prefix []byte) string {
 	return ""
 }
 
-func parseFrameNumber(content string) (int, bool) {
-	start := strings.IndexByte(content, '[')
-	if start < 0 || start+8 > len(content) || content[start+7] != ']' {
-		return 0, false
-	}
-	n := 0
-	for i := start + 1; i < start+7; i++ {
-		if content[i] < '0' || content[i] > '9' {
-			return 0, false
-		}
-		n = n*10 + int(content[i]-'0')
-	}
-	return n, true
-}
-
 func doJSON(client *http.Client, method, url string, out any) error {
 	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
@@ -235,6 +220,18 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+func isValidBenchID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func newStreamRequest(
 	ctx context.Context, endpoint, apiKey, model, benchID string, frames int, intervalMs float64, padding string,
 ) (*http.Request, error) {
@@ -249,6 +246,10 @@ func newStreamRequest(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if benchID != "" {
+		req.Header.Set("X-Request-ID", benchID)
+		req.Header.Set("User-Agent", benchID)
+	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
@@ -261,23 +262,95 @@ type sseChunk struct {
 			Content string `json:"content"`
 		} `json:"delta"`
 	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 }
 
 // forEachSSEFrame parses SSE lines from body, calling onFrame for each numbered content
 // frame. Returning false from onFrame stops reading early (used by disconnect checks).
 func forEachSSEFrame(body io.Reader, onFrame func(idx int) bool) (sawDone bool, readErr error) {
+	sawDone, _, _, _, _, readErr = forEachSSEFrameWithUsage(body, onFrame)
+	return sawDone, readErr
+}
+
+func forEachSSEFrameWithUsage(
+	body io.Reader, onFrame func(idx int) bool,
+) (sawDone, sawUsage, trailingAfterDone bool, promptTokens, completionTokens int, readErr error) {
 	reader := bufio.NewReaderSize(body, 8192)
+	pending := ""
+	consumePending := func() bool {
+		for len(pending) > 0 {
+			start := strings.IndexByte(pending, '[')
+			if start < 0 {
+				pending = ""
+				return true
+			}
+			if start > 0 {
+				pending = pending[start:]
+			}
+			if len(pending) < 8 {
+				// Keep potential split marker prefix ("[", "[0", ..., "[000000") across SSE chunks.
+				allDigits := true
+				for i := 1; i < len(pending); i++ {
+					if pending[i] < '0' || pending[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return true
+				}
+				pending = pending[1:]
+				continue
+			}
+			if pending[7] == ']' {
+				n := 0
+				valid := true
+				for i := 1; i < 7; i++ {
+					if pending[i] < '0' || pending[i] > '9' {
+						valid = false
+						break
+					}
+					n = n*10 + int(pending[i]-'0')
+				}
+				if valid {
+					pending = pending[8:]
+					if !onFrame(n) {
+						return false
+					}
+					continue
+				}
+			}
+			pending = pending[1:]
+		}
+		return true
+	}
+
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 && bytes.HasPrefix(line, []byte("data:")) {
 			raw := bytes.TrimSpace(line[5:])
-			if bytes.Equal(raw, []byte("[DONE]")) {
+			if sawDone {
+				if len(raw) > 0 {
+					trailingAfterDone = true
+				}
+			} else if bytes.Equal(raw, []byte("[DONE]")) {
 				sawDone = true
-			} else if bytes.Contains(raw, []byte("[")) {
+			} else if bytes.Contains(raw, []byte("delta")) || bytes.Contains(raw, []byte("usage")) {
 				var ch sseChunk
-				if json.Unmarshal(raw, &ch) == nil && len(ch.Choices) > 0 {
-					if idx, ok := parseFrameNumber(ch.Choices[0].Delta.Content); ok && !onFrame(idx) {
-						return sawDone, nil
+				if json.Unmarshal(raw, &ch) == nil {
+					if ch.Usage != nil {
+						sawUsage = true
+						promptTokens = ch.Usage.PromptTokens
+						completionTokens = ch.Usage.CompletionTokens
+					}
+					if len(ch.Choices) > 0 && ch.Choices[0].Delta.Content != "" {
+						pending += ch.Choices[0].Delta.Content
+						if !consumePending() {
+							return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, nil
+						}
 					}
 				}
 			}
@@ -286,7 +359,7 @@ func forEachSSEFrame(body io.Reader, onFrame func(idx int) bool) (sawDone bool, 
 			if !errors.Is(err, io.EOF) {
 				readErr = err
 			}
-			return sawDone, readErr
+			return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, readErr
 		}
 	}
 }
@@ -310,27 +383,63 @@ type mockStats struct {
 	ClientDisconnects int64 `json:"client_disconnects"`
 }
 
+type mockAttemptEvent struct {
+	Seq              int64  `json:"seq"`
+	BenchID          string `json:"bench_id"`
+	EndpointAlias    string `json:"endpoint_alias"`
+	AttemptSeq       int    `json:"attempt_seq"`
+	Model            string `json:"model"`
+	Stream           bool   `json:"stream"`
+	ReceivedUnixUs   int64  `json:"received_unix_us"`
+	FirstContentUs   int64  `json:"first_content_us"`
+	EndUs            int64  `json:"end_us"`
+	Status           int    `json:"status"`
+	Outcome          string `json:"outcome"`
+	FramesSent       int    `json:"frames_sent"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	UsageReported    bool   `json:"usage_reported"`
+}
+
+type mockEventsResponse struct {
+	Events            []mockAttemptEvent `json:"events"`
+	NextCursor        int64              `json:"next_cursor"`
+	DroppedEvents     int64              `json:"dropped_events"`
+	ActiveStreams     int64              `json:"active_streams"`
+	TotalRequests     int64              `json:"total_requests"`
+	CompletedStreams  int64              `json:"completed_streams"`
+	ClientDisconnects int64              `json:"client_disconnects"`
+}
+
 type mockTimingsResponse struct {
-	TimingsUs      map[string]int64 `json:"timings_us"`
-	DroppedTimings int64            `json:"dropped_timings"`
+	TimingsUs      map[string]int64   `json:"timings_us"`
+	DroppedTimings int64              `json:"dropped_timings"`
+	Events         []mockAttemptEvent `json:"events"`
+	DroppedEvents  int64              `json:"dropped_events"`
 }
 
 type mockDrainResponse struct {
-	TimingsUs         map[string]int64 `json:"timings_us"`
-	DroppedTimings    int64            `json:"dropped_timings"`
-	ActiveStreams     int64            `json:"active_streams"`
-	TotalRequests     int64            `json:"total_requests"`
-	CompletedStreams  int64            `json:"completed_streams"`
-	ClientDisconnects int64            `json:"client_disconnects"`
+	TimingsUs         map[string]int64   `json:"timings_us"`
+	DroppedTimings    int64              `json:"dropped_timings"`
+	Events            []mockAttemptEvent `json:"events"`
+	DroppedEvents     int64              `json:"dropped_events"`
+	ActiveStreams     int64              `json:"active_streams"`
+	TotalRequests     int64              `json:"total_requests"`
+	CompletedStreams  int64              `json:"completed_streams"`
+	ClientDisconnects int64              `json:"client_disconnects"`
 }
 
 type mockServer struct {
-	defaultTTFT, defaultInterval                         time.Duration
-	defaultFrames                                        int
-	expectedModel                                        string
-	active, total, completed, disconnects, droppedTiming atomic.Int64
-	timingsMu                                            sync.Mutex
-	timings                                              map[string]int64
+	defaultTTFT, defaultInterval                                        time.Duration
+	defaultFrames                                                       int
+	expectedModel                                                       string
+	active, total, completed, disconnects, droppedTiming, droppedEvents atomic.Int64
+	timingsMu                                                           sync.Mutex
+	timings                                                             map[string]int64
+	eventsMu                                                            sync.Mutex
+	attemptCounts                                                       map[string]int
+	events                                                              []mockAttemptEvent
+	nextEventSeq                                                        int64
 }
 
 func (m *mockServer) recordTiming(benchID string, us int64) {
@@ -346,6 +455,84 @@ func (m *mockServer) recordTiming(benchID string, us int64) {
 	m.timingsMu.Unlock()
 }
 
+func (m *mockServer) nextAttempt(benchID string) int {
+	if benchID == "" {
+		return 1
+	}
+	m.eventsMu.Lock()
+	m.attemptCounts[benchID]++
+	seq := m.attemptCounts[benchID]
+	m.eventsMu.Unlock()
+	return seq
+}
+
+func (m *mockServer) recordAttempt(ev mockAttemptEvent) {
+	if ev.BenchID == "" {
+		return
+	}
+	m.eventsMu.Lock()
+	m.nextEventSeq++
+	ev.Seq = m.nextEventSeq
+	if len(m.events) < maxTimingsStored {
+		m.events = append(m.events, ev)
+	} else {
+		m.droppedEvents.Add(1)
+	}
+	m.eventsMu.Unlock()
+}
+
+func (m *mockServer) eventsAfter(after int64) ([]mockAttemptEvent, int64, int64) {
+	m.eventsMu.Lock()
+	defer m.eventsMu.Unlock()
+	nextCursor := m.nextEventSeq
+	dropped := m.droppedEvents.Load()
+	if len(m.events) == 0 || m.events[len(m.events)-1].Seq <= after {
+		return []mockAttemptEvent{}, nextCursor, dropped
+	}
+	lo, hi := 0, len(m.events)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if m.events[mid].Seq <= after {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	out := make([]mockAttemptEvent, len(m.events)-lo)
+	copy(out, m.events[lo:])
+	return out, nextCursor, dropped
+}
+
+func (m *mockServer) swapEvents() ([]mockAttemptEvent, int64) {
+	m.eventsMu.Lock()
+	drained := m.events
+	m.events = make([]mockAttemptEvent, 0, 4096)
+	m.attemptCounts = make(map[string]int, 4096)
+	m.eventsMu.Unlock()
+	if drained == nil {
+		drained = []mockAttemptEvent{}
+	}
+	return drained, m.droppedEvents.Swap(0)
+}
+
+func (m *mockServer) resetAll() {
+	m.timingsMu.Lock()
+	m.timings = make(map[string]int64, 4096)
+	m.timingsMu.Unlock()
+	m.droppedTiming.Store(0)
+
+	m.eventsMu.Lock()
+	m.events = make([]mockAttemptEvent, 0, 4096)
+	m.attemptCounts = make(map[string]int, 4096)
+	m.nextEventSeq = 0
+	m.eventsMu.Unlock()
+	m.droppedEvents.Store(0)
+
+	m.total.Store(0)
+	m.completed.Store(0)
+	m.disconnects.Store(0)
+}
+
 func (m *mockServer) swapTimings() (map[string]int64, int64) {
 	m.timingsMu.Lock()
 	drained := m.timings
@@ -355,6 +542,10 @@ func (m *mockServer) swapTimings() (map[string]int64, int64) {
 }
 
 func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
+	m.handleCompletionsWithAlias(w, r, "")
+}
+
+func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.Request, defaultAlias string) {
 	tRecv := time.Now()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -372,6 +563,13 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		model = "bench-upstream"
 	}
 	benchID := extractBracketTag(body, []byte("[bench_id:"))
+	endpointAlias := defaultAlias
+	if endpointAlias == "" {
+		endpointAlias = "primary"
+		if strings.HasPrefix(r.URL.Path, "/secondary/") {
+			endpointAlias = "secondary"
+		}
+	}
 	nFrames := m.defaultFrames
 	if parsed, err := strconv.Atoi(extractBracketTag(body, []byte("[frames:"))); err == nil && parsed > 0 {
 		nFrames = parsed
@@ -382,34 +580,72 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.total.Add(1)
+	attemptSeq := m.nextAttempt(benchID)
+	ev := mockAttemptEvent{
+		BenchID:        benchID,
+		EndpointAlias:  endpointAlias,
+		AttemptSeq:     attemptSeq,
+		Model:          model,
+		Stream:         req.Stream,
+		ReceivedUnixUs: tRecv.UnixMicro(),
+		FirstContentUs: -1,
+		EndUs:          -1,
+		Status:         http.StatusOK,
+		Outcome:        "cancelled",
+	}
+	defer func() {
+		if ev.EndUs < 0 {
+			ev.EndUs = time.Since(tRecv).Microseconds()
+		}
+		m.recordAttempt(ev)
+	}()
+
 	ctx := r.Context()
 	// Reserved synthetic IDs used only by the request correctness suite.
 	switch {
 	case strings.HasPrefix(benchID, "fault-down") || (strings.HasPrefix(benchID, "fault-fallback") && model == "bench-primary"):
+		ev.Status = http.StatusServiceUnavailable
+		ev.Outcome = "http_error"
 		http.Error(w, "synthetic unavailable", http.StatusServiceUnavailable)
 		return
 	case strings.HasPrefix(benchID, "fault-client"):
 		if !sleepCtx(ctx, 500*time.Millisecond) {
 			m.disconnects.Add(1)
+			ev.Status = 499
+			ev.Outcome = "cancelled"
 			return
 		}
 	case strings.HasPrefix(benchID, "fault-timeout"):
 		if !sleepCtx(ctx, 2500*time.Millisecond) {
 			m.disconnects.Add(1)
+			ev.Status = 499
+			ev.Outcome = "cancelled"
 			return
 		}
 	case strings.HasPrefix(benchID, "fault-close"):
 		if !sleepCtx(ctx, 250*time.Millisecond) {
 			m.disconnects.Add(1)
+			ev.Status = 499
+			ev.Outcome = "cancelled"
 			return
 		}
 	}
 	if !sleepCtx(ctx, m.defaultTTFT) {
 		m.disconnects.Add(1)
+		ev.Status = 499
+		ev.Outcome = "cancelled"
 		return
 	}
 	if !req.Stream {
-		m.recordTiming(benchID, time.Since(tRecv).Microseconds())
+		firstUs := time.Since(tRecv).Microseconds()
+		m.recordTiming(benchID, firstUs)
+		ev.FirstContentUs = firstUs
+		ev.EndUs = firstUs
+		ev.FramesSent = 1
+		ev.PromptTokens = 16
+		ev.CompletionTokens = 1
+		ev.UsageReported = true
+		ev.Outcome = "ok"
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-bench","object":"chat.completion","created":0,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"[000000]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":1,"total_tokens":17}}`, model)
 		m.completed.Add(1)
@@ -417,6 +653,8 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
+		ev.Status = http.StatusInternalServerError
+		ev.Outcome = "http_error"
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -442,11 +680,17 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 
 	buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n" +
 		prefix + `{"content":"[000000]"},"finish_reason":null}]}` + "\n\n")
+	// Capture tFirst immediately before flushing frame 0 so mock upstream TTFT is causally
+	// bounded above by the client's receipt timestamp even under loopback preemption.
+	tFirst := time.Now()
+	firstUs := tFirst.Sub(tRecv).Microseconds()
 	if !writeFlush() {
+		ev.Outcome = "cancelled"
 		return
 	}
-	tFirst := time.Now()
-	m.recordTiming(benchID, tFirst.Sub(tRecv).Microseconds())
+	m.recordTiming(benchID, firstUs)
+	ev.FirstContentUs = firstUs
+	ev.FramesSent = 1
 
 	var timer *time.Timer
 	if interval > 0 && nFrames > 1 {
@@ -467,30 +711,41 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 				case <-timer.C:
 				case <-ctx.Done():
 					m.disconnects.Add(1)
+					ev.Outcome = "cancelled"
 					return
 				}
 			} else if ctx.Err() != nil {
 				m.disconnects.Add(1)
+				ev.Outcome = "cancelled"
 				return
 			}
 		} else if ctx.Err() != nil {
 			m.disconnects.Add(1)
+			ev.Outcome = "cancelled"
 			return
 		}
 		buf.Reset()
 		fmt.Fprintf(&buf, `%s{"content":"[%06d]"},"finish_reason":null}]}`+"\n\n", prefix, i)
 		if !writeFlush() {
+			ev.Outcome = "cancelled"
 			return
 		}
+		ev.FramesSent = i + 1
 	}
 
 	buf.Reset()
 	buf.WriteString(prefix + `{},"finish_reason":"stop"}]}` + "\n\n")
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
 		fmt.Fprintf(&buf, `data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","created":0,"model":%s,"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", string(modelJSON), nFrames, 16+nFrames)
+		ev.PromptTokens = 16
+		ev.CompletionTokens = nFrames
+		ev.UsageReported = true
 	}
 	buf.WriteString("data: [DONE]\n\n")
+	endUs := time.Since(tRecv).Microseconds()
 	if writeFlush() {
+		ev.EndUs = endUs
+		ev.Outcome = "ok"
 		m.completed.Add(1)
 	}
 }
@@ -499,6 +754,8 @@ func runMock(args []string) error {
 	fs := flag.NewFlagSet("mock", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:0", "listen address")
 	addrFile := fs.String("addr-file", "", "bound host:port output file")
+	secondaryAddr := fs.String("secondary-addr", "", "optional second loopback listen address for distinct fallback endpoint_id")
+	secondaryAddrFile := fs.String("secondary-addr-file", "", "optional bound secondary host:port output file")
 	ttftMs := fs.Float64("ttft-ms", 200.0, "simulated TTFT ms")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
 	frames := fs.Int("frames", 400, "frames per stream")
@@ -513,6 +770,8 @@ func runMock(args []string) error {
 		defaultFrames:   *frames,
 		expectedModel:   *expectedModel,
 		timings:         make(map[string]int64, 4096),
+		attemptCounts:   make(map[string]int, 4096),
+		events:          make([]mockAttemptEvent, 0, 4096),
 	}
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -532,13 +791,37 @@ func runMock(args []string) error {
 	mux.HandleFunc("/__mock__/stats", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, mockStats{m.active.Load(), m.total.Load(), m.completed.Load(), m.disconnects.Load()})
 	})
+	mux.HandleFunc("/__mock__/reset", func(w http.ResponseWriter, _ *http.Request) {
+		m.resetAll()
+		writeJSON(w, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/__mock__/events", func(w http.ResponseWriter, r *http.Request) {
+		after := int64(0)
+		if raw := r.URL.Query().Get("after"); raw != "" {
+			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+				after = parsed
+			}
+		}
+		evs, nextCur, dropped := m.eventsAfter(after)
+		writeJSON(w, mockEventsResponse{
+			Events:            evs,
+			NextCursor:        nextCur,
+			DroppedEvents:     dropped,
+			ActiveStreams:     m.active.Load(),
+			TotalRequests:     m.total.Load(),
+			CompletedStreams:  m.completed.Load(),
+			ClientDisconnects: m.disconnects.Load(),
+		})
+	})
 	mux.HandleFunc("/__mock__/timings", func(w http.ResponseWriter, _ *http.Request) {
 		t, d := m.swapTimings()
-		writeJSON(w, mockTimingsResponse{t, d})
+		evs, dev := m.swapEvents()
+		writeJSON(w, mockTimingsResponse{t, d, evs, dev})
 	})
 	mux.HandleFunc("/__mock__/drain", func(w http.ResponseWriter, _ *http.Request) {
 		t, d := m.swapTimings()
-		writeJSON(w, mockDrainResponse{t, d, m.active.Load(), m.total.Swap(0), m.completed.Swap(0), m.disconnects.Swap(0)})
+		evs, dev := m.swapEvents()
+		writeJSON(w, mockDrainResponse{t, d, evs, dev, m.active.Load(), m.total.Swap(0), m.completed.Swap(0), m.disconnects.Swap(0)})
 	})
 
 	ln, err := net.Listen("tcp", *addr)
@@ -552,6 +835,36 @@ func runMock(args []string) error {
 		}
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+	var secSrv *http.Server
+	if *secondaryAddr != "" {
+		secLn, err := net.Listen("tcp", *secondaryAddr)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("listen secondary %s: %w", *secondaryAddr, err)
+		}
+		if *secondaryAddrFile != "" {
+			if err := os.WriteFile(*secondaryAddrFile, []byte(secLn.Addr().String()+"\n"), 0o600); err != nil {
+				_ = secLn.Close()
+				_ = ln.Close()
+				return err
+			}
+		}
+		secMux := http.NewServeMux()
+		secMux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, map[string]string{"status": "ok"}) })
+		secMux.HandleFunc("/v1/models", modelsHandler)
+		secMux.HandleFunc("/models", modelsHandler)
+		secHandler := func(w http.ResponseWriter, r *http.Request) {
+			m.handleCompletionsWithAlias(w, r, "secondary")
+		}
+		secMux.HandleFunc("/v1/chat/completions", secHandler)
+		secMux.HandleFunc("/chat/completions", secHandler)
+		secMux.HandleFunc("/secondary/chat/completions", secHandler)
+		secMux.HandleFunc("/secondary/v1/chat/completions", secHandler)
+		secSrv = &http.Server{Handler: secMux, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+		go func() {
+			_ = secSrv.Serve(secLn)
+		}()
+	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -559,6 +872,9 @@ func runMock(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		if secSrv != nil {
+			_ = secSrv.Shutdown(ctx)
+		}
 	}()
 	if err = srv.Serve(ln); errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -576,11 +892,24 @@ type pendingTTFT struct {
 }
 
 type ttftPairer struct {
-	mu                          sync.Mutex
-	pendingClient               map[string]pendingTTFT
-	pendingMock                 map[string]int64
-	clientWin, addedWin, warmup latencyHistogram
-	droppedMock                 atomic.Int64
+	mu                                     sync.Mutex
+	pendingClient                          map[string]pendingTTFT
+	pendingMock                            map[string]int64
+	attemptCount                           map[string]int
+	clientWin, addedWin, warmup            latencyHistogram
+	droppedMock, droppedEvents             atomic.Int64
+	negativeAddedWin, multiAttemptExcluded atomic.Int64
+	minAddedWinUs                          int64
+	hasNegativeAdded                       bool
+	upstreamAttemptsTotal                  atomic.Int64
+}
+
+func newTTFTPairer() *ttftPairer {
+	return &ttftPairer{
+		pendingClient: make(map[string]pendingTTFT, 2048),
+		pendingMock:   make(map[string]int64, 2048),
+		attemptCount:  make(map[string]int, 2048),
+	}
 }
 
 func (p *ttftPairer) RecordClient(id string, clientUs int64, reqInWin bool) {
@@ -588,12 +917,6 @@ func (p *ttftPairer) RecordClient(id string, clientUs int64, reqInWin bool) {
 		p.clientWin.Record(float64(clientUs) / 1000.0)
 	}
 	p.mu.Lock()
-	if mockUs, ok := p.pendingMock[id]; ok {
-		delete(p.pendingMock, id)
-		p.mu.Unlock()
-		p.recordAdded(clientUs-mockUs, reqInWin)
-		return
-	}
 	p.pendingClient[id] = pendingTTFT{clientUs, reqInWin}
 	p.mu.Unlock()
 }
@@ -607,72 +930,178 @@ func (p *ttftPairer) MergeMock(timings map[string]int64, dropped int64) {
 	}
 	p.mu.Lock()
 	for id, mockUs := range timings {
-		if rec, ok := p.pendingClient[id]; ok {
-			delete(p.pendingClient, id)
-			p.recordAdded(rec.clientUs-mockUs, rec.reqInWin)
-		} else {
+		p.attemptCount[id]++
+		if p.attemptCount[id] == 1 {
 			p.pendingMock[id] = mockUs
+		} else {
+			delete(p.pendingMock, id)
+		}
+		p.upstreamAttemptsTotal.Add(1)
+	}
+	p.mu.Unlock()
+}
+
+// MergeEvents incorporates a batch of non-destructive mock attempt events.
+// dropped is the mock's cumulative dropped-event counter, so record its high-water mark
+// instead of adding it on every poll tick.
+func (p *ttftPairer) MergeEvents(events []mockAttemptEvent, dropped int64) {
+	for dropped > 0 {
+		cur := p.droppedEvents.Load()
+		if dropped <= cur || p.droppedEvents.CompareAndSwap(cur, dropped) {
+			break
+		}
+	}
+	if len(events) == 0 {
+		return
+	}
+	p.mu.Lock()
+	for _, ev := range events {
+		if ev.BenchID == "" {
+			continue
+		}
+		p.upstreamAttemptsTotal.Add(1)
+		p.attemptCount[ev.BenchID]++
+		if p.attemptCount[ev.BenchID] == 1 && ev.FirstContentUs >= 0 {
+			p.pendingMock[ev.BenchID] = ev.FirstContentUs
+		} else if p.attemptCount[ev.BenchID] > 1 {
+			delete(p.pendingMock, ev.BenchID)
 		}
 	}
 	p.mu.Unlock()
 }
 
-func (p *ttftPairer) recordAdded(deltaUs int64, reqInWin bool) {
+// Finalize computes single-attempt Added TTFT after all mock attempts have been collected,
+// excluding multi-attempt requests from single-attempt Added TTFT and preserving negative deltas.
+func (p *ttftPairer) Finalize() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, rec := range p.pendingClient {
+		if p.attemptCount[id] > 1 {
+			if rec.reqInWin {
+				p.multiAttemptExcluded.Add(1)
+			}
+			continue
+		}
+		if mockUs, ok := p.pendingMock[id]; ok {
+			p.recordAddedLocked(rec.clientUs-mockUs, rec.reqInWin)
+		}
+	}
+	p.pendingClient = make(map[string]pendingTTFT)
+	p.pendingMock = make(map[string]int64)
+}
+
+func (p *ttftPairer) recordAddedLocked(deltaUs int64, reqInWin bool) {
 	if reqInWin {
+		if deltaUs < 0 {
+			p.negativeAddedWin.Add(1)
+			if !p.hasNegativeAdded || deltaUs < p.minAddedWinUs {
+				p.minAddedWinUs = deltaUs
+				p.hasNegativeAdded = true
+			}
+		}
 		p.addedWin.Record(float64(deltaUs) / 1000.0)
 	} else {
 		p.warmup.Record(float64(deltaUs) / 1000.0)
 	}
 }
 
+type streamRecord struct {
+	ID              string `json:"id"`
+	Account         int    `json:"account"`
+	Phase           string `json:"phase"`
+	InWindowStart   bool   `json:"in_window_start"`
+	StartUs         int64  `json:"start_us"`
+	FirstUs         int64  `json:"first_us"`
+	EndUs           int64  `json:"end_us"`
+	FinishUnixUs    int64  `json:"finish_unix_us"`
+	ClientTTFTUs    int64  `json:"client_ttft_us"`
+	Status          int    `json:"status"`
+	Result          string `json:"result"`
+	ErrorReason     string `json:"error_reason,omitempty"`
+	FramesSeen      int    `json:"frames_seen"`
+	ExpectedFrames  int    `json:"expected_frames"`
+	SawDone         bool   `json:"saw_done"`
+	SawUsage        bool   `json:"saw_usage"`
+	UsagePrompt     int    `json:"usage_prompt"`
+	UsageCompletion int    `json:"usage_completion"`
+	MissingFrames   int64  `json:"missing_frames"`
+	DupFrames       int64  `json:"dup_frames"`
+	OOOFrames       int64  `json:"ooo_frames"`
+}
+
+type loadTimelinePoint struct {
+	ElapsedS      float64 `json:"elapsed_s"`
+	ActiveStreams int64   `json:"active_streams"`
+	WaitingTTFT   int64   `json:"waiting_ttft"`
+	WindowFrames  int64   `json:"window_frames"`
+	Started       int64   `json:"started"`
+	Completed     int64   `json:"completed"`
+	Errors        int64   `json:"errors"`
+}
+
 type integrityReport struct {
-	MissingFrames    int64 `json:"missing_frames"`
-	DuplicateFrames  int64 `json:"duplicate_frames"`
-	OutOfOrderFrames int64 `json:"out_of_order_frames"`
-	TruncatedStreams int64 `json:"truncated_streams"`
-	StreamReadErrors int64 `json:"stream_read_errors"`
+	MissingFrames            int64 `json:"missing_frames"`
+	DuplicateFrames          int64 `json:"duplicate_frames"`
+	OutOfOrderFrames         int64 `json:"out_of_order_frames"`
+	TruncatedStreams         int64 `json:"truncated_streams"`
+	StreamReadErrors         int64 `json:"stream_read_errors"`
+	MissingUsageStreams      int64 `json:"missing_usage_streams"`
+	UsageMismatchStreams     int64 `json:"usage_mismatch_streams"`
+	TrailingAfterDoneStreams int64 `json:"trailing_after_done_streams"`
 }
 
 type loadReport struct {
-	Concurrency               int               `json:"concurrency"`
-	TargetFramesPerSec        float64           `json:"target_frames_per_sec"`
-	DurationSec               float64           `json:"duration_sec"`
-	RampSec                   float64           `json:"ramp_sec"`
-	DrainTimeoutSec           float64           `json:"drain_timeout_sec"`
-	ActualDrainSec            float64           `json:"actual_drain_sec"`
-	RequestsStarted           int64             `json:"requests_started"`
-	StreamsCompleted          int64             `json:"streams_completed"`
-	StreamsWithFirstToken     int64             `json:"streams_with_first_token"`
-	HTTPErrors                int64             `json:"http_errors"`
-	NetErrors                 int64             `json:"net_errors"`
-	CorruptOrTruncatedStreams int64             `json:"corrupt_or_truncated_streams"`
-	DrainTimedOut             int64             `json:"drain_timed_out"`
-	ErrorCount                int64             `json:"error_count"`
-	ErrorRate                 float64           `json:"error_rate"`
-	WindowRequestsStarted     int64             `json:"window_requests_started"`
-	WindowStreamsCompleted    int64             `json:"window_streams_completed"`
-	WindowErrorCount          int64             `json:"window_error_count"`
-	WindowErrorRate           float64           `json:"window_error_rate"`
-	StatusCounts              map[string]int64  `json:"status_counts"`
-	ErrorReasons              map[string]int64  `json:"error_reasons"`
-	ValidRun                  bool              `json:"valid_run"`
-	InvalidReasons            []string          `json:"invalid_reasons"`
-	AvgActiveStreams          float64           `json:"avg_active_streams"`
-	PeakActiveStreams         int64             `json:"peak_active_streams"`
-	AvgWaitingTTFT            float64           `json:"avg_waiting_ttft"`
-	PeakWaitingTTFT           int64             `json:"peak_waiting_ttft"`
-	WindowFrames              int64             `json:"window_frames"`
-	DeliveredFramesPerSec     float64           `json:"delivered_frames_per_sec"`
-	ClientTTFTMs              percentileSummary `json:"client_ttft_ms"`
-	AddedTTFTMs               percentileSummary `json:"added_ttft_ms"`
-	WarmupAddedTTFTMs         percentileSummary `json:"warmup_added_ttft_ms"`
-	AddedTTFTInWindowOnly     bool              `json:"added_ttft_in_window_only"`
-	ITLMs                     percentileSummary `json:"itl_ms"`
-	Integrity                 integrityReport   `json:"integrity"`
-	MockDroppedTimings        int64             `json:"mock_dropped_timings"`
-	MockAfterDrain            mockStats         `json:"mock_after_drain"`
-	WindowTelemetry           json.RawMessage   `json:"window_telemetry,omitempty"`
-	PostDrainTelemetry        json.RawMessage   `json:"post_drain_telemetry,omitempty"`
+	Concurrency               int                 `json:"concurrency"`
+	TargetFramesPerSec        float64             `json:"target_frames_per_sec"`
+	DurationSec               float64             `json:"duration_sec"`
+	MeasuredWindowSec         float64             `json:"measured_window_sec"`
+	MeasuredWindowNs          int64               `json:"measured_window_ns"`
+	ActiveStreamNs            int64               `json:"active_stream_ns"`
+	RampSec                   float64             `json:"ramp_sec"`
+	DrainTimeoutSec           float64             `json:"drain_timeout_sec"`
+	ActualDrainSec            float64             `json:"actual_drain_sec"`
+	RequestsStarted           int64               `json:"requests_started"`
+	StreamsCompleted          int64               `json:"streams_completed"`
+	StreamsWithFirstToken     int64               `json:"streams_with_first_token"`
+	HTTPErrors                int64               `json:"http_errors"`
+	NetErrors                 int64               `json:"net_errors"`
+	CorruptOrTruncatedStreams int64               `json:"corrupt_or_truncated_streams"`
+	DrainTimedOut             int64               `json:"drain_timed_out"`
+	ErrorCount                int64               `json:"error_count"`
+	ErrorRate                 float64             `json:"error_rate"`
+	WindowRequestsStarted     int64               `json:"window_requests_started"`
+	WindowStreamsCompleted    int64               `json:"window_streams_completed"`
+	WindowErrorCount          int64               `json:"window_error_count"`
+	WindowErrorRate           float64             `json:"window_error_rate"`
+	StatusCounts              map[string]int64    `json:"status_counts"`
+	ErrorReasons              map[string]int64    `json:"error_reasons"`
+	ValidRun                  bool                `json:"valid_run"`
+	InvalidReasons            []string            `json:"invalid_reasons"`
+	AvgActiveStreams          float64             `json:"avg_active_streams"`
+	ExactAvgActiveStreams     float64             `json:"exact_avg_active_streams"`
+	ActiveStreamSeconds       float64             `json:"active_stream_seconds"`
+	PeakActiveStreams         int64               `json:"peak_active_streams"`
+	AvgWaitingTTFT            float64             `json:"avg_waiting_ttft"`
+	PeakWaitingTTFT           int64               `json:"peak_waiting_ttft"`
+	WindowFrames              int64               `json:"window_frames"`
+	DeliveredFramesPerSec     float64             `json:"delivered_frames_per_sec"`
+	ClientTTFTMs              percentileSummary   `json:"client_ttft_ms"`
+	AddedTTFTMs               percentileSummary   `json:"added_ttft_ms"`
+	WarmupAddedTTFTMs         percentileSummary   `json:"warmup_added_ttft_ms"`
+	AddedTTFTInWindowOnly     bool                `json:"added_ttft_in_window_only"`
+	NegativeAddedTTFTCount    int64               `json:"negative_added_ttft_count"`
+	MinAddedTTFTMs            *float64            `json:"min_added_ttft_ms,omitempty"`
+	MultiAttemptCount         int64               `json:"multi_attempt_count"`
+	UpstreamAttemptsTotal     int64               `json:"upstream_attempts_total"`
+	ITLMs                     percentileSummary   `json:"itl_ms"`
+	MaxStallMs                float64             `json:"max_stall_ms"`
+	Integrity                 integrityReport     `json:"integrity"`
+	MockDroppedTimings        int64               `json:"mock_dropped_timings"`
+	MockDroppedEvents         int64               `json:"mock_dropped_events"`
+	MockAfterDrain            mockStats           `json:"mock_after_drain"`
+	Timeline                  []loadTimelinePoint `json:"timeline,omitempty"`
+	WindowTelemetry           json.RawMessage     `json:"window_telemetry,omitempty"`
+	PostDrainTelemetry        json.RawMessage     `json:"post_drain_telemetry,omitempty"`
 }
 
 func readKeysFile(path string) ([]string, error) {
@@ -793,21 +1222,51 @@ func runDisconnectCheck(
 type loadState struct {
 	client                     *http.Client
 	endpoint, model, padding   string
-	runTag                     string
+	idPrefix                   string
 	concurrency, frames        int
+	expectedPromptTokens       int
 	intervalMs                 float64
 	tMeasureStart, tMeasureEnd time.Time
 	stopNewCtx, drainCtx       context.Context
+	captureRecords             bool
+	requireUsage               bool
 
 	started, completed, withFirst, httpErrs, netErrs, corrupt, drainTO, errCnt atomic.Int64
 	winStarted, winCompleted, winErrCnt                                        atomic.Int64
 	active, waiting, winFrames, miss, dup, ooo, trunc, readErrs                atomic.Int64
+	missingUsage, usageMismatch, trailingAfterDone                             atomic.Int64
+	activeStreamNs                                                             atomic.Int64
+	maxStallUs                                                                 atomic.Int64
 
 	mapMu        sync.Mutex
 	statusCounts map[string]int64
 	errorReasons map[string]int64
 	pairer       *ttftPairer
 	itlHist      latencyHistogram
+
+	recordsMu sync.Mutex
+	records   []streamRecord
+}
+
+func (s *loadState) updateMaxStall(us int64) {
+	if us <= 0 {
+		return
+	}
+	for {
+		cur := s.maxStallUs.Load()
+		if us <= cur || s.maxStallUs.CompareAndSwap(cur, us) {
+			return
+		}
+	}
+}
+
+func (s *loadState) addRecord(rec streamRecord) {
+	if !s.captureRecords {
+		return
+	}
+	s.recordsMu.Lock()
+	s.records = append(s.records, rec)
+	s.recordsMu.Unlock()
 }
 
 func (s *loadState) recordErr(bucket *atomic.Int64, reqInWin bool, status, reason string) {
@@ -826,10 +1285,33 @@ func (s *loadState) recordErr(bucket *atomic.Int64, reqInWin bool, status, reaso
 	s.mapMu.Unlock()
 }
 
-func (s *loadState) executeOneStream(workerID, seq int, apiKey string) (stop bool) {
-	benchID := fmt.Sprintf("%s-c%d-w%d-s%d", s.runTag, s.concurrency, workerID, seq)
+func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey string) (stop bool) {
+	benchID := fmt.Sprintf("%s-w%d-s%d", s.idPrefix, workerID, seq)
 	tReqStart := time.Now()
-	reqInWin := !tReqStart.Before(s.tMeasureStart) && tReqStart.Before(s.tMeasureEnd)
+	phase := "window"
+	if tReqStart.Before(s.tMeasureStart) {
+		phase = "ramp"
+	} else if !tReqStart.Before(s.tMeasureEnd) {
+		phase = "drain"
+	}
+	reqInWin := phase == "window"
+	rec := streamRecord{
+		ID:             benchID,
+		Account:        accountIdx,
+		Phase:          phase,
+		InWindowStart:  reqInWin,
+		StartUs:        tReqStart.Sub(s.tMeasureStart).Microseconds(),
+		FirstUs:        -1,
+		ClientTTFTUs:   -1,
+		ExpectedFrames: s.frames,
+	}
+	defer func() {
+		now := time.Now()
+		rec.EndUs = now.Sub(s.tMeasureStart).Microseconds()
+		rec.FinishUnixUs = now.UnixMicro()
+		s.addRecord(rec)
+	}()
+
 	s.started.Add(1)
 	if reqInWin {
 		s.winStarted.Add(1)
@@ -837,7 +1319,10 @@ func (s *loadState) executeOneStream(workerID, seq int, apiKey string) (stop boo
 
 	req, err := newStreamRequest(s.drainCtx, s.endpoint, apiKey, s.model, benchID, s.frames, s.intervalMs, s.padding)
 	if err != nil {
-		s.recordErr(&s.netErrs, reqInWin, "build_err", "build_err:"+compactString(err.Error(), 120))
+		reason := "build_err:" + compactString(err.Error(), 120)
+		rec.Result = "build_err"
+		rec.ErrorReason = reason
+		s.recordErr(&s.netErrs, reqInWin, "build_err", reason)
 		return !sleepCtx(s.stopNewCtx, 25*time.Millisecond)
 	}
 	s.waiting.Add(1)
@@ -845,38 +1330,68 @@ func (s *loadState) executeOneStream(workerID, seq int, apiKey string) (stop boo
 	if err != nil {
 		s.waiting.Add(-1)
 		if s.drainCtx.Err() != nil {
+			rec.Result = "drain_timeout"
+			rec.ErrorReason = "drain_timeout:headers"
 			s.recordErr(&s.drainTO, reqInWin, "drain_timeout", "drain_timeout:headers")
 			return true
 		}
-		s.recordErr(&s.netErrs, reqInWin, "net_err", "net_err:"+compactString(err.Error(), 120))
+		reason := "net_err:" + compactString(err.Error(), 120)
+		rec.Result = "transport"
+		if errors.Is(err, context.DeadlineExceeded) {
+			rec.Result = "timeout"
+		}
+		rec.ErrorReason = reason
+		s.recordErr(&s.netErrs, reqInWin, "net_err", reason)
 		return !sleepCtx(s.stopNewCtx, 25*time.Millisecond)
 	}
+	rec.Status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
 		s.waiting.Add(-1)
 		errBuf, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
-		s.recordErr(&s.httpErrs, reqInWin, strconv.Itoa(resp.StatusCode), classifyHTTPError(resp.StatusCode, errBuf))
+		classified := classifyHTTPError(resp.StatusCode, errBuf)
+		rec.ErrorReason = classified
+		rec.Result = "http"
+		lowerReason := strings.ToLower(classified + " " + string(errBuf))
+		for _, val := range []string{"quota", "concurr", "budget", "database", "timeout", "rate limit", "unavailable", "service is busy"} {
+			if strings.Contains(lowerReason, val) {
+				if val == "timeout" {
+					rec.Result = "http_timeout"
+				} else {
+					rec.Result = val
+				}
+				break
+			}
+		}
+		s.recordErr(&s.httpErrs, reqInWin, strconv.Itoa(resp.StatusCode), classified)
 		return !sleepCtx(s.stopNewCtx, 25*time.Millisecond)
 	}
 	s.mapMu.Lock()
 	s.statusCounts["200"]++
 	s.mapMu.Unlock()
 
-	sawFirst, expectedNext := false, 0
+	sawFirst, expectedNext, framesSeen := false, 0, 0
 	var sMiss, sDup, sOOO int64
-	var prevTime time.Time
-	sawDone, readErr := forEachSSEFrame(resp.Body, func(idx int) bool {
+	var firstContentTime, prevTime time.Time
+	sawDone, sawUsage, trailingAfterDone, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
 		now := time.Now()
-		inWin := !now.Before(s.tMeasureStart) && !now.After(s.tMeasureEnd)
+		inWin := !now.Before(s.tMeasureStart) && now.Before(s.tMeasureEnd)
+		framesSeen++
 		if !sawFirst {
 			sawFirst = true
+			firstContentTime = now
 			s.waiting.Add(-1)
 			s.active.Add(1)
 			s.withFirst.Add(1)
-			s.pairer.RecordClient(benchID, now.Sub(tReqStart).Microseconds(), reqInWin)
+			ttftUs := now.Sub(tReqStart).Microseconds()
+			rec.FirstUs = now.Sub(s.tMeasureStart).Microseconds()
+			rec.ClientTTFTUs = ttftUs
+			s.pairer.RecordClient(benchID, ttftUs, reqInWin)
 		} else if inWin {
-			s.itlHist.Record(float64(now.Sub(prevTime).Microseconds()) / 1000.0)
+			gapUs := now.Sub(prevTime).Microseconds()
+			s.itlHist.Record(float64(gapUs) / 1000.0)
+			s.updateMaxStall(gapUs)
 		}
 		if inWin {
 			s.winFrames.Add(1)
@@ -899,26 +1414,80 @@ func (s *loadState) executeOneStream(workerID, seq int, apiKey string) (stop boo
 		}
 		return true
 	})
+	streamEndTime := time.Now()
 	_ = resp.Body.Close()
 	if sawFirst {
 		s.active.Add(-1)
+		overlapStart := firstContentTime
+		if overlapStart.Before(s.tMeasureStart) {
+			overlapStart = s.tMeasureStart
+		}
+		overlapEnd := streamEndTime
+		if overlapEnd.After(s.tMeasureEnd) {
+			overlapEnd = s.tMeasureEnd
+		}
+		if overlapEnd.After(overlapStart) {
+			s.activeStreamNs.Add(overlapEnd.Sub(overlapStart).Nanoseconds())
+		}
+		if !prevTime.IsZero() && prevTime.Before(s.tMeasureEnd) {
+			endSilence := streamEndTime.Sub(prevTime).Microseconds()
+			if !sawDone || expectedNext != s.frames {
+				s.updateMaxStall(endSilence)
+			}
+		}
 	} else {
 		s.waiting.Add(-1)
 	}
+	rec.FramesSeen = framesSeen
+	rec.SawDone = sawDone
+	rec.SawUsage = sawUsage
+	rec.UsagePrompt = promptTok
+	rec.UsageCompletion = compTok
+	rec.MissingFrames = sMiss
+	rec.DupFrames = sDup
+	rec.OOOFrames = sOOO
 
 	switch {
 	case s.drainCtx.Err() != nil && (readErr != nil || !sawDone || expectedNext != s.frames):
+		rec.Result = "drain_timeout"
+		rec.ErrorReason = "drain_timeout:stream"
 		s.recordErr(&s.drainTO, reqInWin, "drain_timeout", "drain_timeout:stream")
 		return true
 	case readErr != nil:
+		reason := "stream_err:" + compactString(readErr.Error(), 120)
+		rec.Result = "read"
+		rec.ErrorReason = reason
 		s.readErrs.Add(1)
-		s.recordErr(&s.corrupt, reqInWin, "stream_err", "stream_err:"+compactString(readErr.Error(), 120))
+		s.recordErr(&s.corrupt, reqInWin, "stream_err", reason)
 	case !sawDone || expectedNext != s.frames:
+		reason := fmt.Sprintf("truncated:saw_done=%t,frames=%d/%d", sawDone, expectedNext, s.frames)
+		rec.Result = "truncated"
+		rec.ErrorReason = reason
 		s.trunc.Add(1)
-		s.recordErr(&s.corrupt, reqInWin, "", fmt.Sprintf("truncated:saw_done=%t,frames=%d/%d", sawDone, expectedNext, s.frames))
+		s.recordErr(&s.corrupt, reqInWin, "", reason)
 	case sMiss > 0 || sDup > 0 || sOOO > 0:
-		s.recordErr(&s.corrupt, reqInWin, "", fmt.Sprintf("corrupt:missing=%d,dup=%d,ooo=%d", sMiss, sDup, sOOO))
+		reason := fmt.Sprintf("corrupt:missing=%d,dup=%d,ooo=%d", sMiss, sDup, sOOO)
+		rec.Result = "corrupt"
+		rec.ErrorReason = reason
+		s.recordErr(&s.corrupt, reqInWin, "", reason)
+	case trailingAfterDone:
+		rec.Result = "corrupt"
+		rec.ErrorReason = "trailing_data_after_done"
+		s.trailingAfterDone.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "trailing_after_done", "trailing_data_after_done")
+	case s.requireUsage && !sawUsage:
+		rec.Result = "missing_usage"
+		rec.ErrorReason = "missing_usage"
+		s.missingUsage.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "missing_usage", "missing_usage")
+	case s.requireUsage && (promptTok <= 0 || (s.expectedPromptTokens > 0 && promptTok != s.expectedPromptTokens) || compTok != s.frames):
+		reason := fmt.Sprintf("usage_mismatch:prompt=%d,expected_prompt=%d,completion=%d,expected_frames=%d", promptTok, s.expectedPromptTokens, compTok, s.frames)
+		rec.Result = "usage_mismatch"
+		rec.ErrorReason = reason
+		s.usageMismatch.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "usage_mismatch", reason)
 	default:
+		rec.Result = "ok"
 		s.completed.Add(1)
 		if reqInWin {
 			s.winCompleted.Add(1)
@@ -934,6 +1503,11 @@ func runLoad(args []string) error {
 	telemetryURL := fs.String("telemetry-url", "", "optional gateway URL for synchronized telemetry")
 	model := fs.String("model", "bench-chat", "model id")
 	keysFile := fs.String("keys-file", "", "optional API keys file")
+	prefix := fs.String("prefix", "", "optional unique ASCII prefix for bench_id")
+	recordsFile := fs.String("records-file", "", "optional path to write per-request outcome JSON")
+	mockEventsFile := fs.String("mock-events-file", "", "optional path to write mock attempt events JSON")
+	requireUsage := fs.Bool("require-usage", true, "require final SSE usage chunk matching delivered frames")
+	expectedPromptTokens := fs.Int("expected-prompt-tokens", 16, "expected prompt_tokens in SSE usage (0 disables exact prompt check)")
 	concurrency := fs.Int("concurrency", 1, "concurrent streaming workers")
 	frames := fs.Int("frames", 400, "numbered content frames per stream")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
@@ -947,6 +1521,9 @@ func runLoad(args []string) error {
 	}
 	if *targetURL == "" {
 		return errors.New("--url is required")
+	}
+	if *prefix != "" && (!isValidBenchID(*prefix) || len(*prefix) > 64) {
+		return errors.New("--prefix must be 1..64 visible ASCII characters")
 	}
 	keys, err := readKeysFile(*keysFile)
 	if err != nil {
@@ -968,8 +1545,10 @@ func runLoad(args []string) error {
 
 	mockBase, telBase := strings.TrimRight(*mockURL, "/"), strings.TrimRight(*telemetryURL, "/")
 	if mockBase != "" {
-		if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/drain", &mockDrainResponse{}); err != nil {
-			return fmt.Errorf("pre-drain mock: %w", err)
+		if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/reset", nil); err != nil {
+			if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/drain", &mockDrainResponse{}); err != nil {
+				return fmt.Errorf("pre-reset mock: %w", err)
+			}
 		}
 	}
 	effectiveDrain := *drainTimeoutSec
@@ -997,19 +1576,35 @@ func runLoad(args []string) error {
 	drainCtx, drainCancel := context.WithDeadline(context.Background(), tMeasureEnd.Add(drainDur))
 	defer drainCancel()
 
+	idPrefix := *prefix
+	if idPrefix == "" {
+		runTag := strconv.FormatInt(time.Now().UnixNano()%1_000_000_000, 36)
+		idPrefix = fmt.Sprintf("s%s-c%d", runTag, *concurrency)
+	}
+
 	st := &loadState{
 		client: client, endpoint: strings.TrimRight(*targetURL, "/") + "/v1/chat/completions",
 		model: *model, padding: buildPromptPadding(*promptBytes),
-		runTag:      strconv.FormatInt(time.Now().UnixNano()%1_000_000_000, 36),
-		concurrency: *concurrency, frames: *frames, intervalMs: *intervalMs,
-		tMeasureStart: tMeasureStart, tMeasureEnd: tMeasureEnd,
-		stopNewCtx: stopNewCtx, drainCtx: drainCtx,
-		statusCounts: make(map[string]int64), errorReasons: make(map[string]int64),
-		pairer: &ttftPairer{pendingClient: make(map[string]pendingTTFT, 2048), pendingMock: make(map[string]int64, 2048)},
+		idPrefix:             idPrefix,
+		concurrency:          *concurrency,
+		frames:               *frames,
+		expectedPromptTokens: *expectedPromptTokens,
+		intervalMs:           *intervalMs,
+		tMeasureStart:        tMeasureStart,
+		tMeasureEnd:          tMeasureEnd,
+		stopNewCtx:           stopNewCtx,
+		drainCtx:             drainCtx,
+		captureRecords:       *recordsFile != "",
+		requireUsage:         *requireUsage,
+		statusCounts:         make(map[string]int64),
+		errorReasons:         make(map[string]int64),
+		pairer:               newTTFTPairer(),
+		records:              make([]streamRecord, 0, 256),
 	}
 
 	var windowTel json.RawMessage
 	var bgWG sync.WaitGroup
+	var actualMeasureDurNs atomic.Int64
 	if telBase != "" {
 		bgWG.Add(1)
 		go func() {
@@ -1019,8 +1614,35 @@ func runLoad(args []string) error {
 				telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
 			}
 			time.Sleep(time.Until(tMeasureEnd))
+			actualMeasureDurNs.Store(time.Since(tMeasureStart).Nanoseconds())
 			telSnapErr = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &windowTel)
 		}()
+	}
+
+	var mockEventsMu sync.Mutex
+	var collectedMockEvents []mockAttemptEvent
+	var mockCursor int64
+	pollMockOnce := func() error {
+		if mockBase == "" {
+			return nil
+		}
+		var evResp mockEventsResponse
+		if err := doJSON(ctrl, http.MethodGet, fmt.Sprintf("%s/__mock__/events?after=%d", mockBase, mockCursor), &evResp); err == nil {
+			mockCursor = evResp.NextCursor
+			st.pairer.MergeEvents(evResp.Events, evResp.DroppedEvents)
+			if *mockEventsFile != "" && len(evResp.Events) > 0 {
+				mockEventsMu.Lock()
+				collectedMockEvents = append(collectedMockEvents, evResp.Events...)
+				mockEventsMu.Unlock()
+			}
+			return nil
+		}
+		var tr mockTimingsResponse
+		if err := doJSON(ctrl, http.MethodPost, mockBase+"/__mock__/timings", &tr); err != nil {
+			return err
+		}
+		st.pairer.MergeMock(tr.TimingsUs, tr.DroppedTimings)
+		return nil
 	}
 
 	pairStop := make(chan struct{})
@@ -1028,15 +1650,12 @@ func runLoad(args []string) error {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			ticker := time.NewTicker(5 * time.Second)
+			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					var tr mockTimingsResponse
-					if doJSON(ctrl, http.MethodPost, mockBase+"/__mock__/timings", &tr) == nil {
-						st.pairer.MergeMock(tr.TimingsUs, tr.DroppedTimings)
-					}
+					_ = pollMockOnce()
 				case <-pairStop:
 					return
 				}
@@ -1045,23 +1664,39 @@ func runLoad(args []string) error {
 	}
 
 	var sumA, sumW, sampleCnt, peakActive, peakWaiting int64
+	var timelinePoints []loadTimelinePoint
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		nextTimelineSec := 1.0
 		for {
 			select {
 			case now := <-ticker.C:
 				if now.Before(tMeasureStart) {
 					continue
 				}
-				if now.After(tMeasureEnd) {
+				if !now.Before(tMeasureEnd) {
+					actualMeasureDurNs.CompareAndSwap(0, now.Sub(tMeasureStart).Nanoseconds())
 					return
 				}
 				a, w := st.active.Load(), st.waiting.Load()
 				sumA, sumW, sampleCnt = sumA+a, sumW+w, sampleCnt+1
 				peakActive, peakWaiting = max(peakActive, a), max(peakWaiting, w)
+				elapsed := now.Sub(tMeasureStart).Seconds()
+				if elapsed >= nextTimelineSec {
+					timelinePoints = append(timelinePoints, loadTimelinePoint{
+						ElapsedS:      round3(elapsed),
+						ActiveStreams: a,
+						WaitingTTFT:   w,
+						WindowFrames:  st.winFrames.Load(),
+						Started:       st.winStarted.Load(),
+						Completed:     st.winCompleted.Load(),
+						Errors:        st.winErrCnt.Load(),
+					})
+					nextTimelineSec += 1.0
+				}
 			case <-stopNewCtx.Done():
 				return
 			}
@@ -1079,11 +1714,13 @@ func runLoad(args []string) error {
 				}
 			}
 			var key string
+			accountIdx := 0
 			if len(keys) > 0 {
-				key = keys[workerID%len(keys)]
+				accountIdx = workerID % len(keys)
+				key = keys[accountIdx]
 			}
 			for seq := 1; time.Now().Before(tMeasureEnd); seq++ {
-				if st.executeOneStream(workerID, seq, key) {
+				if st.executeOneStream(workerID, seq, accountIdx, key) {
 					return
 				}
 			}
@@ -1100,18 +1737,68 @@ func runLoad(args []string) error {
 		_ = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &postDrainTel)
 	}
 	time.Sleep(150 * time.Millisecond)
-	var mockDrain mockDrainResponse
+	var mockAfter mockStats
 	if mockBase != "" {
-		if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/drain", &mockDrain); err != nil {
-			return fmt.Errorf("post-drain mock: %w", err)
+		if err := pollMockOnce(); err != nil {
+			return fmt.Errorf("post-drain mock events: %w", err)
 		}
-		st.pairer.MergeMock(mockDrain.TimingsUs, mockDrain.DroppedTimings)
+		if err := doJSON(client, http.MethodGet, mockBase+"/__mock__/stats", &mockAfter); err != nil {
+			return fmt.Errorf("post-drain mock stats: %w", err)
+		}
+	}
+	st.pairer.Finalize()
+
+	if *recordsFile != "" {
+		raw, err := json.Marshal(st.records)
+		if err != nil {
+			return fmt.Errorf("marshal records: %w", err)
+		}
+		if err := os.WriteFile(*recordsFile, raw, 0o600); err != nil {
+			return fmt.Errorf("write records file: %w", err)
+		}
+	}
+	if *mockEventsFile != "" {
+		if collectedMockEvents == nil {
+			collectedMockEvents = []mockAttemptEvent{}
+		}
+		raw, err := json.Marshal(collectedMockEvents)
+		if err != nil {
+			return fmt.Errorf("marshal mock events: %w", err)
+		}
+		if err := os.WriteFile(*mockEventsFile, raw, 0o600); err != nil {
+			return fmt.Errorf("write mock events file: %w", err)
+		}
 	}
 
 	started, completed, errCnt := st.started.Load(), st.completed.Load(), st.errCnt.Load()
 	winStarted, winCompleted, winErrCnt := st.winStarted.Load(), st.winCompleted.Load(), st.winErrCnt.Load()
-	drainTO, droppedTimings := st.drainTO.Load(), st.pairer.droppedMock.Load()
+	drainTO := st.drainTO.Load()
+	droppedTimings := st.pairer.droppedMock.Load()
+	droppedEvents := st.pairer.droppedEvents.Load()
+	negAdded := st.pairer.negativeAddedWin.Load()
+	multiAttempt := st.pairer.multiAttemptExcluded.Load()
+	upstreamTotal := st.pairer.upstreamAttemptsTotal.Load()
 	clientTTFT, addedTTFT := st.pairer.clientWin.Summary(), st.pairer.addedWin.Summary()
+
+	var minAddedMs *float64
+	if st.pairer.hasNegativeAdded {
+		v := round3(float64(st.pairer.minAddedWinUs) / 1000.0)
+		minAddedMs = &v
+	}
+
+	// Use one single monotonic half-open window [tMeasureStart, tMeasureEnd) consistently for
+	// window_frames, active_stream_ns, delivered_frames_per_sec, and exact_avg_active_streams.
+	windowNs := tMeasureEnd.Sub(tMeasureStart).Nanoseconds()
+	if windowNs <= 0 {
+		windowNs = actualMeasureDurNs.Load()
+	}
+	measuredWinSec := float64(windowNs) / 1e9
+	activeStreamNs := st.activeStreamNs.Load()
+	activeStreamSec := float64(activeStreamNs) / 1e9
+	exactAvgActive := 0.0
+	if windowNs > 0 {
+		exactAvgActive = float64(activeStreamNs) / float64(windowNs)
+	}
 
 	invalid := make([]string, 0)
 	for _, chk := range []struct {
@@ -1122,9 +1809,11 @@ func runLoad(args []string) error {
 		{winStarted == 0, "zero_window_requests_started"},
 		{winCompleted == 0, "zero_window_completed_streams"},
 		{clientTTFT.Count == 0, "zero_window_ttft_samples"},
-		{mockBase != "" && addedTTFT.Count == 0, "zero_paired_window_ttft_samples"},
+		{mockBase != "" && addedTTFT.Count == 0 && multiAttempt == 0, "zero_paired_window_ttft_samples"},
 		{drainTO > 0, fmt.Sprintf("drain_timed_out=%d", drainTO)},
 		{droppedTimings > 0, fmt.Sprintf("mock_dropped_timings=%d", droppedTimings)},
+		{droppedEvents > 0, fmt.Sprintf("mock_dropped_events=%d", droppedEvents)},
+		{negAdded > 0, fmt.Sprintf("negative_added_ttft=%d", negAdded)},
 		{started != completed+errCnt, fmt.Sprintf("request_accounting_mismatch:started=%d,completed=%d,errors=%d", started, completed, errCnt)},
 	} {
 		if chk.bad {
@@ -1153,15 +1842,17 @@ func runLoad(args []string) error {
 	if sampleCnt > 0 {
 		avgActive, avgWait = round3(float64(sumA)/float64(sampleCnt)), round3(float64(sumW)/float64(sampleCnt))
 	}
-	if *durationSec > 0 {
-		deliveredFPS = round3(float64(st.winFrames.Load()) / *durationSec)
+	if windowNs > 0 {
+		deliveredFPS = float64(st.winFrames.Load()) * 1e9 / float64(windowNs)
 	}
 	if *intervalMs > 0 {
 		targetFPS = round3(float64(*concurrency) * (1000.0 / *intervalMs))
 	}
 
 	return json.NewEncoder(os.Stdout).Encode(loadReport{
-		Concurrency: *concurrency, TargetFramesPerSec: targetFPS, DurationSec: *durationSec,
+		Concurrency: *concurrency, TargetFramesPerSec: targetFPS,
+		DurationSec: *durationSec, MeasuredWindowSec: measuredWinSec,
+		MeasuredWindowNs: windowNs, ActiveStreamNs: activeStreamNs,
 		RampSec: *rampSec, DrainTimeoutSec: round3(effectiveDrain), ActualDrainSec: actualDrainSec,
 		RequestsStarted: started, StreamsCompleted: completed, StreamsWithFirstToken: st.withFirst.Load(),
 		HTTPErrors: st.httpErrs.Load(), NetErrors: st.netErrs.Load(), CorruptOrTruncatedStreams: st.corrupt.Load(),
@@ -1170,14 +1861,17 @@ func runLoad(args []string) error {
 		WindowErrorCount: winErrCnt, WindowErrorRate: ratio(winErrCnt, winStarted),
 		StatusCounts: st.statusCounts, ErrorReasons: st.errorReasons,
 		ValidRun: len(invalid) == 0, InvalidReasons: invalid,
-		AvgActiveStreams: avgActive, PeakActiveStreams: peakActive, AvgWaitingTTFT: avgWait, PeakWaitingTTFT: peakWaiting,
+		AvgActiveStreams: avgActive, ExactAvgActiveStreams: exactAvgActive, ActiveStreamSeconds: activeStreamSec,
+		PeakActiveStreams: peakActive, AvgWaitingTTFT: avgWait, PeakWaitingTTFT: peakWaiting,
 		WindowFrames: st.winFrames.Load(), DeliveredFramesPerSec: deliveredFPS,
 		ClientTTFTMs: clientTTFT, AddedTTFTMs: addedTTFT, WarmupAddedTTFTMs: st.pairer.warmup.Summary(),
-		AddedTTFTInWindowOnly: true, ITLMs: st.itlHist.Summary(),
-		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load()},
-		MockDroppedTimings: droppedTimings,
-		MockAfterDrain:     mockStats{mockDrain.ActiveStreams, mockDrain.TotalRequests, mockDrain.CompletedStreams, mockDrain.ClientDisconnects},
-		WindowTelemetry:    windowTel, PostDrainTelemetry: postDrainTel,
+		AddedTTFTInWindowOnly: true, NegativeAddedTTFTCount: negAdded, MinAddedTTFTMs: minAddedMs,
+		MultiAttemptCount: multiAttempt, UpstreamAttemptsTotal: upstreamTotal,
+		ITLMs: st.itlHist.Summary(), MaxStallMs: round3(float64(st.maxStallUs.Load()) / 1000.0),
+		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load(), st.missingUsage.Load(), st.usageMismatch.Load(), st.trailingAfterDone.Load()},
+		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
+		MockAfterDrain: mockAfter, Timeline: timelinePoints,
+		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
 	})
 }
 
@@ -1222,10 +1916,30 @@ type arrival struct {
 	ID                        string
 	Account                   int
 	Plan, Dispatch, Sent, End int64 // microseconds relative to window start
+	FirstContent              int64 `json:"FirstContent,omitempty"` // microseconds relative to window start at first content frame (or JSON body complete)
 	Finish                    int64 // Unix microseconds for matching gateway persistence
 	Status                    int
 	Result                    string
 	Active                    int
+	FramesSeen                int  `json:"FramesSeen,omitempty"`
+	SawDone                   bool `json:"SawDone,omitempty"`
+	SawUsage                  bool `json:"SawUsage,omitempty"`
+	UsagePrompt               int  `json:"UsagePrompt,omitempty"`
+	UsageCompletion           int  `json:"UsageCompletion,omitempty"`
+}
+
+type requestsMeta struct {
+	WindowStartUnixUs   int64   `json:"window_start_unix_us"`
+	WindowEndUnixUs     int64   `json:"window_end_unix_us"`
+	ConfiguredWindowSec float64 `json:"configured_window_sec"`
+	MeasuredWindowUs    int64   `json:"measured_window_us"`
+	MeasuredWindowSec   float64 `json:"measured_window_sec"`
+	NetworkDrainUs      int64   `json:"network_drain_us"`
+	NetworkDrainSec     float64 `json:"network_drain_sec"`
+	PlannedCount        int     `json:"planned_count"`
+	SentInWindow        int     `json:"sent_in_window"`
+	CompletedInWindow   int     `json:"completed_in_window"`
+	LateSentCount       int     `json:"late_sent_count"`
 }
 
 func runRequests(args []string) error {
@@ -1234,6 +1948,8 @@ func runRequests(args []string) error {
 	model := fs.String("model", "bench-chat", "model")
 	path := fs.String("keys", "", "synthetic keys")
 	prefix := fs.String("prefix", "bench", "trial ID")
+	metaFile := fs.String("meta-file", "", "optional path to write Go window and drain timing metadata JSON")
+	requireUsage := fs.Bool("require-usage", true, "require final usage matching expected prompt/completion tokens")
 	rate := fs.Int("rate", 100, "scheduled arrivals per second")
 	seconds := fs.Int("seconds", 60, "window")
 	maxActive := fs.Int("limit", 1024, "drop arrivals at this in-flight bound")
@@ -1243,7 +1959,7 @@ func runRequests(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *rate <= 0 || *rate > 100000 || *seconds <= 0 || *seconds > 3600 || *rate**seconds > 2000000 || *maxActive < 1 || *size < 64 || *size > 1048576 || *frames < 0 || *frames > 4 || *timeout <= 0 || len(*prefix) > 32 {
+	if *rate <= 0 || *rate > 100000 || *seconds <= 0 || *seconds > 3600 || *rate**seconds > 2000000 || *maxActive < 1 || *size < 64 || *size > 1048576 || *frames < 0 || *frames > 4 || *timeout <= 0 || !isValidBenchID(*prefix) || len(*prefix) > 32 {
 		return errors.New("invalid request scenario")
 	}
 	origin, err := http.NewRequest("GET", *url, nil)
@@ -1321,17 +2037,22 @@ func runRequests(args []string) error {
 			}
 			defer resp.Body.Close()
 			a.Status = resp.StatusCode
-			data, err := io.ReadAll(resp.Body)
-			if err != nil {
-				a.Result = "read"
-				return
-			}
 			if a.Status != 200 {
+				data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_, _ = io.Copy(io.Discard, resp.Body)
+				if err != nil {
+					a.Result = "read"
+					return
+				}
 				a.Result = "http"
 				reason := strings.ToLower(classifyHTTPError(a.Status, data) + " " + string(data))
 				for _, val := range []string{"quota", "concurr", "budget", "database", "timeout", "rate limit", "unavailable", "service is busy"} {
 					if strings.Contains(reason, val) {
-						a.Result = val
+						if val == "timeout" {
+							a.Result = "http_timeout"
+						} else {
+							a.Result = val
+						}
 						break
 					}
 				}
@@ -1339,26 +2060,72 @@ func runRequests(args []string) error {
 			}
 			a.Result = "invalid_body"
 			if *frames > 0 {
-				n := 0
-				done, err := forEachSSEFrame(bytes.NewReader(data), func(idx int) bool {
-					if idx != n {
-						return false
+				expectedNext := 0
+				framesSeen := 0
+				var sMiss, sDup, sOOO int64
+				sawFirst := false
+				done, sawUsage, trailingAfterDone, pTok, cTok, err := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+					if !sawFirst {
+						sawFirst = true
+						a.FirstContent = time.Since(start).Microseconds()
 					}
-					n++
+					framesSeen++
+					switch {
+					case idx == expectedNext:
+						expectedNext++
+					case idx > expectedNext:
+						sMiss += int64(idx - expectedNext)
+						expectedNext = idx + 1
+					case idx == expectedNext-1:
+						sDup++
+					default:
+						sOOO++
+					}
 					return true
 				})
-				if err != nil || !done || n != *frames {
+				a.FramesSeen = framesSeen
+				a.SawDone = done
+				a.SawUsage = sawUsage
+				if sawUsage {
+					a.UsagePrompt = pTok
+					a.UsageCompletion = cTok
+				}
+				if err != nil {
+					a.Result = "read"
+					return
+				}
+				if !done || trailingAfterDone || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
+					return
+				}
+				if *requireUsage && (!sawUsage || pTok != 16 || cTok != *frames) {
 					return
 				}
 			} else {
+				data, err := io.ReadAll(resp.Body)
+				if err != nil {
+					a.Result = "read"
+					return
+				}
+				a.FirstContent = time.Since(start).Microseconds()
 				var reply struct {
-					Usage struct {
+					Usage *struct {
 						Prompt     int `json:"prompt_tokens"`
 						Completion int `json:"completion_tokens"`
 					} `json:"usage"`
 					Choices []struct{ Message struct{ Content string } }
 				}
-				if json.Unmarshal(data, &reply) != nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1 || len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
+				if json.Unmarshal(data, &reply) != nil {
+					return
+				}
+				if reply.Usage != nil {
+					a.SawUsage = true
+					a.UsagePrompt = reply.Usage.Prompt
+					a.UsageCompletion = reply.Usage.Completion
+				}
+				if len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
+					return
+				}
+				if *requireUsage && (reply.Usage == nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1) {
 					return
 				}
 			}
@@ -1366,6 +2133,45 @@ func runRequests(args []string) error {
 		}(a)
 	}
 	time.Sleep(time.Until(start.Add(time.Duration(*seconds) * time.Second)))
+	windowEnd := time.Now()
+	measuredWinDur := windowEnd.Sub(start)
 	wg.Wait()
+	networkDrainDur := time.Since(windowEnd)
+	if *metaFile != "" {
+		winUs := measuredWinDur.Microseconds()
+		sentInWin, compInWin, lateSent := 0, 0, 0
+		for i := range rows {
+			if rows[i].Sent > 0 {
+				if rows[i].Sent < winUs {
+					sentInWin++
+				} else {
+					lateSent++
+				}
+				if rows[i].Result == "ok" && rows[i].End < winUs {
+					compInWin++
+				}
+			}
+		}
+		meta := requestsMeta{
+			WindowStartUnixUs:   start.UnixMicro(),
+			WindowEndUnixUs:     windowEnd.UnixMicro(),
+			ConfiguredWindowSec: float64(*seconds),
+			MeasuredWindowUs:    winUs,
+			MeasuredWindowSec:   measuredWinDur.Seconds(),
+			NetworkDrainUs:      networkDrainDur.Microseconds(),
+			NetworkDrainSec:     networkDrainDur.Seconds(),
+			PlannedCount:        len(rows),
+			SentInWindow:        sentInWin,
+			CompletedInWindow:   compInWin,
+			LateSentCount:       lateSent,
+		}
+		rawMeta, err := json.Marshal(meta)
+		if err != nil {
+			return fmt.Errorf("marshal requests meta: %w", err)
+		}
+		if err := os.WriteFile(*metaFile, rawMeta, 0o600); err != nil {
+			return fmt.Errorf("write requests meta: %w", err)
+		}
+	}
 	return json.NewEncoder(os.Stdout).Encode(rows)
 }
