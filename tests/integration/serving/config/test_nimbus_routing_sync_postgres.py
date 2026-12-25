@@ -1543,7 +1543,7 @@ async def test_a_model_is_not_removed_with_a_stored_route_this_process_could_not
     missing_hosts.add("canary.example")
     await _add_canary(store, weight=1)
     await reader.routing_sync.refresh()
-    entries = reader.router.routes[MODEL].adapters
+    entries = _live_route(reader).adapters
     assert [adapter.config.endpoint_id for adapter, _ in entries] == [f"{MODEL}:local-9001"]
     async with _client(reader, provider_routes.router) as client:
         path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
