@@ -170,3 +170,17 @@ def test_what_is_no_event_stream_is_not_held_to_its_end():
     # From the first blank line on, events are held as ever.
     assert relay.feed(b"\n\ndata: 1") == b"\n\n"
     assert relay.feed(b"\n\ndata: 2") == b"data: 1\n\n"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("blank", [b"\n\n", b"\r\r", b"\r\n\r\n", b"\r\n\n"], ids=repr)
+def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
+    for cut in range(len(blank) + 1):
+        relay, long = WholeEvents(), b"x" * (64 * 1024 + 1)
+        assert relay.feed(long) == long
+        first, second = blank[:cut], blank[cut:] + b"data: 1"
+
+        assert relay.feed(first) + relay.feed(second) == blank
+        assert relay.feed(b"\n") == b""
+        assert relay.feed(b"\ndata: 2") == b"data: 1\n\n"
+        assert relay.flush() == b"data: 2"

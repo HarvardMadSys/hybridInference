@@ -315,12 +315,14 @@ class WholeEvents:
     its bytes are handed on as they come.
     """
 
-    __slots__ = ("_held", "_limit")
+    __slots__ = ("_held", "_limit", "_sent")
 
     def __init__(self) -> None:
         # Grows in place: an event in many reads is not copied on each of them.
         self._held = bytearray()
         self._limit = _MAX_OPENING_BYTES
+        # How much of what is held has been handed on already.
+        self._sent = 0
 
     def feed(self, chunk: bytes) -> bytes:
         """Return what has come up to the last blank line, and hold the rest."""
@@ -341,12 +343,15 @@ class WholeEvents:
             self._limit = 0
         else:
             return b""
-        whole = bytes(held[:end])
-        del held[:end]
+        whole = bytes(held[self._sent : end])
+        # Past the limit the last two bytes stay, for a blank line that they begin.
+        self._sent = 0 if self._limit else 2
+        del held[: end - self._sent]
         return whole
 
     def flush(self) -> bytes:
         """Return what is still held, as it came."""
-        rest = bytes(self._held)
+        rest = bytes(self._held[self._sent :])
         self._held.clear()
+        self._sent = 0
         return rest
