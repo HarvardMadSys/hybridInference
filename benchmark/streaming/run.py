@@ -48,7 +48,12 @@ from benchmark.common.config import (
     load_cpu_plan,
     validate_run_spec,
 )
-from benchmark.common.database import managed_database
+from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.reconcile import (
+    UsageContract,
+    reconcile_trial,
+    snapshot_counters,
+)
 from benchmark.common.report import (
     build_manifest,
     build_streaming_trial_record,
@@ -499,6 +504,180 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _wait_backend_drain(
+    gw_url: str, mock_url: str, *, timeout_sec: float = 45.0
+) -> tuple[dict[str, Any], dict[str, Any], float, bool]:
+    """Wait until gateway logs, ledgers, reservations, and mock streams converge."""
+    t0 = time.monotonic()
+    deadline = t0 + timeout_sec
+    last_progress: dict[str, Any] = {}
+    last_mock: dict[str, Any] = {}
+    while True:
+        last_progress = harness._http_json(f"{gw_url}/__bench__/progress", timeout=10.0)
+        last_mock = harness._http_json(f"{mock_url}/__mock__/stats", timeout=5.0)
+        logs_done = bool((last_progress.get("logs") or {}).get("finished"))
+        reserved = int(last_progress.get("reserved", 0))
+        ledgers = last_progress.get("ledgers") or []
+        ledgers_done = all(bool(x.get("finished")) for x in ledgers)
+        mock_active = int(last_mock.get("active_streams", 0))
+        if logs_done and reserved == 0 and ledgers_done and mock_active == 0:
+            return last_progress, last_mock, round(time.monotonic() - t0, 4), False
+        if time.monotonic() >= deadline:
+            return last_progress, last_mock, round(time.monotonic() - t0, 4), True
+        time.sleep(0.05)
+
+
+async def _fetch_streaming_owners_async(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
+    import asyncpg
+
+    conn = await asyncpg.connect(
+        host=db_handle.host,
+        port=db_handle.port,
+        user=db_handle.user,
+        password=db_handle.password,
+        database=db_handle.db_name,
+    )
+    try:
+        rows = await conn.fetch("SELECT user_id, id, project_id FROM api_keys ORDER BY id")
+        return [(str(r[0]), int(r[1]), str(r[2])) for r in rows]
+    finally:
+        await conn.close()
+
+
+def _fetch_streaming_owners(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
+    """Load seeded ``(user_id, key_id, project_id)`` tuples in key-file order."""
+    return asyncio.run(_fetch_streaming_owners_async(db_handle))
+
+
+async def _snapshot_streaming_pre_trial_async(
+    db_handle: DatabaseHandle,
+) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
+    import asyncpg
+
+    conn = await asyncpg.connect(
+        host=db_handle.host,
+        port=db_handle.port,
+        user=db_handle.user,
+        password=db_handle.password,
+        database=db_handle.db_name,
+    )
+    try:
+        before = await snapshot_counters(conn, bucketed=True)
+        last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+        return before, last_id
+    finally:
+        await conn.close()
+
+
+def _begin_streaming_trial_audit(
+    db_handle: DatabaseHandle, gw_url: str, accounting_mode: str
+) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
+    """Snapshot pre-trial billing counters and reset the gateway per-trial probe."""
+    before, last_id = asyncio.run(_snapshot_streaming_pre_trial_async(db_handle))
+    begin_resp = harness._http_json(f"{gw_url}/__bench__/begin", method="POST", timeout=10.0)
+    if begin_resp.get("mode") != accounting_mode:
+        raise RuntimeError(
+            f"accounting mode mismatch: expected {accounting_mode!r}, got {begin_resp.get('mode')!r}"
+        )
+    return before, last_id
+
+
+async def _snapshot_streaming_post_trial_async(
+    db_handle: DatabaseHandle, last_log_id: int
+) -> tuple[dict[tuple[str, ...], tuple[int, int]], list[dict[str, Any]], int]:
+    import asyncpg
+
+    conn = await asyncpg.connect(
+        host=db_handle.host,
+        port=db_handle.port,
+        user=db_handle.user,
+        password=db_handle.password,
+        database=db_handle.db_name,
+    )
+    try:
+        after = await snapshot_counters(conn, bucketed=True)
+        logs = [
+            dict(r)
+            for r in await conn.fetch(
+                """SELECT request_id, user_id, metadata->>'api_key_id' AS kid,
+                coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
+                status_code, round(cost_usd * 1000000)::bigint AS amount,
+                prompt_tokens, completion_tokens,
+                coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
+                prompt IS NOT NULL AS has_content,
+                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS billing_day
+                FROM api_logs
+                WHERE id > $1""",
+                last_log_id,
+            )
+        ]
+        reservations = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+        return after, logs, reservations
+    finally:
+        await conn.close()
+
+
+def _finish_streaming_trial_audit(
+    *,
+    db_handle: DatabaseHandle,
+    gw_url: str,
+    mock_url: str,
+    last_log_id: int,
+    before_counters: dict[tuple[str, ...], tuple[int, int]],
+    owners: list[tuple[str, int, str]],
+    records_path: Path,
+    mock_events_path: Path,
+    contract: UsageContract,
+    request_probe: str | None,
+    window_tel: dict[str, Any],
+) -> tuple[dict[str, Any], float, dict[str, Any]]:
+    """Drain backend writers, read DB/probe/mock evidence, and reconcile every request."""
+    progress, mock_stats, backend_drain_s, timed_out = _wait_backend_drain(gw_url, mock_url)
+    post_tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=10.0)
+    samples = harness._http_json(f"{gw_url}/__bench__/samples", timeout=15.0)
+    after_counters, logs, reservations_after = asyncio.run(
+        _snapshot_streaming_post_trial_async(db_handle, last_log_id)
+    )
+    req_rows = (
+        json.loads(records_path.read_text(encoding="utf-8")) if records_path.is_file() else None
+    )
+    mock_events = (
+        json.loads(mock_events_path.read_text(encoding="utf-8"))
+        if mock_events_path.is_file()
+        else None
+    )
+    win_log_q = window_tel.get("log_queue") or {}
+    post_log_q = post_tel.get("log_queue") or {}
+    merged_log_q = {
+        **win_log_q,
+        "qsize": post_log_q.get("qsize", 0),
+        "post_drain_dropped_window": post_log_q.get("dropped_window", 0),
+        "post_drain_failed_window": post_log_q.get("failed_window", 0),
+    }
+    drain_state = {
+        "reservations_after": reservations_after,
+        "ledgers": progress.get("ledgers"),
+        "log_queue": merged_log_q,
+        "mock_active_streams": mock_stats.get("active_streams"),
+        "logs_finished": bool((progress.get("logs") or {}).get("finished")),
+        "backend_drain_timed_out": timed_out,
+    }
+    audit = reconcile_trial(
+        requests=req_rows,
+        logs=logs,
+        samples=samples,
+        owners=owners,
+        before_counters=before_counters,
+        after_counters=after_counters,
+        contract=contract,
+        request_probe=request_probe,
+        upstream=mock_events,
+        drain_state=drain_state,
+        require_drain_evidence=True,
+    )
+    return audit, backend_drain_s, post_tel
+
+
 def run_from_spec(
     spec: RunSpec,
     allocation: CpuAllocation,
@@ -534,12 +713,13 @@ def run_from_spec(
         frame_interval_ms=traf.frame_interval_ms,
         frames=traf.frames,
     )
+    effective_probe = obs.request_probe or "detail"
     gw_ns = argparse.Namespace(
         store_full_content=data.store_full_content,
         loop=dep.loop,
         http=dep.http,
         disable_gc=dep.disable_gc,
-        request_probe=obs.request_probe,
+        request_probe=effective_probe,
         request_pool=dep.request_pool,
     )
     load_cpus = allocation.active_roles.get("load", ())
@@ -580,12 +760,22 @@ def run_from_spec(
                     jwt_secret=jwt_secret,
                     keys_path=keys_file,
                     price_per_million=data.price_per_million,
+                    stream_usage=True,
                     single_project=data.single_project,
                     db_host=db_handle.host,
                     db_port=db_handle.port,
                     db_user=db_handle.user,
                     db_password=db_handle.password,
                 )
+            )
+            owners = _fetch_streaming_owners(db_handle)
+            contract = UsageContract.standard_synthetic(
+                frames=traf.frames,
+                price_per_million=data.price_per_million,
+                store_full_content=data.store_full_content,
+                prompt_bytes=traf.prompt_bytes,
+                frame_interval_ms=traf.frame_interval_ms,
+                padding_style="streaming",
             )
 
             direct = None
@@ -627,6 +817,7 @@ def run_from_spec(
                 load_cpus=load_cpus,
                 shared_cpus=allocation.shared,
                 keys_file=keys_file,
+                prefix="warm",
                 concurrency=4,
                 frames=20,
                 frame_interval_ms=10.0,
@@ -638,6 +829,7 @@ def run_from_spec(
             _wait_idle(mock_url, gw_url)
             warmup_idle_rss_mb = sample_idle_rss_mb(gw_proc.pid)
 
+            run_tag = secrets.token_hex(3)
             rungs: list[dict[str, Any]] = []
             unified_trials: list[dict[str, Any]] = []
             timelines: dict[str, list[dict[str, Any]]] = {}
@@ -646,6 +838,13 @@ def run_from_spec(
                 for rep in range(exp.repeats):
                     _wait_idle(mock_url, gw_url)
                     tag = f" [{rep + 1}/{exp.repeats}]" if exp.repeats > 1 else ""
+                    trial_id = f"c{conc}-r{rep + 1}"
+                    trial_prefix = f"s{run_tag}-c{conc}-r{rep + 1}"
+                    records_path = tmpdir / f"{trial_prefix}-records.json"
+                    mock_events_path = tmpdir / f"{trial_prefix}-mock-events.json"
+                    before_counters, last_log_id = _begin_streaming_trial_audit(
+                        db_handle, gw_url, data.accounting_mode
+                    )
                     poller = harness._RssPoller(gw_proc.pid, interval_sec=obs.sample_interval_sec)
                     poller.start()
                     ld = _run_load(
@@ -656,6 +855,9 @@ def run_from_spec(
                         load_cpus=load_cpus,
                         shared_cpus=allocation.shared,
                         keys_file=keys_file,
+                        prefix=trial_prefix,
+                        records_file=records_path,
+                        mock_events_file=mock_events_path,
                         concurrency=conc,
                         telemetry_url=gw_url,
                         **common,
@@ -665,6 +867,7 @@ def run_from_spec(
                     )
                     tel = ld.pop("window_telemetry", None)
                     post_tel = ld.pop("post_drain_telemetry", None)
+                    load_timeline = ld.pop("timeline", None) or []
                     if not isinstance(tel, dict):
                         ld["valid_run"] = False
                         invalid = list(ld.get("invalid_reasons") or [])
@@ -672,10 +875,28 @@ def run_from_spec(
                             invalid.append("telemetry_snapshot_missing")
                         ld["invalid_reasons"] = invalid
                         tel = harness._http_json(f"{gw_url}/__bench__/telemetry")
-                    trials.append(
-                        {"load": ld, "telemetry": tel, "post_drain_telemetry": post_tel, "rss": rss}
+                    audit_res, backend_drain_s, final_post_tel = _finish_streaming_trial_audit(
+                        db_handle=db_handle,
+                        gw_url=gw_url,
+                        mock_url=mock_url,
+                        last_log_id=last_log_id,
+                        before_counters=before_counters,
+                        owners=owners,
+                        records_path=records_path,
+                        mock_events_path=mock_events_path,
+                        contract=contract,
+                        request_probe=effective_probe,
+                        window_tel=tel,
                     )
-                    trial_id = f"c{conc}-r{rep + 1}"
+                    trials.append(
+                        {
+                            "load": ld,
+                            "telemetry": tel,
+                            "post_drain_telemetry": final_post_tel or post_tel,
+                            "rss": rss,
+                            "audit": audit_res,
+                        }
+                    )
                     unified_trials.append(
                         build_streaming_trial_record(
                             trial_id=trial_id,
@@ -688,11 +909,17 @@ def run_from_spec(
                             check_mode=exp.check_mode,
                             configured_window_s=exp.duration_sec,
                             window_tolerance_pct=exp.window_tolerance_pct,
+                            audit=audit_res,
+                            request_probe=effective_probe,
+                            network_drain_s=ld.get("actual_drain_sec"),
+                            backend_drain_s=backend_drain_s,
                         )
                     )
-                    timelines[trial_id] = [{"stage": "streaming", **pt} for pt in poller.timeline()]
+                    t_rows = [{"stage": "rss", **pt} for pt in poller.timeline()]
+                    t_rows.extend({"stage": "load", **pt} for pt in load_timeline)
+                    timelines[trial_id] = t_rows
                     print(
-                        f"[bench] C={conc}{tag}: done={ld['streams_completed']}/{ld['requests_started']}, fps={ld['delivered_frames_per_sec']:.1f}, ttft_p99={ld['added_ttft_ms']['p99']:.2f}ms, cpu={tel['rusage']['cpu_percent']:.1f}%, err={ld['error_count']}, valid={ld['valid_run']}",
+                        f"[bench] C={conc}{tag}: done={ld['streams_completed']}/{ld['requests_started']}, fps={ld['delivered_frames_per_sec']:.1f}, ttft_p99={ld['added_ttft_ms']['p99']:.2f}ms, cpu={tel['rusage']['cpu_percent']:.1f}%, err={ld['error_count']}, valid={ld['valid_run']}, accounted={audit_res['accounted']}",
                         file=sys.stderr,
                     )
                 rungs.append(_aggregate_trials(trials, mode=exp.check_mode))
@@ -820,6 +1047,7 @@ def main() -> None:
     p.add_argument("--engine-bin", type=Path, default=None)
     p.add_argument("--allow-stale-engine", action="store_true")
     p.add_argument("--store-full-content", action="store_true")
+    p.add_argument("--request-probe", choices=("detail", "light", "no-log"), default="detail")
     p.add_argument("--skip-direct", action="store_true")
     p.add_argument("--skip-disconnect", action="store_true")
     p.add_argument("--output", type=Path)
@@ -877,9 +1105,12 @@ def main() -> None:
                 db_name=args.db_name,
                 store_full_content=args.store_full_content,
                 accounts=effective_accounts,
+                price_per_million="1",
             ),
             routing=RoutingSpec(router="fixed"),
-            observability=ObservabilitySpec(output_dir=args.report_dir),
+            observability=ObservabilitySpec(
+                request_probe=args.request_probe, output_dir=args.report_dir
+            ),
         )
         allocation = validate_run_spec(spec)
     except ConfigError as exc:

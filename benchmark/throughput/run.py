@@ -14,7 +14,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,11 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.reconcile import (
+    UsageContract,
+    reconcile_trial,
+    snapshot_counters,
+)
 from benchmark.common.report import (
     build_manifest,
     build_throughput_trial_record,
@@ -273,150 +278,46 @@ def db_stats(before, after, seconds):
 
 
 async def counters(db):
-    """Read per-owner request and cost totals for reconciliation."""
-    return {
-        (r[0], r[1]): (int(r[2]), int(r[3]))
-        for r in await db.fetch("""
-        SELECT 'user', user_id, sum(requests), sum(cost_usd)*1000000 FROM user_daily_cost GROUP BY 2
-        UNION ALL SELECT 'key',key_id::text,sum(requests),sum(cost_usd)*1000000 FROM api_key_daily_cost GROUP BY 2
-        UNION ALL SELECT 'scope', scope_id||left(period,2),sum(requests),sum(cost_usd)*1000000 FROM spend_counters GROUP BY 2""")
-    }
+    """Read per-owner request and cost totals for reconciliation (2-tuple legacy format)."""
+    return await snapshot_counters(db, bucketed=False)
 
 
-def _estimated_usage(uid, args, chars):
-    # Reconstruct the Go driver's exact ASCII payload and the mock's relayed
-    # prefix. Never derive the expected price from the observed database charge.
-    from serving.utils.tokens import (
-        INLINE_ESTIMATE_MAX_CHARS,
-        estimate_prompt_tokens_bounded,
-        estimate_texts_tokens_bounded,
-    )
-
-    tag = f"[bench_id:{uid}]"
-    content = tag + ("bench text " * (args.size // 11 + 1))[: args.size - len(tag)]
-    prompt = estimate_prompt_tokens_bounded([{"role": "user", "content": content}])
-    frames = "".join(f"[{i:06d}]" for i in range(args.frames))
-    output = estimate_texts_tokens_bounded([frames[:chars]], max_chars=INLINE_ESTIMATE_MAX_CHARS)
-    return prompt, output
-
-
-def reconcile(rows, logs, samples, owners, before, after, args, *, upstream=None):
+def reconcile(
+    rows,
+    logs,
+    samples,
+    owners,
+    before,
+    after,
+    args,
+    *,
+    upstream=None,
+    drain_state=None,
+    require_drain_evidence=False,
+):
     """Audit settlement independently of whether the client received the reply."""
-    expected = Counter()
-    amounts = Counter()
-    issues = Counter()
-    upstream = upstream or {}
-    busy = set(samples.get("busy", ()))
-    persisted = defaultdict(list)
-    lag = []
-    for log in logs:
-        uid = log["client"]
-        if uid in persisted:
-            issues["duplicate"] += 1
-        persisted[uid].append(log)
-
-    for r in rows:
-        uid = r["ID"]
-        matches = persisted.pop(uid, ())
-        owner, key, project = owners[r["Account"]]
-        success = r["Result"] == "ok"
-        interrupted = r["Result"] in {"timeout", "read", "transport"}
-        cancellation = samples.get("cancelled", {}).get(uid)
-        observed = samples["charges"].get(uid, [])
-        status = r["Status"]
-        usage = None
-        estimated = False
-        if success:
-            if cancellation:
-                issues["unexpected_cancellation"] += 1
-            usage = (16, max(1, args.frames))
-        elif cancellation and (interrupted or status in (499, 504)):
-            if not interrupted and status != cancellation["status"]:
-                issues["status"] += 1
-            status = cancellation["status"]
-            estimated = cancellation["estimated"]
-            if estimated:
-                chars = cancellation["chars"]
-                if chars > args.frames * 8 or chars % 8:
-                    issues["invalid_prefix"] += 1
-                if not cancellation["usage"]:
-                    issues["missing_usage"] += 1
-                usage = _estimated_usage(uid, args, chars)
-            elif cancellation["usage"]:
-                # The mock already reported its final usage before the client left.
-                usage = (16, max(1, args.frames))
-                if uid not in upstream:
-                    issues["missing_upstream"] += 1
-            elif uid in upstream:
-                issues["missing_usage"] += 1
-        elif interrupted:
-            # No client status is authoritative here, even a 200 from SSE headers.
-            # A later successful completion still needs the full mock charge.
-            status = matches[0]["status_code"] if matches else None
-            if status == 200 or (status is None and uid in upstream):
-                usage = (16, max(1, args.frames))
-                if uid not in upstream:
-                    issues["missing_upstream"] += 1
-            elif status in (499, 504):
-                issues["missing_cancellation"] += 1
-
-        amount = sum(usage) if usage else 0
-        for log in matches:
-            if log["user_id"] != owner or log["kid"] != str(key):
-                issues["identity"] += 1
-            if log["status_code"] != status:
-                issues["status"] += 1
-            if usage:
-                if (
-                    log["amount"] != amount
-                    or (log["prompt_tokens"], log["completion_tokens"]) != usage
-                    or bool(log.get("estimated")) != estimated
-                ):
-                    issues["usage_or_cost"] += 1
-            elif log["amount"]:
-                issues["error_cost"] += 1
-            if success:
-                if log["has_content"] != args.store_full_content:
-                    issues["content_mode"] += 1
-                if log["request_id"] in samples["writes"]:
-                    lag.append(samples["writes"][log["request_id"]] - r["Finish"])
-        if not matches and args.request_probe != "no-log":
-            if usage or cancellation or observed:
-                issues["missing"] += 1
-            elif r["Status"] >= 500 and not (
-                r["Status"] == 503 and uid in busy and uid not in upstream
-            ):
-                issues["unlogged_5xx"] += 1
-
-        if usage:
-            for scope in (
-                ("user", owner),
-                ("key", str(key)),
-                ("scope", project + "d:"),
-                ("scope", project + "m:"),
-            ):
-                expected[scope] += 1
-                amounts[scope] += amount
-        if args.request_probe != "light" and observed != ([[key, amount]] if usage else []):
-            issues["charge"] += 1
-    if persisted:
-        issues["unexpected"] += len(persisted)
-    for k in before.keys() | after.keys() | expected.keys():
-        n, c = after.get(k, (0, 0))
-        n0, c0 = before.get(k, (0, 0))
-        if (n - n0, c - c0) != (expected[k], amounts[k]):
-            issues[k[0] + "_counter"] += 1
-
-    def total(snapshot):
-        return sum(c for (kind, _), (n, c) in snapshot.items() if kind == "user")
-
-    return {
-        "issues": issues,
-        "rows": len(logs),
-        "expected_micro_usd": sum(amounts.values()) // 4,
-        "charged_micro_usd": total(after) - total(before),
-        "client_end_to_commit_ack_ms": distribution(lag),
-    }
+    contract = UsageContract.standard_synthetic(
+        frames=int(getattr(args, "frames", 0)),
+        price_per_million=str(getattr(args, "price_per_million", "1")),
+        store_full_content=bool(getattr(args, "store_full_content", False)),
+        prompt_bytes=int(getattr(args, "size", 1024)),
+        padding_style="throughput",
+    )
+    res = reconcile_trial(
+        requests=rows,
+        logs=logs,
+        samples=samples,
+        owners=owners,
+        before_counters=before,
+        after_counters=after,
+        contract=contract,
+        request_probe=getattr(args, "request_probe", "detail"),
+        upstream=upstream,
+        drain_state=drain_state,
+        require_drain_evidence=require_drain_evidence,
+    )
+    res["issues"] = Counter(res["issues"])
+    return res
 
 
 async def get(url, method="GET"):
@@ -428,7 +329,7 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     """Run one fixed-rate trial and save its report."""
     report = {"target": rate, "seconds": seconds, "prefix": prefix}
     if gw:
-        prior = await counters(db)
+        prior = await snapshot_counters(db, bucketed=True)
         last_id = await db.fetchval("SELECT coalesce(max(id), 0) FROM api_logs")
         probe = gw + "/__bench__/"
         before = await snapshot(mon, args.db)
@@ -524,11 +425,12 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 proc.kill()
                 await proc.wait()
         if gw:
+            t_load_done = time.monotonic()
             # Capture steady-state CPU/LoopLag/RSS before background log/ledger drain so
             # slow draining never dilutes steady-state CPU% or RSS averages.
             if window_gateway is None:
                 window_gateway = await get(probe + "telemetry")
-                rss_win_end = time.monotonic() - start
+                rss_win_end = t_load_done - start
             until = time.monotonic() + 45
             while True:
                 progress = await get(probe + "progress")
@@ -544,9 +446,15 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             post_drain_gateway = await get(probe + "telemetry")
             disk_end, stop = _disk_sample(getattr(args, "block", None))
             elapsed = stop - start
+            network_drain_s = round(max(0.0, t_load_done - (start + seconds)), 4)
+            backend_drain_s = round(max(0.0, stop - t_load_done), 4)
+            pg_stats_flush_s = 1.1
             report.update(
                 analytics_ms=distribution(analytics),
                 drain_s=max(0, elapsed - seconds),
+                network_drain_s=network_drain_s,
+                backend_drain_s=backend_drain_s,
+                pg_stats_flush_s=pg_stats_flush_s,
                 disk_sample_s=elapsed,
                 pg_samples=pg,
                 rss=rss.stop(win_start=0.0, win_end=rss_win_end),
@@ -555,7 +463,9 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 post_drain_gateway=post_drain_gateway,
                 final=progress,
             )
-            await asyncio.sleep(1.1)  # PG15 cumulative stats flush, outside the load window
+            await asyncio.sleep(
+                pg_stats_flush_s
+            )  # PG15 cumulative stats flush, outside load window
             after = await snapshot(mon, args.db)
             report["db"] = db_stats((*before, disk_start), (*after, disk_end), elapsed)
             samples = await get(probe + "samples")
@@ -571,24 +481,44 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         logs = await db.fetch(
             """SELECT request_id,user_id,metadata->>'api_key_id' kid,
              coalesce(metadata->>'client_request_id',metadata->>'user_agent') client,
-             status_code, (cost_usd*1000000)::bigint amount,prompt_tokens,completion_tokens,
+             status_code, round(cost_usd*1000000)::bigint amount,prompt_tokens,completion_tokens,
              coalesce((metadata->>'usage_estimated')::boolean,false) AS estimated,
-             prompt IS NOT NULL has_content FROM api_logs
+             prompt IS NOT NULL has_content,
+             to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS billing_day
+             FROM api_logs
              WHERE id > $2 AND coalesce(metadata->>'client_request_id',metadata->>'user_agent') LIKE $1""",
             prefix + "-%",
             last_id,
         )
+        reservations_after = await db.fetchval("SELECT count(*) FROM spend_reservations")
+        post_log_q = (report.get("post_drain_gateway") or report["gateway"])["log_queue"]
+        merged_log_q = {
+            **report["gateway"]["log_queue"],
+            "qsize": post_log_q.get("qsize", 0),
+            "post_drain_dropped_window": post_log_q.get("dropped_window", 0),
+            "post_drain_failed_window": post_log_q.get("failed_window", 0),
+        }
+        drain_state = {
+            "reservations_after": reservations_after,
+            "ledgers": progress["ledgers"],
+            "log_queue": merged_log_q,
+            "mock_active_streams": drained.get("active_streams", 0),
+            "logs_finished": bool(progress["logs"]["finished"]),
+            "backend_drain_timed_out": False,
+        }
         report["audit"] = reconcile(
             rows,
             logs,
             samples,
             owners,
             prior,
-            await counters(db),
+            await snapshot_counters(db, bucketed=True),
             args,
-            upstream=drained["timings_us"],
+            upstream=drained.get("events") or drained.get("timings_us"),
+            drain_state=drain_state,
+            require_drain_evidence=True,
         )
-        report["reservations"] = await db.fetchval("SELECT count(*) FROM spend_reservations")
+        report["reservations"] = reservations_after
         report["relations"] = [
             dict(r)
             for r in await db.fetch("""SELECT relname,n_live_tup,n_dead_tup,
@@ -615,16 +545,7 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )
-        post_log_q = (report.get("post_drain_gateway") or report["gateway"])["log_queue"]
-        report["accounted"] = (
-            not report["audit"]["issues"]
-            and not report["reservations"]
-            and all(x["confirmed"] and x["finished"] for x in progress["ledgers"])
-            and not report["gateway"]["log_queue"]["failed_window"]
-            and not report["gateway"]["log_queue"]["dropped_window"]
-            and not post_log_q["failed_window"]
-            and not post_log_q["dropped_window"]
-        )
+        report["accounted"] = bool(report["audit"]["accounted"] is True)
         report["complete"] = (
             report["accounted"]
             and args.request_probe != "no-log"
@@ -932,6 +853,7 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
                 request_probe=args.request_probe,
                 frames=args.frames,
                 window_tolerance_pct=exp.window_tolerance_pct,
+                check_mode=exp.check_mode,
             )
         )
         t_rows = [{"stage": "rss", **pt} for pt in (rep_data.get("rss_timeline") or [])]

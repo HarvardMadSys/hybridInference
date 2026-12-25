@@ -1,0 +1,1019 @@
+"""Unit and counterexample regression tests for unified tracing, Mock attempts, and reconciliation."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from benchmark.common.cluster import EngineInfo
+from benchmark.common.config import preset_run_spec, validate_run_spec
+from benchmark.common.harness import compile_go_engine
+from benchmark.common.reconcile import UsageContract, reconcile_trial
+from benchmark.common.report import (
+    build_manifest,
+    build_streaming_trial_record,
+    build_throughput_trial_record,
+    write_run_bundle,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None) -> Any:
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if raw is not None else {}
+    req = urllib.request.Request(url, data=raw, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+@contextlib.contextmanager
+def _running_mock(
+    binary: Path, tmp_path: Path, *, ttft_ms: float = 10, interval_ms: float = 5, frames: int = 6
+) -> Iterator[str]:
+    addr_file = tmp_path / f"mock-{time.time_ns()}.addr"
+    proc = subprocess.Popen(
+        [
+            str(binary),
+            "mock",
+            "--addr",
+            "127.0.0.1:0",
+            "--addr-file",
+            str(addr_file),
+            "--ttft-ms",
+            str(ttft_ms),
+            "--frame-interval-ms",
+            str(interval_ms),
+            "--frames",
+            str(frames),
+            "--expected-model",
+            "bench-upstream",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not addr_file.exists() or not addr_file.read_text(encoding="utf-8").strip():
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        yield f"http://{addr_file.read_text(encoding='utf-8').strip()}"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def _clean_drain_state(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "reservations_after": 0,
+        "ledgers": [{"confirmed": True, "finished": True}],
+        "log_queue": {
+            "qsize": 0,
+            "dropped_window": 0,
+            "failed_window": 0,
+            "post_drain_dropped_window": 0,
+            "post_drain_failed_window": 0,
+        },
+        "mock_active_streams": 0,
+        "logs_finished": True,
+        "backend_drain_timed_out": False,
+    }
+    base.update(overrides)
+    return base
+
+
+def _stream_telemetry(*, wall_sec: float = 60.0) -> dict[str, Any]:
+    return {
+        "runtime": {
+            "event_loop_class": "uvloop.Loop",
+            "configured_http": "httptools",
+            "gc_enabled": True,
+        },
+        "rusage": {"cpu_percent": 35.0, "user_sec": 18.0, "sys_sec": 3.0, "wall_sec": wall_sec},
+        "event_loop_lag_ms": {"count": 1000, "p50": 0.4, "p95": 1.0, "p99": 2.0, "max": 5.0},
+        "db_pools": {"database_busy_errors": 0},
+        "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+    }
+
+
+def _fake_engine_info() -> EngineInfo:
+    return EngineInfo(
+        mode="source",
+        binary_path=Path("/tmp/fake/gateway_bench_engine"),
+        binary_sha256="a" * 64,
+        build_version="abc1234+bbbbbbbbbbbb",
+        built_source_sha256="b" * 64,
+        built_git_commit="abc1234",
+        current_source_sha256="b" * 64,
+        current_git_commit="abc1234",
+        source_matches=True,
+        go_version="go1.25.4",
+        goos="linux",
+        goarch="amd64",
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
+def test_go_engine_mock_per_attempt_events_and_non_destructive_cursor(tmp_path: Path) -> None:
+    """Mock tracks every upstream attempt independently and exposes non-destructive cursor reads."""
+    binary = compile_go_engine(tmp_path)
+    with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=0, frames=2) as mock_url:
+        _http_json(f"{mock_url}/__mock__/reset", method="POST")
+
+        # Send two attempts with the SAME bench_id across primary and secondary aliases.
+        payload = {
+            "model": "bench-upstream",
+            "stream": False,
+            "messages": [{"role": "user", "content": "[bench_id:retry-req-1] hello"}],
+        }
+        _http_json(f"{mock_url}/v1/chat/completions", method="POST", body=payload)
+        _http_json(f"{mock_url}/secondary/v1/chat/completions", method="POST", body=payload)
+
+        # Non-destructive cursor: reading with after=0 twice returns identical events.
+        first_read = _http_json(f"{mock_url}/__mock__/events?after=0")
+        second_read = _http_json(f"{mock_url}/__mock__/events?after=0")
+        assert first_read["events"] == second_read["events"]
+        assert len(first_read["events"]) == 2
+        ev1, ev2 = first_read["events"]
+        assert (ev1["bench_id"], ev1["endpoint_alias"], ev1["attempt_seq"]) == (
+            "retry-req-1",
+            "primary",
+            1,
+        )
+        assert (ev2["bench_id"], ev2["endpoint_alias"], ev2["attempt_seq"]) == (
+            "retry-req-1",
+            "secondary",
+            2,
+        )
+        assert ev1["outcome"] == ev2["outcome"] == "ok"
+        assert ev1["prompt_tokens"] == 16 and ev1["completion_tokens"] == 1
+        assert ev1["usage_reported"] is True and ev1["first_content_us"] >= 0
+
+        # Incremental cursor read returns zero new events until another attempt arrives.
+        inc = _http_json(f"{mock_url}/__mock__/events?after={first_read['next_cursor']}")
+        assert inc["events"] == []
+        assert inc["next_cursor"] == first_read["next_cursor"]
+
+        # Explicit reset clears retained events and resets the cursor.
+        _http_json(f"{mock_url}/__mock__/reset", method="POST")
+        after_reset = _http_json(f"{mock_url}/__mock__/events?after=0")
+        assert after_reset["events"] == [] and after_reset["next_cursor"] == 0
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
+def test_go_engine_load_unified_id_headers_records_and_cross_t0_window(tmp_path: Path) -> None:
+    """Go load sends X-Request-ID/User-Agent, writes per-request records, and tracks cross-T0."""
+    binary = compile_go_engine(tmp_path)
+    records_file = tmp_path / "records.json"
+    mock_events_file = tmp_path / "mock-events.json"
+
+    with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=10, frames=6) as mock_url:
+        # Ramp=0.12s, duration=0.35s guarantees at least one ramp stream spans T0.
+        out = subprocess.check_output(
+            [
+                str(binary),
+                "load",
+                "--url",
+                mock_url,
+                "--mock-url",
+                mock_url,
+                "--model",
+                "bench-upstream",
+                "--prefix",
+                "tr1-s",
+                "--records-file",
+                str(records_file),
+                "--mock-events-file",
+                str(mock_events_file),
+                "--concurrency",
+                "2",
+                "--frames",
+                "6",
+                "--frame-interval-ms",
+                "10",
+                "--ramp-sec",
+                "0.12",
+                "--duration-sec",
+                "0.35",
+                "--drain-timeout-sec",
+                "5.0",
+            ],
+            text=True,
+        )
+        rep = json.loads(out)
+        assert rep["valid_run"] is True and rep["invalid_reasons"] == []
+        assert rep["negative_added_ttft_count"] == 0
+        assert rep["multi_attempt_count"] == 0
+        assert rep["measured_window_sec"] > 0
+
+        records = json.loads(records_file.read_text(encoding="utf-8"))
+        mock_events = json.loads(mock_events_file.read_text(encoding="utf-8"))
+        assert len(records) == rep["requests_started"]
+        assert len(mock_events) == len(records)
+        assert all(r["id"].startswith("tr1-s-w") for r in records)
+        assert all(r["result"] == "ok" and r["frames_seen"] == 6 and r["saw_done"] for r in records)
+        assert all(
+            r["saw_usage"] and r["usage_prompt"] == 16 and r["usage_completion"] == 6
+            for r in records
+        )
+        # Cross-T0 ramp request exists in records & mock_events (for full billing reconciliation)
+        # while excluded from the in-window TTFT cohort.
+        ramp_recs = [r for r in records if r["phase"] == "ramp"]
+        win_recs = [r for r in records if r["phase"] == "window"]
+        assert len(ramp_recs) >= 1 and len(win_recs) >= 1
+        assert all(r["start_us"] < 0 for r in ramp_recs)
+        assert rep["added_ttft_ms"]["count"] == len(win_recs)
+        assert rep["warmup_added_ttft_ms"]["count"] == len(ramp_recs)
+
+        # Invalid prefix with whitespace is rejected upfront.
+        bad = subprocess.run(
+            [str(binary), "load", "--url", mock_url, "--prefix", "bad prefix"],
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode != 0
+
+    # Verify load sends matching X-Request-ID, User-Agent, and [bench_id:...] tag.
+    seen_headers: list[tuple[str | None, str | None, str]] = []
+
+    class _HeaderCapture(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8")
+            seen_headers.append(
+                (self.headers.get("X-Request-ID"), self.headers.get("User-Agent"), raw_body)
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"choices":[{"index":0,"delta":{"content":"[000000]"}}]}\n\n'
+                b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":1}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderCapture)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        subprocess.check_output(
+            [
+                str(binary),
+                "load",
+                "--url",
+                f"http://127.0.0.1:{srv.server_address[1]}",
+                "--prefix",
+                "hdr-chk",
+                "--concurrency",
+                "1",
+                "--frames",
+                "1",
+                "--frame-interval-ms",
+                "0",
+                "--ramp-sec",
+                "0",
+                "--duration-sec",
+                "0.05",
+                "--drain-timeout-sec",
+                "2.0",
+            ],
+            text=True,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert seen_headers
+    for x_req_id, ua, body_txt in seen_headers:
+        assert x_req_id is not None and x_req_id.startswith("hdr-chk-w0-s")
+        assert ua == x_req_id
+        assert f"[bench_id:{x_req_id}]" in body_txt
+
+
+@pytest.mark.unit
+def test_reconcile_catches_5559_delivered_vs_5536_logged_matching_total_usd() -> None:
+    """Synthetic counterexample: 5559 delivered vs 5536 logged must fail even if aggregate USD matches."""
+    total_delivered = 5559
+    total_logged = 5536
+    missing_count = total_delivered - total_logged
+    contract = UsageContract.standard_synthetic(
+        frames=400, price_per_million="1", padding_style="streaming"
+    )
+    unit_cost = contract.expected_micro_usd(16, 400)
+    assert unit_cost == 416
+
+    owners = [(f"user-{i}", 100 + i, f"proj-{i}") for i in range(96)]
+    requests = [
+        {
+            "id": f"s96-w{i % 96}-s{i // 96 + 1}",
+            "account": i % 96,
+            "phase": "window",
+            "status": 200,
+            "result": "ok",
+            "finish_unix_us": 1_000_000 + i,
+            "frames_seen": 400,
+            "expected_frames": 400,
+            "saw_done": True,
+        }
+        for i in range(total_delivered)
+    ]
+    # Drop 23 logs while inflating the first logged row so aggregate logged_micro_usd
+    # and user_daily_cost totals STILL equal 5559 * 416 = 2,312,544 micro-USD.
+    logs = []
+    charges: dict[str, list[list[Any]]] = {}
+    upstream_events = []
+    after_counters: dict[tuple[str, ...], tuple[int, int]] = {}
+    for i, req in enumerate(requests):
+        owner, key_id, proj = owners[req["account"]]
+        upstream_events.append(
+            {
+                "bench_id": req["id"],
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "ok",
+                "first_content_us": 200_000,
+            }
+        )
+        charges[req["id"]] = [[key_id, unit_cost]]
+        if i < total_logged:
+            amt = unit_cost + (missing_count * unit_cost if i == 0 else 0)
+            logs.append(
+                {
+                    "request_id": f"srv-{i}",
+                    "user_id": owner,
+                    "kid": str(key_id),
+                    "client": req["id"],
+                    "status_code": 200,
+                    "amount": amt,
+                    "prompt_tokens": 16,
+                    "completion_tokens": 400,
+                    "estimated": False,
+                    "has_content": False,
+                    "billing_day": "2026-12-25",
+                }
+            )
+        for ck in (
+            ("user", owner, "2026-12-25"),
+            ("key", str(key_id), "2026-12-25"),
+            ("scope", proj, "d:2026-12-25"),
+            ("scope", proj, "m:2026-12"),
+        ):
+            n0, c0 = after_counters.get(ck, (0, 0))
+            after_counters[ck] = (n0 + 1, c0 + unit_cost)
+
+    res = reconcile_trial(
+        requests=requests,
+        logs=logs,
+        samples={"charges": charges, "writes": {}, "busy": [], "cancelled": {}},
+        owners=owners,
+        before_counters={},
+        after_counters=after_counters,
+        contract=contract,
+        request_probe="detail",
+        upstream=upstream_events,
+        drain_state=_clean_drain_state(),
+    )
+    assert res["expected_micro_usd"] == res["logged_micro_usd"] == res["charged_micro_usd"]
+    assert res["accounted"] is False
+    assert res["issues"]["missing"] == missing_count
+    assert res["issues"]["usage_or_cost"] == 1
+
+
+@pytest.mark.unit
+def test_reconcile_catches_equal_amount_swapped_users() -> None:
+    """Equal-amount charges swapped between Alice and Bob must fail identity and charge checks."""
+    contract = UsageContract.standard_synthetic(
+        frames=400, price_per_million="1", padding_style="streaming"
+    )
+    owners = [("alice", 10, "pa"), ("bob", 20, "pb")]
+    requests = [
+        {
+            "id": "req-a",
+            "account": 0,
+            "status": 200,
+            "result": "ok",
+            "frames_seen": 400,
+            "saw_done": True,
+        },
+        {
+            "id": "req-b",
+            "account": 1,
+            "status": 200,
+            "result": "ok",
+            "frames_seen": 400,
+            "saw_done": True,
+        },
+    ]
+    # Swapped identities: req-a logged under Bob, req-b logged under Alice; aggregate is identical.
+    logs = [
+        {
+            "request_id": "srv-a",
+            "user_id": "bob",
+            "kid": "20",
+            "client": "req-a",
+            "status_code": 200,
+            "amount": 416,
+            "prompt_tokens": 16,
+            "completion_tokens": 400,
+            "estimated": False,
+            "has_content": False,
+        },
+        {
+            "request_id": "srv-b",
+            "user_id": "alice",
+            "kid": "10",
+            "client": "req-b",
+            "status_code": 200,
+            "amount": 416,
+            "prompt_tokens": 16,
+            "completion_tokens": 400,
+            "estimated": False,
+            "has_content": False,
+        },
+    ]
+    after = {
+        ("user", "alice"): (1, 416),
+        ("key", "10"): (1, 416),
+        ("scope", "pad:"): (1, 416),
+        ("scope", "pam:"): (1, 416),
+        ("user", "bob"): (1, 416),
+        ("key", "20"): (1, 416),
+        ("scope", "pbd:"): (1, 416),
+        ("scope", "pbm:"): (1, 416),
+    }
+    samples = {"charges": {"req-a": [[20, 416]], "req-b": [[10, 416]]}, "writes": {}}
+    res = reconcile_trial(
+        requests=requests,
+        logs=logs,
+        samples=samples,
+        owners=owners,
+        before_counters={},
+        after_counters=after,
+        contract=contract,
+        upstream={"req-a": 100, "req-b": 100},
+        drain_state=_clean_drain_state(),
+    )
+    assert res["expected_micro_usd"] == res["charged_micro_usd"] == 832
+    assert res["accounted"] is False
+    assert res["issues"]["identity"] == 2
+    assert res["issues"]["charge"] == 2
+
+
+@pytest.mark.unit
+def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -> None:
+    """Duplicate logs, dropped tail frame, unsettled reservations, leaked streams, and ID mismatch fail."""
+    contract = UsageContract.standard_synthetic(frames=4, price_per_million="1")
+    owners = [("alice", 8, "p")]
+    req_ok = {
+        "id": "r-1",
+        "account": 0,
+        "status": 200,
+        "result": "ok",
+        "frames_seen": 4,
+        "saw_done": True,
+    }
+    log_ok = {
+        "request_id": "srv-1",
+        "user_id": "alice",
+        "kid": "8",
+        "client": "r-1",
+        "status_code": 200,
+        "amount": 20,
+        "prompt_tokens": 16,
+        "completion_tokens": 4,
+        "estimated": False,
+        "has_content": False,
+    }
+    after_ok = {
+        ("user", "alice"): (1, 20),
+        ("key", "8"): (1, 20),
+        ("scope", "pd:"): (1, 20),
+        ("scope", "pm:"): (1, 20),
+    }
+    samples_ok = {
+        "charges": {"r-1": [[8, 20]]},
+        "writes": {"srv-1": 200},
+        "request_id_map": {"r-1": ["srv-1"]},
+    }
+
+    # Baseline clean pass.
+    clean = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok],
+        samples=samples_ok,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream={"r-1": 50},
+        drain_state=_clean_drain_state(),
+    )
+    assert clean["accounted"] is True and not clean["issues"]
+
+    # 1. Dropped tail frame (frames_seen=3 instead of 4) or missing [DONE].
+    dropped_tail = reconcile_trial(
+        requests=[{**req_ok, "frames_seen": 3}],
+        logs=[log_ok],
+        samples=samples_ok,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream={"r-1": 50},
+        drain_state=_clean_drain_state(),
+    )
+    assert dropped_tail["accounted"] is False
+    assert dropped_tail["issues"]["incomplete_stream_delivery"] == 1
+
+    no_done = reconcile_trial(
+        requests=[{**req_ok, "saw_done": False}],
+        logs=[log_ok],
+        samples=samples_ok,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream={"r-1": 50},
+        drain_state=_clean_drain_state(),
+    )
+    assert no_done["accounted"] is False and no_done["issues"]["missing_stream_done"] == 1
+
+    # 2. Duplicate log row + server request_id mismatch.
+    dup = reconcile_trial(
+        requests=[req_ok],
+        logs=[log_ok, {**log_ok, "request_id": "srv-wrong"}],
+        samples=samples_ok,
+        owners=owners,
+        before_counters={},
+        after_counters=after_ok,
+        contract=contract,
+        upstream={"r-1": 50},
+        drain_state=_clean_drain_state(),
+    )
+    assert dup["accounted"] is False
+    assert dup["issues"]["duplicate"] == 1
+    assert dup["issues"]["request_id_mismatch"] == 1
+
+    # 3. Unsettled reservations, leaked mock streams, unconfirmed ledger, log queue drops, drain timeout.
+    for override, expected_key in [
+        ({"reservations_after": 2}, "unsettled_reservations"),
+        ({"mock_active_streams": 1}, "leaked_upstream_streams"),
+        ({"ledgers": [{"confirmed": False, "finished": True}]}, "unconfirmed_ledger"),
+        ({"log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0}}, "log_queue_dropped"),
+        ({"backend_drain_timed_out": True}, "drain_timeout"),
+    ]:
+        bad_drain = reconcile_trial(
+            requests=[req_ok],
+            logs=[log_ok],
+            samples=samples_ok,
+            owners=owners,
+            before_counters={},
+            after_counters=after_ok,
+            contract=contract,
+            upstream={"r-1": 50},
+            drain_state=_clean_drain_state(**override),
+        )
+        assert bad_drain["accounted"] is False
+        assert bad_drain["issues"][expected_key] >= 1
+
+
+@pytest.mark.unit
+def test_reconcile_client_exception_pre_upstream_refusal_and_missing_evidence() -> None:
+    """Client exceptions are not assumed free; missing evidence never returns accounted=True."""
+    contract = UsageContract.standard_synthetic(frames=0, price_per_million="1")
+    owners = [("alice", 8, "p")]
+
+    # 1. Client timed out after upstream completed -> missing log & missing charge MUST FAIL.
+    timeout_row = {"id": "t-1", "account": 0, "status": 0, "result": "timeout"}
+    timeout_missing = reconcile_trial(
+        requests=[timeout_row],
+        logs=[],
+        samples={"charges": {}, "writes": {}, "busy": [], "cancelled": {}},
+        owners=owners,
+        before_counters={},
+        after_counters={},
+        contract=contract,
+        upstream=[
+            {
+                "bench_id": "t-1",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "ok",
+            }
+        ],
+        drain_state=_clean_drain_state(),
+    )
+    assert timeout_missing["accounted"] is False
+    assert timeout_missing["issues"]["missing"] == 1
+    assert timeout_missing["issues"]["charge"] == 1
+
+    # 2. Confirmed pre-upstream 503 (busy + zero upstream attempts) vs 503 that reached upstream.
+    busy_row = {"id": "b-1", "account": 0, "status": 503, "result": "service is busy"}
+    pre_refusal_ok = reconcile_trial(
+        requests=[busy_row],
+        logs=[],
+        samples={"charges": {}, "writes": {}, "busy": ["b-1"], "cancelled": {}},
+        owners=owners,
+        before_counters={},
+        after_counters={},
+        contract=contract,
+        upstream=[],
+        drain_state=_clean_drain_state(),
+    )
+    assert pre_refusal_ok["accounted"] is True and not pre_refusal_ok["issues"]
+
+    post_upstream_503 = reconcile_trial(
+        requests=[busy_row],
+        logs=[],
+        samples={"charges": {}, "writes": {}, "busy": ["b-1"], "cancelled": {}},
+        owners=owners,
+        before_counters={},
+        after_counters={},
+        contract=contract,
+        upstream=[
+            {
+                "bench_id": "b-1",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 503,
+                "outcome": "http_error",
+            }
+        ],
+        drain_state=_clean_drain_state(),
+    )
+    assert post_upstream_503["accounted"] is False
+    assert post_upstream_503["issues"]["unlogged_5xx"] == 1
+
+    # 3. Missing required evidence (no-log or missing reservations/logs/counters) NEVER returns accounted=True.
+    for kw in (
+        {"request_probe": "no-log", "logs": [], "drain_state": _clean_drain_state()},
+        {"logs": None, "drain_state": _clean_drain_state()},
+        {"before_counters": None, "drain_state": _clean_drain_state()},
+        {"drain_state": None},
+        {"drain_state": _clean_drain_state(reservations_after=None)},
+    ):
+        res = reconcile_trial(
+            requests=[],
+            logs=kw.get("logs", []),
+            samples={"charges": {}, "writes": {}, "busy": [], "cancelled": {}},
+            owners=owners,
+            before_counters=kw.get("before_counters", {}),
+            after_counters={},
+            contract=contract,
+            request_probe=kw.get("request_probe", "detail"),
+            upstream=[],
+            drain_state=kw.get("drain_state"),
+        )
+        assert res["accounted"] is None
+        assert res["missing_evidence"]
+
+
+@pytest.mark.unit
+def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> None:
+    """Period-bucketed counters catch cross-day mis-bucketing and custom price contracts work."""
+    contract = UsageContract(
+        prompt_tokens=100,
+        completion_tokens=50,
+        price_per_million_prompt=Decimal("2"),
+        price_per_million_completion=Decimal("5"),
+        frames=0,
+    )
+    assert contract.expected_micro_usd(100, 50) == 450
+    owners = [("alice", 8, "p")]
+    requests = [
+        {"id": "day1-0", "account": 0, "status": 200, "result": "ok"},
+        {"id": "day2-0", "account": 0, "status": 200, "result": "ok"},
+    ]
+    logs = [
+        {
+            "request_id": "s1",
+            "user_id": "alice",
+            "kid": "8",
+            "client": "day1-0",
+            "status_code": 200,
+            "amount": 450,
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "estimated": False,
+            "has_content": False,
+            "billing_day": "2026-12-24",
+        },
+        {
+            "request_id": "s2",
+            "user_id": "alice",
+            "kid": "8",
+            "client": "day2-0",
+            "status_code": 200,
+            "amount": 450,
+            "prompt_tokens": 100,
+            "completion_tokens": 50,
+            "estimated": False,
+            "has_content": False,
+            "billing_day": "2026-12-25",
+        },
+    ]
+    samples = {"charges": {"day1-0": [[8, 450]], "day2-0": [[8, 450]]}, "writes": {}}
+    good_after = {
+        ("user", "alice", "2026-12-24"): (1, 450),
+        ("user", "alice", "2026-12-25"): (1, 450),
+        ("key", "8", "2026-12-24"): (1, 450),
+        ("key", "8", "2026-12-25"): (1, 450),
+        ("scope", "p", "d:2026-12-24"): (1, 450),
+        ("scope", "p", "d:2026-12-25"): (1, 450),
+        ("scope", "p", "m:2026-12"): (2, 900),
+    }
+    ok = reconcile_trial(
+        requests=requests,
+        logs=logs,
+        samples=samples,
+        owners=owners,
+        before_counters={},
+        after_counters=good_after,
+        contract=contract,
+        upstream={"day1-0": 10, "day2-0": 10},
+        drain_state=_clean_drain_state(),
+    )
+    assert ok["accounted"] is True and ok["expected_micro_usd"] == 900
+
+    # Wrong-day bucketing (both charges put in 2026-12-24) must fail even with same sum.
+    wrong_day_after = {
+        ("user", "alice", "2026-12-24"): (2, 900),
+        ("key", "8", "2026-12-24"): (2, 900),
+        ("scope", "p", "d:2026-12-24"): (2, 900),
+        ("scope", "p", "m:2026-12"): (2, 900),
+    }
+    bad_day = reconcile_trial(
+        requests=requests,
+        logs=logs,
+        samples=samples,
+        owners=owners,
+        before_counters={},
+        after_counters=wrong_day_after,
+        contract=contract,
+        upstream={"day1-0": 10, "day2-0": 10},
+        drain_state=_clean_drain_state(),
+    )
+    assert bad_day["accounted"] is False
+    assert bad_day["issues"]["user_counter"] >= 1
+
+
+@pytest.mark.unit
+def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Path) -> None:
+    """Verify legacy_pass vs strict #2118 target_pass, exact 0.1% boundary, duration, and negative TTFT."""
+    zero_integrity = {
+        "missing_frames": 0,
+        "duplicate_frames": 0,
+        "out_of_order_frames": 0,
+        "truncated_streams": 0,
+        "stream_read_errors": 0,
+    }
+    clean_audit = {
+        "accounted": True,
+        "issues": {},
+        "missing_evidence": [],
+        "rows": 5000,
+        "expected_logs": 5000,
+        "expected_micro_usd": 2_080_000,
+        "charged_micro_usd": 2_080_000,
+        "reservations_after": 0,
+    }
+
+    # 1. C=1000 slots, 980.5 avg active, 39,315 fps, 3600s -> legacy_pass=True, strict target_pass=False.
+    slot_gap_load = {
+        "concurrency": 1000,
+        "duration_sec": 3600.0,
+        "measured_window_sec": 3600.0,
+        "target_frames_per_sec": 40_000.0,
+        "delivered_frames_per_sec": 39_315.0,
+        "requests_started": 5000,
+        "streams_completed": 5000,
+        "window_requests_started": 5000,
+        "drain_timed_out": 0,
+        "valid_run": True,
+        "invalid_reasons": [],
+        "avg_active_streams": 980.5,
+        "peak_active_streams": 1000,
+        "error_count": 0,
+        "window_error_count": 0,
+        "error_rate": 0.0,
+        "window_error_rate": 0.0,
+        "error_reasons": {},
+        "client_ttft_ms": {"count": 5000, "p50": 205.0, "p95": 210.0, "p99": 215.0, "max": 220.0},
+        "added_ttft_ms": {"count": 5000, "p50": 5.0, "p95": 10.0, "p99": 12.0, "max": 20.0},
+        "itl_ms": {"count": 100_000, "p50": 25.0, "p95": 26.0, "p99": 27.0, "max": 30.0},
+        "integrity": zero_integrity,
+    }
+    rec_gap = build_streaming_trial_record(
+        trial_id="c1000-r1",
+        repeat_index=1,
+        load=slot_gap_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_gap["verdict"]["valid"] is True
+    assert rec_gap["verdict"]["accounted"] is True
+    assert rec_gap["verdict"]["legacy_pass"] is True
+    assert rec_gap["verdict"]["target_pass"] is False
+    assert any("target_avg_active" in r for r in rec_gap["verdict"]["reasons"])
+    assert any("target_delivered_fps" in r for r in rec_gap["verdict"]["reasons"])
+
+    # 2. Exact 0.1% error rate (5 / 5000) does NOT satisfy strict `< 0.1%`.
+    exact_err_load = {
+        **slot_gap_load,
+        "concurrency": 1024,
+        "avg_active_streams": 1005.0,
+        "delivered_frames_per_sec": 40_200.0,
+        "error_count": 5,
+        "window_error_count": 5,
+        "error_rate": 5 / 5000,
+        "window_error_rate": 5 / 5000,
+    }
+    rec_err = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=exact_err_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_err["verdict"]["delivery_pass"] is False
+    assert rec_err["verdict"]["target_pass"] is False
+
+    # 3. Actual measured duration insufficient (3595s < 3600s) fails strict target_pass.
+    short_dur = {
+        **slot_gap_load,
+        "concurrency": 1024,
+        "duration_sec": 3595.0,
+        "measured_window_sec": 3595.0,
+        "avg_active_streams": 1005.0,
+        "delivered_frames_per_sec": 40_200.0,
+    }
+    rec_short = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=short_dur,
+        telemetry=_stream_telemetry(wall_sec=3595.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3595.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_short["verdict"]["target_pass"] is False
+    assert any("target_duration_s" in r for r in rec_short["verdict"]["reasons"])
+
+    # 4. Negative Added TTFT invalidates the run instead of being silently clamped.
+    neg_load = {
+        **slot_gap_load,
+        "negative_added_ttft_count": 2,
+        "min_added_ttft_ms": -1.25,
+    }
+    rec_neg = build_streaming_trial_record(
+        trial_id="c1000-r1",
+        repeat_index=1,
+        load=neg_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="regression",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_neg["verdict"]["valid"] is False
+    assert any("negative_added_ttft" in r for r in rec_neg["verdict"]["reasons"])
+
+    # 5. Multi-attempt requests excluded from single-attempt Added TTFT remain valid when single-attempt pairs match.
+    multi_load = {
+        **slot_gap_load,
+        "multi_attempt_count": 3,
+        "added_ttft_ms": {"count": 4997, "p50": 5.0, "p95": 10.0, "p99": 12.0, "max": 20.0},
+    }
+    rec_multi = build_streaming_trial_record(
+        trial_id="c1000-r1",
+        repeat_index=1,
+        load=multi_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="regression",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_multi["verdict"]["valid"] is True
+
+    # 6. Throughput acceptance mode distinguishes legacy_pass vs strict >=1000 complete_rps target_pass.
+    tp_raw = {
+        "target": 1000,
+        "seconds": 60,
+        "prefix": "run0",
+        "drain_s": 0.05,
+        "network_drain_s": 0.01,
+        "backend_drain_s": 0.04,
+        "pg_stats_flush_s": 1.1,
+        "load": {
+            "scheduled": 60000,
+            "sent": 60000,
+            "ok": 60000,
+            "dropped": 0,
+            "late_writes": 0,
+            "scheduled_rps": 1000.0,
+            "sent_rps": 1000.0,
+            "complete_rps": 995.0,
+            "cohort_rps": 1000.0,
+            "goodput": 995.0,
+            "peak": 12,
+            "e2e_ms": {"n": 60000, "p50": 8.0, "p95": 15.0, "p99": 25.0, "max": 40.0},
+            "added_ms": {"n": 60000, "p50": 2.0, "p95": 5.0, "p99": 8.0, "max": 12.0},
+            "scheduler_ms": {"n": 60000, "p50": 0.1, "p95": 0.2, "p99": 0.3, "max": 0.5},
+            "outcomes": {"200/ok": 60000},
+        },
+        "gateway": _stream_telemetry(wall_sec=60.0),
+        "rss": {"avg_mb": 150.0, "peak_mb": 160.0, "end_mb": 155.0, "steady_sample_count": 120},
+        "audit": {
+            "accounted": True,
+            "issues": {},
+            "missing_evidence": [],
+            "rows": 60000,
+            "expected_logs": 60000,
+            "expected_micro_usd": 1_020_000,
+            "charged_micro_usd": 1_020_000,
+        },
+        "reservations": 0,
+        "accounted": True,
+        "complete": True,
+    }
+    tp_under = build_throughput_trial_record(
+        trial_id="rps1000-r1",
+        repeat_index=1,
+        raw_report=tp_raw,
+        warmup_idle_rss_mb=120.0,
+        check_mode="acceptance",
+    )
+    assert tp_under["verdict"]["legacy_pass"] is True
+    assert tp_under["verdict"]["target_pass"] is False
+    assert any("target_complete_rps" in r for r in tp_under["verdict"]["reasons"])
+
+    tp_pass_raw = {**tp_raw, "load": {**tp_raw["load"], "complete_rps": 1002.0}}
+    tp_pass = build_throughput_trial_record(
+        trial_id="rps1000-r1",
+        repeat_index=1,
+        raw_report=tp_pass_raw,
+        warmup_idle_rss_mb=120.0,
+        check_mode="acceptance",
+    )
+    assert tp_pass["verdict"]["target_pass"] is True
+
+    # Verify summary.md renders reconciliation audit totals and legacy_pass alongside target_pass.
+    out_dir = tmp_path / "summary_bundle"
+    spec = preset_run_spec("smoke", output_dir=out_dir)
+    alloc = validate_run_spec(spec)
+    manifest = build_manifest(
+        spec=spec,
+        allocation=alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        disconnect_check={
+            "requested": 16,
+            "cancelled_after_frame_2": 16,
+            "drain_elapsed_ms": 20.0,
+            "upstream_released": True,
+            "mock_stats": {"active_streams": 0, "client_disconnects": 16},
+            "errors": [],
+        },
+    )
+    write_run_bundle(out_dir, manifest, [rec_gap])
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "## Reconciliation Audit" in summary
+    assert "leg=True" in summary and "tgt=False" in summary
+    assert "logs=5000/5000" in summary

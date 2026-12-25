@@ -230,7 +230,7 @@ async def _seed_db(
     api_key_secret: str,
     jwt_secret: str,
     keys_path: Path,
-    price_per_million: str = "0.000001",
+    price_per_million: str = "1",
     fault_models: bool = False,
     stream_usage: bool = False,
     single_project: bool = False,
