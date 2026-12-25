@@ -88,6 +88,7 @@ def _clean_drain_state(**overrides: Any) -> dict[str, Any]:
             "post_drain_failed_window": 0,
         },
         "mock_active_streams": 0,
+        "mock_total_requests": 1,
         "upstream_http_acquired": 0,
         "request_pool_in_use": 0,
         "logs_finished": True,
@@ -97,6 +98,25 @@ def _clean_drain_state(**overrides: Any) -> dict[str, Any]:
     }
     base.update(overrides)
     return base
+
+
+def _rich_charge(
+    user_id: str,
+    api_key_id: int,
+    project_id: str,
+    amount: int,
+    *,
+    day: str = "2026-12-25",
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "api_key_id": api_key_id,
+        "project_id": project_id,
+        "day": day,
+        "amount": amount,
+        "request_id": request_id,
+    }
 
 
 def _ok_attempt(
@@ -539,7 +559,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
         ("scope", "pm:"): (1, 20),
     }
     samples_ok = {
-        "charges": {"r-1": [[8, 20]]},
+        "charges": {"r-1": [_rich_charge("alice", 8, "p", 20, request_id="srv-1")]},
         "writes": {"srv-1": 200},
         "request_id_map": {"r-1": ["srv-1"]},
     }
@@ -688,7 +708,7 @@ def test_reconcile_client_exception_pre_upstream_refusal_and_missing_evidence() 
         after_counters={},
         contract=contract,
         upstream=[],
-        drain_state=_clean_drain_state(),
+        drain_state=_clean_drain_state(mock_total_requests=0),
     )
     assert pre_refusal_ok["accounted"] is True and not pre_refusal_ok["issues"]
 
@@ -716,11 +736,15 @@ def test_reconcile_client_exception_pre_upstream_refusal_and_missing_evidence() 
 
     # 3. Missing required evidence (no-log or missing reservations/logs/counters) NEVER returns accounted=True.
     for kw in (
-        {"request_probe": "no-log", "logs": [], "drain_state": _clean_drain_state()},
-        {"logs": None, "drain_state": _clean_drain_state()},
-        {"before_counters": None, "drain_state": _clean_drain_state()},
+        {
+            "request_probe": "no-log",
+            "logs": [],
+            "drain_state": _clean_drain_state(mock_total_requests=0),
+        },
+        {"logs": None, "drain_state": _clean_drain_state(mock_total_requests=0)},
+        {"before_counters": None, "drain_state": _clean_drain_state(mock_total_requests=0)},
         {"drain_state": None},
-        {"drain_state": _clean_drain_state(reservations_after=None)},
+        {"drain_state": _clean_drain_state(reservations_after=None, mock_total_requests=0)},
     ):
         res = reconcile_trial(
             requests=[],
@@ -783,7 +807,10 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
         },
     ]
     samples = {
-        "charges": {"day1-0": [[8, 450]], "day2-0": [[8, 450]]},
+        "charges": {
+            "day1-0": [_rich_charge("alice", 8, "p", 450, day="2026-12-24", request_id="s1")],
+            "day2-0": [_rich_charge("alice", 8, "p", 450, day="2026-12-25", request_id="s2")],
+        },
         "writes": {"s1": 100, "s2": 200},
         "request_id_map": {"day1-0": ["s1"], "day2-0": ["s2"]},
     }
@@ -809,7 +836,7 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
         after_counters=good_after,
         contract=contract,
         upstream=upstream,
-        drain_state=_clean_drain_state(),
+        drain_state=_clean_drain_state(mock_total_requests=2),
     )
     assert ok["accounted"] is True and ok["expected_micro_usd"] == 900
 
@@ -829,7 +856,7 @@ def test_reconcile_cross_day_period_buckets_and_custom_pricing_contract() -> Non
         after_counters=wrong_day_after,
         contract=contract,
         upstream=upstream,
-        drain_state=_clean_drain_state(),
+        drain_state=_clean_drain_state(mock_total_requests=2),
     )
     assert bad_day["accounted"] is False
     assert bad_day["issues"]["user_counter"] >= 1
@@ -1121,7 +1148,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     }
     samples_ok = {
         "detail_enabled": True,
-        "charges": {"u-1": [[8, 20]]},
+        "charges": {"u-1": [_rich_charge("alice", 8, "p", 20, request_id="srv-1")]},
         "writes": {"srv-1": 200},
         "request_id_map": {"u-1": ["srv-1"]},
         "busy": [],
@@ -1163,7 +1190,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
                 usage_reported=True,
             ),
         ],
-        drain_state=_clean_drain_state(),
+        drain_state=_clean_drain_state(mock_total_requests=2),
     )
     assert retry_pass["accounted"] is True
     assert retry_pass["upstream_attempts"] == 2
@@ -1325,7 +1352,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
         "_wait_backend_drain",
         lambda _gw, _mock: (
             good_progress,
-            {"active_streams": 0},
+            {"active_streams": 0, "total_requests": 1},
             {**good_post_tel, "upstream_http": {"acquired": 2}},
             0.05,
             False,
@@ -1354,7 +1381,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
         "_wait_backend_drain",
         lambda _gw, _mock: (
             good_progress,
-            {"active_streams": 0},
+            {"active_streams": 0, "total_requests": 1},
             {"upstream_http": {"acquired": 0}, "db_pools": {"request_pool": {"in_use": 0}}},
             0.05,
             False,
@@ -1382,7 +1409,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
         "_wait_backend_drain",
         lambda _gw, _mock: (
             good_progress,
-            {"active_streams": 0},
+            {"active_streams": 0, "total_requests": 1},
             {
                 "log_queue": {"qsize": 0},
                 "upstream_http": {"acquired": 0},
@@ -1413,7 +1440,13 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     monkeypatch.setattr(
         streaming_run,
         "_wait_backend_drain",
-        lambda _gw, _mock: (good_progress, {"active_streams": 0}, good_post_tel, 0.05, False),
+        lambda _gw, _mock: (
+            good_progress,
+            {"active_streams": 0, "total_requests": 0},
+            good_post_tel,
+            0.05,
+            False,
+        ),
     )
     st_no_ev, _, _ = streaming_run._finish_streaming_trial_audit(
         db_handle=fake_db,
@@ -1535,6 +1568,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
             if url.endswith("/__mock__/drain"):
                 return {
                     "active_streams": 0,
+                    "total_requests": len(mock_events),
                     "dropped_timings": 0,
                     "dropped_events": 0,
                     "timings_us": {"tp-0": 50} if mock_events else {},
@@ -1610,7 +1644,9 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     tp_attempt_ok = _ok_attempt("tp-0", prompt_tokens=16, completion_tokens=1, frames_sent=0)
     tp_samples_ok = {
         "detail_enabled": True,
-        "charges": {"tp-0": [[8, 17]]},
+        "charges": {
+            "tp-0": [_rich_charge("alice", 8, "p", 17, day="2026-12-25", request_id="srv-tp-1")]
+        },
         "writes": {"srv-tp-1": 150},
         "request_id_map": {"tp-0": ["srv-tp-1"]},
         "busy": [],
@@ -2234,3 +2270,588 @@ def test_reconcile_and_load_stats_negatives_for_findings_4_5_8_9() -> None:
         )
         assert res_504["accounted"] is False, res_label
         assert res_504["issues"]["unlogged_5xx"] == 1, res_label
+
+
+@pytest.mark.unit
+def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Findings 6, 7 and incremental d278c84c7 edges A-D (midnight/month boundary, swapped user/project, timeout-200, mock total_requests, empty ledgers, explicit empty events)."""
+    import asyncio
+    from argparse import Namespace
+
+    from benchmark.throughput import run as throughput_run
+
+    contract = UsageContract.standard_synthetic(frames=0, price_per_million="1")
+    owners = [("alice", 8, "proj-a"), ("bob", 9, "proj-b")]
+
+    # --- Finding 6: Cross-midnight & cross-month late log write (charged 2026-12-31, logged 2027-01-01) ---
+    req_ye = {"ID": "ye-1", "Account": 0, "Status": 200, "Result": "ok", "Finish": 500}
+    log_ye_shared = {
+        "request_id": "srv-ye",
+        "user_id": "alice",
+        "kid": "8",
+        "project_id": "proj-a",
+        "client": "ye-1",
+        "status_code": 200,
+        "amount": 17,
+        "prompt_tokens": 16,
+        "completion_tokens": 1,
+        "estimated": False,
+        "has_content": False,
+        "spend_charged_days": json.dumps(
+            [{"day": "2026-12-31", "amount": "0.000017", "usd": "0.000017", "requests": 1}]
+        ),
+        "logged_day": "2027-01-01",
+    }
+    samples_ye = {
+        "detail_enabled": True,
+        "charges": {
+            "ye-1": [_rich_charge("alice", 8, "proj-a", 17, day="2026-12-31", request_id="srv-ye")]
+        },
+        "writes": {"srv-ye": 550},
+        "request_id_map": {"ye-1": ["srv-ye"]},
+        "busy": [],
+        "cancelled": {},
+    }
+    attempt_ye = _ok_attempt("ye-1", prompt_tokens=16, completion_tokens=1, frames_sent=0)
+    dec_counters = {
+        ("user", "alice", "2026-12-31"): (1, 17),
+        ("key", "8", "2026-12-31"): (1, 17),
+        ("scope", "proj-a", "d:2026-12-31"): (1, 17),
+        ("scope", "proj-a", "m:2026-12"): (1, 17),
+    }
+    jan_counters = {
+        ("user", "alice", "2027-01-01"): (1, 17),
+        ("key", "8", "2027-01-01"): (1, 17),
+        ("scope", "proj-a", "d:2027-01-01"): (1, 17),
+        ("scope", "proj-a", "m:2027-01"): (1, 17),
+    }
+
+    # Shared mode: charged 2026-12-31, logged 2027-01-01 -> Dec counters PASS, Jan counters FAIL!
+    ye_shared_ok = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_shared],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert ye_shared_ok["accounted"] is True and not ye_shared_ok["issues"]
+
+    ye_wrong_month = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_shared],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=jan_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert ye_wrong_month["accounted"] is False
+    assert ye_wrong_month["issues"]["user_counter"] >= 1
+    assert ye_wrong_month["issues"]["scope_counter"] >= 1
+
+    # Local mode (no spend_charged_days in api_logs, actual day captured by ledger probe) -> Dec counters PASS!
+    log_ye_local = {**log_ye_shared, "spend_charged_days": None}
+    ye_local_ok = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_local],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert ye_local_ok["accounted"] is True
+
+    # Missing actual charge day (no spend_charged_days AND legacy 2-tuple charge with only logged_day) -> NEVER guesses logged_day!
+    ye_missing_day = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_local],
+        samples={**samples_ye, "charges": {"ye-1": [[8, 17]]}},
+        owners=owners,
+        before_counters={},
+        after_counters=jan_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert ye_missing_day["accounted"] is None
+    assert "missing_charge_day" in ye_missing_day["missing_evidence"]
+    assert "missing_charge_attribution" in ye_missing_day["missing_evidence"]
+
+    # --- Finding 7: Two equal-cost requests swapping ONLY user_id or project_id in ledger MUST FAIL ---
+    two_reqs = [
+        {"ID": "sw-a", "Account": 0, "Status": 200, "Result": "ok", "Finish": 100},
+        {"ID": "sw-b", "Account": 1, "Status": 200, "Result": "ok", "Finish": 100},
+    ]
+    two_logs = [
+        {
+            "request_id": "srv-a",
+            "user_id": "alice",
+            "kid": "8",
+            "project_id": "proj-a",
+            "client": "sw-a",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+        },
+        {
+            "request_id": "srv-b",
+            "user_id": "bob",
+            "kid": "9",
+            "project_id": "proj-b",
+            "client": "sw-b",
+            "status_code": 200,
+            "amount": 17,
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "estimated": False,
+            "has_content": False,
+        },
+    ]
+    two_after = {
+        ("user", "alice", "2026-12-25"): (1, 17),
+        ("user", "bob", "2026-12-25"): (1, 17),
+        ("key", "8", "2026-12-25"): (1, 17),
+        ("key", "9", "2026-12-25"): (1, 17),
+        ("scope", "proj-a", "d:2026-12-25"): (1, 17),
+        ("scope", "proj-a", "m:2026-12"): (1, 17),
+        ("scope", "proj-b", "d:2026-12-25"): (1, 17),
+        ("scope", "proj-b", "m:2026-12"): (1, 17),
+    }
+    two_upstream = [
+        _ok_attempt("sw-a", prompt_tokens=16, completion_tokens=1, frames_sent=0),
+        _ok_attempt("sw-b", prompt_tokens=16, completion_tokens=1, frames_sent=0),
+    ]
+    # Swapped user_id (keeping key, project, logs, and totals identical!)
+    swap_user = reconcile_trial(
+        requests=two_reqs,
+        logs=two_logs,
+        samples={
+            "detail_enabled": True,
+            "charges": {
+                "sw-a": [_rich_charge("bob", 8, "proj-a", 17, request_id="srv-a")],
+                "sw-b": [_rich_charge("alice", 9, "proj-b", 17, request_id="srv-b")],
+            },
+            "writes": {"srv-a": 120, "srv-b": 120},
+            "request_id_map": {"sw-a": ["srv-a"], "sw-b": ["srv-b"]},
+        },
+        owners=owners,
+        before_counters={},
+        after_counters=two_after,
+        contract=contract,
+        upstream=two_upstream,
+        drain_state=_clean_drain_state(mock_total_requests=2),
+    )
+    assert swap_user["accounted"] is False
+    assert swap_user["issues"]["charge_attribution"] == 2
+
+    # Swapped project_id (keeping user, key, logs, and totals identical!)
+    swap_project = reconcile_trial(
+        requests=two_reqs,
+        logs=two_logs,
+        samples={
+            "detail_enabled": True,
+            "charges": {
+                "sw-a": [_rich_charge("alice", 8, "proj-b", 17, request_id="srv-a")],
+                "sw-b": [_rich_charge("bob", 9, "proj-a", 17, request_id="srv-b")],
+            },
+            "writes": {"srv-a": 120, "srv-b": 120},
+            "request_id_map": {"sw-a": ["srv-a"], "sw-b": ["srv-b"]},
+        },
+        owners=owners,
+        before_counters={},
+        after_counters=two_after,
+        contract=contract,
+        upstream=two_upstream,
+        drain_state=_clean_drain_state(mock_total_requests=2),
+    )
+    assert swap_project["accounted"] is False
+    assert swap_project["issues"]["charge_attribution"] == 2
+
+    # --- Incremental Edge A: client timeout (status=0, result="timeout") when gateway completed 200 & settled ---
+    timeout_req = {"ID": "ye-1", "Account": 0, "Status": 0, "Result": "timeout", "Finish": 500}
+    # A1: Complete evidence passes.
+    to_ok = reconcile_trial(
+        requests=[timeout_req],
+        logs=[log_ye_local],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert to_ok["accounted"] is True
+
+    # A2: Mock only saw 503 while gateway logged/billed 200 -> MUST FAIL!
+    to_mock_503 = reconcile_trial(
+        requests=[timeout_req],
+        logs=[log_ye_local],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[
+            _ok_attempt(
+                "ye-1",
+                status=503,
+                outcome="http_error",
+                prompt_tokens=0,
+                completion_tokens=0,
+                frames_sent=0,
+                usage_reported=False,
+            )
+        ],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert to_mock_503["accounted"] is False
+    assert to_mock_503["issues"]["upstream_attempt_status"] == 1
+    assert to_mock_503["issues"]["upstream_attempt_usage"] == 1
+
+    # A3: Removed write ack -> MUST FAIL!
+    to_no_write = reconcile_trial(
+        requests=[timeout_req],
+        logs=[log_ye_local],
+        samples={**samples_ye, "writes": {}},
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert to_no_write["accounted"] is False
+    assert to_no_write["issues"]["missing_write_ack"] == 1
+
+    # A4: Removed request_id_map -> MUST FAIL!
+    to_no_map = reconcile_trial(
+        requests=[timeout_req],
+        logs=[log_ye_local],
+        samples={**samples_ye, "request_id_map": {}},
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert to_no_map["accounted"] is False
+    assert to_no_map["issues"]["missing_request_id_map"] == 1
+
+    # --- Incremental Edge B: Mock total_requests=2 while only 1 valid event -> MUST FAIL ---
+    mock_count_mismatch = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_local],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(mock_total_requests=2),
+    )
+    assert mock_count_mismatch["accounted"] is False
+    assert mock_count_mismatch["issues"]["mock_request_count_mismatch"] == 1
+
+    # --- Incremental Edge C: ledgers=[] fails when charges occurred, passes when zero charges occurred ---
+    empty_ledger_charged = reconcile_trial(
+        requests=[req_ye],
+        logs=[log_ye_local],
+        samples=samples_ye,
+        owners=owners,
+        before_counters={},
+        after_counters=dec_counters,
+        contract=contract,
+        upstream=[attempt_ye],
+        drain_state=_clean_drain_state(ledgers=[], mock_total_requests=1),
+    )
+    assert empty_ledger_charged["accounted"] is False
+    assert empty_ledger_charged["issues"]["missing_active_ledger"] == 1
+
+    empty_ledger_zero = reconcile_trial(
+        requests=[{"ID": "b-0", "Account": 0, "Status": 503, "Result": "service is busy"}],
+        logs=[],
+        samples={
+            "detail_enabled": True,
+            "charges": {},
+            "writes": {},
+            "request_id_map": {},
+            "busy": ["b-0"],
+            "cancelled": {},
+        },
+        owners=owners,
+        before_counters={},
+        after_counters={},
+        contract=contract,
+        upstream=[],
+        drain_state=_clean_drain_state(ledgers=[], mock_total_requests=0),
+    )
+    assert empty_ledger_zero["accounted"] is True
+
+    # --- Incremental Edge D: Real Go mock /__mock__/drain emits explicit `"events": []` on 0 attempts ---
+    if shutil.which("go") is not None:
+        binary = compile_go_engine(tmp_path)
+        with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=5, frames=2) as mock_url:
+            drained_zero = _http_json(f"{mock_url}/__mock__/drain")
+            assert "events" in drained_zero and drained_zero["events"] == []
+            assert "dropped_events" in drained_zero and drained_zero["dropped_events"] == 0
+            assert drained_zero["total_requests"] == 0
+
+            # Also verify an unlabeled request increments total_requests without adding a bench_id event!
+            _http_json(
+                f"{mock_url}/v1/chat/completions",
+                method="POST",
+                body={
+                    "model": "bench-upstream",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "unlabeled request"}],
+                },
+            )
+            drained_unlabeled = _http_json(f"{mock_url}/__mock__/drain")
+            assert drained_unlabeled["total_requests"] == 1
+            assert drained_unlabeled["events"] == []
+
+    # --- Finding 7 + Edge D through real throughput_run.trial: unlabeled extra DB row & explicit empty events ---
+    class _FakeProc:
+        def __init__(self, stdout_file: Any, payload: list[dict[str, Any]]) -> None:
+            self.returncode: int | None = None
+            stdout_file.write(json.dumps(payload).encode("utf-8"))
+            stdout_file.flush()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeRss:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {"steady_rss_mb": 100.0}
+
+        def timeline(self) -> list[Any]:
+            return []
+
+    seen_sql: list[str] = []
+
+    class _FakeDbExtraRow:
+        def __init__(self, extra_rows: list[dict[str, Any]]) -> None:
+            self._rows = extra_rows
+
+        async def fetchval(self, sql: str, *_a: Any) -> int:
+            return 0
+
+        async def fetch(self, sql: str, *_a: Any) -> list[dict[str, Any]]:
+            if "FROM api_logs" in sql:
+                seen_sql.append(sql)
+                return self._rows
+            return []
+
+    async def _run_tp_edge(
+        *,
+        rows: list[dict[str, Any]],
+        db_logs: list[dict[str, Any]],
+        drained_resp: dict[str, Any],
+        probe_samples: dict[str, Any],
+        after_ctrs: dict[Any, tuple[int, int]],
+    ) -> dict[str, Any]:
+        async def _fake_exec(*_cmd: str, **kw: Any) -> _FakeProc:
+            return _FakeProc(kw["stdout"], rows)
+
+        async def _fake_get(url: str, method: str = "GET") -> dict[str, Any]:
+            if url.endswith("/__bench__/begin"):
+                return {"mode": "local"}
+            if url.endswith("/__bench__/progress"):
+                return {
+                    "reserved": 0,
+                    "scheduled": len(rows),
+                    "logs": {"finished": True},
+                    "ledgers": [{"confirmed": True, "finished": True}],
+                }
+            if url.endswith("/__bench__/telemetry"):
+                return {
+                    "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+                    "upstream_http": {"acquired": 0},
+                    "db_pools": {"request_pool": {"in_use": 0}},
+                }
+            if url.endswith("/__bench__/samples"):
+                return {**probe_samples, "timeline": [], "us": {}}
+            if url.endswith("/__mock__/drain"):
+                return drained_resp
+            return {}
+
+        called = {"n": 0}
+
+        async def _fake_counters(_db: Any, *, bucketed: bool = True) -> dict[Any, tuple[int, int]]:
+            called["n"] += 1
+            return {} if called["n"] == 1 else after_ctrs
+
+        async def _fake_snapshot(_mon: Any, _db: str) -> dict[str, int]:
+            return {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0}
+
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float) -> None:
+            await orig_sleep(0)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr(throughput_run, "get", _fake_get)
+        monkeypatch.setattr(throughput_run, "snapshot", _fake_snapshot)
+        monkeypatch.setattr(throughput_run, "snapshot_counters", _fake_counters)
+        monkeypatch.setattr(
+            throughput_run,
+            "db_stats",
+            lambda *_a: {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0},
+        )
+        monkeypatch.setattr(throughput_run.base, "_RssPoller", _FakeRss)
+        monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
+
+        args = Namespace(
+            frames=0,
+            frame_interval_ms=0.0,
+            size=64,
+            store_full_content=False,
+            price_per_million="1",
+            request_probe="detail",
+            slo_ms=200.0,
+            mode="local",
+            db="bench_test",
+            analytics=0,
+            limit=100,
+            keys=tmp_path / "keys.txt",
+            pid=1234,
+            block=None,
+            load_cpu="",
+            shared_cpus=False,
+            output=tmp_path,
+        )
+        fake_db = _FakeDbExtraRow(db_logs)
+        return await throughput_run.trial(
+            args,
+            Path("/bin/true"),
+            "http://127.0.0.1:9998",
+            1.0,
+            1.0,
+            "tp",
+            gw="http://127.0.0.1:9999",
+            db=fake_db,
+            mon=fake_db,
+            owners=owners,
+        )
+
+    # Edge D in throughput_run.trial: explicit `"events": []` for confirmed pre-upstream 503 passes!
+    tp_pre_refusal = asyncio.run(
+        _run_tp_edge(
+            rows=[
+                {
+                    "ID": "tp-0",
+                    "Account": 0,
+                    "Result": "service is busy",
+                    "Status": 503,
+                    "Plan": 0,
+                    "Dispatch": 5,
+                    "Sent": 10,
+                    "End": 100,
+                    "Finish": 100,
+                    "Active": 1,
+                }
+            ],
+            db_logs=[],
+            drained_resp={
+                "active_streams": 0,
+                "total_requests": 0,
+                "dropped_timings": 0,
+                "dropped_events": 0,
+                "timings_us": {},
+                "events": [],
+            },
+            probe_samples={
+                "detail_enabled": True,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+                "busy": ["tp-0"],
+                "cancelled": {},
+            },
+            after_ctrs={},
+        )
+    )
+    assert tp_pre_refusal["accounted"] is True
+
+    # Finding 7 in throughput_run.trial: SQL has NO LIKE filter, and an unlabeled stray api_logs row fails as unexpected!
+    assert seen_sql and "LIKE" not in seen_sql[-1]
+    tp_stray = asyncio.run(
+        _run_tp_edge(
+            rows=[
+                {
+                    "ID": "tp-0",
+                    "Account": 0,
+                    "Result": "service is busy",
+                    "Status": 503,
+                    "Plan": 0,
+                    "Dispatch": 5,
+                    "Sent": 10,
+                    "End": 100,
+                    "Finish": 100,
+                    "Active": 1,
+                }
+            ],
+            db_logs=[
+                {
+                    "request_id": "srv-stray",
+                    "user_id": "alice",
+                    "kid": "8",
+                    "project_id": "proj-a",
+                    "client": None,
+                    "status_code": 200,
+                    "amount": 17,
+                    "prompt_tokens": 16,
+                    "completion_tokens": 1,
+                    "estimated": False,
+                    "has_content": False,
+                    "spend_charged_days": None,
+                    "logged_day": "2026-12-25",
+                }
+            ],
+            drained_resp={
+                "active_streams": 0,
+                "total_requests": 0,
+                "dropped_timings": 0,
+                "dropped_events": 0,
+                "timings_us": {},
+                "events": [],
+            },
+            probe_samples={
+                "detail_enabled": True,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+                "busy": ["tp-0"],
+                "cancelled": {},
+            },
+            after_ctrs={},
+        )
+    )
+    assert tp_stray["accounted"] is False
+    assert tp_stray["audit"]["issues"]["unexpected"] == 1

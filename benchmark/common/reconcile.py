@@ -7,12 +7,14 @@ and without returning ``accounted=True`` when required per-request or drain evid
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 
 _CLIENT_REQUEST_ID_RE = re.compile(r"[\x21-\x7e]{1,128}")
@@ -107,6 +109,94 @@ def _bool_or_none(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _is_iso_day(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _parse_spend_charged_days(
+    raw: Any, expected_amount: int
+) -> tuple[list[tuple[str, int, int]] | None, bool]:
+    """Parse ``metadata.spend_charged_days`` matching ``serving.shared_spend.reconcile``.
+
+    Returns ``(days, invalid)`` where *days* is ``[(day, micro_usd, requests), ...]`` or
+    ``None`` if absent/invalid, and *invalid* is True when the field is present but malformed
+    or disagrees with *expected_amount*.
+    """
+    if raw is None:
+        return None, False
+    parsed = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None, True
+    if not isinstance(parsed, list) or not parsed:
+        return None, True
+    days: list[tuple[str, int, int]] = []
+    seen_days: set[str] = set()
+    total_micro = 0
+    for entry in parsed:
+        if not isinstance(entry, Mapping):
+            return None, True
+        day = entry.get("day")
+        reqs = entry.get("requests")
+        amt_raw = entry.get("amount") if entry.get("amount") is not None else entry.get("usd")
+        if not _is_iso_day(day) or day in seen_days or type(reqs) is not int or reqs < 0:
+            return None, True
+        try:
+            micro = int(
+                (Decimal(str(amt_raw)) * Decimal("1000000")).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
+        except (InvalidOperation, ValueError):
+            return None, True
+        if micro <= 0:
+            return None, True
+        seen_days.add(str(day))
+        days.append((str(day), micro, reqs))
+        total_micro += micro
+    if total_micro != expected_amount:
+        return None, True
+    return days, False
+
+
+def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
+    """Normalize a probe charge entry (rich dict or legacy ``[api_key_id, amount]`` pair)."""
+    if isinstance(entry, Mapping):
+        amt = _int_or_none(entry.get("amount"))
+        if amt is None:
+            return None
+        return {
+            "rich": True,
+            "user_id": entry.get("user_id"),
+            "api_key_id": entry.get("api_key_id"),
+            "project_id": entry.get("project_id"),
+            "day": entry.get("day"),
+            "amount": amt,
+            "request_id": entry.get("request_id"),
+        }
+    if isinstance(entry, (list, tuple)) and len(entry) == 2:
+        amt = _int_or_none(entry[1])
+        if amt is None:
+            return None
+        return {
+            "rich": False,
+            "user_id": None,
+            "api_key_id": entry[0],
+            "project_id": None,
+            "day": None,
+            "amount": amt,
+            "request_id": None,
+        }
+    return None
+
+
 def build_drain_state(
     *,
     window_telemetry: Mapping[str, Any] | None,
@@ -117,6 +207,7 @@ def build_drain_state(
     backend_drain_timed_out: bool = False,
     mock_dropped_timings: int | None = None,
     mock_dropped_events: int | None = None,
+    mock_total_requests: int | None = None,
 ) -> dict[str, Any]:
     """Assemble a uniform post-drain state dict without silently filling missing fields with 0."""
     win_lq = (
@@ -194,6 +285,15 @@ def build_drain_state(
             _int_or_none(mock_stats.get("active_streams"))
             if isinstance(mock_stats, Mapping)
             else None
+        ),
+        "mock_total_requests": (
+            _int_or_none(mock_total_requests)
+            if mock_total_requests is not None
+            else (
+                _int_or_none(mock_stats.get("total_requests"))
+                if isinstance(mock_stats, Mapping)
+                else None
+            )
         ),
         "mock_dropped_timings": _int_or_none(mock_dropped_timings),
         "mock_dropped_events": _int_or_none(mock_dropped_events),
@@ -572,7 +672,9 @@ def reconcile_trial(
     expected_bucket_counts: Counter[tuple[str, str, str]] = Counter()
     expected_bucket_amounts: Counter[tuple[str, str, str]] = Counter()
     bucketed = _is_bucketed_counters(before_map, after_map)
-    has_billing_day = bool(raw_logs) and all(log.get("billing_day") for log in raw_logs)
+    all_charges_have_day = True
+    missing_charge_attribution = False
+    missing_charge_day = False
 
     phase_counts: Counter[str] = Counter()
     commit_lags_us: list[int] = []
@@ -742,15 +844,56 @@ def reconcile_trial(
                 issues["missing_cancellation"] += 1
 
         amount = contract.expected_micro_usd(*usage) if usage else 0
+        server_completed_200 = bool(usage) and not estimated
 
-        if success and require_probe_evidence and request_probe == "detail" and has_req_id_map:
+        # Verify terminal upstream attempt for ANY request the server completed 200 and billed
+        # (including client timeout / read interruption after server completion).
+        if (
+            not success
+            and server_completed_200
+            and require_upstream_evidence
+            and upstream is not None
+        ):
+            if not has_upstream:
+                issues["missing_upstream"] += 1
+            elif is_full_upstream_events:
+                final_ev = attempts[-1]
+                if _int_or_none(final_ev.get("status")) != 200 or final_ev.get("outcome") != "ok":
+                    issues["upstream_attempt_status"] += 1
+                if (
+                    final_ev.get("usage_reported") is not True
+                    or (
+                        _int_or_none(final_ev.get("prompt_tokens")),
+                        _int_or_none(final_ev.get("completion_tokens")),
+                    )
+                    != usage
+                ):
+                    issues["upstream_attempt_usage"] += 1
+                if (
+                    contract.frames > 0
+                    and "frames_sent" in final_ev
+                    and _int_or_none(final_ev.get("frames_sent")) != contract.frames
+                ):
+                    issues["upstream_attempt_frames"] += 1
+
+        if (
+            (success or server_completed_200)
+            and require_probe_evidence
+            and request_probe == "detail"
+            and has_req_id_map
+        ):
             if not mapped_server_ids:
                 issues["missing_request_id_map"] += 1
             elif len(mapped_server_ids) != 1:
                 issues["duplicate_request_id_map"] += 1
 
         for log in matches:
-            if log.get("user_id") != owner or str(log.get("kid")) != str(key):
+            log_project = log.get("project_id")
+            if (
+                log.get("user_id") != owner
+                or str(log.get("kid")) != str(key)
+                or ("project_id" in log and bool(project) and log_project != project)
+            ):
                 issues["identity"] += 1
             if int(log.get("status_code") or 0) != status:
                 issues["status"] += 1
@@ -769,7 +912,7 @@ def reconcile_trial(
                     issues["usage_or_cost"] += 1
             elif int(log.get("amount") or 0) != 0:
                 issues["error_cost"] += 1
-            if success:
+            if success or server_completed_200:
                 if bool(log.get("has_content")) != contract.store_full_content:
                     issues["content_mode"] += 1
                 req_id = log.get("request_id")
@@ -805,6 +948,39 @@ def reconcile_trial(
             elif has_upstream and not is_pre_upstream_refusal:
                 issues["unlogged_upstream_attempt"] += 1
 
+        # Validate per-request ledger charge attribution (user, key, project, day, amount).
+        parsed_charges: list[dict[str, Any]] = []
+        if request_probe not in ("light", None) and has_charges_map:
+            if not usage:
+                if observed_charges:
+                    issues["charge"] += 1
+            else:
+                if len(observed_charges) != 1:
+                    issues["charge"] += 1
+                else:
+                    parsed = _parse_charge_entry(observed_charges[0])
+                    if parsed is None:
+                        issues["charge"] += 1
+                    else:
+                        parsed_charges.append(parsed)
+                        if parsed["amount"] != amount or str(parsed["api_key_id"]) != str(key):
+                            issues["charge"] += 1
+                        if parsed["rich"]:
+                            if parsed["user_id"] != owner:
+                                issues["charge_attribution"] += 1
+                            if bool(project) and parsed["project_id"] != project:
+                                issues["charge_attribution"] += 1
+                            if not _is_iso_day(parsed["day"]):
+                                issues["charge_attribution"] += 1
+                            if (
+                                parsed["request_id"]
+                                and mapped_server_ids
+                                and parsed["request_id"] not in mapped_server_ids
+                            ):
+                                issues["request_id_mismatch"] += 1
+                        elif require_probe_evidence:
+                            missing_charge_attribution = True
+
         if usage:
             for scope_key in (
                 ("user", owner),
@@ -814,24 +990,58 @@ def reconcile_trial(
             ):
                 expected_counts[scope_key] += 1
                 expected_amounts[scope_key] += amount
-            if bucketed and has_billing_day and matches:
-                bday = str(matches[0]["billing_day"])
-                bmonth = bday[:7]
-                for bkey in (
-                    ("user", owner, bday),
-                    ("key", str(key), bday),
-                    ("scope", project, f"d:{bday}"),
-                    ("scope", project, f"m:{bmonth}"),
+            if bucketed:
+                # Resolve actual ledger charge day(s) without guessing from api_logs.timestamp:
+                # 1) metadata.spend_charged_days (shared mode authoritative record)
+                # 2) rich ledger charge probe day (SpendLedger.record / SharedSpendLedger.record)
+                # 3) legacy explicit billing_day only when require_probe_evidence is False.
+                spend_days, spend_days_invalid = (
+                    _parse_spend_charged_days(matches[0].get("spend_charged_days"), amount)
+                    if matches
+                    else (None, False)
+                )
+                if spend_days_invalid:
+                    issues["invalid_spend_charged_days"] += 1
+                probe_days: list[tuple[str, int, int]] | None = None
+                if (
+                    parsed_charges
+                    and parsed_charges[0]["rich"]
+                    and _is_iso_day(parsed_charges[0]["day"])
                 ):
-                    expected_bucket_counts[bkey] += 1
-                    expected_bucket_amounts[bkey] += amount
+                    probe_days = [(str(parsed_charges[0]["day"]), parsed_charges[0]["amount"], 1)]
+                if spend_days is not None and probe_days is not None:
+                    spend_by_day = Counter({d: amt for d, amt, _ in spend_days})
+                    probe_by_day = Counter({d: amt for d, amt, _ in probe_days})
+                    if spend_by_day != probe_by_day:
+                        issues["charge_day_mismatch"] += 1
+                resolved_days = spend_days or probe_days
+                if (
+                    resolved_days is None
+                    and not require_probe_evidence
+                    and matches
+                    and _is_iso_day(matches[0].get("billing_day"))
+                ):
+                    resolved_days = [(str(matches[0]["billing_day"]), amount, 1)]
+                if resolved_days is not None:
+                    for bday, day_amt, day_reqs in resolved_days:
+                        bmonth = bday[:7]
+                        for bkey in (
+                            ("user", owner, bday),
+                            ("key", str(key), bday),
+                            ("scope", project, f"d:{bday}"),
+                            ("scope", project, f"m:{bmonth}"),
+                        ):
+                            expected_bucket_counts[bkey] += day_reqs
+                            expected_bucket_amounts[bkey] += day_amt
+                else:
+                    all_charges_have_day = False
+                    if require_probe_evidence and not spend_days_invalid:
+                        missing_charge_day = True
 
-        if (
-            request_probe not in ("light", None)
-            and has_charges_map
-            and observed_charges != ([[key, amount]] if usage else [])
-        ):
-            issues["charge"] += 1
+    if missing_charge_attribution:
+        missing_evidence.append("missing_charge_attribution")
+    if missing_charge_day:
+        missing_evidence.append("missing_charge_day")
 
     if persisted:
         issues["unexpected"] += sum(len(v) for v in persisted.values())
@@ -845,7 +1055,7 @@ def reconcile_trial(
     if neg_buckets > 0:
         issues["negative_counter_delta"] += neg_buckets
 
-    if bucketed and has_billing_day and not issues["missing"]:
+    if bucketed and all_charges_have_day and not issues["missing"]:
         for bkey in before_map.keys() | after_map.keys() | expected_bucket_counts.keys():
             n1, c1 = after_map.get(bkey, (0, 0))
             n0, c0 = before_map.get(bkey, (0, 0))
@@ -859,6 +1069,9 @@ def reconcile_trial(
             dn, dc = collapsed_deltas.get(key, (0, 0))
             if (dn, dc) != (expected_counts[key], expected_amounts[key]):
                 issues[key[0] + "_counter"] += 1
+
+    expected_micro_usd_total = sum(v for k, v in expected_amounts.items() if k[0] == "user")
+    charged_micro_usd_total = sum(c for k, (_, c) in collapsed_deltas.items() if k[0] == "user")
 
     # Check post-drain resource release and queue/ledger health (never default missing fields to 0).
     reservations_after: int | None = None
@@ -877,6 +1090,13 @@ def reconcile_trial(
         mock_active_after = _int_or_none(drain_state.get("mock_active_streams"))
         if mock_active_after is not None and mock_active_after != 0:
             issues["leaked_upstream_streams"] += mock_active_after
+
+        mock_total_reqs = _int_or_none(drain_state.get("mock_total_requests"))
+        if require_upstream_evidence and upstream is not None and is_full_upstream_events:
+            if mock_total_reqs is None:
+                missing_evidence.append("missing_mock_total_requests")
+            elif mock_total_reqs != upstream_attempts:
+                issues["mock_request_count_mismatch"] += abs(mock_total_reqs - upstream_attempts)
 
         upstream_http_acquired = _int_or_none(drain_state.get("upstream_http_acquired"))
         if upstream_http_acquired is not None and upstream_http_acquired != 0:
@@ -899,6 +1119,12 @@ def reconcile_trial(
             issues["unflushed_logs"] += 1
         ledgers = drain_state.get("ledgers")
         if isinstance(ledgers, list):
+            if not ledgers and (
+                expected_micro_usd_total > 0
+                or charged_micro_usd_total > 0
+                or any(bool(v) for v in charges_map.values())
+            ):
+                issues["missing_active_ledger"] += 1
             for ledger in ledgers:
                 if not (
                     isinstance(ledger, Mapping)

@@ -599,15 +599,18 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     report["load"] = load_stats(rows, drained, seconds, args.slo_ms, meta=go_meta)
     if gw:
         logs = await db.fetch(
-            """SELECT request_id,user_id,metadata->>'api_key_id' kid,
-             coalesce(metadata->>'client_request_id',metadata->>'user_agent') client,
-             status_code, round(cost_usd*1000000)::bigint amount,prompt_tokens,completion_tokens,
-             coalesce((metadata->>'usage_estimated')::boolean,false) AS estimated,
-             prompt IS NOT NULL has_content,
-             to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS billing_day
+            """SELECT request_id, user_id,
+             metadata->>'api_key_id' AS kid,
+             metadata->>'project_id' AS project_id,
+             coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
+             status_code, round(cost_usd * 1000000)::bigint AS amount,
+             prompt_tokens, completion_tokens,
+             coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
+             prompt IS NOT NULL AS has_content,
+             metadata->'spend_charged_days' AS spend_charged_days,
+             to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS logged_day
              FROM api_logs
-             WHERE id > $2 AND coalesce(metadata->>'client_request_id',metadata->>'user_agent') LIKE $1""",
-            prefix + "-%",
+             WHERE id > $1""",
             last_id,
         )
         reservations_after = await db.fetchval("SELECT count(*) FROM spend_reservations")
@@ -620,8 +623,9 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             backend_drain_timed_out=backend_drain_timed_out,
             mock_dropped_timings=drained.get("dropped_timings"),
             mock_dropped_events=drained.get("dropped_events"),
+            mock_total_requests=drained.get("total_requests"),
         )
-        upstream_evidence = drained["events"] if "events" in drained else drained.get("timings_us")
+        upstream_evidence = drained.get("events")
         report["audit"] = reconcile(
             rows,
             logs,

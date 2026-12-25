@@ -410,15 +410,15 @@ type mockEventsResponse struct {
 type mockTimingsResponse struct {
 	TimingsUs      map[string]int64   `json:"timings_us"`
 	DroppedTimings int64              `json:"dropped_timings"`
-	Events         []mockAttemptEvent `json:"events,omitempty"`
-	DroppedEvents  int64              `json:"dropped_events,omitempty"`
+	Events         []mockAttemptEvent `json:"events"`
+	DroppedEvents  int64              `json:"dropped_events"`
 }
 
 type mockDrainResponse struct {
 	TimingsUs         map[string]int64   `json:"timings_us"`
 	DroppedTimings    int64              `json:"dropped_timings"`
-	Events            []mockAttemptEvent `json:"events,omitempty"`
-	DroppedEvents     int64              `json:"dropped_events,omitempty"`
+	Events            []mockAttemptEvent `json:"events"`
+	DroppedEvents     int64              `json:"dropped_events"`
 	ActiveStreams     int64              `json:"active_streams"`
 	TotalRequests     int64              `json:"total_requests"`
 	CompletedStreams  int64              `json:"completed_streams"`

@@ -13,11 +13,12 @@ from time import perf_counter_ns, time_ns
 from typing import Any
 
 from serving import spend_ledger
+from serving.experiments import isolation
 from serving.servers import auth
 from serving.servers.routers.completions_cost import CostTracker
 from serving.servers.routers.completions_logging import CompletionsLogger
-from serving.shared_spend import mode
-from serving.shared_spend.store import SharedSpendStore
+from serving.shared_spend import ledger as shared_spend_ledger, mode
+from serving.shared_spend.store import SharedSpendStore, quantized_amount
 from serving.storage.pools import DatabaseBusyError
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
@@ -30,7 +31,7 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
 
     samples: dict[str, list[int]] = defaultdict(list)
     writes: dict[str, int] = {}
-    charges: dict[str, list[list[Any]]] = defaultdict(list)
+    charges: dict[str, list[dict[str, Any]]] = defaultdict(list)
     unattributed_charges = 0
     request_id_map: dict[str, list[str]] = defaultdict(list)
     enqueued: dict[str, int] = {}
@@ -72,20 +73,79 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
 
         @wraps(original_charge)
         def charge(self: Any, **kwargs: Any) -> Any:
-            nonlocal unattributed_charges
             start = perf_counter_ns()
-            result = original_charge(self, **kwargs)
-            samples["charge"].append((perf_counter_ns() - start) // 1000)
-            cid = context.get().get("client_request_id")
+            try:
+                return original_charge(self, **kwargs)
+            finally:
+                samples["charge"].append((perf_counter_ns() - start) // 1000)
+
+        CostTracker.charge = charge  # type: ignore[method-assign]
+
+        def _record_charge_event(
+            *,
+            user_id: str,
+            api_key_id: int | None,
+            amount_micro: int,
+            day: str,
+        ) -> None:
+            nonlocal unattributed_charges
+            ctx = context.get() or {}
+            cid = ctx.get("client_request_id")
             if cid:
                 charges[cid].append(
-                    [kwargs.get("api_key_id"), round(float(result.charged or 0) * 1e6)]
+                    {
+                        "user_id": user_id,
+                        "api_key_id": api_key_id,
+                        "project_id": ctx.get(context.PROJECT_ID) or None,
+                        "day": day,
+                        "amount": amount_micro,
+                        "request_id": ctx.get(context.REQUEST_ID) or None,
+                    }
                 )
             else:
                 unattributed_charges += 1
+
+        orig_local_record = spend_ledger.SpendLedger.record
+
+        @wraps(orig_local_record)
+        def local_record(
+            self: Any, user_id: str, cost_usd: Any, *, api_key_id: int | None = None
+        ) -> Any:
+            day = spend_ledger.utc_day()
+            result = orig_local_record(self, user_id, cost_usd, api_key_id=api_key_id)
+            if user_id and cost_usd > 0 and not isolation.breach(isolation.SPEND):
+                capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
+                counted = spend_ledger.counted_amount(capped)
+                _record_charge_event(
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    amount_micro=round(float(counted) * 1e6),
+                    day=day,
+                )
             return result
 
-        CostTracker.charge = charge  # type: ignore[method-assign]
+        spend_ledger.SpendLedger.record = local_record  # type: ignore[method-assign]
+
+        orig_shared_record = shared_spend_ledger.SharedSpendLedger.record
+
+        @wraps(orig_shared_record)
+        def shared_record(
+            self: Any, user_id: str, cost_usd: Any, *, api_key_id: int | None = None
+        ) -> Any:
+            day = spend_ledger.utc_day()
+            result = orig_shared_record(self, user_id, cost_usd, api_key_id=api_key_id)
+            if user_id and cost_usd > 0 and not isolation.breach(isolation.SHARED_SPEND):
+                capped = spend_ledger.capped_cost(user_id, cost_usd, api_key_id=api_key_id)
+                counted = quantized_amount(capped)
+                _record_charge_event(
+                    user_id=user_id,
+                    api_key_id=api_key_id,
+                    amount_micro=round(float(counted) * 1e6),
+                    day=day,
+                )
+            return result
+
+        shared_spend_ledger.SharedSpendLedger.record = shared_record  # type: ignore[method-assign]
         write = PostgresLogStore.log_request
 
         async def persist(self: Any, **data: Any) -> Any:
@@ -118,7 +178,11 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
         # Keep only evidence of cancellation and ID mapping, even when persistence is disabled.
         # The synthetic stream consists exclusively of numbered ASCII frames.
         metadata = log_data.get("metadata") or {}
-        uid = metadata.get("client_request_id") or context.get().get("client_request_id")
+        uid = (
+            metadata.get("client_request_id")
+            or context.get().get("client_request_id")
+            or metadata.get("user_agent")
+        )
         if detail and uid and request_id:
             request_id_map[uid].append(request_id)
         status = log_data.get("status_code")

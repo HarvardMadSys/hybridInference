@@ -617,13 +617,16 @@ async def _snapshot_streaming_post_trial_async(
         logs = [
             dict(r)
             for r in await conn.fetch(
-                """SELECT request_id, user_id, metadata->>'api_key_id' AS kid,
+                """SELECT request_id, user_id,
+                metadata->>'api_key_id' AS kid,
+                metadata->>'project_id' AS project_id,
                 coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
                 status_code, round(cost_usd * 1000000)::bigint AS amount,
                 prompt_tokens, completion_tokens,
                 coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
                 prompt IS NOT NULL AS has_content,
-                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS billing_day
+                metadata->'spend_charged_days' AS spend_charged_days,
+                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS logged_day
                 FROM api_logs
                 WHERE id > $1""",
                 last_log_id,
