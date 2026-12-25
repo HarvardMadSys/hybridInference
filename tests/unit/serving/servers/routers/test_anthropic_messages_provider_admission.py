@@ -321,7 +321,7 @@ async def test_a_native_offload_route_counts_the_structured_output_schema(
 
 
 @pytest.mark.asyncio
-async def test_an_openai_backed_offload_route_is_not_held_to_a_schema_it_never_sees(
+async def test_an_openai_backed_offload_route_counts_the_structured_output_schema(
     anthropic_test_client, anthropic_compat_router, monkeypatch
 ):
     _offload_to_backup(anthropic_compat_router, max_input_tokens=50)
@@ -329,8 +329,8 @@ async def test_an_openai_backed_offload_route_is_not_held_to_a_schema_it_never_s
 
     r = await anthropic_test_client.post("/v1/messages", json=_schema_body(), headers=_auth())
 
-    assert r.status_code == 200
-    assert urls and urls[0].startswith(BACKUP_URL)
+    assert r.status_code == 503
+    assert urls == []
 
 
 @pytest.mark.asyncio

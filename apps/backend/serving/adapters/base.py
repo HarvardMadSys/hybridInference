@@ -574,11 +574,12 @@ class BaseAdapter(ABC):
         translates OpenAI -> Anthropic. ``extra_headers`` is accepted for interface
         compatibility but ignored by OpenAI-backed adapters.
         """
-        from serving.adapters.anthropic_translator import messages_from_chat
+        from serving.adapters.messages_chat import complete_messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
-        oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        return messages_from_chat(oai_resp, body, usage_sink)
+        return await complete_messages_from_chat(
+            self.chat_completion, oai_messages, oai_params, body, usage_sink
+        )
 
     async def stream_messages(
         self,

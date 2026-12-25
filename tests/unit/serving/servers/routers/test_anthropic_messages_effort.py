@@ -254,7 +254,7 @@ async def test_output_config_is_named_in_the_dropped_fields_line(
     nearly every request to an OpenAI-backed model.
     """
     _patch_upstream(monkeypatch)
-    body = _body(REASONING_MODEL, output_config={"format": {"type": "json_schema"}})
+    body = _body(REASONING_MODEL, output_config={"unrecognized": True})
 
     with caplog.at_level("DEBUG"):
         r = await effort_client.post("/v1/messages", json=body, headers=_auth())

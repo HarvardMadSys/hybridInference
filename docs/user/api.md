@@ -205,6 +205,38 @@ print(message.content[0].text)
 Use the gateway's model ids from `/v1/models`. Errors here come in Anthropic's
 shape. For Claude Code, see [Claude Code Setup](claude-code-setup.md).
 
+### JSON output in Messages
+
+Pass a JSON Schema in `output_config.format`. For example, add this field to
+a Messages request to ask for an integer answer in an object.
+
+```json
+{
+  "output_config": {
+    "format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+      }
+    }
+  }
+}
+```
+
+Native Anthropic routes receive `output_config` unchanged. On OpenAI-compatible
+routes the gateway sends the schema as `response_format` or describes it in
+the prompt when the endpoint cannot accept it. An invalid format or a schema
+outside the gateway's validation limits returns HTTP 400 before generation.
+
+For non-streaming replies the gateway unwraps fenced JSON and checks the
+answer within the same limits as Chat Completions. It may ask again up to
+twice. Each generation counts toward your bill, while response `usage` covers
+only the returned reply. Validate the result in your application. The last
+available answer can still miss the schema, and streams pass through without
+checking or retrying the output.
+
 ## What the gateway adds to a response
 
 Responses from `/v1/chat/completions`, `/v1/responses` and `/v1/embeddings`

@@ -328,3 +328,232 @@ async def test_a_reply_unwrapped_around_a_lone_surrogate_is_returned_not_a_500(m
 
     assert json.loads(await _ask(app, route, {"type": "string"})) == "\ud800"
     assert upstream.calls == 1
+
+
+_MESSAGES_SCHEMA = {
+    "type": "object",
+    "required": ["answer"],
+    "properties": {"answer": {"type": "integer"}},
+}
+
+
+def _messages(**extra):
+    return {
+        "model": "glm-4.7",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "output_config": {"format": {"type": "json_schema", "schema": _MESSAGES_SCHEMA}},
+        **extra,
+    }
+
+
+async def _post_messages(client, **extra):
+    from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
+
+    return await client.post(
+        "/v1/messages", headers={"x-api-key": ANTHROPIC_TEST_API_KEY}, json=_messages(**extra)
+    )
+
+
+@pytest.mark.parametrize("forwards", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_messages_schema_reaches_the_wire_or_prompt(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, forwards, stream
+):
+    from serving.adapters.upstream_limiter import UpstreamSlot
+
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    adapter.config.supports_structured_output = forwards
+    sent = []
+    answer = '{"answer":42}'
+
+    async def post(url, payload, **kwargs):
+        sent.append(payload)
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": f"```json\n{answer}\n```"},
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+
+    async def chunks():
+        yield 'data: {"choices":[{"delta":{"content":"plain text"},"finish_reason":"stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    async def open_stream(url, payload, **kwargs):
+        sent.append(payload)
+        it = chunks()
+        yield it, None, await anext(it), UpstreamSlot(None)
+
+    monkeypatch.setattr(adapter, "_post_with_pool", post)
+    monkeypatch.setattr(adapter, "_open_stream_with_pool", open_stream)
+    response = await _post_messages(anthropic_test_client, stream=stream)
+    assert response.status_code == 200, response.text
+    [payload] = sent
+    assert "output_config" not in payload
+    prompt = payload["messages"][-1]["content"]
+    if forwards:
+        assert payload["response_format"]["type"] == "json_schema"
+        assert payload["response_format"]["json_schema"]["schema"] == _MESSAGES_SCHEMA
+        assert prompt == "Hi"
+    else:
+        assert "response_format" not in payload
+        assert json.loads(prompt.splitlines()[-1]) == _MESSAGES_SCHEMA
+    if stream:
+        assert "plain text" in response.text
+        assert "message_stop" in response.text
+    else:
+        assert json.loads(response.json()["content"][0]["text"]) == json.loads(answer)
+
+
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("forwards", [True, False])
+async def test_messages_charges_every_generated_reply_but_returns_only_the_last_usage(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, success, forwards
+):
+    from serving.servers.routers import anthropic_messages
+
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    adapter.config.supports_structured_output = forwards
+    calls = []
+
+    async def post(url, payload, **kwargs):
+        calls.append(payload)
+        answer = '{"answer":42}' if success and len(calls) == 2 else '{"wrong":0}'
+        return {
+            "choices": [
+                {"message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        }
+
+    monkeypatch.setattr(adapter, "_post_with_pool", post)
+    charge = MagicMock(return_value=None)
+    monkeypatch.setattr(anthropic_messages.spend_ledger, "charge", charge)
+    response = await _post_messages(anthropic_test_client)
+    assert response.status_code == 200, response.text
+    count = 2 if success else 1 + structured_output.MAX_STRUCTURED_RETRIES
+    assert len(calls) == count
+    assert calls[1]["messages"][-1]["content"].count("JSON Schema") == 1
+    assert response.json()["content"][0]["text"] == ('{"answer":42}' if success else '{"wrong":0}')
+    assert response.json()["usage"]["output_tokens"] == 3
+    charge.assert_called_once()
+    billed = charge.call_args.args[2]
+    assert billed["prompt_tokens"] == count * 10
+    assert billed["completion_tokens"] == count * 3
+    assert billed["total_tokens"] == count * 13
+
+
+@pytest.mark.parametrize(
+    "fmt",
+    [
+        None,
+        "json",
+        {"type": "text"},
+        {"type": "json_schema"},
+        {"type": "json_schema", "schema": {"type": "invalid"}},
+    ],
+)
+async def test_messages_unusable_schema_is_a_400_before_streaming(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, fmt
+):
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    send = MagicMock()
+    monkeypatch.setattr(adapter, "stream_messages", send)
+    response = await _post_messages(
+        anthropic_test_client, stream=True, output_config={"format": fmt}
+    )
+    assert response.status_code == 400, response.text
+    assert "output_config.format" in response.json()["error"]["message"]
+    send.assert_not_called()
+
+
+async def test_messages_native_schema_passes_through_without_reasking(
+    monkeypatch, anthropic_test_client
+):
+    from tests.fixtures.anthropic_upstream import record_upstream
+
+    upstream = record_upstream(monkeypatch)
+    response = await _post_messages(anthropic_test_client, model="claude-opus-4.7")
+    assert response.status_code == 200, response.text
+    [sent] = upstream
+    assert sent["json"]["output_config"] == _messages()["output_config"]
+    assert "response_format" not in sent["json"]
+
+
+@pytest.mark.parametrize("sent", [False, True])
+async def test_cancelled_messages_retry_bills_completed_generation_and_only_sent_prompt(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, sent
+):
+    import asyncio
+
+    from serving.adapters.dispatch_watch import report_sent
+    from serving.servers.routers import anthropic_messages
+
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    calls = 0
+
+    async def post(url, payload, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            report_sent()
+            return {
+                "choices": [
+                    {"message": {"role": "assistant", "content": "plain"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+            }
+        if sent:
+            report_sent()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(adapter, "_post_with_pool", post)
+    charge = MagicMock(return_value=None)
+    monkeypatch.setattr(anthropic_messages.spend_ledger, "charge", charge)
+    with pytest.raises(asyncio.CancelledError):
+        await _post_messages(anthropic_test_client)
+    assert calls == 2
+    charge.assert_called_once()
+    billed = charge.call_args.args[2]
+    assert billed["completion_tokens"] == 3
+    if sent:
+        assert billed["prompt_tokens"] > 10
+    else:
+        assert billed["prompt_tokens"] == 10
+
+
+async def test_routed_messages_reask_preserves_options_and_final_route(anthropic_compat_router):
+    from serving.servers.routers.anthropic_messages import _RoutedMessagesDispatcher
+
+    def reply(text, provider):
+        return {
+            "choices": [
+                {"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9},
+            "_routing": {"provider": provider},
+        }
+
+    router = MagicMock()
+    router.chat_completion = AsyncMock(
+        side_effect=[reply("wrong", "one"), reply('{"answer":42}', "two")]
+    )
+    dispatcher = _RoutedMessagesDispatcher(
+        router=router,
+        canonical="glm-4.7",
+        representative_adapter=anthropic_compat_router.routes["glm-4.7"].adapters[0][0],
+        modalities=frozenset(),
+        endpoint_scope=frozenset({"one", "two"}),
+    )
+    sink = {}
+    response = await dispatcher.messages(_messages(), request_id="test", usage_sink=sink)
+    first, retry = router.chat_completion.await_args_list
+    assert first.kwargs == retry.kwargs
+    assert retry.kwargs["routing_options"].endpoint_scope == {"one", "two"}
+    assert retry.kwargs["response_format"]["json_schema"]["schema"] == _MESSAGES_SCHEMA
+    assert response["content"][0]["text"] == '{"answer":42}'
+    assert sink["_routing"]["provider"] == "two"
+    assert sink["openai_usage"]["total_tokens"] == 18

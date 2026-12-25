@@ -134,7 +134,7 @@ from serving.utils.token_utils import (
     normalize_usage,
     optional_token_count,
     sanitize_usage,
-    usage_count,
+    total_usage as _total_usage,
 )
 from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
@@ -474,32 +474,6 @@ def _reply_usage(reply: Any) -> dict[str, Any] | None:
     """The normalized usage of one upstream reply, or None when it reported none."""
     usage = reply.get("usage") if isinstance(reply, dict) else None
     return normalize_usage(usage) if isinstance(usage, dict) else None
-
-
-def _total_usage(usages: list[dict[str, Any] | None]) -> dict[str, Any] | None:
-    """Add up the normalized usage of several upstream calls, to bill and log them as one.
-
-    The counts are summed. A cache or reasoning count no call reported stays
-    unreported, and ``total_tokens`` is kept only when every call reported one:
-    billing reads it as evidence of whether ``completion_tokens`` already
-    includes reasoning (``billable_output_tokens``), so a sum of some calls'
-    totals would decide that wrongly. None when no call reported usage.
-    """
-    reported = [usage for usage in usages if usage]
-    if not reported:
-        return None
-    total: dict[str, Any] = {
-        field: sum(usage_count(usage.get(field), field=field) for usage in reported)
-        for field in ("prompt_tokens", "completion_tokens")
-    }
-    totals = [optional_token_count(usage.get("total_tokens")) for usage in reported]
-    known_totals = [count for count in totals if count is not None]
-    total["total_tokens"] = sum(known_totals) if len(known_totals) == len(totals) else None
-    for field in ("reasoning_tokens", "cache_read_tokens", "cache_write_tokens"):
-        counts = [optional_token_count(usage.get(field)) for usage in reported]
-        if any(count is not None for count in counts):
-            total[field] = sum(count or 0 for count in counts)
-    return total
 
 
 class _UpstreamCalls:

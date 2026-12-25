@@ -24,6 +24,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
@@ -62,7 +63,7 @@ from serving.adapters.anthropic_translator import (
     ROUTING_SINK_KEY,
     UntranslatableRequest,
     has_unreadable_document,
-    messages_from_chat,
+    messages_response_format,
     normalize_inline_system,
     openai_usage_record,
     stream_messages_from_chat,
@@ -76,6 +77,7 @@ from serving.adapters.dispatch_watch import (
 )
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
+from serving.adapters.messages_chat import complete_messages_from_chat
 from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
@@ -130,6 +132,7 @@ from serving.protocols.reasoning import (
     parse_reasoning,
 )
 from serving.protocols.request_limits import TooManyValues, messages_limit_problem
+from serving.protocols.structured_output import schema_refusal
 from serving.protocols.text_completions import (
     NOT_A_CHAT_MODEL,
     NotAChatModel,
@@ -178,6 +181,7 @@ from serving.utils.session_identity import consume_session_fields, session_ident
 from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
 from serving.utils.token_utils import (
     optional_token_count,
+    total_usage,
     usage_count,
     with_completion_at_least,
 )
@@ -690,18 +694,12 @@ def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
 
 
 def _prompt_tokens(body: dict[str, Any], adapter) -> int:
-    """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
-
-    The inputs prefill accounting sizes (``prefill_inputs``), plus the
-    structured-output schema in ``output_config.format`` for a native Anthropic
-    adapter, which is forwarded the body as it is. An OpenAI-backed one never
-    sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
-    """
+    """Size the prompt with the schema in the serving adapter's wire format."""
     messages, tools = prefill_inputs(body)
-    output_format = None
     output_config = body.get("output_config")
-    if adapter.native_format != "openai" and isinstance(output_config, dict):
-        output_format = output_config.get("format")
+    output_format = output_config.get("format") if isinstance(output_config, dict) else None
+    if adapter.native_format == "openai":
+        output_format = messages_response_format(body)
     return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
 
 
@@ -874,15 +872,18 @@ class _RoutedMessagesDispatcher:
         )
         try:
             with self._bundle_lease_ctx():
-                oai_resp = await self.router.chat_completion(
-                    self.canonical, oai_messages, **oai_params
+                return await complete_messages_from_chat(
+                    partial(self.router.chat_completion, self.canonical),
+                    oai_messages,
+                    oai_params,
+                    body,
+                    usage_sink,
                 )
         except BaseException as exc:
             exc_routing = getattr(exc, "_routing", None)
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
                 usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
             raise
-        return messages_from_chat(oai_resp, body, usage_sink)
 
     async def stream_messages(
         self,
@@ -914,10 +915,12 @@ def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
     The tools and the tool choice, as the translator sends them to an
     OpenAI-backed route, which is what the nimbus router judges
     (``routing.nimbus.unsupported_locally``): a call the request forces or
-    keeps single is one the process refuses. The structured-output schema is
-    not here: this surface sends an OpenAI-backed route none.
+    keeps single is one the process refuses. Include the translated schema
+    so only an engine supporting it can admit the request.
     """
     asks: dict[str, Any] = {}
+    if response_format := messages_response_format(body):
+        asks["response_format"] = response_format
     if body.get("tools"):
         asks["tools"] = body["tools"]
     choice = body.get("tool_choice")
@@ -1529,14 +1532,11 @@ def _sanitize_for_openai_backend(body: dict[str, Any]) -> list[str]:
     """Strip Anthropic-only fields the OpenAI translator can't represent.
 
     Removes ``cache_control`` from content blocks and pops top-level fields
-    (``thinking``, ``top_k``, ``container``, ``output_config``) that have no
+    (``thinking``, ``top_k``, ``container``) that have no
     OpenAI equivalent. Also detects unsupported ``metadata`` keys beyond
     ``user_id``.
 
-    ``output_config`` is popped *after* :func:`_apply_reasoning_effort` has had
-    its chance at the effort inside it; whatever else the field carried (a
-    structured-output ``format``, say) has no representation here and is
-    reported as dropped rather than vanishing.
+    Keep only the format for the chat translator after reading effort.
 
     Returns sorted list of dropped-field names for warning logging.
     """
@@ -1548,7 +1548,14 @@ def _sanitize_for_openai_backend(body: dict[str, Any]) -> list[str]:
                 if isinstance(block, dict) and "cache_control" in block:
                     block.pop("cache_control")
                     dropped.add("cache_control")
-    for k in ("thinking", "top_k", "container", "output_config"):
+    config = body.pop("output_config", None)
+    if isinstance(config, dict) and "format" in config:
+        body["output_config"] = {"format": config["format"]}
+    if config is not None and (
+        not isinstance(config, dict) or config.keys() - {"format", "effort"}
+    ):
+        dropped.add("output_config")
+    for k in ("thinking", "top_k", "container"):
         if k in body:
             body.pop(k)
             dropped.add(k)
@@ -1968,6 +1975,8 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     if isinstance(tools, list) and tools:
         with contextlib.suppress(TypeError, ValueError):
             tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    if response_format := messages_response_format(request_payload):
+        tool_texts += (json.dumps(response_format, ensure_ascii=False),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
     return estimate_prompt_tokens_bounded(
@@ -2371,6 +2380,7 @@ def _log_failure(
 
 def _finalize_cancelled_message(
     *,
+    completed_usage: dict[str, Any] | None = None,
     sent: bool,
     timed_out: bool,
     adapter,
@@ -2418,18 +2428,26 @@ def _finalize_cancelled_message(
             if pricing_override is not None
             else (effective_pricing(adapter.config) or {})
         )
+        # Completed generations are charged even when the next call was
+        # cancelled before acquiring an upstream slot.
+        estimated = None
         if sent:
             input_tokens = _estimate_request_input_tokens(request_payload)
+            estimated = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": 0,
+                "total_tokens": input_tokens,
+            }
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
             log_metadata["usage_estimated"] = True
+        billed = total_usage([completed_usage, estimated]) if completed_usage else estimated
+        if billed:
+            if completed_usage:
+                usage[OPENAI_USAGE_SINK_KEY] = billed
             spend_ledger.charge(
                 op_store,
                 user_id,
-                {
-                    "prompt_tokens": input_tokens,
-                    "completion_tokens": 0,
-                    "total_tokens": input_tokens,
-                },
+                billed,
                 pricing,
                 api_key_id=metadata.get("api_key_id"),
             )
@@ -3084,7 +3102,9 @@ async def execute_messages(
         prompt_messages, prompt_tools = prefill_inputs(body)
         features = anthropic_features(
             body,
-            prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
+            prompt_tokens=estimate_prefill_tokens(
+                prompt_messages, tools=prompt_tools, response_format=messages_response_format(body)
+            ),
             side_call=_is_tool_safety_check(body),
         )
         try:
@@ -3368,7 +3388,9 @@ async def execute_messages(
         # answer, with no second pass to the user's cloud routes.
         plan_messages, plan_tools = prefill_inputs(body)
         admission_terms = services.dispatch.admission_terms(
-            estimate_prefill_tokens(plan_messages, tools=plan_tools),
+            estimate_prefill_tokens(
+                plan_messages, tools=plan_tools, response_format=messages_response_format(body)
+            ),
             asks=_admission_asks(body),
             required_modalities=message_modalities(body),
             session_id=declared_session.session_id if declared_session is not None else None,
@@ -3400,7 +3422,9 @@ async def execute_messages(
             nimbus = _nimbus_router(services, canonical)
     if nimbus is not None:
         plan_messages, plan_tools = prefill_inputs(body)
-        openai_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
+        openai_plan_tokens = estimate_prefill_tokens(
+            plan_messages, tools=plan_tools, response_format=messages_response_format(body)
+        )
         output_cfg = body.get("output_config")
         native_output_fmt = output_cfg.get("format") if isinstance(output_cfg, dict) else None
         native_plan_tokens = (
@@ -3683,6 +3707,25 @@ async def execute_messages(
                 prompt=body.get("messages") or "",
             )
         return _messages_error(400, unreadable)
+    if adapter.native_format == "openai":
+        config = body.get("output_config")
+        if config is not None and not isinstance(config, dict):
+            _release_messages_bundle_lease()
+            return _messages_error(400, "output_config must be an object")
+        if isinstance(config, dict) and "format" in config:
+            fmt = messages_response_format(body)
+            try:
+                reason = (
+                    await schema_refusal(fmt["json_schema"]["schema"])
+                    if fmt is not None
+                    else "expected type json_schema and an object schema"
+                )
+            except BaseException:
+                _release_messages_bundle_lease()
+                raise
+            if reason:
+                _release_messages_bundle_lease()
+                return _messages_error(400, f"output_config.format: {reason}")
     owns_endpoint_lifecycle = dispatcher is None
     dispatch_target: Any = dispatcher if dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
@@ -3766,7 +3809,7 @@ async def execute_messages(
                 f"[{request_id}] Normalizing {normalized_tool_inputs} non-object "
                 "Anthropic tool_use.input value(s) before OpenAI-backed dispatch"
             )
-        # Before the sanitizer, which pops the `output_config` this reads, and
+        # Before the sanitizer removes the effort this reads, and
         # after the reroute, so the domain check runs against the model that
         # will actually serve the request.
         serving_routes = [adapter]
@@ -4885,7 +4928,8 @@ async def execute_messages(
                 router_dispatched=dispatcher is not None,
             )
             _finalize_cancelled_message(
-                sent=dispatch.sent,
+                sent=request_usage.get("retry_sent", dispatch.sent),
+                completed_usage=request_usage.get(OPENAI_USAGE_SINK_KEY),
                 timed_out=timed_out,
                 adapter=adapter,
                 canonical=canonical,
@@ -4938,6 +4982,8 @@ async def execute_messages(
     if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
         usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
     latency_ms = int((time.time() - start) * 1000)
+    if "structured_output" in request_usage:
+        metadata["structured_output"] = request_usage["structured_output"]
     raw_routing = request_usage.get(ROUTING_SINK_KEY)
     (
         provider,
@@ -4973,6 +5019,15 @@ async def execute_messages(
             op_store=op_store,
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
+        )
+    elif "structured_output" in request_usage and request_usage.get(OPENAI_USAGE_SINK_KEY):
+        # The log store is optional. A generation still consumes quota.
+        spend_ledger.charge(
+            op_store,
+            user_ctx.get("user_id"),
+            request_usage[OPENAI_USAGE_SINK_KEY],
+            served_pricing,
+            api_key_id=metadata.get("api_key_id"),
         )
     if observation_router is not None and not is_synthetic_probe and ctx.shadow is None:
         _record_messages_routewise_observation(
@@ -5104,7 +5159,11 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
         max_chars=COUNT_TOKENS_MAX_CHARS,
         extra_texts=(
             *tool_and_reasoning_texts(oai_messages),
-            *([json.dumps(tools, ensure_ascii=False)] if tools else []),
+            *(
+                json.dumps(value, ensure_ascii=False)
+                for value in (tools, oai_params.get("response_format"))
+                if value
+            ),
         ),
     )
 
