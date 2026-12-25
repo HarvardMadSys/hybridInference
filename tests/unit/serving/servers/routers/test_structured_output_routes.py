@@ -470,16 +470,60 @@ async def test_messages_unusable_schema_is_a_400_before_streaming(
     send.assert_not_called()
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "#/$defs/missing"},
+        {"properties": {"optional": {"$ref": "#/$defs/missing"}}},
+        {"allOf": [True], "$ref": "#/allOf/1"},
+        {"type": "object", "$ref": "#/type"},
+        {"$ref": "#/custom", "custom": {"$ref": "#/$defs/missing"}},
+        {"$ref": "#/custom", "custom": {"properties": None}},
+    ],
+)
+async def test_messages_unresolved_ref_is_a_400_before_dispatch(
+    monkeypatch, anthropic_test_client, anthropic_compat_router, stream, schema
+):
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    send = MagicMock()
+    monkeypatch.setattr(adapter, "stream_messages" if stream else "messages", send)
+    response = await _post_messages(
+        anthropic_test_client,
+        stream=stream,
+        output_config={"format": {"type": "json_schema", "schema": schema}},
+    )
+    assert response.status_code == 400, response.text
+    assert "$ref" in response.json()["error"]["message"]
+    send.assert_not_called()
+
+
+async def test_messages_accepts_recursive_refs_and_ignores_literal_refs():
+    schema = {
+        "$ref": "#/$defs/a~1b",
+        "$defs": {
+            "a/b": {"properties": {"next": {"$ref": "#"}, "end": {"$ref": "#/$defs/ok"}}},
+            "ok": True,
+        },
+        "examples": [{"$ref": "#/$defs/missing"}],
+    }
+    assert await structured_output.schema_refusal(schema) is None
+
+
+@pytest.mark.parametrize("schema", [_MESSAGES_SCHEMA, {"$ref": "#/$defs/missing"}])
 async def test_messages_native_schema_passes_through_without_reasking(
-    monkeypatch, anthropic_test_client
+    monkeypatch, anthropic_test_client, schema
 ):
     from tests.fixtures.anthropic_upstream import record_upstream
 
     upstream = record_upstream(monkeypatch)
-    response = await _post_messages(anthropic_test_client, model="claude-opus-4.7")
+    config = {"format": {"type": "json_schema", "schema": schema}}
+    response = await _post_messages(
+        anthropic_test_client, model="claude-opus-4.7", output_config=config
+    )
     assert response.status_code == 200, response.text
     [sent] = upstream
-    assert sent["json"]["output_config"] == _messages()["output_config"]
+    assert sent["json"]["output_config"] == config
     assert "response_format" not in sent["json"]
 
 

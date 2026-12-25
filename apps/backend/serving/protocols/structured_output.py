@@ -43,6 +43,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import create as create_validator_class
 from referencing import Registry
+from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
 from serving.utils.logging import get_logger
@@ -869,12 +870,37 @@ def _validator(schema_text: str) -> Any | None:
 
 
 @functools.lru_cache(maxsize=128)
-def _valid_schema(text: str) -> bool:
+def _checked_schema_refusal(text: str) -> str | None:
     try:
-        Draft202012Validator.check_schema(json.loads(text), format_checker=None)
+        schema = json.loads(text)
+        Draft202012Validator.check_schema(schema, format_checker=None)
     except (SchemaError, RecursionError, ValueError):
-        return False
-    return True
+        return "invalid JSON Schema (draft 2020-12)"
+
+    # The meta-schema checks the shape of a $ref, not its destination. Use
+    # the same local root as _validator and visit schema positions only:
+    # a $ref in an example or const can be ordinary data.
+    schema.pop("$schema", None)
+    schema.pop("$id", None)
+    resolver = Registry().resolver_with_root(DRAFT202012.create_resource(schema))
+    pending = [schema]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if isinstance(node, bool) or id(node) in seen:
+            continue
+        if not isinstance(node, dict):
+            return "schema $ref must resolve to a local schema"
+        seen.add(id(node))
+        try:
+            # A reference can also point outside standard schema positions.
+            # Follow each target once, even for recursive definitions.
+            if "$ref" in node:
+                pending.append(resolver.lookup(node["$ref"]).contents)
+            pending.extend(DRAFT202012.subresources_of(node))
+        except (Unresolvable, ValueError, TypeError, AttributeError):
+            return "schema $ref must resolve to a local schema"
+    return None
 
 
 async def schema_refusal(schema: dict[str, Any]) -> str | None:
@@ -892,9 +918,7 @@ async def schema_refusal(schema: dict[str, Any]) -> str | None:
         return "schema must be finite JSON"
     if len(text) > MAX_CHECKED_SCHEMA_CHARS:
         return f"schema exceeds {MAX_CHECKED_SCHEMA_CHARS} JSON characters"
-    if not await asyncio.to_thread(_valid_schema, text):
-        return "invalid JSON Schema (draft 2020-12)"
-    return None
+    return await asyncio.to_thread(_checked_schema_refusal, text)
 
 
 def _is_plain_json(content: str) -> bool:
