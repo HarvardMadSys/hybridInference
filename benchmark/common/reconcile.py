@@ -799,15 +799,15 @@ def reconcile_trial(
                     if not cancellation["usage"]:
                         issues["missing_usage"] += 1
                     if chars > 0 and require_upstream_evidence and upstream is not None:
+                        required_frames = max(1, (chars + 7) // 8)
                         if not has_upstream:
                             issues["missing_upstream"] += 1
                         elif is_full_upstream_events and not any(
-                            (_int_or_none(ev.get("frames_sent")) or 0) >= 1
-                            or (_int_or_none(ev.get("first_content_us")) or -1) >= 0
-                            or _int_or_none(ev.get("status")) == 200
+                            (_int_or_none(ev.get("frames_sent")) or 0) >= required_frames
+                            and (_int_or_none(ev.get("first_content_us")) or -1) >= 0
                             for ev in attempts
                         ):
-                            issues["upstream_attempt_status"] += 1
+                            issues["upstream_attempt_frames"] += 1
                     usage = estimate_cancelled_usage(uid, contract, chars)
                 elif cancellation["usage"]:
                     usage = expected_usage
@@ -840,15 +840,15 @@ def reconcile_trial(
                 if not cancellation["usage"]:
                     issues["missing_usage"] += 1
                 if chars > 0 and require_upstream_evidence and upstream is not None:
+                    required_frames = max(1, (chars + 7) // 8)
                     if not has_upstream:
                         issues["missing_upstream"] += 1
                     elif is_full_upstream_events and not any(
-                        (_int_or_none(ev.get("frames_sent")) or 0) >= 1
-                        or (_int_or_none(ev.get("first_content_us")) or -1) >= 0
-                        or _int_or_none(ev.get("status")) == 200
+                        (_int_or_none(ev.get("frames_sent")) or 0) >= required_frames
+                        and (_int_or_none(ev.get("first_content_us")) or -1) >= 0
                         for ev in attempts
                     ):
-                        issues["upstream_attempt_status"] += 1
+                        issues["upstream_attempt_frames"] += 1
                 usage = estimate_cancelled_usage(uid, contract, chars)
             elif cancellation["usage"]:
                 usage = (contract.prompt_tokens, contract.completion_tokens)

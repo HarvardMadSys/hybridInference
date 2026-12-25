@@ -825,6 +825,7 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
             fault_models=faults,
             stream_usage=bool(args.frames),
             single_project=args.single_project,
+            secondary_mock_url=getattr(args, "_mock_secondary_url", None),
             **seed_kwargs,
         )
         if handle is not None:

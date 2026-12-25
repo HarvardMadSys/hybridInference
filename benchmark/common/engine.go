@@ -542,6 +542,10 @@ func (m *mockServer) swapTimings() (map[string]int64, int64) {
 }
 
 func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
+	m.handleCompletionsWithAlias(w, r, "")
+}
+
+func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.Request, defaultAlias string) {
 	tRecv := time.Now()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -559,9 +563,12 @@ func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		model = "bench-upstream"
 	}
 	benchID := extractBracketTag(body, []byte("[bench_id:"))
-	endpointAlias := "primary"
-	if strings.HasPrefix(r.URL.Path, "/secondary/") {
-		endpointAlias = "secondary"
+	endpointAlias := defaultAlias
+	if endpointAlias == "" {
+		endpointAlias = "primary"
+		if strings.HasPrefix(r.URL.Path, "/secondary/") {
+			endpointAlias = "secondary"
+		}
 	}
 	nFrames := m.defaultFrames
 	if parsed, err := strconv.Atoi(extractBracketTag(body, []byte("[frames:"))); err == nil && parsed > 0 {
@@ -747,6 +754,8 @@ func runMock(args []string) error {
 	fs := flag.NewFlagSet("mock", flag.ContinueOnError)
 	addr := fs.String("addr", "127.0.0.1:0", "listen address")
 	addrFile := fs.String("addr-file", "", "bound host:port output file")
+	secondaryAddr := fs.String("secondary-addr", "", "optional second loopback listen address for distinct fallback endpoint_id")
+	secondaryAddrFile := fs.String("secondary-addr-file", "", "optional bound secondary host:port output file")
 	ttftMs := fs.Float64("ttft-ms", 200.0, "simulated TTFT ms")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
 	frames := fs.Int("frames", 400, "frames per stream")
@@ -826,6 +835,36 @@ func runMock(args []string) error {
 		}
 	}
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+	var secSrv *http.Server
+	if *secondaryAddr != "" {
+		secLn, err := net.Listen("tcp", *secondaryAddr)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("listen secondary %s: %w", *secondaryAddr, err)
+		}
+		if *secondaryAddrFile != "" {
+			if err := os.WriteFile(*secondaryAddrFile, []byte(secLn.Addr().String()+"\n"), 0o600); err != nil {
+				_ = secLn.Close()
+				_ = ln.Close()
+				return err
+			}
+		}
+		secMux := http.NewServeMux()
+		secMux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, map[string]string{"status": "ok"}) })
+		secMux.HandleFunc("/v1/models", modelsHandler)
+		secMux.HandleFunc("/models", modelsHandler)
+		secHandler := func(w http.ResponseWriter, r *http.Request) {
+			m.handleCompletionsWithAlias(w, r, "secondary")
+		}
+		secMux.HandleFunc("/v1/chat/completions", secHandler)
+		secMux.HandleFunc("/chat/completions", secHandler)
+		secMux.HandleFunc("/secondary/chat/completions", secHandler)
+		secMux.HandleFunc("/secondary/v1/chat/completions", secHandler)
+		secSrv = &http.Server{Handler: secMux, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+		go func() {
+			_ = secSrv.Serve(secLn)
+		}()
+	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -833,6 +872,9 @@ func runMock(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		if secSrv != nil {
+			_ = secSrv.Shutdown(ctx)
+		}
 	}()
 	if err = srv.Serve(ln); errors.Is(err, http.ErrServerClosed) {
 		return nil

@@ -4064,3 +4064,215 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
     assert rec_post_fail["verdict"]["delivery_pass"] is True
     assert rec_post_fail["verdict"]["accounted"] is False
     assert rec_post_fail["verdict"]["target_pass"] is False
+
+    # --- Incremental convergence regressions (estimated cancel prefix frames, cumulative log drops, fallback secondary port) ---
+    # 1. Estimated cancellation with chars=8 (1 frame) MUST FAIL when Mock only recorded frames_sent=0, first_content_us=-1 (frame-0 write fail)
+    #    and chars=16 (2 frames) MUST FAIL when Mock only sent 1 frame, while frames_sent=2 passes!
+    res_cancel_zero_frames = reconcile_trial(
+        requests=[cancel_req],
+        logs=[cancel_log],
+        samples={
+            **cancel_samples_missing,
+            "writes": {"srv-c1": 550},
+            "request_id_map": {"c-1": ["srv-c1"]},
+        },
+        owners=cancel_owners,
+        before_counters={},
+        after_counters=cancel_after,
+        contract=cancel_contract,
+        upstream=[
+            {
+                "bench_id": "c-1",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "cancelled",
+                "frames_sent": 0,
+                "first_content_us": -1,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "usage_reported": False,
+            }
+        ],
+        drain_state=_clean_drain_state(mock_total_requests=1),
+    )
+    assert res_cancel_zero_frames["accounted"] is False
+    assert res_cancel_zero_frames["issues"]["upstream_attempt_frames"] == 1
+
+    est_p2, est_c2 = estimate_cancelled_usage("c-2", cancel_contract, 16)
+    est_amt2 = cancel_contract.expected_micro_usd(est_p2, est_c2)
+    cancel2_kwargs: dict[str, Any] = {
+        "requests": [{"ID": "c-2", "Account": 0, "Status": 499, "Result": "read", "Finish": 500}],
+        "logs": [
+            {
+                **cancel_log,
+                "request_id": "srv-c2",
+                "client": "c-2",
+                "amount": est_amt2,
+                "prompt_tokens": est_p2,
+                "completion_tokens": est_c2,
+            }
+        ],
+        "samples": {
+            "detail_enabled": True,
+            "charges": {"c-2": [_rich_charge("alice", 8, "proj-a", est_amt2, request_id="srv-c2")]},
+            "writes": {"srv-c2": 550},
+            "request_id_map": {"c-2": ["srv-c2"]},
+            "busy": [],
+            "cancelled": {"c-2": {"status": 499, "estimated": True, "usage": True, "chars": 16}},
+        },
+        "owners": cancel_owners,
+        "before_counters": {},
+        "after_counters": {
+            ("user", "alice", "2026-12-25"): (1, est_amt2),
+            ("key", "8", "2026-12-25"): (1, est_amt2),
+            ("scope", "proj-a", "d:2026-12-25"): (1, est_amt2),
+            ("scope", "proj-a", "m:2026-12"): (1, est_amt2),
+        },
+        "contract": cancel_contract,
+        "drain_state": _clean_drain_state(mock_total_requests=1),
+    }
+    res_cancel2_short = reconcile_trial(
+        **cancel2_kwargs,
+        upstream=[
+            {
+                "bench_id": "c-2",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "cancelled",
+                "frames_sent": 1,
+                "first_content_us": 5000,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "usage_reported": False,
+            }
+        ],
+    )
+    assert res_cancel2_short["accounted"] is False
+    assert res_cancel2_short["issues"]["upstream_attempt_frames"] == 1
+
+    res_cancel2_ok = reconcile_trial(
+        **cancel2_kwargs,
+        upstream=[
+            {
+                "bench_id": "c-2",
+                "endpoint_alias": "primary",
+                "attempt_seq": 1,
+                "status": 200,
+                "outcome": "cancelled",
+                "frames_sent": 2,
+                "first_content_us": 5000,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "usage_reported": False,
+            }
+        ],
+    )
+    assert res_cancel2_ok["accounted"] is True and not res_cancel2_ok["issues"]
+
+    # 2. P2: Cumulative dropped_window / failed_window snapshots from same reset baseline use max (not sum!).
+    rec_drop_once = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry={
+            **_stream_telemetry(wall_sec=3600.0),
+            "log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0},
+        },
+        post_drain_telemetry={
+            "log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0},
+        },
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0],
+    )
+    assert "log_drops=1" in rec_drop_once["verdict"]["reasons"]
+    assert "log_drops=2" not in rec_drop_once["verdict"]["reasons"]
+
+    # 3. Mock secondary loopback listener gives bench-fallback two distinct endpoint_ids and shares counters/events.
+    if shutil.which("go") is not None:
+        from serving.servers.registry import _make_provider_id
+
+        binary = compile_go_engine(tmp_path)
+        p_addr = tmp_path / "m_pri.addr"
+        s_addr = tmp_path / "m_sec.addr"
+        m_proc = subprocess.Popen(
+            [
+                str(binary),
+                "mock",
+                "--addr",
+                "127.0.0.1:0",
+                "--addr-file",
+                str(p_addr),
+                "--secondary-addr",
+                "127.0.0.1:0",
+                "--secondary-addr-file",
+                str(s_addr),
+                "--ttft-ms",
+                "5",
+                "--frame-interval-ms",
+                "5",
+                "--frames",
+                "2",
+                "--expected-model",
+                "bench-upstream",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while (
+                not p_addr.exists()
+                or not p_addr.read_text(encoding="utf-8").strip()
+                or not s_addr.exists()
+                or not s_addr.read_text(encoding="utf-8").strip()
+            ):
+                assert m_proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            pri_url = f"http://{p_addr.read_text(encoding='utf-8').strip()}"
+            sec_url = f"http://{s_addr.read_text(encoding='utf-8').strip()}"
+            assert pri_url != sec_url
+            assert _make_provider_id(
+                "bench-fallback", "openai_compat", pri_url
+            ) != _make_provider_id("bench-fallback", "openai_compat", sec_url)
+            # Hit primary with fault-fallback-0 (503) then secondary (200) -> 2 attempts in shared mock events!
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                _http_json(
+                    f"{pri_url}/v1/chat/completions",
+                    method="POST",
+                    body={
+                        "model": "bench-primary",
+                        "stream": False,
+                        "messages": [
+                            {"role": "user", "content": "[bench_id:fault-fallback-0] test"}
+                        ],
+                    },
+                )
+            assert exc_info.value.code == 503
+            sec_resp = _http_json(
+                f"{sec_url}/v1/chat/completions",
+                method="POST",
+                body={
+                    "model": "bench-secondary",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "[bench_id:fault-fallback-0] test"}],
+                },
+            )
+            assert sec_resp["choices"][0]["message"]["content"] == "[000000]"
+            drained_fb = _http_json(f"{pri_url}/__mock__/drain")
+            assert drained_fb["total_requests"] == 2
+            assert [
+                (e["endpoint_alias"], e["status"], e["attempt_seq"]) for e in drained_fb["events"]
+            ] == [
+                ("primary", 503, 1),
+                ("secondary", 200, 2),
+            ]
+        finally:
+            m_proc.terminate()
+            m_proc.wait(timeout=5)

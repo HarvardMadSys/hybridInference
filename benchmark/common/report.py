@@ -542,8 +542,10 @@ def _evaluate_streaming_verdict(
     )
     post_log_drops = int(post_lq.get("dropped_window", 0))
     post_log_failed = int(post_lq.get("failed_window", 0))
-    total_log_drops = log_drops + post_log_drops
-    total_log_failed = log_failed + post_log_failed
+    # Both window and post-drain telemetry measure dropped_window / failed_window
+    # cumulatively from the same /__bench__/reset baseline, so take max (never sum).
+    total_log_drops = max(log_drops, post_log_drops)
+    total_log_failed = max(log_failed, post_log_failed)
 
     ratio = 0.98 if check_mode == "acceptance" else 0.95
     if conc > 0 and avg_active < conc * ratio:
@@ -941,8 +943,9 @@ def build_throughput_trial_record(
     log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
     post_gw = raw_report.get("post_drain_gateway") or {}
     post_lq = post_gw.get("log_queue") if isinstance(post_gw.get("log_queue"), dict) else {}
-    total_log_drops = log_drops + int(post_lq.get("dropped_window", 0))
-    total_log_failed = log_failed + int(post_lq.get("failed_window", 0))
+    # Both window and post-drain snapshots are cumulative from /__bench__/reset; take max.
+    total_log_drops = max(log_drops, int(post_lq.get("dropped_window", 0)))
+    total_log_failed = max(log_failed, int(post_lq.get("failed_window", 0)))
     log_health_ok = (total_log_drops == 0) and (total_log_failed == 0)
 
     if raw_report.get("drain_error"):
