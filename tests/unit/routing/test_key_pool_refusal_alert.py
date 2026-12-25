@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
@@ -177,12 +178,13 @@ def _router(kind: str, first: BaseAdapter, second: BaseAdapter) -> FixedRouter |
 
 async def _ask(router: FixedRouter | RouteWiseRouter, *, stream: bool) -> str:
     """Send one free user's request and return the content of its answer."""
+    options = RoutingRequestOptions(caller_role="free")
     with req_ctx.push(user_role="free"):
         if not stream:
-            response = await router.chat_completion(MODEL, _MESSAGES)
+            response = await router.chat_completion(MODEL, _MESSAGES, routing_options=options)
             return response["choices"][0]["message"]["content"]
         content = ""
-        async for chunk in router.stream_chat_completion(MODEL, _MESSAGES):
+        async for chunk in router.stream_chat_completion(MODEL, _MESSAGES, routing_options=options):
             for choice in chunk.get("choices") or [] if isinstance(chunk, dict) else []:
                 content += (choice.get("delta") or {}).get("content") or ""
         return content

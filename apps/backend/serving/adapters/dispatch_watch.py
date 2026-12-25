@@ -60,6 +60,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.adapters import attempt_context
 from serving.config.app_config import config_value
 from serving.stream import StreamText
 from serving.utils import context as req_ctx
@@ -314,7 +315,12 @@ class DispatchRecord:
             return
         self._attempts.pop(key, None)
         self._attempts[key] = _AttemptState(self._clock())
-        provider = req_ctx.get().get(req_ctx.PROVIDER)
+        provider = attempt_context.resolve_attempt_field(
+            "provider",
+            lambda: req_ctx.get().get(req_ctx.PROVIDER),
+        )
+        if not isinstance(provider, str) or provider in ("", req_ctx.ROUTER_PROVIDER_SENTINEL):
+            provider = req_ctx.get().get(req_ctx.PROVIDER)
         if isinstance(provider, str) and provider not in ("", req_ctx.ROUTER_PROVIDER_SENTINEL):
             self.provider = provider
 
@@ -474,8 +480,21 @@ def _attempt() -> object:
     return None if task is None else weakref.ref(task)
 
 
+_ATTEMPT_FIELD_BY_KEY = {
+    req_ctx.UPSTREAM_DISPATCH_WATCH: "dispatch_watch",
+    req_ctx.UPSTREAM_ENGINE_HOLD: "engine_hold",
+}
+
+
 def _tell(hook: str, *args: Any, key: str = req_ctx.UPSTREAM_DISPATCH_WATCH) -> None:
-    target = req_ctx.get().get(key)
+    field_name = _ATTEMPT_FIELD_BY_KEY.get(key)
+    if field_name is not None:
+        target = attempt_context.resolve_attempt_field(
+            field_name,
+            lambda: req_ctx.get().get(key),
+        )
+    else:
+        target = req_ctx.get().get(key)
     if target is None:
         return
     try:

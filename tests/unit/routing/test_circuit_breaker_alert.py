@@ -102,17 +102,21 @@ async def test_circuit_open_alert_survives_breaker_gc(monkeypatch):
 
 
 def test_caller_str_prefers_name_and_pins_id():
-    """``_caller_str`` reads identity from the request context."""
+    """``req_ctx.caller_label`` formats identity and ``_caller_str`` normalizes labels."""
     from serving.utils import context as req_ctx
 
     with req_ctx.push(user_id="01ABC", user_name="alice"):
-        assert _caller_str() == "alice (01ABC)"
+        assert req_ctx.caller_label() == "alice (01ABC)"
+        assert _caller_str(req_ctx.caller_label()) == "alice (01ABC)"
     with req_ctx.push(user_id="01ABC"):
-        assert _caller_str() == "01ABC"
+        assert req_ctx.caller_label() == "01ABC"
+        assert _caller_str(req_ctx.caller_label()) == "01ABC"
     with req_ctx.push(user_name="alice"):
-        assert _caller_str() == "alice"
+        assert req_ctx.caller_label() == "alice"
+        assert _caller_str(req_ctx.caller_label()) == "alice"
     # No identity in context (e.g. background task) → nobody to name.
-    assert _caller_str() is None
+    assert req_ctx.caller_label() is None
+    assert _caller_str(None) is None
 
 
 def test_caller_str_collapses_whitespace_in_display_name():
@@ -120,9 +124,10 @@ def test_caller_str_collapses_whitespace_in_display_name():
     from serving.utils import context as req_ctx
 
     with req_ctx.push(user_id="01ABC", user_name="ev il\nname\t!"):
-        rendered = _caller_str()
+        rendered = req_ctx.caller_label()
     assert rendered == "ev il name ! (01ABC)"
     assert "\n" not in rendered
+    assert _caller_str("ev il\nname\t! (01ABC)") == "ev il name ! (01ABC)"
 
 
 def test_affected_callers_are_escaped_in_the_rendered_alert():

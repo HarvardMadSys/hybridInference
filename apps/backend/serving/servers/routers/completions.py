@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import time
@@ -217,6 +218,20 @@ async def _should_force_chat_completions_streaming(
         return await runtime_settings.get_bool("force_chat_completions_streaming")
     except KeyError:
         return False
+
+
+def _accepts_routing_options(router: Any) -> bool:
+    """Return whether *router* declares an explicit ``routing_options`` parameter."""
+    for method_name in ("chat_completion", "stream_chat_completion"):
+        method = getattr(router, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            if "routing_options" in inspect.signature(method).parameters:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _answered_by_admission(route: Any) -> bool:
@@ -1952,8 +1967,11 @@ async def _execute_chat_bound(
             reference_router.require_reference_pricing(model, endpoint_scope)
     caller_role_for_gate = (user_ctx or {}).get("role") or "free"
     model_role_exempt = bool(is_model_reserved_for(route_model, user_ctx))
+    req_ctx_values = req_ctx.get()
     # A composed router delegates to gated leaves without exposing their gate.
-    # Keep the caller's verified role and reservation on the routing options.
+    # Keep the caller's verified role, identity, and reservation on the routing
+    # options; legacy custom strategies without an explicit ``routing_options``
+    # parameter still receive only upstream params when unpinned.
     routing_options = (
         RoutingRequestOptions(
             pin_provider=pin_provider,
@@ -1963,6 +1981,10 @@ async def _execute_chat_bound(
             batch=lab_routes,
             caller_role=caller_role_for_gate,
             model_role_exempt=model_role_exempt,
+            affinity_key=req_ctx_values.get("affinity_key") or None,
+            caller_id=req_ctx.caller(),
+            caller_label=req_ctx.caller_label(),
+            bundle_lease=execution.lease or req_ctx.get_bundle_lease(),
         )
         if (
             pin_provider
@@ -1972,7 +1994,9 @@ async def _execute_chat_bound(
             or text is not None
             or model_role_exempt
             or bound_bundle is not None
+            or ctx.shadow is not None
             or getattr(active_router, "dispatch_gate", None) is not None
+            or _accepts_routing_options(active_router)
         )
         else None
     )

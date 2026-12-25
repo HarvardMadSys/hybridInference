@@ -18,6 +18,7 @@ import pytest
 from routing.engine_wait import FirstTokenWatch
 from routing.offload import OFFLOAD_ENGINE_WAIT, OffloadPolicy
 from routing.routers import FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import (
@@ -26,7 +27,6 @@ from serving.adapters.upstream_limiter import (
     upstream_slot,
 )
 from serving.http import AsyncHTTPClient
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -80,7 +80,7 @@ class _Engine(BaseAdapter):
         self.calls += 1
         # Every attempt is pushed the router's dispatch report; the first-token
         # watch, when the attempt has one, rides on it.
-        report = req_ctx.get().get(req_ctx.UPSTREAM_DISPATCH_WATCH)
+        report = attempt_context.get_attempt_state().dispatch_watch
         self.watches.append(report.watch)
 
     async def _first_token(self) -> None:

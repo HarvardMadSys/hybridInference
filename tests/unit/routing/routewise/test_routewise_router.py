@@ -2547,18 +2547,18 @@ class TestUpstreamPriorityIsNotPublished:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ("chat", "stream"))
     async def test_dispatch_publishes_no_priority(self, operation):
-        from serving.utils import context as req_ctx
+        from serving.adapters import attempt_context
 
         seen: list[Any] = []
         adapter = _make_adapter(provider="sglang", endpoint_id="test-model:local-8003")
         adapter.reports_leg_outcomes = False
 
         async def _chat(messages, **params):
-            seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+            seen.append(attempt_context.get_attempt_state().priority)
             return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
 
         async def _stream(messages, **params):
-            seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+            seen.append(attempt_context.get_attempt_state().priority)
             yield {"choices": [{"delta": {"content": "ok"}}]}
 
         adapter.chat_completion = _chat
@@ -2856,7 +2856,6 @@ class TestRetiredPrefixCacheCostAdjustment:
     async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
         from routing.protocols import RoutingRequestOptions
         from routing.strategies import build_router
-        from serving.utils import context as req_ctx
 
         cheap = _make_adapter(
             prompt_price="0.30",
@@ -2896,43 +2895,44 @@ class TestRetiredPrefixCacheCostAdjustment:
             router._latency_profiles["test-model:dear"].record(now, 100.0)
 
         long_prefix = [{"role": "user", "content": "中文测试前缀内容 " * 600}]
-        with req_ctx.push(affinity_key="user-1"):
-            # Turn 1 explicitly runs on the dearer endpoint and records its
-            # success, which under the removed prefix-cache estimator warmed
-            # ``dear`` and discounted its Turn 2 effective cost to $0.
-            first = await router.chat_completion(
-                "test-model",
-                long_prefix,
-                routing_options=RoutingRequestOptions(
-                    preferred_endpoint_id="test-model:dear",
-                    require_target=True,
-                ),
-                session_id="sess-1",
+        # Turn 1 explicitly runs on the dearer endpoint and records its
+        # success, which under the removed prefix-cache estimator warmed
+        # ``dear`` and discounted its Turn 2 effective cost to $0.
+        first = await router.chat_completion(
+            "test-model",
+            long_prefix,
+            routing_options=RoutingRequestOptions(
+                preferred_endpoint_id="test-model:dear",
+                require_target=True,
+                affinity_key="user-1",
+            ),
+            session_id="sess-1",
+            request_id="req-1",
+        )
+        assert first["_routing"]["routewise"]["selected_endpoint"] == "test-model:dear"
+        router.record_observation(
+            RoutingObservation(
+                model_id="test-model",
+                endpoint_id="test-model:dear",
+                ttft_ms=100.0,
+                total_latency_ms=200.0,
+                token_count=100,
+                prompt_tokens=3000,
+                completion_tokens=100,
+                success=True,
                 request_id="req-1",
             )
-            assert first["_routing"]["routewise"]["selected_endpoint"] == "test-model:dear"
-            router.record_observation(
-                RoutingObservation(
-                    model_id="test-model",
-                    endpoint_id="test-model:dear",
-                    ttft_ms=100.0,
-                    total_latency_ms=200.0,
-                    token_count=100,
-                    prompt_tokens=3000,
-                    completion_tokens=100,
-                    success=True,
-                    request_id="req-1",
-                )
-            )
-            # Turn 2 lets the LP choose freely: even though dear's cached rate
-            # ($0.36/M) exceeds cheap's cold rate ($0.30/M), the removed estimator
-            # misrouted here; cold pricing must keep selecting cheap.
-            second = await router.chat_completion(
-                "test-model",
-                [*long_prefix, {"role": "user", "content": "追问一句"}],
-                session_id="sess-1",
-                request_id="req-2",
-            )
+        )
+        # Turn 2 lets the LP choose freely: even though dear's cached rate
+        # ($0.36/M) exceeds cheap's cold rate ($0.30/M), the removed estimator
+        # misrouted here; cold pricing must keep selecting cheap.
+        second = await router.chat_completion(
+            "test-model",
+            [*long_prefix, {"role": "user", "content": "追问一句"}],
+            routing_options=RoutingRequestOptions(affinity_key="user-1"),
+            session_id="sess-1",
+            request_id="req-2",
+        )
 
         meta = second["_routing"]["routewise"]
         assert meta["selected_endpoint"] == "test-model:cheap"

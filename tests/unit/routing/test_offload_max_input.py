@@ -19,13 +19,13 @@ import pytest
 
 from routing.offload import OFFLOAD_LAST_RESORT, OffloadPolicy
 from routing.routers import AllCircuitsOpenError, FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
     upstream_slot,
 )
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -76,10 +76,18 @@ class _Route(BaseAdapter):
 
     def _record(self) -> None:
         self.calls += 1
-        ctx = req_ctx.get()
-        self.deadlines.append(ctx.get(req_ctx.UPSTREAM_QUEUE_DEADLINE, UNSET))
+        state = attempt_context.get_attempt_state()
+        self.deadlines.append(
+            state.queue_deadline
+            if attempt_context.is_attempt_field_set("queue_deadline")
+            else UNSET
+        )
         # The router's dispatch report; the first-token watch rides on it.
-        report = ctx.get(req_ctx.UPSTREAM_DISPATCH_WATCH, UNSET)
+        report = (
+            state.dispatch_watch
+            if attempt_context.is_attempt_field_set("dispatch_watch")
+            else UNSET
+        )
         self.watches.append(report if report is UNSET else report.watch)
 
     async def chat_completion(

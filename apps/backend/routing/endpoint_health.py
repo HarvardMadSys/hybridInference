@@ -30,7 +30,6 @@ from serving.exceptions import (
     UpstreamStreamIdleError,
     operator_safe_error,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 # Keep the established logger namespace during this behavior-preserving
@@ -543,33 +542,25 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
-def _caller_key() -> str | None:
-    """An opaque, stable name for the caller behind the current request.
+def _caller_key(caller_id: str | None = None) -> str | None:
+    """An opaque, stable name for the caller behind one request.
 
     The caller is the account, not the key it presented, because one account may
-    hold many keys (``req_ctx.caller``). Hashed and cut short here: enough to
-    tell callers apart in a log line and count them (``client_error_burst``),
-    and in the breaker (``counts_caller_failure``), without naming the account.
+    hold many keys. Hashed and cut short here: enough to tell callers apart in a
+    log line and count them (``client_error_burst``), and in the breaker
+    (``counts_caller_failure``), without naming the account.
     """
-    caller = req_ctx.caller()
-    if caller is None:
+    if not caller_id:
         return None
-    return hashlib.sha256(caller.encode()).hexdigest()[:12]
+    return hashlib.sha256(caller_id.encode()).hexdigest()[:12]
 
 
-def _caller_str() -> str | None:
-    """Identify the user behind the current request, for the affected-caller list."""
-    ctx = req_ctx.get()
-    user_id = ctx.get("user_id")
-    raw_name = ctx.get("user_name")
-    user_name = " ".join(str(raw_name).split()) if raw_name else None
-    if user_id and user_name:
-        return f"{user_name} ({user_id})"
-    if user_id:
-        return str(user_id)
-    if user_name:
-        return user_name
-    return None
+def _caller_str(caller_label: str | None = None) -> str | None:
+    """Normalize a caller display label for the affected-caller list."""
+    if not caller_label:
+        return None
+    normalized = " ".join(str(caller_label).split())
+    return normalized or None
 
 
 class _ProviderHealth:
@@ -1523,9 +1514,14 @@ class EndpointHealthRegistry:
         if circuit is not None:
             circuit.end_dispatch(claim.probe_token)
 
-    def record_success(self, endpoint_id: str) -> None:
+    def record_success(
+        self,
+        endpoint_id: str,
+        *,
+        caller_id: str | None = None,
+    ) -> None:
         """Record a successful endpoint request."""
-        caller = _caller_key()
+        caller = _caller_key(caller_id)
         with self._lock:
             self.ensure(endpoint_id)
             auth_run_ended = self._health[endpoint_id].record(True)
@@ -1549,6 +1545,8 @@ class EndpointHealthRegistry:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         """Record a failed endpoint request, unless it is not the endpoint's failure.
 
@@ -1582,7 +1580,7 @@ class EndpointHealthRegistry:
                     "detail": _detail_str(detail),
                     # Whose request it was, opaquely: the burst rule counts
                     # distinct callers by it.
-                    "caller": _caller_key(),
+                    "caller": _caller_key(caller_id),
                 },
             )
             return
@@ -1593,7 +1591,7 @@ class EndpointHealthRegistry:
         if detail is None and exc is not None:
             detail = operator_safe_error(exc)
         safe_detail = _detail_str(detail)
-        caller = _caller_key()
+        caller = _caller_key(caller_id)
         with self._lock:
             self.ensure(endpoint_id)
             circuit = self._circuits[endpoint_id]
@@ -1617,7 +1615,7 @@ class EndpointHealthRegistry:
                     availability=availability,
                     reason=_reason_str(reason),
                     detail=safe_detail,
-                    caller=_caller_str(),
+                    caller=_caller_str(caller_label),
                     alone=alone,
                 )
                 consecutive = circuit.consecutive_failures

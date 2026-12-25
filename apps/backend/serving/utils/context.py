@@ -8,13 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 _ctx: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
-# Separate ContextVar for the active request's ``_BundleLease`` so per-step
-# stream wrapping never touches or resets ``_ctx`` (which inner router
-# generators populate with ``UPSTREAM_ADMISSION``, ``UPSTREAM_DISPATCH_WATCH``,
-# and related dispatch keys across yields).
-_bundle_lease: ContextVar[Any | None] = ContextVar("routing_bundle_lease", default=None)
 
 # req_ctx key tagging the kind of gateway-generated, client-driven error a request
 # failed with. Surfaced onto the request log record by RequestLogMiddleware so alert
@@ -174,11 +170,15 @@ UPSTREAM_SEND_VALIDATOR = "upstream_send_validator"
 
 def validate_upstream_send(adapter: Any, *, api_key: str | None = None) -> None:
     """Re-verify outbound dispatch security and selected credential right before HTTP send."""
+    from serving.adapters import attempt_context
+
+    attempt_validator = attempt_context.get_attempt_state().send_validator
+    attempt_context.validate_upstream_send(adapter, api_key=api_key)
     ctx = _ctx.get()
     if not ctx:
         return
     validator = ctx.get(UPSTREAM_SEND_VALIDATOR)
-    if callable(validator):
+    if callable(validator) and validator is not attempt_validator:
         validator(adapter, api_key)
 
 
@@ -279,6 +279,21 @@ def caller() -> str | None:
     return ctx.get("affinity_key") or None
 
 
+def caller_label() -> str | None:
+    """Identify the user behind the current request, for affected-caller reporting."""
+    ctx = get()
+    user_id = ctx.get("user_id")
+    raw_name = ctx.get("user_name")
+    user_name = " ".join(str(raw_name).split()) if raw_name else None
+    if user_id and user_name:
+        return f"{user_name} ({user_id})"
+    if user_id:
+        return str(user_id)
+    if user_name:
+        return user_name
+    return None
+
+
 def set(values: dict[str, Any]) -> None:
     """Set the request-scoped context to the given dict."""
     _ctx.set(values)
@@ -306,24 +321,16 @@ def push(**values: Any) -> Iterator[None]:
 
 def get_bundle_lease() -> Any | None:
     """Return the active request's bound ``_BundleLease``, if any."""
-    return _bundle_lease.get()
+    from serving.adapters import attempt_context
+
+    return attempt_context.get_bundle_lease()
 
 
-@contextmanager
-def push_bundle_lease(lease: Any | None, *, bind_task: bool = True) -> Iterator[None]:
+def push_bundle_lease(lease: Any | None, *, bind_task: bool = True) -> AbstractContextManager[None]:
     """Bind *lease* into its own ContextVar without touching ``req_ctx``."""
-    if lease is None:
-        yield
-        return
-    if bind_task:
-        bind = getattr(lease, "bind_current_task", None)
-        if callable(bind):
-            bind()
-    token = _bundle_lease.set(lease)
-    try:
-        yield
-    finally:
-        _bundle_lease.reset(token)
+    from serving.adapters import attempt_context
+
+    return attempt_context.push_bundle_lease(lease, bind_task=bind_task)
 
 
 def reset_request_scope(**seed: Any) -> None:
@@ -402,6 +409,8 @@ __all__ = [
     "REQUEST_SCOPED_KEYS",
     "ROUTER_PROVIDER_SENTINEL",
     "USER_ROLE",
+    "caller",
+    "caller_label",
     "get",
     "get_bundle_lease",
     "mark_model_not_found",
