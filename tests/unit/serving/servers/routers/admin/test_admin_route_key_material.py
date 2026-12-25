@@ -41,15 +41,27 @@ class Store:
         self.rows = rows or {}
         self.fail = set(fail)
 
+    async def list_provider_env_key_min_roles(self, provider):
+        return {}
+
+    async def list_provider_key_min_roles(self, provider):
+        return {}
+
     async def list_disabled_provider_env_key_hashes(self, provider):
         if "disabled" in self.fail:
             raise RuntimeError("disabled list down")
         return self.disabled
 
-    async def list_provider_keys_full(self, provider):
+    async def list_provider_keys_full(self, provider, *, exclude_ids=None):
         if "db" in self.fail:
             raise RuntimeError("keys table down")
         return list(self.db_keys)
+
+    async def list_all_provider_route_configs(self):
+        return []
+
+    async def list_all_provider_route_candidates(self):
+        return []
 
     async def get_provider_key_full(self, key_id):
         return self.rows.get(key_id)

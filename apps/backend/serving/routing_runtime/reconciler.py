@@ -57,7 +57,6 @@ from .snapshot import (
     RoutingModelSnapshot,
     SnapshotStamp,
     _read_scope,
-    has_async_store_method,
     model_required_role_setting_key,
 )
 
@@ -119,8 +118,6 @@ class RoutingReconciler:
         bound_db_key_ids: frozenset[str],
     ) -> None:
         """Cache global DB key bindings for one ``(epoch, @providers revision)`` pair."""
-        if epoch in ("", "in-memory", "local"):
-            return
         with self._bound_db_keys_lock:
             self._bound_db_keys_cache = (epoch, int(provider_revision), frozenset(bound_db_key_ids))
 
@@ -162,6 +159,16 @@ class RoutingReconciler:
             return self._alias_to_catalog[model_id]
         return self.live_table.canonical_model_id(model_id)
 
+    @staticmethod
+    def _connected_store(config_store: Any | None) -> Any:
+        """Return the configuration store whose connections routing is read on."""
+        store = config_store if config_store is not None else app_config.attached_store()
+        if store is None:
+            raise RoutingUnavailableError(
+                "Configuration storage is unavailable: the database is not connected."
+            )
+        return store
+
     async def read_snapshot(
         self,
         model_id: str,
@@ -169,33 +176,26 @@ class RoutingReconciler:
         config_store: Any | None = None,
         op_store: Any | None = None,
     ) -> RoutingModelSnapshot:
-        """Read a detached ``RoutingModelSnapshot`` (using ``REPEATABLE READ`` when DB-backed)."""
+        """Read a detached ``RoutingModelSnapshot`` in one ``REPEATABLE READ`` transaction."""
         canonical_id = self.canonical_model_id(model_id)
-        store = config_store if config_store is not None else app_config.attached_store()
         operational = (
             op_store if op_store is not None else getattr(self.services, "operational_store", None)
         )
         if operational is None:
             raise RoutingUnavailableError("Operational store is not configured")
-        if store is not None and callable(getattr(store, "connection", None)):
-            snap = await RoutingModelSnapshot.read(
-                store,
-                operational,
-                canonical_id,
-                cached_bound_db_keys=self.get_cached_bound_db_keys(),
-            )
-            if snap.bound_db_key_ids is not None:
-                self.cache_bound_db_keys(
-                    snap.stamp.epoch,
-                    snap.stamp.provider_revision,
-                    snap.bound_db_key_ids,
-                )
-            return snap
-        return await RoutingModelSnapshot.from_op_store(
+        snap = await RoutingModelSnapshot.read(
+            self._connected_store(config_store),
             operational,
             canonical_id,
-            version=revisions.SourceVersion("in-memory", 0),
+            cached_bound_db_keys=self.get_cached_bound_db_keys(),
         )
+        if snap.bound_db_key_ids is not None:
+            self.cache_bound_db_keys(
+                snap.stamp.epoch,
+                snap.stamp.provider_revision,
+                snap.bound_db_key_ids,
+            )
+        return snap
 
     async def check_stamp_fresh(
         self,
@@ -207,25 +207,7 @@ class RoutingReconciler:
         expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
         """Return ``(is_fresh, epoch_changed)`` against PostgreSQL right before publishing."""
-        operational = (
-            op_store if op_store is not None else getattr(self.services, "operational_store", None)
-        )
-        if built_stamp.epoch == "in-memory":
-            if (
-                expected_bound_db_key_ids is not None
-                and operational is not None
-                and has_async_store_method(operational, "list_all_provider_route_configs")
-                and has_async_store_method(operational, "list_all_provider_route_candidates")
-            ):
-                current_bound = frozenset(
-                    await dynamic_keys._list_route_bound_db_key_ids(operational)
-                )
-                if current_bound != expected_bound_db_key_ids:
-                    return False, False
-            return True, False
-        store = config_store if config_store is not None else app_config.attached_store()
-        if store is None or not callable(getattr(store, "connection", None)):
-            return True, False
+        store = self._connected_store(config_store)
         async with (
             store.connection() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
@@ -458,40 +440,28 @@ class RoutingReconciler:
         if operational is None:
             raise RoutingUnavailableError("Operational store is not configured")
         prov_fence_mark = self.security_gate.provider_fence_mark()
-        store = config_store if config_store is not None else app_config.attached_store()
-        if store is not None and callable(getattr(store, "connection", None)):
-            async with (
-                store.connection() as conn,
-                conn.transaction(isolation="repeatable_read", readonly=True),
-            ):
-                version, _ = await revisions.read_version(conn, "routing")
-                if version is None:
-                    raise RoutingUnavailableError("Missing routing revision")
-                scope_dict = await _read_scope(conn, PROVIDERS_SCOPE)
-                bound_op = operational.on_connection(conn)
-                raw_disabled = await bound_op.list_disabled_providers()
-            disabled_set = frozenset(
-                str(item["provider"] if isinstance(item, Mapping) else item)
-                for item in raw_disabled
-                if str(item["provider"] if isinstance(item, Mapping) else item)
-            )
-            self.security_gate.commit_disabled_providers(
-                disabled_set,
-                epoch=version.epoch,
-                provider_revision=scope_dict.get(PROVIDERS_SCOPE, 0),
-                read_fence_mark=prov_fence_mark,
-            )
-        else:
-            raw_disabled = await operational.list_disabled_providers()
-            disabled_set = frozenset(
-                str(item["provider"] if isinstance(item, Mapping) else item)
-                for item in raw_disabled
-                if str(item["provider"] if isinstance(item, Mapping) else item)
-            )
-            self.security_gate.commit_disabled_providers(
-                disabled_set,
-                read_fence_mark=prov_fence_mark,
-            )
+        store = self._connected_store(config_store)
+        async with (
+            store.connection() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            version, _ = await revisions.read_version(conn, "routing")
+            if version is None:
+                raise RoutingUnavailableError("Missing routing revision")
+            scope_dict = await _read_scope(conn, PROVIDERS_SCOPE)
+            bound_op = operational.on_connection(conn)
+            raw_disabled = await bound_op.list_disabled_providers()
+        disabled_set = frozenset(
+            str(item["provider"] if isinstance(item, Mapping) else item)
+            for item in raw_disabled
+            if str(item["provider"] if isinstance(item, Mapping) else item)
+        )
+        self.security_gate.commit_disabled_providers(
+            disabled_set,
+            epoch=version.epoch,
+            provider_revision=scope_dict.get(PROVIDERS_SCOPE, 0),
+            read_fence_mark=prov_fence_mark,
+        )
         disabled_res = getattr(self.services, "disabled_provider_resolver", None)
         if disabled_res is not None and hasattr(disabled_res, "_disabled"):
             disabled_res._disabled = set(self.security_gate.disabled_providers)
@@ -676,7 +646,6 @@ class RoutingReconciler:
         )
         if (
             operational is not None
-            and has_async_store_method(operational, "get_setting")
             and await operational.get_setting(model_required_role_setting_key(canonical_id))
             is not None
         ):

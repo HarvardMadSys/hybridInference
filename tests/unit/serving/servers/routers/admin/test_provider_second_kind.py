@@ -17,7 +17,7 @@ import pytest
 
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
-from serving.config import provider_names
+from serving.config import app_config, provider_names
 from serving.observability import alert_rules
 from serving.observability.alert_config import ProviderHourlySpend
 from serving.routing_runtime import provider_specs, specs
@@ -31,6 +31,7 @@ from serving.servers.routers.admin import (
     provider_routes,
     providers,
 )
+from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.application_documents import seed_models
 
 PLAN_URL = "https://plan.acme.example/v1"
@@ -96,6 +97,8 @@ def services(tmp_path, monkeypatch):
 
 def _store(**methods):
     empty = {
+        "list_all_provider_route_candidates": [],
+        "list_all_provider_route_configs": [],
         "list_provider_definitions": [],
         "list_provider_keys": [],
         "list_provider_keys_full": [],
@@ -157,10 +160,12 @@ async def test_a_route_edit_keeps_the_kind_whichever_name_it_sends(services, mon
     monkeypatch.setattr(
         provider_routes, "_validate_base_url", AsyncMock(side_effect=lambda base_url: base_url)
     )
+    store = _store()
+    monkeypatch.setattr(app_config, "attached_store", lambda: RoutingConfigStore(store))
 
     context = await provider_routes._prepare_update_context_from_payload(
         services,
-        _store(),
+        store,
         model_route_path=f"{MODEL}/{MODEL}:acme_plan-api",
         payload=UpdateProviderRouteRequest(
             upstream_provider=name, base_url=PLAN_URL, provider_model_id="acme-chat-v2"

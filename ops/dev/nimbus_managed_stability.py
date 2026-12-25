@@ -19,6 +19,7 @@ import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import aiohttp
 import zmq
@@ -166,11 +167,36 @@ async def rolling(client, doc, pub, cloud):
     print(f"PASS rolling upgrade: PID {pid}, cache retained, 3 completed streams", flush=True)
 
 
+class SettingsOnlyDatabase:
+    """Both stores and their connection, for a routing snapshot of nothing but settings."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.get_model_visibility_override = AsyncMock(return_value=None)
+
+    @asynccontextmanager
+    async def connection(self, **_options):
+        yield self
+
+    transaction = connection
+
+    def on_connection(self, _conn):
+        return self
+
+    async def fetchrow(self, _sql, _source):
+        return {"epoch": "stability", "revision": 1, "contracts": {}}
+
+    async def fetch(self, sql, _keys):
+        return self.settings if "site_settings" in sql else []
+
+    def __getattr__(self, name):
+        if not name.startswith("list_"):
+            raise AttributeError(name)
+        return AsyncMock(return_value=[])
+
+
 async def inline_switch(client, url, cloud):
     """Exercise the actual model reconciler against a warm SGLang lease server."""
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
     from routing.model_router_registry import ModelRouterRegistry
     from serving.config import nimbus_routes
     from serving.servers.deps import AppServices
@@ -202,15 +228,15 @@ async def inline_switch(client, url, cloud):
                 "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
                 "cloud_max_input_tokens": 128,
             }
-            store = SimpleNamespace(
-                list_settings=AsyncMock(
-                    return_value=[
-                        {"key": f"model_router_strategy:{MODEL}", "value": "fixed"},
-                        {"key": nimbus_routes.SETTING_KEY, "value": json.dumps({MODEL: model})},
-                    ]
-                ),
+            store = SettingsOnlyDatabase(
+                [
+                    {"key": f"model_router_strategy:{MODEL}", "value": "fixed"},
+                    {"key": nimbus_routes.SETTING_KEY, "value": json.dumps({MODEL: model})},
+                ]
             )
-            await services.routing_reconciler.reconcile_model(MODEL, op_store=store)
+            await services.routing_reconciler.reconcile_model(
+                MODEL, config_store=store, op_store=store
+            )
             await stream(registry.get_router(MODEL), cloud_only=not active)
             assert (await state(client, "running"))["pid"] == pid
             if not active:

@@ -26,6 +26,11 @@ from serving.routing_runtime.snapshot import RoutingModelSnapshot
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.nimbus import nimbus_backup_setting
+from tests.fixtures.routing_runtime import (
+    FakeConfigStore,
+    FakeOperationalStore,
+    InMemoryVersionedRoutingDB,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -137,35 +142,23 @@ async def test_nimbus_require_stopped_enforces_disabled_and_matching_stopped_sta
     )
 
 
-async def test_snapshot_from_op_store_orders_priced_candidates_and_decodes_settings():
-    nimbus_setting = nimbus_backup_setting("m1")
-    op_store = SimpleNamespace(
-        list_provider_route_candidates_for_model=AsyncMock(
-            return_value=[
-                {"model_id": "m1", "route_id": "r-no-price", "pricing": None},
-                {
-                    "model_id": "m1",
-                    "route_id": "r-priced",
-                    "pricing": {"prompt": "0.1", "completion": "0.2"},
-                },
-            ]
-        ),
-        list_provider_route_configs_for_model=AsyncMock(
-            return_value=[{"model_id": "m1", "route_id": "r-cfg", "base_url": "https://a.example"}]
-        ),
-        list_route_capability_overrides_for_model=AsyncMock(
-            return_value=[{"model_id": "m1", "route_id": "r-cfg", "capabilities": {}}]
-        ),
-        list_settings=AsyncMock(
-            return_value=[
-                {"key": "model_router_strategy:m1", "value": "routewise"},
-                {"key": "model_required_role:m1", "value": "admin"},
-                {"key": nimbus_routes.SETTING_KEY, "value": nimbus_setting["value"]},
-            ]
-        ),
-    )
+async def test_snapshot_orders_priced_candidates_and_decodes_settings():
+    db = InMemoryVersionedRoutingDB()
+    db.candidates = {
+        ("m1", "r-no-price"): {"model_id": "m1", "route_id": "r-no-price", "pricing": None},
+        ("m1", "r-priced"): {
+            "model_id": "m1",
+            "route_id": "r-priced",
+            "pricing": {"prompt": "0.1", "completion": "0.2"},
+        },
+    }
+    db.settings = {
+        "model_router_strategy:m1": "routewise",
+        "model_required_role:m1": "admin",
+        nimbus_routes.SETTING_KEY: nimbus_backup_setting("m1")["value"],
+    }
 
-    snap = await RoutingModelSnapshot.from_op_store(op_store, "m1")
+    snap = await RoutingModelSnapshot.read(FakeConfigStore(db), FakeOperationalStore(db), "m1")
     assert snap.model_id == "m1"
     assert [row["route_id"] for row in snap.candidates] == ["r-priced", "r-no-price"]
     assert snap.settings["model_router_strategy:m1"] == "routewise"
@@ -207,13 +200,16 @@ async def test_routing_model_snapshot_detaches_resolvers_and_fences_conflicts(mo
         list_weight_overrides_for_model=AsyncMock(
             return_value=[{"endpoint_id": "m1:e1", "weight": 2.5}]
         ),
-        list_all_provider_route_states=AsyncMock(
+        list_provider_route_states_for_model=AsyncMock(
             return_value=[{"model_id": "m1", "route_id": "r1", "disabled": True, "removed": False}]
         ),
         list_disabled_providers=AsyncMock(return_value=[{"provider": "chutes"}]),
         list_provider_route_configs_for_model=AsyncMock(return_value=[]),
         list_provider_route_candidates_for_model=AsyncMock(return_value=[]),
+        list_all_provider_route_configs=AsyncMock(return_value=[]),
+        list_all_provider_route_candidates=AsyncMock(return_value=[]),
         list_route_capability_overrides_for_model=AsyncMock(return_value=[]),
+        get_model_visibility_override=AsyncMock(return_value=None),
     )
     op_store = SimpleNamespace(on_connection=lambda c: bound)
 

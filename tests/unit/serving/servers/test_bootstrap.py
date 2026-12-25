@@ -22,6 +22,7 @@ from routing.routers import FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.config import app_config
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.routing_runtime.refresh import (
     _reload_effective_route_state,
@@ -31,6 +32,7 @@ from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.registry import ModelRegistrationInfo
 from tests.fixtures import postgres
+from tests.fixtures.app_config_store import RoutingConfigStore, with_empty_routing_reads
 from tests.fixtures.application_documents import seed_models
 
 
@@ -1224,18 +1226,15 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     assert services.routing_sync.late_route_removals is not None
 
     # The read recovers: RoutingSynchronizer housekeeping reloads states and runs removals.
-    # Detach the stub object() config pool so housekeeping reads from the mocked store.
-    from serving.config import app_config as _app_config
-
-    _app_config.attach(None)
+    # The pool of this boot is a stub, so the routes are read from a store with rows.
+    with_empty_routing_reads(store)
+    app_config.attach(RoutingConfigStore(store, catalog_models=["m"]))
     services.router.register_route(
         "m", [(_RouteAdapter("m:first-api"), 1.0), (_RouteAdapter("m:deleted-api"), 1.0)]
     )
-    store.list_all_provider_route_states = AsyncMock(
-        return_value=[
-            {"model_id": "m", "route_id": "m:deleted-api", "disabled": False, "removed": True}
-        ]
-    )
+    deleted = {"model_id": "m", "route_id": "m:deleted-api", "disabled": False, "removed": True}
+    store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
+    store.list_provider_route_states_for_model = AsyncMock(return_value=[deleted])
     await services.routing_sync._run_periodic_housekeeping(changed=False)
     assert resolver.ready is True
     assert services.routing_sync.late_route_removals is None

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -29,7 +29,7 @@ from routing.endpoints import route_id_for_adapter
 from routing.offload import OffloadPolicy
 from serving.adapters.upstream_limiter import get_upstream_limiter
 from serving.audit import AuditActor, AuditTarget
-from serving.config import app_config, nimbus_routes
+from serving.config import nimbus_routes
 from serving.config.offload_routes import (
     OFFLOAD_ROUTE_VALUE_TYPE,
     OffloadRouteRecord,
@@ -56,9 +56,10 @@ from serving.servers.routers.admin._common import (
     is_canonical_model,
     raw_route_entries as _raw_route_entries,
 )
-
-if TYPE_CHECKING:
-    from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
+from serving.servers.routers.admin.strategy_snapshot import (
+    StrategySnapshot,
+    require_config_store,
+)
 
 router = APIRouter(prefix="/admin")
 
@@ -238,12 +239,9 @@ async def get_offload_route(
 
 
 @asynccontextmanager
-async def _offload_writer(store, op_store, snapshot: StrategySnapshot | None = None):
+async def _offload_writer(op_store, snapshot: StrategySnapshot | None = None):
     """Serialize with strategy edits. Clearing an orphan policy needs no live model."""
-    if store is None:
-        yield op_store
-        return
-    async with store.transaction() as tx, tx.connection() as conn:
+    async with require_config_store().transaction() as tx, tx.connection() as conn:
         if snapshot is not None:
             await snapshot.lock_for_write(conn)
         yield op_store.on_connection(conn)
@@ -270,29 +268,22 @@ async def set_offload_route(
     _require_canonical_route(services, model_id)
 
     async with model_router_transition_lock(services, model_id):
-        route = _require_canonical_route(services, model_id)
+        _require_canonical_route(services, model_id)
         blocker = _router_blocker(services, model_id)
         if blocker is not None:
             raise HTTPException(status_code=422, detail=blocker)
-        store = app_config.attached_store()
-        if store is None and services.routing_sync is not None:
-            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
-        snapshot = None
-        if store is not None:
-            snapshot = await provider_routes.read_strategy_snapshot(
-                services, store, op_store, model_id
-            )
-            # Active Nimbus also stores a cloud-only strategy for older workers.
-            strategy = provider_routes.committed_model_strategy(
-                services,
-                model_id,
-                nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
-                snapshot.settings.get(provider_routes._model_strategy_setting_key(model_id)),
-            )
-            if strategy != "fixed":
-                raise HTTPException(422, f"Offload routes need fixed routing, got {strategy}")
-            view, _ = await provider_routes._strategy_view(services, op_store, snapshot)
-            route = view.router.routes[model_id]
+        snapshot = await provider_routes.read_strategy_snapshot(services, op_store, model_id)
+        # Active Nimbus also stores a cloud-only strategy for older workers.
+        strategy = provider_routes.committed_model_strategy(
+            services,
+            model_id,
+            nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+            snapshot.settings.get(provider_routes._model_strategy_setting_key(model_id)),
+        )
+        if strategy != "fixed":
+            raise HTTPException(422, f"Offload routes need fixed routing, got {strategy}")
+        view, _ = await provider_routes._strategy_view(services, op_store, snapshot)
+        route = view.router.routes[model_id]
         entries = _raw_route_entries(route)
         matches = _entries_for_route_id(route, payload.route_id)
         if not matches:
@@ -322,7 +313,7 @@ async def set_offload_route(
         )
         previous = resolver.get_record(model_id)
         try:
-            async with _offload_writer(store, op_store, snapshot) as writer:
+            async with _offload_writer(op_store, snapshot) as writer:
                 await writer.set_setting(
                     offload_route_setting_key(model_id),
                     encode_offload_policy(policy),
@@ -403,7 +394,7 @@ async def clear_offload_route(
     async with model_router_transition_lock(services, model_id):
         previous = resolver.get_record(model_id)
         try:
-            async with _offload_writer(app_config.attached_store(), op_store) as writer:
+            async with _offload_writer(op_store) as writer:
                 removed = await writer.delete_setting(offload_route_setting_key(model_id))
         except BaseException:
             resolver.clear_model(model_id)
