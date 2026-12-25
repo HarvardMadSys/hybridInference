@@ -319,11 +319,11 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             single_project=args.single_project,
             analytics=args.analytics,
             cases=args.cases,
-            price_per_million="1" if is_throughput else "0.000001",
+            price_per_million="1",
         ),
         routing=RoutingSpec(router=args.router),
         observability=ObservabilitySpec(
-            request_probe=args.request_probe or ("detail" if is_throughput else None),
+            request_probe=args.request_probe or "detail",
             output_dir=args.output,
         ),
     )

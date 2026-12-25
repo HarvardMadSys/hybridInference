@@ -97,8 +97,6 @@ def build_reproduce_command(spec: RunSpec) -> str:
         args.extend(["--in-flight-limit", str(traf.in_flight_limit)])
         args.extend(["--direct-rate", str(traf.direct_rate)])
         args.extend(["--direct-seconds", str(traf.direct_seconds)])
-        if obs.request_probe:
-            args.extend(["--request-probe", obs.request_probe])
         if data.prefill_rows:
             args.extend(["--prefill", str(data.prefill_rows)])
         if data.analytics:
@@ -107,6 +105,9 @@ def build_reproduce_command(spec: RunSpec) -> str:
             args.append("--cases")
         if data.block_device is not None:
             args.extend(["--block", "$BLOCK_STAT"])
+
+    if obs.request_probe:
+        args.extend(["--request-probe", obs.request_probe])
 
     dur_val = int(exp.duration_sec) if exp.scenario == "throughput" else exp.duration_sec
     args.extend(["--duration-sec", str(dur_val)])
@@ -212,6 +213,21 @@ def _normalize_disconnect_check(
     }
 
 
+def _sanitize_calibration(calibration: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strip raw per-request arrays from calibration summaries before writing manifest.json."""
+    if not isinstance(calibration, dict):
+        return None
+    sanitized = {k: v for k, v in calibration.items() if k not in ("events", "timings_us")}
+    mock_block = sanitized.get("mock")
+    if isinstance(mock_block, dict):
+        events = mock_block.get("events")
+        clean_mock = {k: v for k, v in mock_block.items() if k not in ("events", "timings_us")}
+        if isinstance(events, list) and "events_count" not in clean_mock:
+            clean_mock["events_count"] = len(events)
+        sanitized["mock"] = clean_mock
+    return sanitized
+
+
 def build_manifest(
     *,
     spec: RunSpec,
@@ -230,9 +246,10 @@ def build_manifest(
         database.to_sanitized_dict() if hasattr(database, "to_sanitized_dict") else dict(database)
     )
     now_utc = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if spec.traffic.skip_direct or calibration is None:
+    clean_calibration = _sanitize_calibration(calibration)
+    if spec.traffic.skip_direct or clean_calibration is None:
         cal_status = "skipped_uncalibrated"
-    elif _calibration_invalid_reasons(spec.experiment.scenario, calibration):
+    elif _calibration_invalid_reasons(spec.experiment.scenario, clean_calibration):
         cal_status = "failed"
     else:
         cal_status = "calibrated"
@@ -257,7 +274,7 @@ def build_manifest(
         "run_spec": spec.to_sanitized_dict(),
         "reproduce_command": build_reproduce_command(spec),
         "calibration_status": cal_status,
-        "calibration": calibration,
+        "calibration": clean_calibration,
         "disconnect_check_status": disc_status,
         "disconnect_check": disc_record,
         "thresholds": {
@@ -288,6 +305,61 @@ def _window_drift_reason(
     return None
 
 
+def _evaluate_steady_queue_backlog(
+    log_q_raw: Any,
+    queue_depth_samples: list[int] | None,
+    *,
+    window_s: float,
+    request_probe: str | None,
+) -> tuple[bool, bool, list[str]]:
+    """Verify steady-state log-queue observability and bounded queue depth (no sustained backlog).
+
+    Returns ``(has_evidence, backlog_ok, reasons)``. Zero drops/failures alone cannot prove
+    zero backlog if queue depth climbed steadily during the window and drained after T1, or
+    if in-window queue depth was never observed.
+    """
+    if request_probe == "no-log":
+        return True, True, []
+    reasons: list[str] = []
+    if not isinstance(log_q_raw, dict):
+        return False, False, ["missing_log_queue_evidence"]
+    has_drop_fail = ("dropped_window" in log_q_raw or "dropped_total" in log_q_raw) and (
+        "failed_window" in log_q_raw or "failed_total" in log_q_raw
+    )
+    qsize_raw = log_q_raw.get("qsize")
+    has_qsize = isinstance(qsize_raw, int) and not isinstance(qsize_raw, bool)
+    if not has_drop_fail or not has_qsize:
+        return False, False, ["missing_log_queue_evidence"]
+
+    samples = [
+        int(v)
+        for v in (queue_depth_samples or ())
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    ]
+    if window_s >= 2.0 and len(samples) < 2:
+        return False, False, ["missing_steady_queue_depth_evidence"]
+
+    qsize = int(qsize_raw)
+    # _LOG_BATCH_MAX_SIZE is 64; sustained queue depth above one full batch at T1 or
+    # steady monotonic growth across the steady window indicates backlog, not normal batching.
+    if qsize > 64:
+        reasons.append(f"steady_state_log_queue_backlog(window_end_qsize={qsize}>64)")
+    elif len(samples) >= 3:
+        tail = samples[-3:]
+        mid = samples[len(samples) // 2]
+        if (
+            tail[-1] > 16
+            and tail[0] <= tail[1] <= tail[2]
+            and tail[2] > tail[0]
+            and tail[-1] > mid
+            and (tail[-1] - samples[0]) >= 16
+        ):
+            reasons.append(
+                f"steady_state_log_queue_backlog(rising={samples[0]}->{mid}->{tail[-1]})"
+            )
+    return True, len(reasons) == 0, reasons
+
+
 def _evaluate_streaming_verdict(
     *,
     load: dict[str, Any],
@@ -297,12 +369,17 @@ def _evaluate_streaming_verdict(
     window_tolerance_pct: float = 1.0,
     ttft_budget_ms: float = 50.0,
     error_budget: float = 0.001,
+    audit: dict[str, Any] | None = None,
+    request_probe: str | None = None,
+    post_drain_telemetry: dict[str, Any] | None = None,
+    queue_depth_samples: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Compute layered valid / delivery_pass / accounted / target_pass verdict for streaming."""
+    """Compute layered valid / delivery_pass / accounted / legacy_pass / target_pass verdict."""
     invalid_reasons = list(load.get("invalid_reasons") or [])
     valid = bool(load.get("valid_run", True))
     ttft_cnt = int((load.get("added_ttft_ms") or {}).get("count", 0))
-    if ttft_cnt <= 0 and "zero_window_ttft_samples" not in invalid_reasons:
+    multi_attempt = int(load.get("multi_attempt_count", 0))
+    if ttft_cnt <= 0 and multi_attempt <= 0 and "zero_window_ttft_samples" not in invalid_reasons:
         valid = False
         invalid_reasons.append("zero_window_ttft_samples")
     if int(load.get("drain_timed_out", 0)) > 0:
@@ -313,9 +390,10 @@ def _evaluate_streaming_verdict(
     client_ttft = load.get("client_ttft_ms")
     if isinstance(client_ttft, dict):
         client_ttft_cnt = int(client_ttft.get("count", 0))
-        if client_ttft_cnt > 0 and ttft_cnt != client_ttft_cnt:
+        expected_paired = max(0, client_ttft_cnt - multi_attempt)
+        if expected_paired > 0 and ttft_cnt != expected_paired:
             valid = False
-            invalid_reasons.append(f"missing_paired_ttft({ttft_cnt}/{client_ttft_cnt})")
+            invalid_reasons.append(f"missing_paired_ttft({ttft_cnt}/{expected_paired})")
     else:
         win_started = load.get("window_requests_started")
         err_cnt = int(load.get("error_count", 0))
@@ -323,15 +401,41 @@ def _evaluate_streaming_verdict(
             isinstance(win_started, int)
             and win_started > 0
             and err_cnt == 0
-            and ttft_cnt < win_started
+            and ttft_cnt < max(0, win_started - multi_attempt)
         ):
             valid = False
             invalid_reasons.append(f"missing_paired_ttft({ttft_cnt}/{win_started})")
     if (dropped_timings := int(load.get("mock_dropped_timings", 0))) > 0:
         valid = False
-        invalid_reasons.append(f"mock_dropped_timings={dropped_timings}")
+        if not any(r.startswith("mock_dropped_timings") for r in invalid_reasons):
+            invalid_reasons.append(f"mock_dropped_timings={dropped_timings}")
+    if (dropped_events := int(load.get("mock_dropped_events", 0))) > 0:
+        valid = False
+        if not any(r.startswith("mock_dropped_events") for r in invalid_reasons):
+            invalid_reasons.append(f"mock_dropped_events={dropped_events}")
+    if (neg_added := int(load.get("negative_added_ttft_count", 0))) > 0:
+        valid = False
+        min_neg = load.get("min_added_ttft_ms")
+        suffix = f",min_ms={min_neg}" if min_neg is not None else ""
+        if not any(r.startswith("negative_added_ttft") for r in invalid_reasons):
+            invalid_reasons.append(f"negative_added_ttft(count={neg_added}{suffix})")
 
-    load_dur = float(load.get("duration_sec", 0.0))
+    measured_ns_raw = load.get("measured_window_ns")
+    has_exact_window_ns = (
+        isinstance(measured_ns_raw, int)
+        and not isinstance(measured_ns_raw, bool)
+        and measured_ns_raw > 0
+    )
+    measured_load_raw = load.get("measured_window_sec")
+    has_measured_load_dur = has_exact_window_ns or (
+        isinstance(measured_load_raw, (int, float)) and measured_load_raw > 0
+    )
+    if has_exact_window_ns:
+        load_dur = measured_ns_raw / 1_000_000_000.0
+    elif isinstance(measured_load_raw, (int, float)) and measured_load_raw > 0:
+        load_dur = float(measured_load_raw)
+    else:
+        load_dur = float(load.get("duration_sec", 0.0))
     cfg_dur = configured_window_s if configured_window_s is not None else load_dur
     tel_wall_raw = (telemetry.get("rusage") or {}).get("wall_sec")
     tel_wall = (
@@ -344,15 +448,71 @@ def _evaluate_streaming_verdict(
             valid = False
             invalid_reasons.append(drift)
 
-    reasons: list[str] = list(invalid_reasons)
+    delivery_reasons: list[str] = list(invalid_reasons)
     conc = int(load.get("concurrency", 0))
     avg_active = float(load.get("avg_active_streams", 0.0))
-    delivered_fps = float(load.get("delivered_frames_per_sec", 0.0))
+    active_ns_raw = load.get("active_stream_ns")
+    has_exact_active_ns = (
+        has_exact_window_ns
+        and isinstance(active_ns_raw, int)
+        and not isinstance(active_ns_raw, bool)
+        and active_ns_raw >= 0
+    )
+    exact_active_raw = load.get("exact_avg_active_streams")
+    has_exact_active = has_exact_active_ns or (
+        isinstance(exact_active_raw, (int, float)) and exact_active_raw >= 0
+    )
+    strict_active: float | None = (
+        (active_ns_raw / measured_ns_raw)
+        if has_exact_active_ns
+        else (
+            float(exact_active_raw)
+            if isinstance(exact_active_raw, (int, float)) and exact_active_raw >= 0
+            else None
+        )
+    )
+    win_frames_raw = load.get("window_frames")
+    has_exact_frames = (
+        has_exact_window_ns
+        and isinstance(win_frames_raw, int)
+        and not isinstance(win_frames_raw, bool)
+        and win_frames_raw >= 0
+    )
+    delivered_fps = (
+        (win_frames_raw * 1_000_000_000.0 / measured_ns_raw)
+        if has_exact_frames
+        else float(load.get("delivered_frames_per_sec", 0.0))
+    )
     target_fps = float(load.get("target_frames_per_sec", 0.0))
-    added_p99 = float((load.get("added_ttft_ms") or {}).get("p99", 0.0))
-    eff_err = max(float(load.get("error_rate", 0.0)), float(load.get("window_error_rate", 0.0)))
+    added_p99_raw = (load.get("added_ttft_ms") or {}).get("p99")
+    has_valid_paired_p99 = ttft_cnt > 0 and isinstance(added_p99_raw, (int, float))
+    added_p99 = float(added_p99_raw) if has_valid_paired_p99 else None
+
+    # Exact unrounded error-rate breach whenever integer numerator/denominator exist.
+    exact_pairs: list[tuple[int, int]] = []
+    for num_k, den_k in (
+        ("error_count", "requests_started"),
+        ("window_error_count", "window_requests_started"),
+    ):
+        num_v, den_v = load.get(num_k), load.get(den_k)
+        if isinstance(num_v, int) and isinstance(den_v, int) and den_v > 0:
+            exact_pairs.append((num_v, den_v))
+
+    eff_err_legacy = max(
+        float(load.get("error_rate", 0.0)), float(load.get("window_error_rate", 0.0))
+    )
+    if exact_pairs:
+        eff_err = max(num / den for num, den in exact_pairs)
+        if error_budget == 0.001:
+            err_breach = any(num * 1000 >= den for num, den in exact_pairs)
+        else:
+            err_breach = eff_err >= error_budget
+    else:
+        eff_err = eff_err_legacy
+        err_breach = eff_err >= error_budget
+
     integrity = load.get("integrity") or {}
-    bad_frames = sum(
+    legacy_bad_frames = sum(
         int(integrity.get(k, 0))
         for k in (
             "missing_frames",
@@ -362,51 +522,148 @@ def _evaluate_streaming_verdict(
             "stream_read_errors",
         )
     )
-    log_q = telemetry.get("log_queue") or {}
+    bad_frames = legacy_bad_frames + sum(
+        int(integrity.get(k, 0))
+        for k in (
+            "missing_usage_streams",
+            "usage_mismatch_streams",
+            "trailing_after_done_streams",
+        )
+    )
+    log_q_raw = telemetry.get("log_queue")
+    log_q = log_q_raw if isinstance(log_q_raw, dict) else {}
     log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
     log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+    post_lq = (
+        post_drain_telemetry.get("log_queue")
+        if isinstance(post_drain_telemetry, dict)
+        and isinstance(post_drain_telemetry.get("log_queue"), dict)
+        else {}
+    )
+    post_log_drops = int(post_lq.get("dropped_window", 0))
+    post_log_failed = int(post_lq.get("failed_window", 0))
+    # Both window and post-drain telemetry measure dropped_window / failed_window
+    # cumulatively from the same /__bench__/reset baseline, so take max (never sum).
+    total_log_drops = max(log_drops, post_log_drops)
+    total_log_failed = max(log_failed, post_log_failed)
 
     ratio = 0.98 if check_mode == "acceptance" else 0.95
     if conc > 0 and avg_active < conc * ratio:
-        reasons.append(f"avg_active_streams={avg_active:.1f}<{ratio * 100:.0f}%_of_{conc}")
-    if ttft_cnt > 0 and added_p99 >= ttft_budget_ms:
-        reasons.append(f"added_ttft_p99={added_p99:.2f}ms>={ttft_budget_ms:.0f}ms")
-    if eff_err >= error_budget:
-        reasons.append(f"error_rate={eff_err * 100:.3f}%>={error_budget * 100:.3f}%")
+        delivery_reasons.append(f"avg_active_streams={avg_active:.1f}<{ratio * 100:.0f}%_of_{conc}")
+    if has_valid_paired_p99 and added_p99 is not None and added_p99 >= ttft_budget_ms:
+        delivery_reasons.append(f"added_ttft_p99={added_p99:.2f}ms>={ttft_budget_ms:.0f}ms")
+    if err_breach:
+        delivery_reasons.append(f"error_rate={eff_err * 100:.4f}%>={error_budget * 100:.3f}%")
     if target_fps > 0 and delivered_fps < target_fps * ratio:
-        reasons.append(f"delivered_fps={delivered_fps:.1f}<{ratio * 100:.0f}%_of_{target_fps:.1f}")
+        delivery_reasons.append(
+            f"delivered_fps={delivered_fps:.1f}<{ratio * 100:.0f}%_of_{target_fps:.1f}"
+        )
     if bad_frames > 0:
-        reasons.append(f"integrity_errors={bad_frames}")
-    if log_drops > 0:
-        reasons.append(f"log_drops={log_drops}")
-    if log_failed > 0:
-        reasons.append(f"log_write_failures={log_failed}")
+        delivery_reasons.append(f"integrity_errors={bad_frames}")
 
-    delivery_pass = valid and (len(reasons) == 0)
-    # Streaming does not yet perform per-request billing/log reconciliation, so accounted
-    # must stay None rather than defaulting to True.
+    # Client delivery verdict stays separate from backend log-queue drops/failures.
+    delivery_pass = valid and (len(delivery_reasons) == 0)
+
+    reasons: list[str] = list(delivery_reasons)
+    log_health_ok = (total_log_drops == 0) and (total_log_failed == 0)
+    if total_log_drops > 0:
+        reasons.append(f"log_drops={total_log_drops}")
+    if total_log_failed > 0:
+        reasons.append(f"log_write_failures={total_log_failed}")
+
+    eff_dur = min(load_dur, tel_wall) if tel_wall is not None else load_dur
+    # Compute legacy_pass strictly matching the original streaming/run.py::_evaluate_trial
+    # contract (failing when ttft_cnt <= 0 even if multi_attempt > 0, and evaluating window
+    # log drops/failures without overwriting legacy with strict-only rules).
+    legacy_streams_ok = int(load.get("streams_completed", 1)) > 0
+    legacy_pass = (
+        valid
+        and bool(load.get("valid_run", True))
+        and legacy_streams_ok
+        and ttft_cnt > 0
+        and int(load.get("drain_timed_out", 0)) == 0
+        and (conc <= 0 or avg_active >= conc * ratio)
+        and (added_p99 is not None and added_p99 < ttft_budget_ms)
+        and eff_err_legacy < error_budget
+        and (target_fps <= 0 or delivered_fps >= target_fps * ratio)
+        and legacy_bad_frames == 0
+        and log_drops == 0
+        and log_failed == 0
+    )
+    if check_mode == "acceptance":
+        legacy_pass = legacy_pass and conc >= 1000 and eff_dur >= 3600.0
+
     accounted: bool | None = None
+    if request_probe == "no-log":
+        accounted = None
+        reasons.append("no_log_mode_unaccounted")
+    elif not log_health_ok:
+        accounted = False
+    elif isinstance(audit, dict):
+        raw_acc = audit.get("accounted")
+        if raw_acc is True and not audit.get("issues") and not audit.get("missing_evidence"):
+            accounted = True
+        elif raw_acc is False or audit.get("issues"):
+            accounted = False
+            issue_str = ",".join(f"{k}={v}" for k, v in sorted((audit.get("issues") or {}).items()))
+            reasons.append(f"reconciliation_failed({issue_str or 'unknown'})")
+        else:
+            accounted = None
 
     target_pass: bool | None = None
     if check_mode == "acceptance":
-        eff_dur = min(load_dur, tel_wall) if tel_wall is not None else load_dur
+        has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
+            log_q_raw,
+            queue_depth_samples,
+            window_s=eff_dur,
+            request_probe=request_probe,
+        )
+        exact_active_ok = (
+            (active_ns_raw >= 1000 * measured_ns_raw)
+            if has_exact_active_ns
+            else (strict_active is not None and strict_active >= 1000.0)
+        )
+        exact_fps_ok = (
+            (win_frames_raw * 1_000_000_000 >= 40_000 * measured_ns_raw)
+            if has_exact_frames
+            else (delivered_fps >= 40000.0)
+        )
+        exact_dur_ok = (
+            (measured_ns_raw >= 3600 * 1_000_000_000)
+            if has_exact_window_ns
+            else (load_dur >= 3600.0)
+        ) and (tel_wall is None or tel_wall >= 3600.0)
         strict_ok = (
             valid
             and delivery_pass
+            and log_health_ok
+            and has_backlog_evidence
+            and backlog_ok
             and accounted is True
-            and avg_active >= 1000.0
-            and delivered_fps >= 40000.0
+            and has_valid_paired_p99
+            and added_p99 is not None
             and added_p99 < 50.0
-            and eff_err < 0.001
-            and eff_dur >= 3600.0
+            and has_exact_active
+            and exact_active_ok
+            and exact_fps_ok
+            and not err_breach
+            and has_measured_load_dur
+            and exact_dur_ok
         )
         if not strict_ok:
-            if avg_active < 1000.0:
-                reasons.append(f"target_avg_active={avg_active:.1f}<1000")
-            if delivered_fps < 40000.0:
-                reasons.append(f"target_delivered_fps={delivered_fps:.1f}<40000")
-            if eff_dur < 3600.0:
-                reasons.append(f"target_duration_s={eff_dur:.1f}<3600")
+            if not has_valid_paired_p99:
+                reasons.append("missing_valid_paired_ttft_p99")
+            if not has_exact_active:
+                reasons.append("missing_exact_active_stream_integral")
+            elif not exact_active_ok and strict_active is not None:
+                reasons.append(f"target_avg_active={strict_active:.4f}<1000")
+            if not exact_fps_ok:
+                reasons.append(f"target_delivered_fps={delivered_fps:.2f}<40000")
+            if not has_measured_load_dur:
+                reasons.append("missing_measured_window_duration")
+            elif not exact_dur_ok:
+                reasons.append(f"target_duration_s={eff_dur:.3f}<3600")
+            reasons.extend(backlog_reasons)
             if accounted is not True:
                 reasons.append("target_requires_per_request_reconciliation")
         target_pass = strict_ok
@@ -416,7 +673,7 @@ def _evaluate_streaming_verdict(
         "delivery_pass": delivery_pass,
         "accounted": accounted,
         "target_pass": target_pass,
-        "legacy_pass": delivery_pass,
+        "legacy_pass": legacy_pass,
         "reasons": reasons,
     }
 
@@ -433,6 +690,12 @@ def build_streaming_trial_record(
     check_mode: str = "regression",
     configured_window_s: float | None = None,
     window_tolerance_pct: float = 1.0,
+    audit: dict[str, Any] | None = None,
+    request_probe: str | None = None,
+    network_drain_s: float | None = None,
+    backend_drain_s: float | None = None,
+    post_drain_telemetry: dict[str, Any] | None = None,
+    queue_depth_samples: list[int] | None = None,
 ) -> dict[str, Any]:
     """Convert one streaming trial into the unified versioned ``trial.json`` structure."""
     avg_active = float(load.get("avg_active_streams", 0.0))
@@ -441,7 +704,12 @@ def build_streaming_trial_record(
         rss_summary=rss,
         avg_active_streams=avg_active,
     )
-    actual_dur = float(load.get("duration_sec", 0.0))
+    measured_raw = load.get("measured_window_sec")
+    actual_dur = float(
+        measured_raw
+        if isinstance(measured_raw, (int, float)) and measured_raw > 0
+        else load.get("duration_sec", 0.0)
+    )
     cfg_dur = configured_window_s if configured_window_s is not None else actual_dur
     tel_wall_raw = (telemetry.get("rusage") or {}).get("wall_sec")
     tel_wall = (
@@ -455,11 +723,56 @@ def build_streaming_trial_record(
         check_mode=check_mode,
         configured_window_s=cfg_dur,
         window_tolerance_pct=window_tolerance_pct,
+        audit=audit,
+        request_probe=request_probe,
+        post_drain_telemetry=post_drain_telemetry,
+        queue_depth_samples=queue_depth_samples,
     )
     cpu_pct = float((telemetry.get("rusage") or {}).get("cpu_percent", 0.0))
     lag_p99 = float((telemetry.get("event_loop_lag_ms") or {}).get("p99", 0.0))
     missing_reasons = list(memory["missing_reasons"])
-    missing_reasons.append("streaming_reconciliation_not_enabled")
+    if isinstance(audit, dict):
+        missing_reasons.extend(audit.get("missing_evidence") or [])
+        audit_block: dict[str, Any] = {
+            "accounted": verdict["accounted"],
+            "issues": dict(audit.get("issues") or {}),
+            "missing_evidence": list(audit.get("missing_evidence") or []),
+            "rows": audit.get("rows"),
+            "expected_logs": audit.get("expected_logs"),
+            "client_requests": audit.get("client_requests"),
+            "client_ok": audit.get("client_ok"),
+            "phase_counts": dict(audit.get("phase_counts") or {}),
+            "upstream_attempts": audit.get("upstream_attempts"),
+            "upstream_unique_requests": audit.get("upstream_unique_requests"),
+            "multi_attempt_requests": audit.get("multi_attempt_requests"),
+            "upstream_amplification": audit.get("upstream_amplification"),
+            "expected_micro_usd": audit.get("expected_micro_usd"),
+            "logged_micro_usd": audit.get("logged_micro_usd"),
+            "charged_micro_usd": audit.get("charged_micro_usd"),
+            "key_delta_micro_usd": audit.get("key_delta_micro_usd"),
+            "scope_daily_delta_micro_usd": audit.get("scope_daily_delta_micro_usd"),
+            "scope_monthly_delta_micro_usd": audit.get("scope_monthly_delta_micro_usd"),
+            "reservations_after": audit.get("reservations_after"),
+            "mock_active_after": audit.get("mock_active_after"),
+            "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
+            "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
+            "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
+        }
+    else:
+        missing_reasons.append("streaming_reconciliation_not_enabled")
+        audit_block = {
+            "accounted": None,
+            "reason": "streaming_reconciliation_not_enabled",
+        }
+    eff_net_drain = (
+        network_drain_s
+        if network_drain_s is not None
+        else (
+            float(load["actual_drain_sec"])
+            if isinstance(load.get("actual_drain_sec"), (int, float))
+            else None
+        )
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "trial_id": trial_id,
@@ -471,9 +784,13 @@ def build_streaming_trial_record(
         "load_duration_s": actual_dur,
         "telemetry_wall_s": tel_wall,
         "configured_window_s": cfg_dur,
+        "network_drain_s": eff_net_drain,
+        "backend_drain_s": backend_drain_s,
         "streaming": {
             "concurrency": int(load.get("concurrency", 0)),
             "avg_active_streams": avg_active,
+            "exact_avg_active_streams": load.get("exact_avg_active_streams"),
+            "active_stream_seconds": load.get("active_stream_seconds"),
             "peak_active_streams": int(load.get("peak_active_streams", 0)),
             "delivered_frames_per_sec": float(load.get("delivered_frames_per_sec", 0.0)),
             "target_frames_per_sec": float(load.get("target_frames_per_sec", 0.0)),
@@ -481,6 +798,11 @@ def build_streaming_trial_record(
             "streams_completed": int(load.get("streams_completed", 0)),
             "added_ttft_ms": dict(load.get("added_ttft_ms") or {}),
             "itl_ms": dict(load.get("itl_ms") or {}),
+            "max_stall_ms": load.get("max_stall_ms"),
+            "negative_added_ttft_count": int(load.get("negative_added_ttft_count", 0)),
+            "min_added_ttft_ms": load.get("min_added_ttft_ms"),
+            "multi_attempt_count": int(load.get("multi_attempt_count", 0)),
+            "upstream_attempts_total": int(load.get("upstream_attempts_total", 0)),
             "error_rate": float(load.get("error_rate", 0.0)),
             "window_error_rate": float(load.get("window_error_rate", 0.0)),
             "error_reasons": dict(load.get("error_reasons") or {}),
@@ -501,17 +823,14 @@ def build_streaming_trial_record(
                 "log_queue": dict(telemetry.get("log_queue") or {}),
             }
         ],
-        "audit": {
-            "accounted": None,
-            "reason": "streaming_reconciliation_not_enabled",
-        },
+        "audit": audit_block,
         "verdict": verdict,
         "sample_counts": {
             "added_ttft": int((load.get("added_ttft_ms") or {}).get("count", 0)),
             "itl": int((load.get("itl_ms") or {}).get("count", 0)),
             "rss_steady": int(memory["steady_sample_count"]),
         },
-        "missing_reasons": missing_reasons,
+        "missing_reasons": list(dict.fromkeys(missing_reasons)),
         "legacy_ref": {
             "scenario": "streaming",
             "concurrency": int(load.get("concurrency", 0)),
@@ -530,6 +849,7 @@ def build_throughput_trial_record(
     request_probe: str | None = "detail",
     frames: int = 0,
     window_tolerance_pct: float = 1.0,
+    check_mode: str = "regression",
 ) -> dict[str, Any]:
     """Convert one throughput trial dict into the unified versioned ``trial.json`` structure."""
     load = raw_report.get("load") or {}
@@ -544,8 +864,6 @@ def build_throughput_trial_record(
         else None
     )
 
-    # Non-streaming short requests have no sustained active-stream metric; pass None so
-    # incremental_rss_per_active_stream_kb cleanly reports None (null) per requirement #2.
     memory = compute_rss_memory_metrics(
         warmup_idle_rss_mb=warmup_idle_rss_mb,
         rss_summary=rss,
@@ -556,26 +874,107 @@ def build_throughput_trial_record(
     ok = int(load.get("ok", 0))
     dropped = int(load.get("dropped", 0))
     added_n = int((load.get("added_ms") or {}).get("n", 0))
+    paired_ok = load.get("paired_ok_count")
+    unpaired_ok = load.get("unpaired_ok_count")
+    multi_attempt_excl = load.get("multi_attempt_excluded")
+    invalid_pairing = load.get("invalid_pairing_count")
+    neg_ttft_cnt = load.get("negative_added_ttft_count")
+    neg_e2e_cnt = load.get("negative_added_e2e_count")
+    mock_dropped_ev = load.get("mock_dropped_events")
+    mock_dropped_timings = load.get("mock_dropped_timings")
     valid = seconds > 0 and scheduled > 0
     reasons: list[str] = []
     if not valid:
         reasons.append("empty_or_zero_duration_trial")
-    if ok > 0 and added_n != ok:
+    if paired_ok is not None:
+        if isinstance(unpaired_ok, int) and unpaired_ok > 0:
+            valid = False
+            reasons.append(f"unpaired_ok_requests={unpaired_ok}")
+        if isinstance(invalid_pairing, int) and invalid_pairing > 0:
+            valid = False
+            reasons.append(f"invalid_upstream_pairing={invalid_pairing}")
+        expected_paired = ok - int(multi_attempt_excl or 0)
+        if ok > 0 and paired_ok != expected_paired:
+            valid = False
+            reasons.append(f"missing_paired_timings({paired_ok}/{expected_paired})")
+    elif ok > 0 and added_n != ok:
         valid = False
         reasons.append(f"missing_paired_timings({added_n}/{ok})")
+    if isinstance(neg_ttft_cnt, int) and neg_ttft_cnt > 0:
+        valid = False
+        reasons.append(f"negative_added_ttft={neg_ttft_cnt}")
+    if isinstance(neg_e2e_cnt, int) and neg_e2e_cnt > 0:
+        valid = False
+        reasons.append(f"negative_added_e2e={neg_e2e_cnt}")
+    if isinstance(mock_dropped_ev, int) and mock_dropped_ev > 0:
+        valid = False
+        reasons.append(f"mock_dropped_events={mock_dropped_ev}")
+    if isinstance(mock_dropped_timings, int) and mock_dropped_timings > 0:
+        valid = False
+        reasons.append(f"mock_dropped_timings={mock_dropped_timings}")
+    go_win_us_raw = load.get("measured_window_us")
+    has_exact_go_us = (
+        isinstance(go_win_us_raw, int) and not isinstance(go_win_us_raw, bool) and go_win_us_raw > 0
+    )
+    go_win_raw = load.get("measured_window_sec")
+    go_win_s = (
+        (go_win_us_raw / 1_000_000.0)
+        if has_exact_go_us
+        else (
+            float(go_win_raw) if isinstance(go_win_raw, (int, float)) and go_win_raw > 0 else None
+        )
+    )
     drift = _window_drift_reason(
         seconds, tel_wall, label="telemetry", tolerance_pct=window_tolerance_pct
     )
     if drift is not None:
         valid = False
         reasons.append(drift)
+    go_drift = _window_drift_reason(
+        seconds, go_win_s, label="load", tolerance_pct=window_tolerance_pct
+    )
+    if go_drift is not None:
+        valid = False
+        reasons.append(go_drift)
+
+    log_q_raw = gw.get("log_queue")
+    log_q = log_q_raw if isinstance(log_q_raw, dict) else {}
+    log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
+    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
+    post_gw = raw_report.get("post_drain_gateway") or {}
+    post_lq = post_gw.get("log_queue") if isinstance(post_gw.get("log_queue"), dict) else {}
+    # Both window and post-drain snapshots are cumulative from /__bench__/reset; take max.
+    total_log_drops = max(log_drops, int(post_lq.get("dropped_window", 0)))
+    total_log_failed = max(log_failed, int(post_lq.get("failed_window", 0)))
+    log_health_ok = (total_log_drops == 0) and (total_log_failed == 0)
+
+    if raw_report.get("drain_error"):
+        valid = False
+        reasons.append(f"drain_error({raw_report['drain_error']})")
+
+    if total_log_drops > 0:
+        reasons.append(f"log_drops={total_log_drops}")
+    if total_log_failed > 0:
+        reasons.append(f"log_write_failures={total_log_failed}")
 
     if request_probe == "no-log":
         accounted: bool | None = None
         reasons.append("no_log_mode_unaccounted")
+    elif not log_health_ok:
+        accounted = False
+    elif audit.get("issues"):
+        accounted = False
+        issue_str = ",".join(f"{k}={v}" for k, v in sorted((audit.get("issues") or {}).items()))
+        reasons.append(f"reconciliation_failed({issue_str})")
+    elif audit.get("missing_evidence"):
+        accounted = None
     elif "accounted" in raw_report:
-        accounted = bool(raw_report["accounted"])
-        if not accounted:
+        accounted = raw_report["accounted"]
+        if accounted is False:
+            reasons.append("reconciliation_or_write_issues")
+    elif "accounted" in audit:
+        accounted = audit["accounted"]
+        if accounted is False:
             reasons.append("reconciliation_or_write_issues")
     else:
         accounted = None
@@ -586,9 +985,72 @@ def build_throughput_trial_record(
     if dropped > 0:
         reasons.append(f"dropped={dropped}")
 
+    complete_rps = float(load.get("complete_rps", 0.0))
+    completed_in_win = load.get("completed_in_window")
+    has_exact_rps_counts = (
+        has_exact_go_us
+        and isinstance(completed_in_win, int)
+        and not isinstance(completed_in_win, bool)
+    )
+    reservations_after = raw_report.get("reservations", audit.get("reservations_after"))
+    has_go_window_evidence = (
+        has_exact_go_us or bool(load.get("has_window_time_evidence")) or (go_win_s is not None)
+    )
+    has_paired_latency = (paired_ok is not None and paired_ok > 0) or (
+        paired_ok is None and added_n > 0
+    )
+    win_ms = (go_win_s or seconds) * 1000.0
+    tp_queue_samples: list[int] = []
+    for pt in raw_report.get("timeline") or []:
+        if isinstance(pt, dict) and float(pt.get("elapsed_ms", 0)) <= win_ms:
+            q_val = (pt.get("logs") or {}).get("queued")
+            if isinstance(q_val, int) and not isinstance(q_val, bool):
+                tp_queue_samples.append(q_val)
+    target_pass: bool | None = None
+    if check_mode == "acceptance":
+        has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
+            log_q_raw,
+            tp_queue_samples,
+            window_s=go_win_s or seconds,
+            request_probe=request_probe,
+        )
+        exact_rps_ok = (
+            (completed_in_win * 1_000_000 >= 1000 * go_win_us_raw)
+            if has_exact_rps_counts
+            else (complete_rps >= 1000.0)
+        )
+        strict_ok = (
+            valid
+            and delivery_pass
+            and log_health_ok
+            and has_backlog_evidence
+            and backlog_ok
+            and has_go_window_evidence
+            and has_paired_latency
+            and accounted is True
+            and exact_rps_ok
+            and reservations_after == 0
+        )
+        if not strict_ok:
+            if not exact_rps_ok:
+                reasons.append(f"target_complete_rps={complete_rps:.4f}<1000")
+            if not has_go_window_evidence:
+                reasons.append("missing_measured_window_duration")
+            if not has_paired_latency:
+                reasons.append("missing_valid_paired_latency")
+            reasons.extend(backlog_reasons)
+            if accounted is not True:
+                reasons.append("target_requires_per_request_reconciliation")
+            if reservations_after not in (0, None):
+                reasons.append(f"unsettled_reservations={reservations_after}")
+        target_pass = strict_ok
+
+    legacy_pass_val = bool(raw_report.get("complete", False))
+
     cpu_pct = float((gw.get("rusage") or {}).get("cpu_percent", 0.0))
     lag_p99 = float((gw.get("event_loop_lag_ms") or {}).get("p99", 0.0))
     missing_reasons = list(memory["missing_reasons"])
+    missing_reasons.extend(audit.get("missing_evidence") or [])
     if frames == 0:
         missing_reasons.append("non_streaming_short_request_trial")
 
@@ -603,6 +1065,9 @@ def build_throughput_trial_record(
         "telemetry_wall_s": tel_wall,
         "configured_window_s": seconds,
         "drain_s": raw_report.get("drain_s"),
+        "network_drain_s": raw_report.get("network_drain_s"),
+        "backend_drain_s": raw_report.get("backend_drain_s"),
+        "pg_stats_flush_s": raw_report.get("pg_stats_flush_s"),
         "streaming": None,
         "short": {
             "target_rps": int(raw_report.get("target", 0)),
@@ -613,12 +1078,27 @@ def build_throughput_trial_record(
             "late_writes": int(load.get("late_writes", 0)),
             "scheduled_rps": float(load.get("scheduled_rps", 0.0)),
             "sent_rps": float(load.get("sent_rps", 0.0)),
-            "complete_rps": float(load.get("complete_rps", 0.0)),
+            "complete_rps": complete_rps,
             "cohort_rps": float(load.get("cohort_rps", 0.0)),
             "goodput": float(load.get("goodput", 0.0)),
             "peak_in_flight": int(load.get("peak", 0)),
+            "client_ttft_ms": dict(load.get("client_ttft_ms") or {}),
             "e2e_ms": dict(load.get("e2e_ms") or {}),
             "added_ms": dict(load.get("added_ms") or {}),
+            "added_ttft_ms": dict(load.get("added_ttft_ms") or {})
+            if isinstance(load.get("added_ttft_ms"), dict)
+            else None,
+            "added_e2e_ms": dict(load.get("added_e2e_ms") or {})
+            if isinstance(load.get("added_e2e_ms"), dict)
+            else None,
+            "paired_ok_count": paired_ok,
+            "unpaired_ok_count": unpaired_ok,
+            "multi_attempt_excluded": multi_attempt_excl,
+            "invalid_pairing_count": invalid_pairing,
+            "negative_added_ttft_count": neg_ttft_cnt,
+            "negative_added_e2e_count": neg_e2e_cnt,
+            "measured_window_sec": go_win_s,
+            "has_window_time_evidence": bool(load.get("has_window_time_evidence", False)),
             "scheduler_ms": dict(load.get("scheduler_ms") or {}),
             "outcomes": dict(load.get("outcomes") or {}),
         },
@@ -639,17 +1119,33 @@ def build_throughput_trial_record(
         "audit": {
             "accounted": accounted,
             "issues": dict(audit.get("issues") or {}),
+            "missing_evidence": list(audit.get("missing_evidence") or []),
             "rows": audit.get("rows"),
+            "expected_logs": audit.get("expected_logs"),
+            "client_requests": audit.get("client_requests"),
+            "client_ok": audit.get("client_ok"),
+            "upstream_attempts": audit.get("upstream_attempts"),
+            "upstream_unique_requests": audit.get("upstream_unique_requests"),
+            "multi_attempt_requests": audit.get("multi_attempt_requests"),
+            "upstream_amplification": audit.get("upstream_amplification"),
             "expected_micro_usd": audit.get("expected_micro_usd"),
+            "logged_micro_usd": audit.get("logged_micro_usd"),
             "charged_micro_usd": audit.get("charged_micro_usd"),
-            "reservations_after": raw_report.get("reservations"),
+            "key_delta_micro_usd": audit.get("key_delta_micro_usd"),
+            "scope_daily_delta_micro_usd": audit.get("scope_daily_delta_micro_usd"),
+            "scope_monthly_delta_micro_usd": audit.get("scope_monthly_delta_micro_usd"),
+            "reservations_after": reservations_after,
+            "mock_active_after": audit.get("mock_active_after"),
+            "upstream_http_acquired_after": audit.get("upstream_http_acquired_after"),
+            "request_pool_in_use_after": audit.get("request_pool_in_use_after"),
+            "client_end_to_commit_ack_ms": audit.get("client_end_to_commit_ack_ms"),
         },
         "verdict": {
             "valid": valid,
             "delivery_pass": delivery_pass,
             "accounted": accounted,
-            "target_pass": None,
-            "legacy_pass": bool(raw_report.get("complete", False)),
+            "target_pass": target_pass,
+            "legacy_pass": legacy_pass_val,
             "reasons": reasons,
         },
         "sample_counts": {
@@ -657,7 +1153,7 @@ def build_throughput_trial_record(
             "added": int((load.get("added_ms") or {}).get("n", 0)),
             "rss_steady": int(memory["steady_sample_count"]),
         },
-        "missing_reasons": missing_reasons,
+        "missing_reasons": list(dict.fromkeys(missing_reasons)),
         "legacy_ref": {
             "scenario": "throughput",
             "prefix": raw_report.get("prefix"),
@@ -746,6 +1242,7 @@ def _aggregate_run_verdict(
     *,
     scenario: str = "streaming",
     calibration: dict[str, Any] | None = None,
+    calibration_status: str | None = None,
     disconnect_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     disc_status, disc_record = _normalize_disconnect_check(scenario, disconnect_check)
@@ -786,10 +1283,17 @@ def _aggregate_run_verdict(
         accounted = None
 
     tgt_vals = [t["verdict"]["target_pass"] for t in trials]
-    if any(v is False for v in tgt_vals):
-        target_pass: bool | None = False
-    elif all(v is True for v in tgt_vals):
-        target_pass = bool(valid and disc_status != "failed")
+    extra_target_reasons: list[str] = []
+    if any(v is not None for v in tgt_vals):
+        cal_missing_or_skipped = calibration_status == "skipped_uncalibrated" or calibration is None
+        if cal_missing_or_skipped:
+            extra_target_reasons.append("target_requires_direct_calibration")
+        if any(v is False for v in tgt_vals) or cal_missing_or_skipped:
+            target_pass: bool | None = False
+        elif all(v is True for v in tgt_vals):
+            target_pass = bool(valid and disc_status != "failed")
+        else:
+            target_pass = False
     else:
         target_pass = None
 
@@ -797,6 +1301,7 @@ def _aggregate_run_verdict(
         dict.fromkeys(
             [
                 *cal_reasons,
+                *extra_target_reasons,
                 *(f"disconnect_check:{r}" for r in disc_reasons),
                 *(
                     f"{t['trial_id']}:{r}"
@@ -910,7 +1415,7 @@ def render_summary_markdown(
             v = t["verdict"]
             v_str = (
                 f"valid={v['valid']}, deliv={v['delivery_pass']}, "
-                f"acct={v['accounted']}, tgt={v['target_pass']}"
+                f"acct={v['accounted']}, leg={v.get('legacy_pass')}, tgt={v['target_pass']}"
             )
             lines.append(
                 f"| `{t['trial_id']}` | {s.get('concurrency', 0)} | "
@@ -937,7 +1442,7 @@ def render_summary_markdown(
             v = t["verdict"]
             v_str = (
                 f"valid={v['valid']}, deliv={v['delivery_pass']}, "
-                f"acct={v['accounted']}, tgt={v['target_pass']}"
+                f"acct={v['accounted']}, leg={v.get('legacy_pass')}, tgt={v['target_pass']}"
             )
             lines.append(
                 f"| `{t['trial_id']}` | {s.get('target_rps', 0)} | "
@@ -950,6 +1455,21 @@ def render_summary_markdown(
                 f"{_fmt_opt(m.get('steady_rss_avg_mb'))}/{_fmt_opt(m.get('steady_rss_peak_mb'))} | "
                 f"{_fmt_opt(m.get('incremental_rss_per_active_stream_kb'))} | {v_str} |"
             )
+
+    audit_lines: list[str] = []
+    for t in trials:
+        a = t.get("audit") or {}
+        if a.get("rows") is not None or a.get("expected_micro_usd") is not None:
+            audit_lines.append(
+                f"- `{t['trial_id']}`: accounted=`{a.get('accounted')}`, "
+                f"logs={a.get('rows')}/{a.get('expected_logs')}, "
+                f"expected_micro_usd={a.get('expected_micro_usd')}, "
+                f"charged_micro_usd={a.get('charged_micro_usd')}, "
+                f"reservations_after={a.get('reservations_after')}, "
+                f"issues={a.get('issues') or {}}"
+            )
+    if audit_lines:
+        lines.extend(["", "## Reconciliation Audit", "", *audit_lines])
 
     if overall_verdict["reasons"]:
         lines.extend(["", "## Failure & Diagnostic Reasons", ""])
@@ -1005,6 +1525,7 @@ def write_run_bundle(
         trials,
         scenario=scenario,
         calibration=manifest_out.get("calibration"),
+        calibration_status=manifest_out.get("calibration_status"),
         disconnect_check=disc_record,
     )
     timelines = timelines or {}

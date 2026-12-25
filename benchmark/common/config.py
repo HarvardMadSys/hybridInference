@@ -159,7 +159,7 @@ class DataSpec:
     single_project: bool = False
     analytics: bool = False
     cases: bool = False
-    price_per_million: str = "0.000001"
+    price_per_million: str = "1"
 
 
 @dataclass(frozen=True)
@@ -548,8 +548,6 @@ def validate_run_spec(
             raise ConfigError("streaming does not support --analytics yet")
         if data.cases:
             raise ConfigError("streaming does not support --cases yet")
-        if obs.request_probe is not None:
-            raise ConfigError("streaming does not support --request-probe yet")
     elif exp.scenario == "throughput":
         if not traf.rates or any(r <= 0 for r in traf.rates):
             raise ConfigError("rates must be non-empty positive integers")
@@ -660,8 +658,9 @@ def preset_run_spec(
                 db_mode=db_mode or "private-tmpfs",
                 accounts=16,
                 accounting_mode="local",
+                price_per_million="1",
             ),
-            observability=ObservabilitySpec(output_dir=output_dir),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
         )
     if suite == "throughput-smoke":
         return RunSpec(
