@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
-    from datetime import datetime
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from datetime import date, datetime
     from decimal import Decimal
 
     from serving.accounting import AccountingPolicy
     from serving.audit import AuditActor, AuditTarget
+    from serving.storage.organizations import AccountsOf
 
 
 @dataclass
@@ -262,10 +263,10 @@ class PasswordChangedError(Exception):
 class OrganizationsUnavailableError(RuntimeError):
     """This store keeps no organizations.
 
-    What the organization methods of a store raise when it does not implement
-    them. A caller that treats such a store as one with no organization
-    catches this and nothing wider: a :class:`RuntimeError` is also what a
-    store raises when it cannot answer now
+    For a store that has none, to raise from its organization methods; the
+    stores here all have them. A caller that treats such a store as one with
+    no organization catches this and nothing wider: a :class:`RuntimeError` is
+    also what a store raises when it cannot answer now
     (:class:`~serving.storage.pools.DatabaseBusyError`), and an account whose
     organization could not be read is not an account in none.
     """
@@ -295,253 +296,438 @@ class OperationalStore(ABC):
     async def health_check(self) -> bool:
         """Return True if the store is reachable and healthy."""
 
-    # -- phone authentication (optional for legacy store implementations) ----
+    # -- phone authentication ------------------------------------------------
 
+    @abstractmethod
     async def get_user_by_phone(self, phone: str) -> Row | None:
         """Fetch an account by its canonical phone number."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
-    async def create_phone_user(self, **fields: Any) -> bool:
+    @abstractmethod
+    async def create_phone_user(
+        self,
+        *,
+        user_id: str,
+        phone: str,
+        user_name: str,
+        status: str,
+        signup_reason: str | None,
+        signup_consent: SignupConsent | None = None,
+    ) -> bool:
         """Create a verified phone-only identity, refusing duplicate identifiers."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
+    @abstractmethod
     async def bind_user_phone(self, user_id: str, phone: str) -> bool:
         """Bind a verified phone atomically without replacing or merging identities."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
+    @abstractmethod
     async def unbind_user_phone(self, user_id: str, phone: str, *, keep_last_sign_in: bool) -> str:
         """Remove *phone* from an account, optionally keeping its last way in."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
+    @abstractmethod
     async def bind_user_email(self, user_id: str, email: str) -> bool:
         """Bind or update a verified email atomically without merging identities."""
-        raise RuntimeError("Email binding is unavailable in this store")
 
-    async def reserve_phone_code(self, **fields: Any) -> int:
+    @abstractmethod
+    async def reserve_phone_code(
+        self,
+        *,
+        phone: str,
+        purpose: str,
+        user_id: str | None,
+        challenge_id: str,
+        code_hash: str,
+        ip: str,
+        limits: dict[str, int],
+    ) -> int:
         """Reserve a send within shared quotas and install an inactive challenge."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
+    @abstractmethod
     async def activate_phone_code(self, challenge_id: str) -> bool:
         """Activate only the challenge acknowledged by the SMS provider."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
+    @abstractmethod
     async def invalidate_phone_code(self, challenge_id: str) -> None:
         """Remove a failed delivery without removing another concurrent challenge."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
-    async def consume_phone_code(self, **fields: Any) -> str:
+    @abstractmethod
+    async def consume_phone_code(
+        self,
+        *,
+        phone: str,
+        purpose: str,
+        user_id: str | None,
+        code_hash: str,
+        ip: str | None,
+        max_attempts: int,
+        phone_limit: int,
+        ip_limit: int,
+    ) -> str:
         """Record bounded attempts and atomically consume a matching challenge once."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
-    async def create_phone_session(self, **fields: Any) -> bool:
+    @abstractmethod
+    async def create_phone_session(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        phone: str,
+        sid: str,
+        expires_at: datetime,
+        ip: str,
+        user_agent: str | None,
+    ) -> bool:
         """Issue a session, timestamp, and success event under an active-owner lock."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
-    async def record_phone_login_event(self, **fields: Any) -> None:
+    @abstractmethod
+    async def record_phone_login_event(
+        self,
+        *,
+        phone: str,
+        email: str | None,
+        outcome: str,
+        failure_reason: str | None,
+        user_id: str | None,
+        ip: str,
+        user_agent: str | None,
+    ) -> None:
         """Record phone login outcomes without fabricating an email."""
-        raise RuntimeError("Phone authentication is unavailable in this store")
 
-    # -- single sign-on (optional for legacy store implementations) ----------
+    # -- single sign-on ------------------------------------------------------
 
+    @abstractmethod
     async def get_user_identity(self, issuer: str, subject: str) -> Row | None:
         """Fetch the identity an identity provider vouches for, if it is linked."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def list_user_identities(self, user_id: str) -> list[Row]:
         """List an account's linked identities, oldest first."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def link_user_identity(self, **fields: Any) -> str:
+    @abstractmethod
+    async def link_user_identity(
+        self,
+        *,
+        identity_id: str,
+        user_id: str,
+        provider_id: str,
+        issuer: str,
+        subject: str,
+        email: str | None,
+    ) -> str:
         """Link an identity to an active account; say why not when it cannot be."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def touch_user_identity(self, identity_id: str) -> None:
         """Record that an identity just signed in."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def unlink_user_identity(self, **fields: Any) -> str:
+    @abstractmethod
+    async def unlink_user_identity(
+        self, *, identity_id: str, user_id: str, keep_last_sign_in: bool
+    ) -> str:
         """Remove one of an account's identities, optionally keeping its last way in."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def create_sso_user(self, **fields: Any) -> bool:
+    @abstractmethod
+    async def create_sso_user(
+        self,
+        *,
+        user_id: str,
+        email: str,
+        user_name: str | None,
+        role: str,
+        status: str,
+        identity_id: str,
+        provider_id: str,
+        issuer: str,
+        subject: str,
+    ) -> bool:
         """Create an account for a first single sign-on and link the identity to it."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def create_sso_flow(self, **fields: Any) -> None:
+    @abstractmethod
+    async def create_sso_flow(
+        self,
+        *,
+        state_hash: str,
+        binding_hash: str,
+        provider_id: str,
+        purpose: str,
+        return_to: str,
+        protocol_state: dict[str, Any],
+        expires_at: datetime,
+        user_id: str | None = None,
+        sid: str | None = None,
+        reauth_purpose: str | None = None,
+    ) -> None:
         """Record one redirect to an identity provider."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def consume_sso_flow(self, state_hash: str, **fields: Any) -> Row | None:
+    @abstractmethod
+    async def consume_sso_flow(
+        self, state_hash: str, *, provider_id: str, binding_hashes: Sequence[str]
+    ) -> Row | None:
         """Atomically claim an unused, unexpired flow for its provider and its browser."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def mark_sso_reauth_verified(self, state_hash: str) -> None:
         """Record that a claimed re-authentication flow ended in a fresh sign-in."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def consume_sso_reauth_proof(self, **fields: Any) -> bool:
+    @abstractmethod
+    async def consume_sso_reauth_proof(
+        self, *, user_id: str, sid: str, purpose: str, max_age_seconds: int
+    ) -> bool:
         """Spend a recent re-authentication for one account, session and purpose."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    async def create_sso_pending_link(self, **fields: Any) -> None:
+    @abstractmethod
+    async def create_sso_pending_link(
+        self,
+        *,
+        token_hash: str,
+        provider_id: str,
+        issuer: str,
+        subject: str,
+        email: str,
+        expires_at: datetime,
+    ) -> None:
         """Hold an identity until the owner of the account it matched accepts it."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def get_sso_pending_link(self, token_hash: str) -> Row | None:
         """Read a pending link that is still waiting, without claiming it."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def consume_sso_pending_link(self, token_hash: str) -> Row | None:
         """Atomically claim a pending link."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
+    @abstractmethod
     async def delete_sso_pending_link(self, token_hash: str) -> None:
         """Drop a pending link its browser declined."""
-        raise RuntimeError("Single sign-on is unavailable in this store")
 
-    # -- organizations (optional for legacy store implementations) -----------
+    # -- organizations -------------------------------------------------------
 
-    async def create_organization(self, **fields: Any) -> tuple[str, int]:
+    @abstractmethod
+    async def create_organization(
+        self,
+        *,
+        organization_id: str,
+        name: str,
+        monthly_limit_usd: Any = None,
+        monthly_limit_amount: Any = None,
+        connections: Sequence[tuple[str, AccountsOf]] = (),
+        actor: AuditActor,
+    ) -> tuple[str, int]:
         """Create an organization with its SSO connections and their members."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_organization(self, organization_id: str) -> Row | None:
         """One organization with its member count and the ids of its SSO connections."""
-        raise OrganizationsUnavailableError
 
-    async def list_organizations(self, **fields: Any) -> list[Row]:
+    @abstractmethod
+    async def list_organizations(
+        self, *, first_day: date | None = None, last_day: date | None = None
+    ) -> list[Row]:
         """Every organization, by name, with the usage of a span of UTC days when one is given."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def list_organization_names(self) -> list[Row]:
         """Every organization's id and name, by name."""
-        raise OrganizationsUnavailableError
 
-    async def rename_organization(self, organization_id: str, name: str, **fields: Any) -> str:
+    @abstractmethod
+    async def rename_organization(
+        self, organization_id: str, name: str, *, actor: AuditActor
+    ) -> str:
         """Give an organization another name."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def set_organization_limit(
-        self, organization_id: str, limit: str, **fields: Any
+        self,
+        organization_id: str,
+        limit: str,
+        *,
+        usd: Any = None,
+        amount: Any = None,
+        action: str,
+        actor: AuditActor,
     ) -> tuple[str, Any, Any]:
         """Set or clear one of an organization's limits."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def set_organization_status(
-        self, organization_id: str, status: str, **fields: Any
+        self, organization_id: str, status: str, *, actor: AuditActor
     ) -> str:
         """Suspend an organization, or restore it."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_suspended_organization(self, user_id: str, *, fresh: bool = False) -> Row | None:
         """The suspended organization that refuses an account; None when none does."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def delete_organization(
-        self, organization_id: str, **fields: Any
+        self,
+        organization_id: str,
+        *,
+        confirm_name: str,
+        handled_connections: Sequence[str] | None = None,
+        disabled_connections: Sequence[str] = (),
+        suspension_message: str | None = None,
+        actor: AuditActor,
     ) -> tuple[str, dict[str, Any]]:
         """Delete an organization and suspend the accounts of its members."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_provider_organization(self, provider_id: str) -> str | None:
         """The organization an ``SSO_PROVIDERS`` entry belongs to, if any."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def attach_organization_connection(
-        self, organization_id: str, provider_id: str, **fields: Any
+        self, organization_id: str, provider_id: str, *, accounts_of: AccountsOf, actor: AuditActor
     ) -> tuple[str, int]:
         """Attach a provider to an organization and make its accounts members."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def detach_organization_connection(
-        self, organization_id: str, provider_id: str, **fields: Any
+        self, organization_id: str, provider_id: str, *, actor: AuditActor
     ) -> bool:
         """Detach a provider from its organization; the members stay."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_organization_membership(self, user_id: str) -> Row | None:
         """The organization an account belongs to and its role there, if any."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def set_organization_member_models(
-        self, organization_id: str, user_id: str, models: Any, **fields: Any
+        self, organization_id: str, user_id: str, models: Sequence[str], *, actor: AuditActor
     ) -> tuple[str, list[str], list[str]]:
         """Replace the models an organization turned off for one member."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_organization_request_volume(self, organization_id: str) -> Row:
         """The requests of the members in the last hour, day, week and month."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def revoke_organization_member_key(
-        self, organization_id: str, user_id: str, key_id: int, **fields: Any
+        self, organization_id: str, user_id: str, key_id: int, *, actor: AuditActor
     ) -> tuple[str, str | None]:
         """Revoke one API key of a member."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def list_organization_member_ids(self, organization_id: str) -> list[str]:
         """The account of every member of an organization, in no order."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def set_organization_member_role(
-        self, organization_id: str, user_id: str, role: str, **fields: Any
+        self, organization_id: str, user_id: str, role: str, *, actor: AuditActor
     ) -> str:
         """Give a member the administrator role, or take it back."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def remove_organization_member(
-        self, organization_id: str, user_id: str, **fields: Any
+        self,
+        organization_id: str,
+        user_id: str,
+        *,
+        suspension_message: str | None = None,
+        actor: AuditActor,
     ) -> str:
         """Suspend a member's account for its organization."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def restore_organization_member(
-        self, organization_id: str, user_id: str, **fields: Any
+        self,
+        organization_id: str,
+        user_id: str,
+        *,
+        actor: AuditActor,
+        refuse: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> str:
         """Make a member the organization removed active again."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def set_organization_member_limit(
-        self, organization_id: str, user_id: str, **fields: Any
+        self,
+        organization_id: str,
+        user_id: str,
+        *,
+        usd: Any = None,
+        amount: Any = None,
+        actor: AuditActor,
     ) -> tuple[str, Any, Any]:
         """Set or clear the monthly limit an organization has for one member."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def clear_organization_member_removal(self, user_id: str) -> None:
         """Forget that the organization removed an account."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_organization_spend_scope(self, user_id: str) -> Row | None:
         """The organization of an account as the request path checks it; None for none."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def list_organization_administrators(self, organization_id: str) -> list[Row]:
         """The members that have the administrator role, by email."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def get_organization_month_spend(self, organization_id: str) -> Row:
         """What the organization's counter holds for this UTC month."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def list_organization_members(
-        self, organization_id: str, **fields: Any
+        self,
+        organization_id: str,
+        *,
+        first_day: date | None,
+        last_day: date | None,
+        search: str | None = None,
+        status: str | None = None,
+        user_id: str | None = None,
+        limit_state: str | None = None,
+        min_today: Any = None,
+        min_month: Any = None,
+        spent_today: bool = False,
+        sort_by: str = "name",
+        descending: bool = False,
+        limit: int = 50,
+        offset: int = 0,
     ) -> tuple[int, list[Row]]:
         """One page of members with their usage in a span of UTC days."""
-        raise OrganizationsUnavailableError
 
-    async def get_organization_usage(self, organization_id: str, **fields: Any) -> Row:
+    @abstractmethod
+    async def get_organization_usage(
+        self,
+        organization_id: str,
+        *,
+        first_day: date,
+        last_day: date,
+        hourly: bool = False,
+        user_id: str | None = None,
+    ) -> Row:
         """The organization's totals, series and models in a span of UTC days."""
-        raise OrganizationsUnavailableError
 
-    async def list_organization_requests(self, organization_id: str, **fields: Any) -> list[Row]:
+    @abstractmethod
+    async def list_organization_requests(
+        self,
+        organization_id: str,
+        *,
+        first_day: date,
+        last_day: date,
+        search: str | None = None,
+        model: str | None = None,
+        errors: bool | None = None,
+        user_id: str | None = None,
+        before: tuple[datetime, int] | None = None,
+        limit: int = 50,
+    ) -> list[Row]:
         """Requests of the organization's members, newest first, without their content."""
-        raise OrganizationsUnavailableError
 
+    @abstractmethod
     async def list_organization_audit(
-        self, organization_id: str, **fields: Any
+        self,
+        organization_id: str,
+        *,
+        since: datetime | None = None,
+        prefixes: Sequence[str] = (),
+        search: str | None = None,
+        member: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
     ) -> tuple[int, list[Row]]:
         """One page of the audit rows that belong to an organization, newest first."""
-        raise OrganizationsUnavailableError
 
     # -- users ---------------------------------------------------------------
 
@@ -1103,9 +1289,9 @@ class OperationalStore(ABC):
         common path :meth:`get_auth_context_with_spend` already carries it.
         """
 
+    @abstractmethod
     async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
         """:meth:`get_key_spend` in the native ledger amount, ``(today, month)``."""
-        raise NotImplementedError
 
     @abstractmethod
     async def create_key(
@@ -1253,9 +1439,9 @@ class OperationalStore(ABC):
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """The project's spend on the current UTC day and month, ``(today, month)``."""
 
+    @abstractmethod
     async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
         """:meth:`get_project_spend` in the native ledger amount."""
-        raise NotImplementedError
 
     @abstractmethod
     async def count_project_keys(self, project_id: str) -> int:
@@ -1269,10 +1455,11 @@ class OperationalStore(ABC):
         one its next key would inherit.
         """
 
+    @abstractmethod
     async def get_account_budget_amounts(self, user_id: str) -> tuple[Decimal, Decimal | None]:
         """:meth:`get_account_budgets` in the native ledger amount."""
-        raise NotImplementedError
 
+    @abstractmethod
     async def get_account_quota(self, user_id: str) -> Row | None:
         """The quota the account records, the one its next key takes; None for none.
 
@@ -1291,7 +1478,6 @@ class OperationalStore(ABC):
         None for an account with no record and no key row, and from a store
         that keeps none.
         """
-        return None
 
     @abstractmethod
     async def update_key_settings(
@@ -1862,6 +2048,7 @@ class OperationalStore(ABC):
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""
 
+    @abstractmethod
     async def set_user_password(
         self, user_id: str, password_hash: str, *, replacing: str | None = None
     ) -> bool:
@@ -1886,14 +2073,6 @@ class OperationalStore(ABC):
             PasswordChangedError: When *replacing* is no longer the account's
                 password. Nothing was written.
         """
-        if replacing is not None:
-            account = await self.get_user_by_id(user_id)
-            if account is None:
-                return False
-            if account.get("password_hash") != replacing:
-                raise PasswordChangedError
-        await self.update_user_fields(user_id, password_hash=password_hash)
-        return True
 
     @abstractmethod
     async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
@@ -2130,6 +2309,7 @@ class OperationalStore(ABC):
 
     # -- cost counters (user_daily_cost table) ---------------------------------
 
+    @abstractmethod
     async def increment_user_cost_amount(
         self,
         user_id: str,
@@ -2145,15 +2325,14 @@ class OperationalStore(ABC):
         :meth:`increment_user_cost` in the ledger currency: the same counters,
         keys and scopes, written in their native columns.
         """
-        raise NotImplementedError
 
+    @abstractmethod
     async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
         """Read today's primary native accounting amount."""
-        raise NotImplementedError
 
+    @abstractmethod
     async def get_user_cost_month_amount(self, user_id: str) -> Decimal:
         """Read this UTC month's primary native accounting amount."""
-        raise NotImplementedError
 
     @abstractmethod
     async def increment_user_cost(
@@ -2191,38 +2370,13 @@ class OperationalStore(ABC):
             requests: How many requests *cost_usd* is the cost of.
         """
 
-    #: Whether :meth:`increment_user_costs` applies a whole batch in one
-    #: transaction, exactly once. The spend ledger writes a store without it
-    #: one increment at a time.
-    atomic_cost_increments: bool = False
-
+    @abstractmethod
     async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
-        """Add every increment to its counters.
+        """Add every increment to its counters, in one transaction, exactly once.
 
-        A store with :attr:`atomic_cost_increments` applies the batch in one
-        transaction, exactly once, and raises :class:`CostWriteOutcomeUnknown`
-        when it cannot tell whether that transaction committed. This default
-        applies the increments one after another.
+        Raises :class:`CostWriteOutcomeUnknown` when it cannot tell whether
+        that transaction committed.
         """
-        for increment in increments:
-            if increment.cost_amount is not None:
-                await self.increment_user_cost_amount(
-                    increment.user_id,
-                    increment.cost_amount,
-                    day=increment.day,
-                    api_key_id=increment.api_key_id,
-                    requests=increment.requests,
-                    project_id=increment.project_id,
-                )
-                continue
-            await self.increment_user_cost(
-                increment.user_id,
-                float(increment.cost_usd),
-                day=increment.day,
-                api_key_id=increment.api_key_id,
-                requests=increment.requests,
-                project_id=increment.project_id,
-            )
 
     @abstractmethod
     async def get_user_cost_today(self, user_id: str) -> float:
@@ -2293,11 +2447,11 @@ class OperationalStore(ABC):
                 silently cut off.
         """
 
+    @abstractmethod
     async def get_batch_usage_amount(
         self, user_ids: list[str], period: Literal["today", "month"]
     ) -> dict[str, Decimal]:
         """Return native monetary totals for a batch of users."""
-        raise NotImplementedError
 
     @abstractmethod
     async def get_batch_usage(
@@ -2448,12 +2602,13 @@ class OperationalStore(ABC):
     ) -> None:
         """Upsert a site_settings row."""
 
+    @abstractmethod
     async def set_settings(
         self, rows: Sequence[tuple[str, str, str]], updated_by: str | None
     ) -> None:
         """Upsert several ``(key, value, value_type)`` site_settings rows: all of them or none."""
-        raise NotImplementedError("This operational store does not support atomic settings")
 
+    @abstractmethod
     async def compare_and_set_setting(
         self,
         key: str,
@@ -2463,8 +2618,8 @@ class OperationalStore(ABC):
         updated_by: str | None,
     ) -> bool:
         """Publish only if the row still has *expected* (None means absent)."""
-        raise NotImplementedError("This operational store does not support atomic settings")
 
+    @abstractmethod
     async def insert_setting_within_limits(
         self,
         key: str,
@@ -2483,7 +2638,6 @@ class OperationalStore(ABC):
         Raises:
             SettingsLimitReached: The row would pass a limit; nothing was written.
         """
-        raise NotImplementedError("This operational store does not support atomic settings")
 
     @abstractmethod
     async def delete_setting(self, key: str) -> bool:
@@ -2701,13 +2855,9 @@ class OperationalStore(ABC):
     async def list_all_provider_route_states(self) -> list[Row]:
         """Return every route's admin state: disabled and/or removed, by (model, route id)."""
 
+    @abstractmethod
     async def list_provider_route_states_for_model(self, model_id: str) -> list[Row]:
         """Return stored admin route states for one model ordered by route id."""
-        return [
-            row
-            for row in await self.list_all_provider_route_states()
-            if str(row.get("model_id")) == model_id
-        ]
 
     @abstractmethod
     async def set_provider_route_state(
@@ -3088,13 +3238,13 @@ class OperationalStore(ABC):
         returns.
         """
 
+    @abstractmethod
     async def list_all_disabled_provider_env_keys(self) -> list[tuple[str, str, str]]:
         """Return ``(provider, key_hash, key_prefix)`` for all disabled env keys."""
-        return []
 
+    @abstractmethod
     async def list_all_provider_env_key_reservations(self) -> list[tuple[str, str, str, str]]:
         """Return ``(provider, key_hash, key_prefix, min_role)`` for all reserved env keys."""
-        return []
 
 
 # ---------------------------------------------------------------------------
@@ -3187,6 +3337,7 @@ class LogStore(ABC):
         from a cache a minute old.
         """
 
+    @abstractmethod
     async def get_user_active_hours(
         self, user_id: str, days: int, timezone: str = "UTC"
     ) -> dict[str, Any]:
@@ -3201,7 +3352,6 @@ class LogStore(ABC):
         in time (see :mod:`serving.storage.user_active_hours`). An
         implementation may answer from a cache a minute old.
         """
-        raise NotImplementedError
 
     @abstractmethod
     async def get_agent_grant_usage(
