@@ -113,6 +113,14 @@ def _diff_metric(
     }
 
 
+def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float:
+    cluster = trial.get("cluster")
+    if isinstance(cluster, dict) and isinstance(cluster.get("cluster_cpu_percent"), (int, float)):
+        return float(cluster["cluster_cpu_percent"])
+    workers = trial.get("workers") or []
+    return float(sum(float(w.get("cpu_percent", 0.0)) for w in workers if isinstance(w, dict)))
+
+
 def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for trial in trials:
@@ -241,8 +249,8 @@ def compare_runs(
                 unit="ms",
             )
         metrics["cpu_percent"] = _diff_metric(
-            [float((t.get("workers") or [{}])[0].get("cpu_percent", 0.0)) for t in bt],
-            [float((t.get("workers") or [{}])[0].get("cpu_percent", 0.0)) for t in ct],
+            [_trial_cluster_cpu_percent(t) for t in bt],
+            [_trial_cluster_cpu_percent(t) for t in ct],
             direction="lower_is_better",
             unit="pp",
         )
@@ -276,6 +284,30 @@ def compare_runs(
         )
         pairs.append({"key": key, "base_n": len(bt), "candidate_n": len(ct), "metrics": metrics})
 
+    base_w = _dig(base_manifest, ("run_spec", "deployment", "workers")) or 1
+    cand_w = _dig(cand_manifest, ("run_spec", "deployment", "workers")) or 1
+    scaling_summary: dict[str, Any] | None = None
+    if isinstance(base_w, int) and isinstance(cand_w, int) and base_w > 0 and cand_w != base_w:
+        scale_factor = cand_w / base_w
+        throughput_metric = (
+            "delivered_frames_per_sec" if scenario == "streaming" else "complete_rps"
+        )
+        eff_by_key: dict[str, float | None] = {}
+        for pair in pairs:
+            m = pair["metrics"].get(throughput_metric) or {}
+            bm = (m.get("base") or {}).get("median")
+            cm = (m.get("candidate") or {}).get("median")
+            if isinstance(bm, (int, float)) and bm > 0 and isinstance(cm, (int, float)):
+                eff_by_key[pair["key"]] = round(cm / (scale_factor * bm), 4)
+            else:
+                eff_by_key[pair["key"]] = None
+        scaling_summary = {
+            "base_workers": base_w,
+            "candidate_workers": cand_w,
+            "throughput_metric": throughput_metric,
+            "efficiency_by_key": eff_by_key,
+        }
+
     return {
         "schema_version": 1,
         "compatible": True,
@@ -287,6 +319,7 @@ def compare_runs(
         "allow_diff": sorted(allow_diff),
         "mismatches": [],
         "pairs": pairs,
+        "scaling": scaling_summary,
     }
 
 

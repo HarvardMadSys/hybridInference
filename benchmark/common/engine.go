@@ -381,6 +381,8 @@ type mockStats struct {
 	TotalRequests     int64 `json:"total_requests"`
 	CompletedStreams  int64 `json:"completed_streams"`
 	ClientDisconnects int64 `json:"client_disconnects"`
+	InFlight          int64 `json:"in_flight"`
+	PeakInFlight      int64 `json:"peak_in_flight"`
 }
 
 type mockAttemptEvent struct {
@@ -427,6 +429,40 @@ type mockDrainResponse struct {
 	TotalRequests     int64              `json:"total_requests"`
 	CompletedStreams  int64              `json:"completed_streams"`
 	ClientDisconnects int64              `json:"client_disconnects"`
+	InFlight          int64              `json:"in_flight"`
+	PeakInFlight      int64              `json:"peak_in_flight"`
+}
+
+type mockBarrier struct {
+	mu      sync.Mutex
+	target  int
+	arrived int
+	release chan struct{}
+	closed  bool
+}
+
+func (b *mockBarrier) wait(ctx context.Context, timeout time.Duration) (reached bool, cancelled bool) {
+	b.mu.Lock()
+	b.arrived++
+	if b.arrived >= b.target && !b.closed {
+		b.closed = true
+		close(b.release)
+		b.mu.Unlock()
+		return true, false
+	}
+	ch := b.release
+	b.mu.Unlock()
+
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true, false
+	case <-t.C:
+		return false, false
+	case <-ctx.Done():
+		return false, true
+	}
 }
 
 type mockServer struct {
@@ -434,12 +470,39 @@ type mockServer struct {
 	defaultFrames                                                       int
 	expectedModel                                                       string
 	active, total, completed, disconnects, droppedTiming, droppedEvents atomic.Int64
+	inFlight, peakInFlight                                              atomic.Int64
 	timingsMu                                                           sync.Mutex
 	timings                                                             map[string]int64
 	eventsMu                                                            sync.Mutex
 	attemptCounts                                                       map[string]int
 	events                                                              []mockAttemptEvent
 	nextEventSeq                                                        int64
+	barriersMu                                                          sync.Mutex
+	barriers                                                            map[string]*mockBarrier
+}
+
+func (m *mockServer) enterInFlight() {
+	cur := m.inFlight.Add(1)
+	for {
+		prev := m.peakInFlight.Load()
+		if cur <= prev || m.peakInFlight.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func (m *mockServer) getBarrier(name string, target int) *mockBarrier {
+	m.barriersMu.Lock()
+	defer m.barriersMu.Unlock()
+	if m.barriers == nil {
+		m.barriers = make(map[string]*mockBarrier)
+	}
+	b, ok := m.barriers[name]
+	if !ok {
+		b = &mockBarrier{target: target, release: make(chan struct{})}
+		m.barriers[name] = b
+	}
+	return b
 }
 
 func (m *mockServer) recordTiming(benchID string, us int64) {
@@ -531,6 +594,10 @@ func (m *mockServer) resetAll() {
 	m.total.Store(0)
 	m.completed.Store(0)
 	m.disconnects.Store(0)
+	m.peakInFlight.Store(m.inFlight.Load())
+	m.barriersMu.Lock()
+	m.barriers = make(map[string]*mockBarrier)
+	m.barriersMu.Unlock()
 }
 
 func (m *mockServer) swapTimings() (map[string]int64, int64) {
@@ -580,6 +647,8 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 	}
 
 	m.total.Add(1)
+	m.enterInFlight()
+	defer m.inFlight.Add(-1)
 	attemptSeq := m.nextAttempt(benchID)
 	ev := mockAttemptEvent{
 		BenchID:        benchID,
@@ -628,6 +697,33 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 			ev.Status = 499
 			ev.Outcome = "cancelled"
 			return
+		}
+	}
+	if barrierSpec := extractBracketTag(body, []byte("[barrier:")); barrierSpec != "" {
+		// Format: [barrier:<name>:<count>:<timeout_ms>]
+		parts := strings.Split(barrierSpec, ":")
+		if len(parts) == 3 {
+			bTarget, err1 := strconv.Atoi(parts[1])
+			bTimeoutMs, err2 := strconv.Atoi(parts[2])
+			if err1 == nil && err2 == nil && bTarget > 0 && bTimeoutMs > 0 && bTimeoutMs <= 15000 {
+				_, cancelled := m.getBarrier(parts[0], bTarget).wait(ctx, time.Duration(bTimeoutMs)*time.Millisecond)
+				if cancelled {
+					m.disconnects.Add(1)
+					ev.Status = 499
+					ev.Outcome = "cancelled"
+					return
+				}
+			}
+		}
+	}
+	if holdRaw := extractBracketTag(body, []byte("[hold_ms:")); holdRaw != "" {
+		if holdMs, err := strconv.Atoi(holdRaw); err == nil && holdMs > 0 && holdMs <= 15000 {
+			if !sleepCtx(ctx, time.Duration(holdMs)*time.Millisecond) {
+				m.disconnects.Add(1)
+				ev.Status = 499
+				ev.Outcome = "cancelled"
+				return
+			}
 		}
 	}
 	if !sleepCtx(ctx, m.defaultTTFT) {
@@ -789,7 +885,7 @@ func runMock(args []string) error {
 	mux.HandleFunc("/secondary/v1/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/__mock__/stats", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, mockStats{m.active.Load(), m.total.Load(), m.completed.Load(), m.disconnects.Load()})
+		writeJSON(w, mockStats{m.active.Load(), m.total.Load(), m.completed.Load(), m.disconnects.Load(), m.inFlight.Load(), m.peakInFlight.Load()})
 	})
 	mux.HandleFunc("/__mock__/reset", func(w http.ResponseWriter, _ *http.Request) {
 		m.resetAll()
@@ -821,7 +917,7 @@ func runMock(args []string) error {
 	mux.HandleFunc("/__mock__/drain", func(w http.ResponseWriter, _ *http.Request) {
 		t, d := m.swapTimings()
 		evs, dev := m.swapEvents()
-		writeJSON(w, mockDrainResponse{t, d, evs, dev, m.active.Load(), m.total.Swap(0), m.completed.Swap(0), m.disconnects.Swap(0)})
+		writeJSON(w, mockDrainResponse{t, d, evs, dev, m.active.Load(), m.total.Swap(0), m.completed.Swap(0), m.disconnects.Swap(0), m.inFlight.Load(), m.peakInFlight.Swap(m.inFlight.Load())})
 	})
 
 	ln, err := net.Listen("tcp", *addr)
@@ -1008,6 +1104,7 @@ func (p *ttftPairer) recordAddedLocked(deltaUs int64, reqInWin bool) {
 type streamRecord struct {
 	ID              string `json:"id"`
 	Account         int    `json:"account"`
+	WorkerIndex     int    `json:"worker_index"`
 	Phase           string `json:"phase"`
 	InWindowStart   bool   `json:"in_window_start"`
 	StartUs         int64  `json:"start_us"`
@@ -1050,58 +1147,105 @@ type integrityReport struct {
 	TrailingAfterDoneStreams int64 `json:"trailing_after_done_streams"`
 }
 
+type workerLoadSummary struct {
+	RequestsStarted  int64 `json:"requests_started"`
+	StreamsCompleted int64 `json:"streams_completed"`
+	WindowFrames     int64 `json:"window_frames"`
+	ErrorCount       int64 `json:"error_count"`
+	UniqueAccounts   int   `json:"unique_accounts"`
+}
+
 type loadReport struct {
-	Concurrency               int                 `json:"concurrency"`
-	TargetFramesPerSec        float64             `json:"target_frames_per_sec"`
-	DurationSec               float64             `json:"duration_sec"`
-	MeasuredWindowSec         float64             `json:"measured_window_sec"`
-	MeasuredWindowNs          int64               `json:"measured_window_ns"`
-	ActiveStreamNs            int64               `json:"active_stream_ns"`
-	RampSec                   float64             `json:"ramp_sec"`
-	DrainTimeoutSec           float64             `json:"drain_timeout_sec"`
-	ActualDrainSec            float64             `json:"actual_drain_sec"`
-	RequestsStarted           int64               `json:"requests_started"`
-	StreamsCompleted          int64               `json:"streams_completed"`
-	StreamsWithFirstToken     int64               `json:"streams_with_first_token"`
-	HTTPErrors                int64               `json:"http_errors"`
-	NetErrors                 int64               `json:"net_errors"`
-	CorruptOrTruncatedStreams int64               `json:"corrupt_or_truncated_streams"`
-	DrainTimedOut             int64               `json:"drain_timed_out"`
-	ErrorCount                int64               `json:"error_count"`
-	ErrorRate                 float64             `json:"error_rate"`
-	WindowRequestsStarted     int64               `json:"window_requests_started"`
-	WindowStreamsCompleted    int64               `json:"window_streams_completed"`
-	WindowErrorCount          int64               `json:"window_error_count"`
-	WindowErrorRate           float64             `json:"window_error_rate"`
-	StatusCounts              map[string]int64    `json:"status_counts"`
-	ErrorReasons              map[string]int64    `json:"error_reasons"`
-	ValidRun                  bool                `json:"valid_run"`
-	InvalidReasons            []string            `json:"invalid_reasons"`
-	AvgActiveStreams          float64             `json:"avg_active_streams"`
-	ExactAvgActiveStreams     float64             `json:"exact_avg_active_streams"`
-	ActiveStreamSeconds       float64             `json:"active_stream_seconds"`
-	PeakActiveStreams         int64               `json:"peak_active_streams"`
-	AvgWaitingTTFT            float64             `json:"avg_waiting_ttft"`
-	PeakWaitingTTFT           int64               `json:"peak_waiting_ttft"`
-	WindowFrames              int64               `json:"window_frames"`
-	DeliveredFramesPerSec     float64             `json:"delivered_frames_per_sec"`
-	ClientTTFTMs              percentileSummary   `json:"client_ttft_ms"`
-	AddedTTFTMs               percentileSummary   `json:"added_ttft_ms"`
-	WarmupAddedTTFTMs         percentileSummary   `json:"warmup_added_ttft_ms"`
-	AddedTTFTInWindowOnly     bool                `json:"added_ttft_in_window_only"`
-	NegativeAddedTTFTCount    int64               `json:"negative_added_ttft_count"`
-	MinAddedTTFTMs            *float64            `json:"min_added_ttft_ms,omitempty"`
-	MultiAttemptCount         int64               `json:"multi_attempt_count"`
-	UpstreamAttemptsTotal     int64               `json:"upstream_attempts_total"`
-	ITLMs                     percentileSummary   `json:"itl_ms"`
-	MaxStallMs                float64             `json:"max_stall_ms"`
-	Integrity                 integrityReport     `json:"integrity"`
-	MockDroppedTimings        int64               `json:"mock_dropped_timings"`
-	MockDroppedEvents         int64               `json:"mock_dropped_events"`
-	MockAfterDrain            mockStats           `json:"mock_after_drain"`
-	Timeline                  []loadTimelinePoint `json:"timeline,omitempty"`
-	WindowTelemetry           json.RawMessage     `json:"window_telemetry,omitempty"`
-	PostDrainTelemetry        json.RawMessage     `json:"post_drain_telemetry,omitempty"`
+	Concurrency                int                           `json:"concurrency"`
+	TargetFramesPerSec         float64                       `json:"target_frames_per_sec"`
+	DurationSec                float64                       `json:"duration_sec"`
+	MeasuredWindowSec          float64                       `json:"measured_window_sec"`
+	MeasuredWindowNs           int64                         `json:"measured_window_ns"`
+	ActiveStreamNs             int64                         `json:"active_stream_ns"`
+	RampSec                    float64                       `json:"ramp_sec"`
+	DrainTimeoutSec            float64                       `json:"drain_timeout_sec"`
+	ActualDrainSec             float64                       `json:"actual_drain_sec"`
+	RequestsStarted            int64                         `json:"requests_started"`
+	StreamsCompleted           int64                         `json:"streams_completed"`
+	StreamsWithFirstToken      int64                         `json:"streams_with_first_token"`
+	HTTPErrors                 int64                         `json:"http_errors"`
+	NetErrors                  int64                         `json:"net_errors"`
+	CorruptOrTruncatedStreams  int64                         `json:"corrupt_or_truncated_streams"`
+	DrainTimedOut              int64                         `json:"drain_timed_out"`
+	ErrorCount                 int64                         `json:"error_count"`
+	ErrorRate                  float64                       `json:"error_rate"`
+	WindowRequestsStarted      int64                         `json:"window_requests_started"`
+	WindowStreamsCompleted     int64                         `json:"window_streams_completed"`
+	WindowErrorCount           int64                         `json:"window_error_count"`
+	WindowErrorRate            float64                       `json:"window_error_rate"`
+	StatusCounts               map[string]int64              `json:"status_counts"`
+	ErrorReasons               map[string]int64              `json:"error_reasons"`
+	ValidRun                   bool                          `json:"valid_run"`
+	InvalidReasons             []string                      `json:"invalid_reasons"`
+	AvgActiveStreams           float64                       `json:"avg_active_streams"`
+	ExactAvgActiveStreams      float64                       `json:"exact_avg_active_streams"`
+	ActiveStreamSeconds        float64                       `json:"active_stream_seconds"`
+	PeakActiveStreams          int64                         `json:"peak_active_streams"`
+	AvgWaitingTTFT             float64                       `json:"avg_waiting_ttft"`
+	PeakWaitingTTFT            int64                         `json:"peak_waiting_ttft"`
+	WindowFrames               int64                         `json:"window_frames"`
+	DeliveredFramesPerSec      float64                       `json:"delivered_frames_per_sec"`
+	ClientTTFTMs               percentileSummary             `json:"client_ttft_ms"`
+	AddedTTFTMs                percentileSummary             `json:"added_ttft_ms"`
+	WarmupAddedTTFTMs          percentileSummary             `json:"warmup_added_ttft_ms"`
+	AddedTTFTInWindowOnly      bool                          `json:"added_ttft_in_window_only"`
+	NegativeAddedTTFTCount     int64                         `json:"negative_added_ttft_count"`
+	MinAddedTTFTMs             *float64                      `json:"min_added_ttft_ms,omitempty"`
+	MultiAttemptCount          int64                         `json:"multi_attempt_count"`
+	UpstreamAttemptsTotal      int64                         `json:"upstream_attempts_total"`
+	ITLMs                      percentileSummary             `json:"itl_ms"`
+	MaxStallMs                 float64                       `json:"max_stall_ms"`
+	Integrity                  integrityReport               `json:"integrity"`
+	MockDroppedTimings         int64                         `json:"mock_dropped_timings"`
+	MockDroppedEvents          int64                         `json:"mock_dropped_events"`
+	MockAfterDrain             mockStats                     `json:"mock_after_drain"`
+	Timeline                   []loadTimelinePoint           `json:"timeline,omitempty"`
+	WindowTelemetry            json.RawMessage               `json:"window_telemetry,omitempty"`
+	PostDrainTelemetry         json.RawMessage               `json:"post_drain_telemetry,omitempty"`
+	WindowTelemetryByWorker    map[string]json.RawMessage    `json:"window_telemetry_by_worker,omitempty"`
+	PostDrainTelemetryByWorker map[string]json.RawMessage    `json:"post_drain_telemetry_by_worker,omitempty"`
+	TelemetryBarrierSkewMs     float64                       `json:"telemetry_barrier_skew_ms,omitempty"`
+	PerWorker                  map[string]*workerLoadSummary `json:"per_worker,omitempty"`
+}
+
+func parseTargetList(single, csv string) []string {
+	raw := csv
+	if strings.TrimSpace(raw) == "" {
+		raw = single
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimRight(strings.TrimSpace(part), "/"); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func validateLoopbackOrigin(rawURL string) error {
+	origin, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil || origin.URL.Scheme != "http" || origin.URL.Hostname() != "127.0.0.1" || origin.URL.Port() == "" || origin.URL.Path != "" || origin.URL.User != nil || origin.URL.RawQuery != "" {
+		return errors.New("loopback origin required")
+	}
+	return nil
+}
+
+// antiAliasedAccountIndex maps a logical slot/sequence to an account index so that
+// with W == 1 it matches legacy (seq % K) exactly, while with W > 1 every account
+// rotates evenly across all W workers even when gcd(W, K) > 1.
+func antiAliasedAccountIndex(seq, workerCount, keyCount int) int {
+	if keyCount <= 1 {
+		return 0
+	}
+	if workerCount <= 1 {
+		return seq % keyCount
+	}
+	return (seq/workerCount + seq%workerCount) % keyCount
 }
 
 func readKeysFile(path string) ([]string, error) {
@@ -1145,7 +1289,7 @@ func buildPromptPadding(targetBytes int) string {
 }
 
 func runDisconnectCheck(
-	client *http.Client, targetURL, mockURL, model string, keys []string, count, frames int, intervalMs float64,
+	client *http.Client, targetURLs []string, mockURL, model string, keys []string, count, frames int, intervalMs float64,
 ) error {
 	mockBase := strings.TrimRight(mockURL, "/")
 	if mockBase != "" {
@@ -1153,12 +1297,19 @@ func runDisconnectCheck(
 			return fmt.Errorf("pre-drain mock: %w", err)
 		}
 	}
-	endpoint := strings.TrimRight(targetURL, "/") + "/v1/chat/completions"
+	endpoints := make([]string, len(targetURLs))
+	for i, u := range targetURLs {
+		endpoints[i] = strings.TrimRight(u, "/") + "/v1/chat/completions"
+	}
 	var wg sync.WaitGroup
 	var cancelled atomic.Int64
 	var errMu sync.Mutex
 	var errs []string
 	addErr := func(msg string) { errMu.Lock(); errs = append(errs, msg); errMu.Unlock() }
+
+	// Track one cancelled (workerIdx -> accountIdx) pair per worker for post-disconnect re-acquire verification.
+	reacquireMu := sync.Mutex{}
+	reacquireTargets := make(map[int]int)
 
 	for i := 0; i < count; i++ {
 		wg.Add(1)
@@ -1166,11 +1317,13 @@ func runDisconnectCheck(
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
+			targetIdx := idx % len(endpoints)
+			accountIdx := antiAliasedAccountIndex(idx, len(endpoints), len(keys))
 			var key string
 			if len(keys) > 0 {
-				key = keys[idx%len(keys)]
+				key = keys[accountIdx]
 			}
-			req, err := newStreamRequest(ctx, endpoint, key, model, fmt.Sprintf("disc-%d", idx), frames, intervalMs, "cancel check")
+			req, err := newStreamRequest(ctx, endpoints[targetIdx], key, model, fmt.Sprintf("disc-w%d-%d", targetIdx, idx), frames, intervalMs, "cancel check")
 			if err != nil {
 				addErr(err.Error())
 				return
@@ -1182,13 +1335,18 @@ func runDisconnectCheck(
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
-				addErr(fmt.Sprintf("status=%d", resp.StatusCode))
+				addErr(fmt.Sprintf("w%d:status=%d", targetIdx, resp.StatusCode))
 				return
 			}
 			seen := 0
 			_, _ = forEachSSEFrame(resp.Body, func(_ int) bool {
 				if seen++; seen >= 3 {
 					cancelled.Add(1)
+					reacquireMu.Lock()
+					if _, exists := reacquireTargets[targetIdx]; !exists {
+						reacquireTargets[targetIdx] = accountIdx
+					}
+					reacquireMu.Unlock()
 					cancel()
 					_ = resp.Body.Close()
 					return false
@@ -1209,11 +1367,69 @@ func runDisconnectCheck(
 			break
 		}
 	}
+	drainElapsedMs := round3(float64(time.Since(tWait).Microseconds()) / 1000.0)
+
+	// Verify same-account, same-worker slot re-acquire after disconnect.
+	reacquireChecks := make([]map[string]any, 0, len(endpoints))
+	reacquireAllOK := len(reacquireTargets) > 0
+	for targetIdx := 0; targetIdx < len(endpoints); targetIdx++ {
+		accountIdx, ok := reacquireTargets[targetIdx]
+		if !ok {
+			reacquireAllOK = false
+			reacquireChecks = append(reacquireChecks, map[string]any{
+				"worker_index": targetIdx,
+				"account":      nil,
+				"status":       0,
+				"ok":           false,
+				"error":        "no_cancelled_stream_on_worker",
+			})
+			continue
+		}
+		var key string
+		if len(keys) > 0 {
+			key = keys[accountIdx]
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		req, err := newStreamRequest(ctx, endpoints[targetIdx], key, model, fmt.Sprintf("reacq-w%d-a%d", targetIdx, accountIdx), 1, 1.0, "reacquire check")
+		entry := map[string]any{
+			"worker_index": targetIdx,
+			"account":      accountIdx,
+			"status":       0,
+			"ok":           false,
+		}
+		if err != nil {
+			entry["error"] = err.Error()
+			reacquireAllOK = false
+		} else {
+			resp, err := client.Do(req)
+			if err != nil {
+				entry["error"] = err.Error()
+				reacquireAllOK = false
+			} else {
+				entry["status"] = resp.StatusCode
+				sawDone, readErr := forEachSSEFrame(resp.Body, func(_ int) bool { return true })
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && sawDone && readErr == nil {
+					entry["ok"] = true
+				} else {
+					reacquireAllOK = false
+					if readErr != nil {
+						entry["error"] = readErr.Error()
+					}
+				}
+			}
+		}
+		cancel()
+		reacquireChecks = append(reacquireChecks, entry)
+	}
+
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"requested":               count,
 		"cancelled_after_frame_2": int(cancelled.Load()),
-		"drain_elapsed_ms":        round3(float64(time.Since(tWait).Microseconds()) / 1000.0),
-		"upstream_released":       stats.ActiveStreams == 0 && int(cancelled.Load()) == count && stats.ClientDisconnects >= int64(count),
+		"drain_elapsed_ms":        drainElapsedMs,
+		"upstream_released":       stats.ActiveStreams == 0 && int(cancelled.Load()) == count && stats.ClientDisconnects >= int64(count) && reacquireAllOK,
+		"reacquire_all_ok":        reacquireAllOK,
+		"reacquire_checks":        reacquireChecks,
 		"mock_stats":              stats,
 		"errors":                  errs,
 	})
@@ -1221,7 +1437,8 @@ func runDisconnectCheck(
 
 type loadState struct {
 	client                     *http.Client
-	endpoint, model, padding   string
+	endpoints                  []string
+	model, padding             string
 	idPrefix                   string
 	concurrency, frames        int
 	expectedPromptTokens       int
@@ -1238,11 +1455,13 @@ type loadState struct {
 	activeStreamNs                                                             atomic.Int64
 	maxStallUs                                                                 atomic.Int64
 
-	mapMu        sync.Mutex
-	statusCounts map[string]int64
-	errorReasons map[string]int64
-	pairer       *ttftPairer
-	itlHist      latencyHistogram
+	mapMu             sync.Mutex
+	statusCounts      map[string]int64
+	errorReasons      map[string]int64
+	perWorker         map[int]*workerLoadSummary
+	perWorkerAccounts map[int]map[int]struct{}
+	pairer            *ttftPairer
+	itlHist           latencyHistogram
 
 	recordsMu sync.Mutex
 	records   []streamRecord
@@ -1285,7 +1504,41 @@ func (s *loadState) recordErr(bucket *atomic.Int64, reqInWin bool, status, reaso
 	s.mapMu.Unlock()
 }
 
-func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey string) (stop bool) {
+func (s *loadState) recordWorkerStart(targetIdx, accountIdx int) {
+	s.mapMu.Lock()
+	ws := s.perWorker[targetIdx]
+	if ws == nil {
+		ws = &workerLoadSummary{}
+		s.perWorker[targetIdx] = ws
+	}
+	ws.RequestsStarted++
+	accs := s.perWorkerAccounts[targetIdx]
+	if accs == nil {
+		accs = make(map[int]struct{})
+		s.perWorkerAccounts[targetIdx] = accs
+	}
+	accs[accountIdx] = struct{}{}
+	ws.UniqueAccounts = len(accs)
+	s.mapMu.Unlock()
+}
+
+func (s *loadState) recordWorkerResult(targetIdx int, completed bool, winFrames int64) {
+	s.mapMu.Lock()
+	ws := s.perWorker[targetIdx]
+	if ws == nil {
+		ws = &workerLoadSummary{}
+		s.perWorker[targetIdx] = ws
+	}
+	if completed {
+		ws.StreamsCompleted++
+	} else {
+		ws.ErrorCount++
+	}
+	ws.WindowFrames += winFrames
+	s.mapMu.Unlock()
+}
+
+func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, apiKey string) (stop bool) {
 	benchID := fmt.Sprintf("%s-w%d-s%d", s.idPrefix, workerID, seq)
 	tReqStart := time.Now()
 	phase := "window"
@@ -1298,6 +1551,7 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 	rec := streamRecord{
 		ID:             benchID,
 		Account:        accountIdx,
+		WorkerIndex:    targetIdx,
 		Phase:          phase,
 		InWindowStart:  reqInWin,
 		StartUs:        tReqStart.Sub(s.tMeasureStart).Microseconds(),
@@ -1305,19 +1559,22 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		ClientTTFTUs:   -1,
 		ExpectedFrames: s.frames,
 	}
+	var streamWinFrames int64
 	defer func() {
 		now := time.Now()
 		rec.EndUs = now.Sub(s.tMeasureStart).Microseconds()
 		rec.FinishUnixUs = now.UnixMicro()
+		s.recordWorkerResult(targetIdx, rec.Result == "ok", streamWinFrames)
 		s.addRecord(rec)
 	}()
 
 	s.started.Add(1)
+	s.recordWorkerStart(targetIdx, accountIdx)
 	if reqInWin {
 		s.winStarted.Add(1)
 	}
 
-	req, err := newStreamRequest(s.drainCtx, s.endpoint, apiKey, s.model, benchID, s.frames, s.intervalMs, s.padding)
+	req, err := newStreamRequest(s.drainCtx, s.endpoints[targetIdx], apiKey, s.model, benchID, s.frames, s.intervalMs, s.padding)
 	if err != nil {
 		reason := "build_err:" + compactString(err.Error(), 120)
 		rec.Result = "build_err"
@@ -1395,6 +1652,7 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 		}
 		if inWin {
 			s.winFrames.Add(1)
+			streamWinFrames++
 		}
 		prevTime = now
 		switch {
@@ -1499,8 +1757,10 @@ func (s *loadState) executeOneStream(workerID, seq, accountIdx int, apiKey strin
 func runLoad(args []string) error {
 	fs := flag.NewFlagSet("load", flag.ContinueOnError)
 	targetURL := fs.String("url", "", "gateway or mock base URL")
+	targetURLsCSV := fs.String("urls", "", "comma-separated gateway base URLs for multi-worker ports mode")
 	mockURL := fs.String("mock-url", "", "mock provider URL for paired TTFT")
 	telemetryURL := fs.String("telemetry-url", "", "optional gateway URL for synchronized telemetry")
+	telemetryURLsCSV := fs.String("telemetry-urls", "", "comma-separated gateway URLs for synchronized multi-worker telemetry")
 	model := fs.String("model", "bench-chat", "model id")
 	keysFile := fs.String("keys-file", "", "optional API keys file")
 	prefix := fs.String("prefix", "", "optional unique ASCII prefix for bench_id")
@@ -1519,8 +1779,9 @@ func runLoad(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *targetURL == "" {
-		return errors.New("--url is required")
+	targetBases := parseTargetList(*targetURL, *targetURLsCSV)
+	if len(targetBases) == 0 {
+		return errors.New("--url or --urls is required")
 	}
 	if *prefix != "" && (!isValidBenchID(*prefix) || len(*prefix) > 64) {
 		return errors.New("--prefix must be 1..64 visible ASCII characters")
@@ -1540,10 +1801,11 @@ func runLoad(args []string) error {
 	}
 	defer client.CloseIdleConnections()
 	if *disconnectCount > 0 {
-		return runDisconnectCheck(client, *targetURL, *mockURL, *model, keys, *disconnectCount, *frames, *intervalMs)
+		return runDisconnectCheck(client, targetBases, *mockURL, *model, keys, *disconnectCount, *frames, *intervalMs)
 	}
 
-	mockBase, telBase := strings.TrimRight(*mockURL, "/"), strings.TrimRight(*telemetryURL, "/")
+	mockBase := strings.TrimRight(*mockURL, "/")
+	telBases := parseTargetList(*telemetryURL, *telemetryURLsCSV)
 	if mockBase != "" {
 		if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/reset", nil); err != nil {
 			if err := doJSON(client, http.MethodPost, mockBase+"/__mock__/drain", &mockDrainResponse{}); err != nil {
@@ -1561,12 +1823,75 @@ func runLoad(args []string) error {
 	}
 	defer ctrl.CloseIdleConnections()
 
+	resetAllTelemetry := func() error {
+		if len(telBases) == 0 {
+			return nil
+		}
+		var wg sync.WaitGroup
+		errs := make([]string, len(telBases))
+		for idx, base := range telBases {
+			wg.Add(1)
+			go func(i int, u string) {
+				defer wg.Done()
+				if err := doJSON(ctrl, http.MethodPost, u+"/__bench__/reset", nil); err != nil {
+					errs[i] = fmt.Sprintf("w%d:%v", i, err)
+				}
+			}(idx, base)
+		}
+		wg.Wait()
+		var nonEmpty []string
+		for _, e := range errs {
+			if e != "" {
+				nonEmpty = append(nonEmpty, e)
+			}
+		}
+		if len(nonEmpty) > 0 {
+			return errors.New(strings.Join(nonEmpty, "; "))
+		}
+		return nil
+	}
+
+	snapshotAllTelemetry := func() (map[string]json.RawMessage, float64, error) {
+		if len(telBases) == 0 {
+			return nil, 0, nil
+		}
+		t0 := time.Now()
+		var wg sync.WaitGroup
+		raws := make([]json.RawMessage, len(telBases))
+		errs := make([]string, len(telBases))
+		for idx, base := range telBases {
+			wg.Add(1)
+			go func(i int, u string) {
+				defer wg.Done()
+				if err := doJSON(ctrl, http.MethodGet, u+"/__bench__/telemetry", &raws[i]); err != nil {
+					errs[i] = fmt.Sprintf("w%d:%v", i, err)
+				}
+			}(idx, base)
+		}
+		wg.Wait()
+		skewMs := round3(float64(time.Since(t0).Microseconds()) / 1000.0)
+		out := make(map[string]json.RawMessage, len(telBases))
+		var nonEmpty []string
+		for i := range telBases {
+			wid := fmt.Sprintf("w%d", i)
+			if errs[i] != "" {
+				nonEmpty = append(nonEmpty, errs[i])
+			} else {
+				out[wid] = raws[i]
+			}
+		}
+		if len(nonEmpty) > 0 {
+			return out, skewMs, errors.New(strings.Join(nonEmpty, "; "))
+		}
+		return out, skewMs, nil
+	}
+
 	rampDur := time.Duration(*rampSec * float64(time.Second))
 	measureDur := time.Duration(*durationSec * float64(time.Second))
 	drainDur := time.Duration(effectiveDrain * float64(time.Second))
 	var telResetErr, telSnapErr error
-	if telBase != "" && rampDur == 0 {
-		telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
+	if len(telBases) > 0 && rampDur == 0 {
+		telResetErr = resetAllTelemetry()
 	}
 
 	tStart := time.Now()
@@ -1582,9 +1907,16 @@ func runLoad(args []string) error {
 		idPrefix = fmt.Sprintf("s%s-c%d", runTag, *concurrency)
 	}
 
+	endpoints := make([]string, len(targetBases))
+	for i, base := range targetBases {
+		endpoints[i] = base + "/v1/chat/completions"
+	}
+
 	st := &loadState{
-		client: client, endpoint: strings.TrimRight(*targetURL, "/") + "/v1/chat/completions",
-		model: *model, padding: buildPromptPadding(*promptBytes),
+		client:               client,
+		endpoints:            endpoints,
+		model:                *model,
+		padding:              buildPromptPadding(*promptBytes),
 		idPrefix:             idPrefix,
 		concurrency:          *concurrency,
 		frames:               *frames,
@@ -1598,24 +1930,31 @@ func runLoad(args []string) error {
 		requireUsage:         *requireUsage,
 		statusCounts:         make(map[string]int64),
 		errorReasons:         make(map[string]int64),
+		perWorker:            make(map[int]*workerLoadSummary, len(endpoints)),
+		perWorkerAccounts:    make(map[int]map[int]struct{}, len(endpoints)),
 		pairer:               newTTFTPairer(),
 		records:              make([]streamRecord, 0, 256),
 	}
 
 	var windowTel json.RawMessage
+	var windowTelByWorker map[string]json.RawMessage
+	var barrierSkewMs float64
 	var bgWG sync.WaitGroup
 	var actualMeasureDurNs atomic.Int64
-	if telBase != "" {
+	if len(telBases) > 0 {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
 			if rampDur > 0 {
 				time.Sleep(time.Until(tMeasureStart))
-				telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
+				telResetErr = resetAllTelemetry()
 			}
 			time.Sleep(time.Until(tMeasureEnd))
 			actualMeasureDurNs.Store(time.Since(tMeasureStart).Nanoseconds())
-			telSnapErr = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &windowTel)
+			windowTelByWorker, barrierSkewMs, telSnapErr = snapshotAllTelemetry()
+			if len(telBases) == 1 {
+				windowTel = windowTelByWorker["w0"]
+			}
 		}()
 	}
 
@@ -1713,14 +2052,20 @@ func runLoad(args []string) error {
 					return
 				}
 			}
-			var key string
-			accountIdx := 0
-			if len(keys) > 0 {
-				accountIdx = workerID % len(keys)
-				key = keys[accountIdx]
-			}
+			targetIdx := workerID % len(endpoints)
+			baseAccIdx := antiAliasedAccountIndex(workerID, len(endpoints), len(keys))
 			for seq := 1; time.Now().Before(tMeasureEnd); seq++ {
-				if st.executeOneStream(workerID, seq, accountIdx, key) {
+				accountIdx := 0
+				var key string
+				if len(keys) > 0 {
+					if len(endpoints) > 1 {
+						accountIdx = (baseAccIdx + (seq - 1)) % len(keys)
+					} else {
+						accountIdx = baseAccIdx
+					}
+					key = keys[accountIdx]
+				}
+				if st.executeOneStream(workerID, targetIdx, seq, accountIdx, key) {
 					return
 				}
 			}
@@ -1733,8 +2078,12 @@ func runLoad(args []string) error {
 	bgWG.Wait()
 
 	var postDrainTel json.RawMessage
-	if telBase != "" {
-		_ = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &postDrainTel)
+	var postDrainTelByWorker map[string]json.RawMessage
+	if len(telBases) > 0 {
+		postDrainTelByWorker, _, _ = snapshotAllTelemetry()
+		if len(telBases) == 1 {
+			postDrainTel = postDrainTelByWorker["w0"]
+		}
 	}
 	time.Sleep(150 * time.Millisecond)
 	var mockAfter mockStats
@@ -1825,12 +2174,28 @@ func runLoad(args []string) error {
 	}
 	if telSnapErr != nil {
 		invalid = append(invalid, "telemetry_snapshot_failed:"+compactString(telSnapErr.Error(), 120))
-	} else if telBase != "" {
-		trimmedTel := bytes.TrimSpace(windowTel)
-		if len(trimmedTel) == 0 || trimmedTel[0] != '{' {
-			invalid = append(invalid, "telemetry_snapshot_invalid")
+	} else if len(telBases) > 0 {
+		for i := range telBases {
+			wid := fmt.Sprintf("w%d", i)
+			trimmedTel := bytes.TrimSpace(windowTelByWorker[wid])
+			if len(trimmedTel) == 0 || trimmedTel[0] != '{' {
+				invalid = append(invalid, fmt.Sprintf("telemetry_snapshot_invalid:%s", wid))
+			}
 		}
 	}
+
+	perWorkerOut := make(map[string]*workerLoadSummary, len(endpoints))
+	st.mapMu.Lock()
+	for i := range endpoints {
+		wid := fmt.Sprintf("w%d", i)
+		if ws := st.perWorker[i]; ws != nil {
+			cp := *ws
+			perWorkerOut[wid] = &cp
+		} else {
+			perWorkerOut[wid] = &workerLoadSummary{}
+		}
+	}
+	st.mapMu.Unlock()
 
 	ratio := func(num, den int64) float64 {
 		if den <= 0 {
@@ -1872,6 +2237,8 @@ func runLoad(args []string) error {
 		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
 		MockAfterDrain: mockAfter, Timeline: timelinePoints,
 		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
+		WindowTelemetryByWorker: windowTelByWorker, PostDrainTelemetryByWorker: postDrainTelByWorker,
+		TelemetryBarrierSkewMs: barrierSkewMs, PerWorker: perWorkerOut,
 	})
 }
 
@@ -1915,6 +2282,7 @@ func main() {
 type arrival struct {
 	ID                        string
 	Account                   int
+	WorkerIndex               int   `json:"WorkerIndex"`
 	Plan, Dispatch, Sent, End int64 // microseconds relative to window start
 	FirstContent              int64 `json:"FirstContent,omitempty"` // microseconds relative to window start at first content frame (or JSON body complete)
 	Finish                    int64 // Unix microseconds for matching gateway persistence
@@ -1929,22 +2297,24 @@ type arrival struct {
 }
 
 type requestsMeta struct {
-	WindowStartUnixUs   int64   `json:"window_start_unix_us"`
-	WindowEndUnixUs     int64   `json:"window_end_unix_us"`
-	ConfiguredWindowSec float64 `json:"configured_window_sec"`
-	MeasuredWindowUs    int64   `json:"measured_window_us"`
-	MeasuredWindowSec   float64 `json:"measured_window_sec"`
-	NetworkDrainUs      int64   `json:"network_drain_us"`
-	NetworkDrainSec     float64 `json:"network_drain_sec"`
-	PlannedCount        int     `json:"planned_count"`
-	SentInWindow        int     `json:"sent_in_window"`
-	CompletedInWindow   int     `json:"completed_in_window"`
-	LateSentCount       int     `json:"late_sent_count"`
+	WindowStartUnixUs   int64          `json:"window_start_unix_us"`
+	WindowEndUnixUs     int64          `json:"window_end_unix_us"`
+	ConfiguredWindowSec float64        `json:"configured_window_sec"`
+	MeasuredWindowUs    int64          `json:"measured_window_us"`
+	MeasuredWindowSec   float64        `json:"measured_window_sec"`
+	NetworkDrainUs      int64          `json:"network_drain_us"`
+	NetworkDrainSec     float64        `json:"network_drain_sec"`
+	PlannedCount        int            `json:"planned_count"`
+	SentInWindow        int            `json:"sent_in_window"`
+	CompletedInWindow   int            `json:"completed_in_window"`
+	LateSentCount       int            `json:"late_sent_count"`
+	PerWorkerCounts     map[string]int `json:"per_worker_counts,omitempty"`
 }
 
 func runRequests(args []string) error {
 	fs := flag.NewFlagSet("requests", flag.ContinueOnError)
 	url := fs.String("url", "", "loopback HTTP origin")
+	urlsCSV := fs.String("urls", "", "comma-separated loopback HTTP origins for multi-worker ports mode")
 	model := fs.String("model", "bench-chat", "model")
 	path := fs.String("keys", "", "synthetic keys")
 	prefix := fs.String("prefix", "bench", "trial ID")
@@ -1962,9 +2332,14 @@ func runRequests(args []string) error {
 	if *rate <= 0 || *rate > 100000 || *seconds <= 0 || *seconds > 3600 || *rate**seconds > 2000000 || *maxActive < 1 || *size < 64 || *size > 1048576 || *frames < 0 || *frames > 4 || *timeout <= 0 || !isValidBenchID(*prefix) || len(*prefix) > 32 {
 		return errors.New("invalid request scenario")
 	}
-	origin, err := http.NewRequest("GET", *url, nil)
-	if err != nil || origin.URL.Scheme != "http" || origin.URL.Hostname() != "127.0.0.1" || origin.URL.Port() == "" || origin.URL.Path != "" || origin.URL.User != nil || origin.URL.RawQuery != "" {
+	targetOrigins := parseTargetList(*url, *urlsCSV)
+	if len(targetOrigins) == 0 {
 		return errors.New("loopback origin required")
+	}
+	for _, u := range targetOrigins {
+		if err := validateLoopbackOrigin(u); err != nil {
+			return err
+		}
 	}
 	keys, err := readKeysFile(*path)
 	if err != nil {
@@ -1976,7 +2351,7 @@ func runRequests(args []string) error {
 		}
 		keys = []string{""}
 	}
-	client := http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: *maxActive}, Timeout: time.Duration(*timeout) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Transport: &http.Transport{MaxIdleConns: *maxActive * len(targetOrigins), MaxIdleConnsPerHost: *maxActive}, Timeout: time.Duration(*timeout) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
 	rows := make([]arrival, *rate**seconds)
 	padding := strings.Repeat("bench text ", *size/11+1)
@@ -1986,7 +2361,8 @@ func runRequests(args []string) error {
 	for i := range rows {
 		a := &rows[i]
 		a.ID = fmt.Sprintf("%s-%d", *prefix, i)
-		a.Account = i % len(keys)
+		a.WorkerIndex = i % len(targetOrigins)
+		a.Account = antiAliasedAccountIndex(i, len(targetOrigins), len(keys))
 		a.Plan = int64(i) * 1000000 / int64(*rate)
 		time.Sleep(time.Until(start.Add(time.Duration(a.Plan) * time.Microsecond)))
 		if active.Load() >= int64(*maxActive) {
@@ -1994,8 +2370,9 @@ func runRequests(args []string) error {
 			continue
 		}
 		a.Active = int(active.Add(1))
+		targetBase := targetOrigins[a.WorkerIndex]
 		wg.Add(1)
-		go func(a *arrival) {
+		go func(a *arrival, originBase string) {
 			defer wg.Done()
 			defer active.Add(-1)
 			a.Dispatch = time.Since(start).Microseconds()
@@ -2005,7 +2382,7 @@ func runRequests(args []string) error {
 				body["stream_options"] = map[string]bool{"include_usage": true}
 			}
 			raw, _ := json.Marshal(body)
-			req, err := http.NewRequest("POST", *url+"/v1/chat/completions", bytes.NewReader(raw))
+			req, err := http.NewRequest("POST", originBase+"/v1/chat/completions", bytes.NewReader(raw))
 			if err != nil {
 				a.Result = "invalid_request"
 				return
@@ -2130,7 +2507,7 @@ func runRequests(args []string) error {
 				}
 			}
 			a.Result = "ok"
-		}(a)
+		}(a, targetBase)
 	}
 	time.Sleep(time.Until(start.Add(time.Duration(*seconds) * time.Second)))
 	windowEnd := time.Now()
@@ -2140,8 +2517,13 @@ func runRequests(args []string) error {
 	if *metaFile != "" {
 		winUs := measuredWinDur.Microseconds()
 		sentInWin, compInWin, lateSent := 0, 0, 0
+		perWorkerCounts := make(map[string]int, len(targetOrigins))
+		for i := range targetOrigins {
+			perWorkerCounts[fmt.Sprintf("w%d", i)] = 0
+		}
 		for i := range rows {
 			if rows[i].Sent > 0 {
+				perWorkerCounts[fmt.Sprintf("w%d", rows[i].WorkerIndex)]++
 				if rows[i].Sent < winUs {
 					sentInWin++
 				} else {
@@ -2164,6 +2546,7 @@ func runRequests(args []string) error {
 			SentInWindow:        sentInWin,
 			CompletedInWindow:   compInWin,
 			LateSentCount:       lateSent,
+			PerWorkerCounts:     perWorkerCounts,
 		}
 		rawMeta, err := json.Marshal(meta)
 		if err != nil {

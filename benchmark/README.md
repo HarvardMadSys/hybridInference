@@ -106,6 +106,52 @@ the historical 95%/98% slot-tolerance check alongside the strict `#2118`
 duration, and `accounted=true` for streaming; `>=1,000` complete RPS with
 `accounted=true` and zero reservations for short requests).
 
+### Multi-worker `ports` topology and shared-state contention checks
+
+Run multiple independent single-worker gateway processes on distinct loopback
+ports (`--topology ports`) sharing one isolated PostgreSQL database and one
+loopback Go mock upstream:
+
+```sh
+# Multi-worker streaming (2 real gateway PIDs on independent ports, shared accounting)
+out=$(mktemp -d)/mw-stream
+make bench ARGS="--scenario streaming --workers 2 --topology ports --accounting shared --concurrencies 8 --frames 100 --frame-interval-ms 20 --ramp-sec 1 --duration-sec 6 --cpu-plan $CPU_PLAN --output $out"
+
+# Multi-worker throughput sweep (W=1,2 on independent ports with scaling comparison)
+out=$(mktemp -d)/mw-tp
+make bench ARGS="--scenario throughput --workers 1,2 --topology ports --accounting shared --rates 20 --frames 0 --warm-sec 1 --duration-sec 3 --direct-rate 50 --direct-seconds 2 --cpu-plan $CPU_PLAN --output $out"
+
+# Multi-worker shared-state contention, cross-PID overlap, and disconnect slot-release checks
+uv run python -m benchmark.common.contention --workers 2 --accounting shared --output "$out/contention.json"
+```
+
+- **Per-worker identity & control plane**: Every worker process carries a unique
+  `worker_id`, real OS `pid`, `generation`, `config_version`, and live
+  `accounting_mode` reported by `/__bench__/telemetry`, `/__bench__/begin`,
+  `/__bench__/progress`, and `/__bench__/samples`. Missing worker snapshots,
+  duplicate PIDs, generation mismatches, or accounting-mode mismatches invalidate
+  the trial (`valid=false`).
+- **Deterministic anti-aliased distribution**: The Go engine distributes short
+  requests across worker ports by request index and long streams by virtual-user
+  index while rotating account indices (`(seq // W + seq % W) % K`) so an
+  account is not pinned to a single PID when `gcd(W, K) > 1`. Single-worker
+  runs (`W=1`) keep exact legacy `seq % K` assignment.
+- **Exact aggregation**: White-box latencies (`event_loop_lag_ms`,
+  `request_pool_timings`) are merged from raw `piecewise-v1` bucket histograms
+  before computing percentiles (never averaged P99s). Cluster queue depth and
+  RSS peaks are computed after aligning per-worker samples on one shared clock
+  (RSS totals explicitly note that summed process RSS may double-count shared
+  pages). Shared PostgreSQL counters and deltas are read once per trial, never
+  multiplied by `W`.
+- **Shared-state scopes**: Under `shared` accounting, user daily quotas, project
+  daily budgets, and key daily budgets enforce global reservation caps across
+  distinct PIDs (verified with Mock barrier/hold overlap intervals across
+  `>= 2` PIDs). User and project concurrency limits (`UserConcurrencyLimiter`)
+  are per-process in-memory counters and are explicitly reported with
+  `enforcement_scope="process_local"` rather than claimed as global caps.
+  Mid-stream disconnect checks verify that the same account can re-acquire a
+  slot on the exact same worker PID after cancellation.
+
 ## Streaming capacity (legacy entrypoint)
 
 Run `make bench-streaming` to see the options. All existing flags, defaults,

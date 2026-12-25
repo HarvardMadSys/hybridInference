@@ -302,6 +302,117 @@ def build_drain_state(
     }
 
 
+def build_cluster_drain_state(
+    *,
+    expected_worker_ids: Sequence[str],
+    window_telemetry_by_worker: Mapping[str, Mapping[str, Any] | None],
+    post_drain_telemetry_by_worker: Mapping[str, Mapping[str, Any] | None],
+    progress_by_worker: Mapping[str, Mapping[str, Any] | None],
+    mock_stats: Mapping[str, Any] | None,
+    reservations_after: int | None,
+    backend_drain_timed_out: bool = False,
+    mock_dropped_timings: int | None = None,
+    mock_dropped_events: int | None = None,
+    mock_total_requests: int | None = None,
+) -> dict[str, Any]:
+    """Assemble post-drain state across W workers while reading shared DB & Mock once.
+
+    Any missing worker telemetry or progress leaves the corresponding aggregate field as
+    ``None`` so strict reconciliation rejects missing evidence instead of assuming zero.
+    """
+    wids = list(expected_worker_ids)
+    if not wids:
+        return build_drain_state(
+            window_telemetry=None,
+            post_drain_telemetry=None,
+            progress=None,
+            mock_stats=mock_stats,
+            reservations_after=reservations_after,
+            backend_drain_timed_out=backend_drain_timed_out,
+            mock_dropped_timings=mock_dropped_timings,
+            mock_dropped_events=mock_dropped_events,
+            mock_total_requests=mock_total_requests,
+        )
+
+    all_win = [window_telemetry_by_worker.get(w) for w in wids]
+    all_post = [post_drain_telemetry_by_worker.get(w) for w in wids]
+    all_prog = [progress_by_worker.get(w) for w in wids]
+
+    def _sum_nested(docs: Sequence[Mapping[str, Any] | None], *path: str) -> int | None:
+        total = 0
+        for doc in docs:
+            cur: Any = doc
+            for key in path:
+                if not isinstance(cur, Mapping):
+                    return None
+                cur = cur.get(key)
+            val = _int_or_none(cur)
+            if val is None:
+                return None
+            total += val
+        return total
+
+    win_drops = _sum_nested(all_win, "log_queue", "dropped_window")
+    win_failed = _sum_nested(all_win, "log_queue", "failed_window")
+    post_qsize = _sum_nested(all_post, "log_queue", "qsize")
+    post_drops = _sum_nested(all_post, "log_queue", "dropped_window")
+    post_failed = _sum_nested(all_post, "log_queue", "failed_window")
+
+    if all(v is None for v in (win_drops, win_failed, post_qsize, post_drops, post_failed)):
+        log_queue: dict[str, Any] | None = None
+    else:
+        log_queue = {
+            "qsize": post_qsize,
+            "dropped_window": win_drops,
+            "failed_window": win_failed,
+            "post_drain_dropped_window": post_drops,
+            "post_drain_failed_window": post_failed,
+        }
+
+    prog_reserved = _sum_nested(all_prog, "reserved")
+    logs_finished_vals = [
+        _bool_or_none((p.get("logs") or {}).get("finished"))
+        if isinstance(p, Mapping) and isinstance(p.get("logs"), Mapping)
+        else None
+        for p in all_prog
+    ]
+    logs_finished = None if any(v is None for v in logs_finished_vals) else all(logs_finished_vals)
+
+    ledgers_all: list[Any] | None = []
+    for p in all_prog:
+        if not isinstance(p, Mapping) or not isinstance(p.get("ledgers"), list):
+            ledgers_all = None
+            break
+        ledgers_all.extend(p["ledgers"])
+
+    return {
+        "reservations_after": _int_or_none(reservations_after),
+        "progress_reserved": prog_reserved,
+        "ledgers": ledgers_all,
+        "log_queue": log_queue,
+        "logs_finished": logs_finished,
+        "upstream_http_acquired": _sum_nested(all_post, "upstream_http", "acquired"),
+        "request_pool_in_use": _sum_nested(all_post, "db_pools", "request_pool", "in_use"),
+        "mock_active_streams": (
+            _int_or_none(mock_stats.get("active_streams"))
+            if isinstance(mock_stats, Mapping)
+            else None
+        ),
+        "mock_total_requests": (
+            _int_or_none(mock_total_requests)
+            if mock_total_requests is not None
+            else (
+                _int_or_none(mock_stats.get("total_requests"))
+                if isinstance(mock_stats, Mapping)
+                else None
+            )
+        ),
+        "mock_dropped_timings": _int_or_none(mock_dropped_timings),
+        "mock_dropped_events": _int_or_none(mock_dropped_events),
+        "backend_drain_timed_out": bool(backend_drain_timed_out),
+    }
+
+
 def _build_streaming_padding(target_bytes: int) -> str:
     if target_bytes <= 64:
         return ""
