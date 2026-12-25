@@ -9,6 +9,7 @@ import asyncio
 import json
 import math
 import os
+import platform
 import secrets
 import subprocess
 import tempfile
@@ -16,10 +17,36 @@ import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import asyncpg
 
 from benchmark.common import harness as base
+from benchmark.common.cluster import (
+    resolve_go_engine,
+    sample_idle_rss_mb,
+)
+from benchmark.common.config import (
+    ConfigError,
+    CpuAllocation,
+    DataSpec,
+    DeploymentSpec,
+    ExperimentSpec,
+    ObservabilitySpec,
+    RoutingSpec,
+    RunSpec,
+    TrafficSpec,
+    cpu_plan_from_legacy_seven,
+    load_cpu_plan,
+    validate_db_name,
+    validate_run_spec,
+)
+from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.report import (
+    build_manifest,
+    build_throughput_trial_record,
+    write_run_bundle,
+)
 
 
 def distribution(values):
@@ -70,72 +97,45 @@ def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
+def _parse_cpu_csv(raw: str | None) -> tuple[int, ...]:
+    if not raw:
+        return ()
+    return tuple(int(part.strip()) for part in raw.split(",") if part.strip())
+
+
 @contextmanager
 def private_db(args):
-    """No reuse, even on error. Only stop the container ID returned by our own run."""
-    base.BENCH_DB_PASSWORD = secrets.token_hex(24)
-    os.environ["POSTGRES_PASSWORD"] = base.BENCH_DB_PASSWORD
-    cid = docker(
-        "run",
-        "--rm",
-        "-d",
-        "--cpuset-cpus",
-        args.pg_cpu,
-        "-e",
-        "POSTGRES_PASSWORD",
-        "-p",
-        "127.0.0.1::5432",
-        *([] if args.disk else ["--tmpfs", "/var/lib/postgresql/data:rw,size=4g"]),
-        "postgres:15",
-        "-c",
-        "shared_preload_libraries=pg_stat_statements",
-        "-c",
-        "track_io_timing=on",
-        "-c",
-        "shared_buffers=512MB",
-    )
-    try:
-        if args.disk:
-            # Docker volumes often live on a different device from the checkout.
-            root = docker("info", "--format", "{{.DockerRootDir}}")
-            device = subprocess.check_output(
-                ["findmnt", "-no", "SOURCE", "-T", root], text=True
-            ).strip()
-            stat = Path("/sys/class/block") / Path(device).name / "stat"
-            if stat.is_file():
-                args.block = stat
-        args.sampled_device = args.block.parent.name
-        base.BENCH_DB_PORT = int(docker("port", cid, "5432/tcp").rsplit(":", 1)[1])
-        for _ in range(100):
-            if (
-                subprocess.run(
-                    ["docker", "exec", cid, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]
-                ).returncode
-                == 0
-            ):
-                break
-            time.sleep(0.2)
-        else:
-            raise TimeoutError("private postgres")
-        name = base.default_bench_db_name()
-        base._migrate_db(name)
-        yield name
-    finally:
-        docker("stop", "-t", "8", cid)
+    """Provision a disposable private PG15 container via ``common.database.managed_database``."""
+    db_mode = "private-disk" if args.disk else "private-tmpfs"
+    with managed_database(
+        db_mode,
+        db_name=getattr(args, "db_name", None),
+        pg_cpus=_parse_cpu_csv(getattr(args, "pg_cpu", None)),
+        block_device=getattr(args, "block", None),
+        shared_cpus=bool(getattr(args, "shared_cpus", False)),
+    ) as handle:
+        args._db_handle = handle
+        if handle.block_device is not None:
+            args.block = handle.block_device
+        args.sampled_device = handle.sampled_device
+        try:
+            yield handle.db_name
+        finally:
+            args._db_handle = None
 
 
-async def connect(name):
-    """Connect to the private benchmark database."""
+async def connect(name, handle: DatabaseHandle | None = None):
+    """Connect to the private benchmark database without relying on mutated globals."""
     return await asyncpg.connect(
-        user=base.BENCH_DB_USER,
-        password=base.BENCH_DB_PASSWORD,
-        host=base.BENCH_DB_HOST,
-        port=base.BENCH_DB_PORT,
+        user=handle.user if handle is not None else base.BENCH_DB_USER,
+        password=handle.password if handle is not None else base.BENCH_DB_PASSWORD,
+        host=handle.host if handle is not None else base.BENCH_DB_HOST,
+        port=handle.port if handle is not None else base.BENCH_DB_PORT,
         database=name,
     )
 
 
-async def inspect_auth(name, db):
+async def inspect_auth(name, db, handle: DatabaseHandle | None = None):
     """Run the actual store lookup; export only plan structure, never predicates or args."""
     from serving.storage.postgres_operational import PostgresOperationalStore
     from tests.fixtures.postgres import FENCE_SECRET
@@ -146,10 +146,10 @@ async def inspect_auth(name, db):
         conn.add_query_logger(events.append)
 
     async with asyncpg.create_pool(
-        host=base.BENCH_DB_HOST,
-        port=base.BENCH_DB_PORT,
-        user=base.BENCH_DB_USER,
-        password=base.BENCH_DB_PASSWORD,
+        host=handle.host if handle is not None else base.BENCH_DB_HOST,
+        port=handle.port if handle is not None else base.BENCH_DB_PORT,
+        user=handle.user if handle is not None else base.BENCH_DB_USER,
+        password=handle.password if handle is not None else base.BENCH_DB_PASSWORD,
         database=name,
         min_size=1,
         max_size=1,
@@ -211,6 +211,8 @@ async def snapshot(mon, name):
 
 
 def _disk_sample(block):
+    if block is None or not block.is_file():
+        return None, time.monotonic()
     return list(map(int, block.read_text().split())), time.monotonic()
 
 
@@ -257,14 +259,16 @@ def db_stats(before, after, seconds):
                 "other",
             )
             queries.append(dict(label=label, id=str(key), **diff))
-    io = {}
-    for i, op in ((0, "read"), (4, "write")):
-        count = y[i] - x[i]
-        io[op] = {
-            "iops": count / seconds,
-            "bytes_s": (y[i + 2] - x[i + 2]) * 512 / seconds,
-            "await_ms": (y[i + 3] - x[i + 3]) / count if count else None,
-        }
+    io = None
+    if x is not None and y is not None:
+        io = {}
+        for i, op in ((0, "read"), (4, "write")):
+            count = y[i] - x[i]
+            io[op] = {
+                "iops": count / seconds,
+                "bytes_s": (y[i + 2] - x[i + 2]) * 512 / seconds,
+                "await_ms": (y[i + 3] - x[i + 3]) / count if count else None,
+            }
     return dict(**delta, host_disk=io, sql=sorted(queries, key=lambda q: -q["total_exec_time"]))
 
 
@@ -427,50 +431,72 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         prior = await counters(db)
         last_id = await db.fetchval("SELECT coalesce(max(id), 0) FROM api_logs")
         probe = gw + "/__bench__/"
-        await get(probe + "reset", "POST")
+        before = await snapshot(mon, args.db)
+    await get(mock + "/__mock__/drain")
+    if gw:
         if (await get(probe + "begin", "POST"))["mode"] != args.mode:
             raise RuntimeError("accounting mode mismatch")
-        before = await snapshot(mon, args.db)
+        await get(probe + "reset", "POST")
         rss = base._RssPoller(args.pid)
         rss.start()
-    await get(mock + "/__mock__/drain")
-    cmd = [
-        "taskset",
-        "-c",
-        args.load_cpu,
-        str(engine),
-        "requests",
-        "--url",
-        gw or mock,
-        "--model",
-        base.BENCH_MODEL_ID if gw else base.BENCH_UPSTREAM_MODEL,
-        "--prefix",
-        prefix,
-        "--rate",
-        str(rate),
-        "--seconds",
-        str(seconds),
-        "--size",
-        str(args.size),
-        "--frames",
-        str(args.frames),
-        "--limit",
-        str(args.limit),
-    ]
+    cmd = []
+    if (
+        getattr(args, "load_cpu", None)
+        and not getattr(args, "shared_cpus", False)
+        and platform.system() == "Linux"
+    ):
+        cmd.extend(["taskset", "-c", args.load_cpu])
+    cmd.extend(
+        [
+            str(engine),
+            "requests",
+            "--url",
+            gw or mock,
+            "--model",
+            base.BENCH_MODEL_ID if gw else base.BENCH_UPSTREAM_MODEL,
+            "--prefix",
+            prefix,
+            "--rate",
+            str(rate),
+            "--seconds",
+            str(seconds),
+            "--size",
+            str(args.size),
+            "--frames",
+            str(args.frames),
+            "--limit",
+            str(args.limit),
+        ]
+    )
     if gw:
         cmd.extend(["--keys", str(args.keys)])
     if gw:
-        disk_start, start = _disk_sample(args.block)
+        disk_start, start = _disk_sample(getattr(args, "block", None))
     pg = []
     analytics = []
+    window_gateway = None
+    rss_win_end = None
     with tempfile.TemporaryFile() as output:
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=output)
         try:
             if gw:
                 while proc.returncode is None:
+                    now = time.monotonic()
+                    if window_gateway is None and now - start >= seconds:
+                        window_gateway = await get(probe + "telemetry")
+                        rss_win_end = time.monotonic() - start
+                    wait_s = 0.5
+                    if window_gateway is None:
+                        rem = (start + seconds) - time.monotonic()
+                        wait_s = min(0.5, max(0.01, rem))
                     try:
-                        await asyncio.wait_for(proc.wait(), 0.5)
+                        await asyncio.wait_for(proc.wait(), wait_s)
                     except TimeoutError:
+                        now = time.monotonic()
+                        if window_gateway is None and now - start >= seconds:
+                            window_gateway = await get(probe + "telemetry")
+                            rss_win_end = time.monotonic() - start
+                            continue
                         pg.append(
                             dict(
                                 await mon.fetchrow(
@@ -498,6 +524,11 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 proc.kill()
                 await proc.wait()
         if gw:
+            # Capture steady-state CPU/LoopLag/RSS before background log/ledger drain so
+            # slow draining never dilutes steady-state CPU% or RSS averages.
+            if window_gateway is None:
+                window_gateway = await get(probe + "telemetry")
+                rss_win_end = time.monotonic() - start
             until = time.monotonic() + 45
             while True:
                 progress = await get(probe + "progress")
@@ -510,15 +541,18 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 if time.monotonic() > until:
                     raise TimeoutError("writes did not drain")
                 await asyncio.sleep(0.05)
-            disk_end, stop = _disk_sample(args.block)
+            post_drain_gateway = await get(probe + "telemetry")
+            disk_end, stop = _disk_sample(getattr(args, "block", None))
             elapsed = stop - start
             report.update(
                 analytics_ms=distribution(analytics),
                 drain_s=max(0, elapsed - seconds),
                 disk_sample_s=elapsed,
                 pg_samples=pg,
-                rss=rss.stop(),
-                gateway=await get(probe + "telemetry"),
+                rss=rss.stop(win_start=0.0, win_end=rss_win_end),
+                rss_timeline=rss.timeline(),
+                gateway=window_gateway,
+                post_drain_gateway=post_drain_gateway,
                 final=progress,
             )
             await asyncio.sleep(1.1)  # PG15 cumulative stats flush, outside the load window
@@ -581,12 +615,15 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )
+        post_log_q = (report.get("post_drain_gateway") or report["gateway"])["log_queue"]
         report["accounted"] = (
             not report["audit"]["issues"]
             and not report["reservations"]
             and all(x["confirmed"] and x["finished"] for x in progress["ledgers"])
             and not report["gateway"]["log_queue"]["failed_window"]
             and not report["gateway"]["log_queue"]["dropped_window"]
+            and not post_log_q["failed_window"]
+            and not post_log_q["dropped_window"]
         )
         report["complete"] = (
             report["accounted"]
@@ -608,20 +645,41 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
 
 async def run(args, tmp):
     """Measure the direct baseline and gateway trials with isolated resources."""
-    engine = base.compile_go_engine(tmp)
+    engine_bin = getattr(args, "engine_bin", None)
+    engine_info = None
+    if (
+        engine_bin is not None
+        or os.environ.get("BENCH_ENGINE_BIN")
+        or getattr(args, "_capture_engine_info", False)
+    ):
+        engine_info = resolve_go_engine(
+            tmp,
+            engine_bin=engine_bin,
+            allow_stale=bool(getattr(args, "allow_stale_engine", False)),
+        )
+        engine = engine_info.binary_path
+    else:
+        engine = base.compile_go_engine(tmp)
+    args._engine_info = engine_info
     mock_proc, mock = base._start_mock(engine, tmp, args)
     try:
         # Set affinity on all Go threads (the runtime creates them at startup).
-        subprocess.run(
-            ["taskset", "-apc", args.mock_cpu, str(mock_proc.pid)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        if (
+            getattr(args, "mock_cpu", None)
+            and not getattr(args, "shared_cpus", False)
+            and platform.system() == "Linux"
+        ):
+            subprocess.run(
+                ["taskset", "-apc", args.mock_cpu, str(mock_proc.pid)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
         rate = max(args.direct_rate, math.ceil(max(args.rates) * 1.25))
         await trial(args, engine, mock, rate, min(args.warm, args.direct_seconds), "preheat")
         direct = await trial(
             args, engine, mock, rate, min(args.seconds, args.direct_seconds), "direct"
         )
+        args._direct_report = direct
         load = direct["load"]
         if (
             load["ok"] != load["scheduled"]
@@ -640,9 +698,20 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
     # A separate disposable database keeps the fault-only timeout, model
     # catalog, quota edits and request history out of the measured workload.
     with private_db(args) as name:
+        handle = getattr(args, "_db_handle", None)
         args.db = name
         args.keys = tmp / "synthetic"
         api, jwt = secrets.token_hex(32), secrets.token_hex(32)
+        seed_kwargs = (
+            {
+                "db_host": handle.host,
+                "db_port": handle.port,
+                "db_user": handle.user,
+                "db_password": handle.password,
+            }
+            if handle is not None
+            else {}
+        )
         await base._seed_db(
             db_name=name,
             mock_url=mock,
@@ -654,8 +723,12 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
             fault_models=faults,
             stream_usage=bool(args.frames),
             single_project=args.single_project,
+            **seed_kwargs,
         )
-        db, mon = await connect(name), await connect("postgres")
+        if handle is not None:
+            db, mon = await connect(name, handle), await connect("postgres", handle)
+        else:
+            db, mon = await connect(name), await connect("postgres")
         try:
             await mon.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
             await db.execute("UPDATE spend_accounting SET mode=$1 WHERE id", args.mode)
@@ -687,14 +760,19 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                     args.prefill,
                 )
                 await db.execute("ANALYZE api_logs")
-            gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args)
+            gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args, **seed_kwargs)
             try:
                 args.pid = gw_proc.pid
-                subprocess.run(
-                    ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                )
+                if (
+                    getattr(args, "gateway_cpu", None)
+                    and not getattr(args, "shared_cpus", False)
+                    and platform.system() == "Linux"
+                ):
+                    subprocess.run(
+                        ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                    )
                 if faults:
                     from benchmark.throughput.cases import exercise
 
@@ -716,27 +794,194 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                             settings=settings,
                             runtime=runtime,
                             **{
-                                k: v
+                                k: (str(v) if isinstance(v, Path) else v)
                                 for k, v in vars(args).items()
                                 if k not in {"keys", "output", "pid", "db", "block"}
+                                and not k.startswith("_")
                             },
                         ),
                         indent=1,
                     )
                 )
+                run_reports = []
+                warmup_idle_rss_mb = None
+                repeats = int(getattr(args, "repeats", 1))
                 for i, rate in enumerate(args.rates):
-                    for phase, sec in [("warm", args.warm), ("run", args.seconds)]:
+                    for rep in range(repeats):
+                        sfx = f"{i}" if repeats == 1 else f"{i}_r{rep + 1}"
                         await trial(
-                            args, engine, mock, rate, sec, f"{phase}{i}", gw, db, mon, owners
+                            args, engine, mock, rate, args.warm, f"warm{sfx}", gw, db, mon, owners
                         )
+                        if warmup_idle_rss_mb is None:
+                            warmup_idle_rss_mb = sample_idle_rss_mb(args.pid)
+                        res = await trial(
+                            args, engine, mock, rate, args.seconds, f"run{sfx}", gw, db, mon, owners
+                        )
+                        run_reports.append((f"rps{rate}-r{rep + 1}", rep + 1, res))
+                args._run_meta = {
+                    "settings": settings,
+                    "runtime": runtime,
+                    "warmup_idle_rss_mb": warmup_idle_rss_mb,
+                    "worker_pid": args.pid,
+                    "run_reports": run_reports,
+                    "sampled_device": getattr(args, "sampled_device", None),
+                    "io_available": bool(
+                        getattr(args, "block", None) is not None and args.block.is_file()
+                    ),
+                }
                 (args.output / "auth-plan.json").write_text(
-                    json.dumps(await inspect_auth(name, db), indent=1)
+                    json.dumps(
+                        await (
+                            inspect_auth(name, db, handle)
+                            if handle is not None
+                            else inspect_auth(name, db)
+                        ),
+                        indent=1,
+                    )
                 )
             finally:
                 base._terminate(gw_proc)
         finally:
             await db.close()
             await mon.close()
+
+
+def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
+    """Execute a validated throughput ``RunSpec`` and emit the unified versioned report bundle."""
+    exp, dep, traf, data, obs = (
+        spec.experiment,
+        spec.deployment,
+        spec.traffic,
+        spec.data,
+        spec.observability,
+    )
+    if obs.output_dir is None:
+        raise ValueError("throughput run_from_spec requires observability.output_dir")
+    if data.db_name is not None:
+        validate_db_name(data.db_name)
+    if obs.output_dir.exists() and (obs.output_dir.is_file() or any(obs.output_dir.iterdir())):
+        raise ConfigError(
+            f"output directory already exists and must not be reused: {obs.output_dir}"
+        )
+    obs.output_dir.mkdir(parents=True, exist_ok=True)
+
+    gw_cpus = allocation.active_roles.get("gateway", ())
+    mock_cpus = allocation.active_roles.get("mock", ())
+    load_cpus = allocation.active_roles.get("load", ())
+    pg_cpus = allocation.active_roles.get("postgres", ())
+
+    args = argparse.Namespace(
+        rates=list(traf.rates),
+        block=data.block_device,
+        output=obs.output_dir,
+        mode=data.accounting_mode,
+        request_probe=obs.request_probe or "detail",
+        disk=data.db_mode == "private-disk",
+        db_name=data.db_name,
+        prefill=data.prefill_rows,
+        analytics=data.analytics,
+        single_project=data.single_project,
+        cases=data.cases,
+        direct_rate=traf.direct_rate,
+        direct_seconds=traf.direct_seconds,
+        store_full_content=data.store_full_content,
+        size=traf.prompt_bytes,
+        warm=int(exp.warm_sec),
+        seconds=int(exp.duration_sec),
+        repeats=exp.repeats,
+        accounts=data.accounts,
+        request_pool=dep.request_pool,
+        limit=traf.in_flight_limit,
+        slo_ms=traf.slo_ms,
+        frames=traf.frames,
+        gateway_cpu=",".join(str(c) for c in gw_cpus),
+        mock_cpu=",".join(str(c) for c in mock_cpus),
+        load_cpu=",".join(str(c) for c in load_cpus),
+        pg_cpu=",".join(str(c) for c in pg_cpus),
+        shared_cpus=allocation.shared,
+        loop=dep.loop,
+        http=dep.http,
+        disable_gc=dep.disable_gc,
+        ttft_ms=traf.ttft_ms,
+        frame_interval_ms=traf.frame_interval_ms,
+        engine_bin=dep.engine_bin,
+        allow_stale_engine=dep.allow_stale_engine,
+        _capture_engine_info=True,
+    )
+    nofile = base.raise_nofile_limit(dep.nofile_target)
+    os.environ["GOMAXPROCS"] = str(max(2, len(load_cpus) or 2))
+    os.environ["NO_PROXY"] = "127.0.0.1"
+    with tempfile.TemporaryDirectory(prefix="hi-req-bench-") as path:
+        asyncio.run(run(args, Path(path)))
+
+    meta = getattr(args, "_run_meta", {})
+    engine_info = getattr(args, "_engine_info", None)
+    assert engine_info is not None
+    warmup_idle_rss_mb = meta.get("warmup_idle_rss_mb")
+    worker_pid = meta.get("worker_pid")
+    unified_trials = []
+    timelines = {}
+    for trial_id, rep_idx, rep_data in meta.get("run_reports", []):
+        unified_trials.append(
+            build_throughput_trial_record(
+                trial_id=trial_id,
+                repeat_index=rep_idx,
+                raw_report=rep_data,
+                warmup_idle_rss_mb=warmup_idle_rss_mb,
+                worker_pid=worker_pid,
+                request_probe=args.request_probe,
+                frames=args.frames,
+                window_tolerance_pct=exp.window_tolerance_pct,
+            )
+        )
+        t_rows = [{"stage": "rss", **pt} for pt in (rep_data.get("rss_timeline") or [])]
+        t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
+        timelines[trial_id] = t_rows
+
+    direct_rep = getattr(args, "_direct_report", None)
+    manifest = build_manifest(
+        spec=spec,
+        allocation=allocation,
+        engine=engine_info,
+        database={
+            "mode": data.db_mode,
+            "db_name": getattr(args, "db", None),
+            "private_container": True,
+            "durability": meta.get("settings") or {},
+            "sampled_device": meta.get("sampled_device"),
+            "io_available": meta.get("io_available", False),
+            "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
+        },
+        runtime=meta.get("runtime") or {},
+        calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
+        rlimit_nofile=nofile,
+    )
+    return write_run_bundle(
+        obs.output_dir,
+        manifest,
+        unified_trials,
+        timelines=timelines,
+        allow_existing=True,
+    )
+
+
+def _validate_legacy_output_dirs(output_dir: Path, report_dir: Path | None) -> bool:
+    """Validate legacy ``--output`` and ``--report-dir`` upfront; return True if they share one dir."""
+    if output_dir.exists():
+        raise ConfigError(f"output directory already exists and must not be reused: {output_dir}")
+    if report_dir is None:
+        return False
+    out_res = output_dir.resolve()
+    rep_res = report_dir.resolve()
+    if out_res == rep_res:
+        return True
+    if rep_res in out_res.parents or out_res in rep_res.parents:
+        raise ConfigError(
+            "--output and --report-dir must be either the same directory or non-overlapping paths"
+        )
+    if report_dir.exists() and (report_dir.is_file() or any(report_dir.iterdir())):
+        raise ConfigError(f"report directory already exists and must not be reused: {report_dir}")
+    return False
 
 
 def main():
@@ -747,7 +992,8 @@ def main():
         type=lambda x: list(map(int, x.split(","))),
         default="10,25,50,100,200,500,1000,2000",
     )
-    p.add_argument("--cpus", required=True)
+    p.add_argument("--cpus", required=False, default=None)
+    p.add_argument("--cpu-plan", type=Path, default=None)
     p.add_argument("--block", type=Path, required=True, help="host device /sys/block/.../stat")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--mode", choices=["local", "shared"], default="local")
@@ -766,6 +1012,9 @@ def main():
     p.add_argument("--direct-rate", type=int, default=2500)
     p.add_argument("--direct-seconds", type=int, default=60)
     p.add_argument("--store-full-content", action="store_true")
+    p.add_argument("--engine-bin", type=Path, default=None)
+    p.add_argument("--allow-stale-engine", action="store_true")
+    p.add_argument("--report-dir", type=Path, default=None)
     for name, value in [
         ("size", 1024),
         ("warm", 15),
@@ -778,11 +1027,12 @@ def main():
     ]:
         p.add_argument("--" + name, type=int, default=value)
     args = p.parse_args()
+    if bool(args.cpus) == bool(args.cpu_plan):
+        p.error("pass exactly one of --cpus or --cpu-plan")
     if args.prefill == 10000000 and not args.disk:
         p.error("10M rows require disk mode")
     if args.cases and (args.accounts < 24 or args.single_project or args.request_probe != "detail"):
         p.error("--cases requires >=24 independent accounts with detailed tracing")
-    cores = args.cpus.split(",")
     if (
         min(args.direct_seconds, args.direct_rate, args.limit, args.slo_ms) < 1
         or args.request_pool < 2
@@ -790,28 +1040,127 @@ def main():
         p.error("numeric bounds must be positive, pool must fit two connections")
     if not args.block.is_file():
         p.error("pass a readable block device stat file")
-    if (
-        len(set(cores)) != 7
-        or len(cores) != 7
-        or min(args.warm, args.seconds, args.accounts, *args.rates) < 1
-    ):
-        p.error("use seven distinct cores and positive durations, rates and account count")
-    physical = {
-        Path(f"/sys/devices/system/cpu/cpu{int(c)}/topology/thread_siblings_list").read_text()
-        for c in cores
-    }
-    if len(physical) != 7:
-        p.error("CPUs must not share SMT siblings")
-    args.gateway_cpu = cores[0]
-    args.mock_cpu, args.load_cpu, args.pg_cpu = [",".join(cores[i : i + 2]) for i in (1, 3, 5)]
+    if min(args.warm, args.seconds, args.accounts, *args.rates) < 1:
+        p.error("use positive durations, rates and account count")
+
+    if args.cpu_plan is not None:
+        plan = load_cpu_plan(args.cpu_plan)
+    else:
+        plan = cpu_plan_from_legacy_seven(args.cpus)
+    resolved_engine_bin = (
+        args.engine_bin.expanduser().resolve() if args.engine_bin is not None else None
+    )
+    args.engine_bin = resolved_engine_bin
+    try:
+        share_report_dir = _validate_legacy_output_dirs(args.output, args.report_dir)
+        spec = RunSpec(
+            experiment=ExperimentSpec(
+                scenario="throughput",
+                warm_sec=float(args.warm),
+                duration_sec=float(args.seconds),
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=plan,
+                request_pool=args.request_pool,
+                engine_bin=resolved_engine_bin,
+                allow_stale_engine=args.allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                rates=tuple(args.rates),
+                in_flight_limit=args.limit,
+                prompt_bytes=args.size,
+                frames=args.frames,
+                ttft_ms=10.0,
+                frame_interval_ms=0.0,
+                slo_ms=args.slo_ms,
+                direct_rate=args.direct_rate,
+                direct_seconds=args.direct_seconds,
+            ),
+            data=DataSpec(
+                db_mode="private-disk" if args.disk else "private-tmpfs",
+                block_device=args.block,
+                prefill_rows=args.prefill,
+                store_full_content=args.store_full_content,
+                accounting_mode=args.mode,
+                accounts=args.accounts,
+                single_project=args.single_project,
+                analytics=args.analytics,
+                cases=args.cases,
+                price_per_million="1",
+            ),
+            routing=RoutingSpec(router="fixed"),
+            observability=ObservabilitySpec(
+                request_probe=args.request_probe,
+                output_dir=args.report_dir or args.output,
+            ),
+        )
+        allocation = validate_run_spec(spec, allow_existing_output=False)
+    except ConfigError as exc:
+        p.error(str(exc))
+    args.gateway_cpu = ",".join(str(c) for c in allocation.active_roles["gateway"])
+    args.mock_cpu = ",".join(str(c) for c in allocation.active_roles["mock"])
+    args.load_cpu = ",".join(str(c) for c in allocation.active_roles["load"])
+    args.pg_cpu = ",".join(str(c) for c in allocation.active_roles["postgres"])
+    args.shared_cpus = allocation.shared
     args.loop, args.http, args.disable_gc = "uvloop", "httptools", False
     args.ttft_ms, args.frame_interval_ms = 10, 0
+    args._capture_engine_info = args.report_dir is not None
     args.output.mkdir(parents=True)
-    base.raise_nofile_limit()
+    nofile = base.raise_nofile_limit()
     os.environ["GOMAXPROCS"] = "2"
     os.environ["NO_PROXY"] = "127.0.0.1"
     with tempfile.TemporaryDirectory() as path:
         asyncio.run(run(args, Path(path)))
+
+    if args.report_dir is not None:
+        meta = getattr(args, "_run_meta", {})
+        engine_info = getattr(args, "_engine_info", None)
+        assert engine_info is not None
+        unified_trials = []
+        timelines: dict[str, list[dict[str, Any]]] = {}
+        for tid, rep_idx, rep_data in meta.get("run_reports", []):
+            unified_trials.append(
+                build_throughput_trial_record(
+                    trial_id=tid,
+                    repeat_index=rep_idx,
+                    raw_report=rep_data,
+                    warmup_idle_rss_mb=meta.get("warmup_idle_rss_mb"),
+                    worker_pid=meta.get("worker_pid"),
+                    request_probe=args.request_probe,
+                    frames=args.frames,
+                    window_tolerance_pct=spec.experiment.window_tolerance_pct,
+                )
+            )
+            t_rows = [{"stage": "rss", **pt} for pt in (rep_data.get("rss_timeline") or [])]
+            t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
+            timelines[tid] = t_rows
+        direct_rep = getattr(args, "_direct_report", None)
+        manifest = build_manifest(
+            spec=spec,
+            allocation=allocation,
+            engine=engine_info,
+            database={
+                "mode": "private-disk" if args.disk else "private-tmpfs",
+                "db_name": getattr(args, "db", None),
+                "private_container": True,
+                "durability": meta.get("settings") or {},
+                "sampled_device": meta.get("sampled_device"),
+                "io_available": meta.get("io_available", False),
+                "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
+            },
+            runtime=meta.get("runtime") or {},
+            calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
+            rlimit_nofile=nofile,
+        )
+        write_run_bundle(
+            args.report_dir,
+            manifest,
+            unified_trials,
+            timelines=timelines,
+            allow_existing=share_report_dir,
+        )
 
 
 if __name__ == "__main__":
