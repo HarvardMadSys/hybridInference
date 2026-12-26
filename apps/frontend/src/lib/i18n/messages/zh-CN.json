@@ -2559,6 +2559,14 @@
     "source": "The documentation assistant is not enabled for this distribution.",
     "text": "这个站点没有开启文档助手。"
   },
+  "chat.visitor_note": {
+    "source": "You are not signed in, so you can ask one question every few seconds.",
+    "text": "您还没有登录，每隔几秒可以提一个问题。"
+  },
+  "chat.visitor_sign_in": {
+    "source": "Sign in",
+    "text": "登录"
+  },
   "chrome.account_changed.reload": {
     "source": "Reload",
     "text": "刷新页面"

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useAuth } from '@/components/providers';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { Button } from '@/components/ui/Button';
@@ -200,6 +201,18 @@ function ChatView({ visitor = false }: { visitor?: boolean }) {
           )}
           .
         </p>
+        {visitor && (
+          // Also what a session that ended on this page leaves its user with.
+          <p className="mt-1 text-sm text-gray-500">
+            {t(
+              'chat.visitor_note',
+              'You are not signed in, so you can ask one question every few seconds.',
+            )}{' '}
+            <Link href="/login" prefetch={false} className="text-crimson hover:underline">
+              {t('chat.visitor_sign_in', 'Sign in')}
+            </Link>
+          </p>
+        )}
       </div>
 
       <div

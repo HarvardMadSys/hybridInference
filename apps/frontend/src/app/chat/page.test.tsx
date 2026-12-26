@@ -86,12 +86,14 @@ describe('the docs assistant', () => {
     features.ragPublic = true;
     await ask('How do I get a key?');
     expect(stream.options?.visitor).toBe(true);
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
   });
 
   it('asks as the account when signed in, though visitors may ask too', async () => {
     features.ragPublic = true;
     await ask('How do I get a key?');
     expect(stream.options?.visitor).toBe(false);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
   });
 
   it.each([

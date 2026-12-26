@@ -150,8 +150,8 @@ msgid "**Logs:** visitors' questions are logged like any request, under that acc
 msgstr "**日志：** 访客的提问与其他请求一样记录在该账户名下。"
 
 #: ../operator/rag-chat.md:59
-msgid "`GET /v1/rag/status` and the MCP server still need an account."
-msgstr "`GET /v1/rag/status` 和 MCP 服务器仍然需要账户。"
+msgid "`GET /v1/rag/status` and the MCP server still need an account. A visitor's calls send no `X-On-Behalf-Of`, and a question that takes longer than 10 seconds to arrive gets `408`."
+msgstr "`GET /v1/rag/status` 和 MCP 服务器仍然需要账户。访客的调用不发送 `X-On-Behalf-Of`，超过 10 秒仍未传完的提问会得到 `408`。"
 
 #: ../operator/rag-chat.md:59
 msgid "Setting it up"

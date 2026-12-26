@@ -75,7 +75,9 @@ for signed-out visitors too.
 - **Logs:** visitors' questions are logged like any request, under that
   account.
 
-`GET /v1/rag/status` and the MCP server still need an account.
+`GET /v1/rag/status` and the MCP server still need an account. A visitor's
+calls send no `X-On-Behalf-Of`, and a question that takes longer than 10
+seconds to arrive gets `408`.
 
 ## Setting it up
 
