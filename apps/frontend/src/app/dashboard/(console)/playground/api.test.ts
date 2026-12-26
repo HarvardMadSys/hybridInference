@@ -346,6 +346,26 @@ describe('tools', () => {
         delta: '{"q":"x"}',
       })?.toolCalls,
     ).toEqual([{ index: 1, arguments: '{"q":"x"}' }]);
+    expect(
+      parseStreamEvent('responses', {
+        type: 'response.output_item.done',
+        output_index: 1,
+        item: {
+          type: 'function_call',
+          call_id: 'call-2',
+          name: 'search',
+          arguments: '{"q":"x"}',
+        },
+      })?.toolCalls,
+    ).toEqual([
+      {
+        index: 1,
+        id: 'call-2',
+        name: 'search',
+        arguments: '{"q":"x"}',
+        argumentsMode: 'replace',
+      },
+    ]);
 
     expect(
       parseStreamEvent('messages', {

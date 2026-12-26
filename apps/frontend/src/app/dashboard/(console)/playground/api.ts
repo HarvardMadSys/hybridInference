@@ -102,6 +102,8 @@ export interface ToolCallDelta {
   /** Chat Completions streams names in fragments; whole names replace. */
   nameMode?: 'append' | 'replace';
   arguments?: string;
+  /** Arguments stream in fragments; a finished item carries them whole, and replaces. */
+  argumentsMode?: 'append' | 'replace';
 }
 
 export interface StreamEvent {
@@ -237,6 +239,9 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
             index,
             ...(typeof item.call_id === 'string' && item.call_id ? { id: item.call_id } : {}),
             ...(typeof item.name === 'string' && item.name ? { name: item.name } : {}),
+            ...(typeof item.arguments === 'string' && item.arguments
+              ? { arguments: item.arguments, argumentsMode: 'replace' as const }
+              : {}),
           },
         ];
       }
