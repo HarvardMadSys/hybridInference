@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
@@ -23,7 +24,6 @@ from routing.observability import (
 from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamSaturated
-from serving.config.app_config import config_value
 from serving.exceptions import (
     UpstreamModelQueued,
     UpstreamRequestTimedOut,
@@ -31,6 +31,9 @@ from serving.exceptions import (
     operator_safe_error,
 )
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Keep the established logger namespace during this behavior-preserving
 # extraction so existing log filters continue to see circuit events.
@@ -563,14 +566,107 @@ def _caller_str(caller_label: str | None = None) -> str | None:
     return normalized or None
 
 
+@dataclass(frozen=True, slots=True)
+class EndpointHealthSettings:
+    """Optional configuration overrides for endpoint health and circuit breakers.
+
+    Fields left as ``None`` fall back to live environment variables (when unset
+    in the applied store), explicit constructor kwargs, and hardcoded defaults.
+    """
+
+    ewma_alpha: float | None = None
+    failure_threshold: int | None = None
+    cooldown_seconds: float | None = None
+    min_availability: float | None = None
+    caller_window_seconds: float | None = None
+
+
+_APPLIED_HEALTH_SETTINGS: EndpointHealthSettings | None = None
+
+
+def load_endpoint_health_settings_from_lookup(
+    lookup: Callable[[str], str | None],
+) -> EndpointHealthSettings:
+    """Build :class:`EndpointHealthSettings` from a ``key -> raw str | None`` lookup."""
+    raw_alpha = lookup("ROUTER_HEALTH_EWMA_ALPHA")
+    raw_threshold = lookup("CIRCUIT_FAILURE_THRESHOLD")
+    raw_cooldown = lookup("CIRCUIT_COOLDOWN_SECONDS")
+    raw_min_availability = lookup("CIRCUIT_MIN_AVAILABILITY")
+    raw_caller_window = lookup("CIRCUIT_CALLER_WINDOW_SECONDS")
+    return EndpointHealthSettings(
+        ewma_alpha=float(raw_alpha) if raw_alpha is not None else None,
+        failure_threshold=int(raw_threshold) if raw_threshold is not None else None,
+        cooldown_seconds=float(raw_cooldown) if raw_cooldown is not None else None,
+        min_availability=(
+            float(raw_min_availability) if raw_min_availability is not None else None
+        ),
+        caller_window_seconds=(float(raw_caller_window) if raw_caller_window is not None else None),
+    )
+
+
+def apply_endpoint_health_settings(settings: EndpointHealthSettings | None) -> None:
+    """Install *settings* as applied overrides, or clear back to env reads when ``None``."""
+    global _APPLIED_HEALTH_SETTINGS
+    _APPLIED_HEALTH_SETTINGS = settings
+
+
+def _resolve_optional_float(
+    applied_val: float | None,
+    read_env: Callable[[], str | None],
+) -> float | None:
+    if applied_val is not None:
+        return applied_val
+    raw = read_env()
+    return float(raw) if raw is not None else None
+
+
+def _resolve_optional_int(
+    applied_val: int | None,
+    read_env: Callable[[], str | None],
+) -> int | None:
+    if applied_val is not None:
+        return applied_val
+    raw = read_env()
+    return int(raw) if raw is not None else None
+
+
+def _active_health_settings() -> EndpointHealthSettings:
+    """Return active health settings, honoring applied overrides then live env."""
+    applied = _APPLIED_HEALTH_SETTINGS
+    return EndpointHealthSettings(
+        ewma_alpha=_resolve_optional_float(
+            applied.ewma_alpha if applied is not None else None,
+            lambda: os.getenv("ROUTER_HEALTH_EWMA_ALPHA"),
+        ),
+        failure_threshold=_resolve_optional_int(
+            applied.failure_threshold if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_FAILURE_THRESHOLD"),
+        ),
+        cooldown_seconds=_resolve_optional_float(
+            applied.cooldown_seconds if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_COOLDOWN_SECONDS"),
+        ),
+        min_availability=_resolve_optional_float(
+            applied.min_availability if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_MIN_AVAILABILITY"),
+        ),
+        caller_window_seconds=_resolve_optional_float(
+            applied.caller_window_seconds if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_CALLER_WINDOW_SECONDS"),
+        ),
+    )
+
+
 class _ProviderHealth:
     """Track provider availability via exponentially weighted counters."""
 
     def __init__(self, provider: str, alpha: float | None = None) -> None:
         self.provider = provider
-        env_alpha = config_value("ROUTER_HEALTH_EWMA_ALPHA")
+        settings = _active_health_settings()
         self.alpha = (
-            float(env_alpha) if env_alpha is not None else (alpha if alpha is not None else 0.1)
+            settings.ewma_alpha
+            if settings.ewma_alpha is not None
+            else (alpha if alpha is not None else 0.1)
         )
         self.ewma_success = 1.0
         self.ewma_total = 1.0
@@ -695,36 +791,29 @@ class _CircuitBreaker:
             task_tracker if task_tracker is not None else noop_task_tracker
         )
         self.state = _CircuitState.CLOSED
-        self.failure_threshold = int(
-            config_value(
-                "CIRCUIT_FAILURE_THRESHOLD",
-                str(failure_threshold if failure_threshold is not None else 3),
-            )
-            or ""
+        settings = _active_health_settings()
+        self.failure_threshold = (
+            settings.failure_threshold
+            if settings.failure_threshold is not None
+            else (failure_threshold if failure_threshold is not None else 3)
         )
-        self.cooldown_seconds = float(
-            config_value(
-                "CIRCUIT_COOLDOWN_SECONDS",
-                str(cooldown_seconds if cooldown_seconds is not None else 30.0),
-            )
-            or ""
+        self.cooldown_seconds = (
+            settings.cooldown_seconds
+            if settings.cooldown_seconds is not None
+            else (cooldown_seconds if cooldown_seconds is not None else 30.0)
         )
-        self.min_availability = float(
-            config_value(
-                "CIRCUIT_MIN_AVAILABILITY",
-                str(min_availability if min_availability is not None else 0.7),
-            )
-            or ""
+        self.min_availability = (
+            settings.min_availability
+            if settings.min_availability is not None
+            else (min_availability if min_availability is not None else 0.7)
         )
         # How long after a caller's counted failure its repeats can be skipped,
         # when this endpoint has served somebody else since; 0 counts every
         # failure. See the module comment above ``_MAX_CHARGED_CALLERS``.
-        self.caller_window_seconds = float(
-            config_value(
-                "CIRCUIT_CALLER_WINDOW_SECONDS",
-                str(caller_window_seconds if caller_window_seconds is not None else 60.0),
-            )
-            or ""
+        self.caller_window_seconds = (
+            settings.caller_window_seconds
+            if settings.caller_window_seconds is not None
+            else (caller_window_seconds if caller_window_seconds is not None else 60.0)
         )
         # The endpoint's most recent successes for its two most recently served
         # callers, newest first, as ``(caller, _monotonic() instant)``. Two are

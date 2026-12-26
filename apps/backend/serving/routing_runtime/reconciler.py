@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any
 
@@ -21,6 +22,7 @@ from serving.observability import detached_tasks
 from serving.servers.registry import _make_adapter
 from serving.servers.routewise_compat import routewise_router_for
 from serving.utils.logging import get_logger
+from serving.utils.workers import configured_worker_count
 
 from .bundle import (
     LiveRoutingTable,
@@ -115,20 +117,49 @@ class RoutingReconciler:
         registry = getattr(services, "model_router_registry", None)
         if registry is not None and getattr(registry, "_dependencies", None) is not None:
             deps = registry._dependencies
-            if getattr(deps, "dispatch_gate", None) is not self.security_gate:
-                task_tracker = (
-                    deps.task_tracker
-                    if deps.task_tracker is not noop_task_tracker
-                    else detached_tasks.track
-                )
-                registry._dependencies = RouterBuildDependencies(
-                    health_registry=deps.health_registry,
-                    dispatch_gate=self.security_gate,
-                    quota_fetcher_resolver=(
-                        deps.quota_fetcher_resolver or resolve_serving_quota_fetcher
-                    ),
-                    task_tracker=task_tracker,
-                )
+            existing_worker_count = getattr(deps, "worker_count", None)
+            worker_count = (
+                existing_worker_count
+                if isinstance(existing_worker_count, int)
+                and not isinstance(existing_worker_count, bool)
+                else configured_worker_count() or 1
+            )
+            if (
+                getattr(deps, "dispatch_gate", None) is not self.security_gate
+                or existing_worker_count != worker_count
+            ):
+                if isinstance(deps, RouterBuildDependencies):
+                    task_tracker = (
+                        deps.task_tracker
+                        if deps.task_tracker is not noop_task_tracker
+                        else detached_tasks.track
+                    )
+                    registry._dependencies = replace(
+                        deps,
+                        dispatch_gate=self.security_gate,
+                        quota_fetcher_resolver=(
+                            deps.quota_fetcher_resolver or resolve_serving_quota_fetcher
+                        ),
+                        task_tracker=task_tracker,
+                        worker_count=worker_count,
+                    )
+                else:
+                    raw_tracker = getattr(deps, "task_tracker", noop_task_tracker)
+                    task_tracker = (
+                        raw_tracker
+                        if callable(raw_tracker) and raw_tracker is not noop_task_tracker
+                        else detached_tasks.track
+                    )
+                    registry._dependencies = RouterBuildDependencies(
+                        health_registry=deps.health_registry,
+                        dispatch_gate=self.security_gate,
+                        quota_fetcher_resolver=(
+                            getattr(deps, "quota_fetcher_resolver", None)
+                            or resolve_serving_quota_fetcher
+                        ),
+                        task_tracker=task_tracker,
+                        worker_count=worker_count,
+                    )
         self._catalog_seeds: dict[str, CatalogModelSeed] = {}
         self._alias_to_catalog: dict[str, str] = {}
         self._explicit_catalog_inputs: dict[str, CatalogModelInput] | None = None

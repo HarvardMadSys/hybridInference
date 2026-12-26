@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import os
 import random
 import re
 import sys
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
 
+from routing._flags import parse_routing_flag
 from routing.backends import LeafBackend
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
 from routing.endpoint_health import (
@@ -44,7 +46,7 @@ from routing.offload import (
 from routing.prefill_load import (
     PrefillLease,
     PrefillLoadTracker,
-    _env_int,
+    _parse_non_negative_int,
     conversation_fingerprint,
     estimate_prefill_tokens,
     priority_for_prefill,
@@ -61,7 +63,6 @@ from routing.streaming import (
 from routing.telemetry import adapter_pricing_snapshot, failed_attempt, routing_chunk
 from serving.adapters import attempt_context
 from serving.adapters.upstream_limiter import EngineHold
-from serving.config.app_config import config_value, on_change
 from serving.exceptions import operator_safe_error
 from serving.utils.logging import get_logger
 
@@ -299,19 +300,47 @@ AFFINITY_ENABLED: bool = True
 AFFINITY_MAX_AGE_SECONDS: float = float(24 * 60 * 60)
 
 
-def _load_affinity_settings() -> None:
-    """Read ``ROUTING_AFFINITY_ENABLED`` and ``ROUTING_AFFINITY_MAX_AGE_SEC``.
+@dataclass(frozen=True, slots=True)
+class AffinitySettings:
+    """Typed configuration for per-caller session affinity."""
 
-    Run at import and again after every configuration change, so both apply
-    to the next routing decision.
-    """
+    enabled: bool = True
+    max_age_seconds: float = float(24 * 60 * 60)
+
+
+def load_affinity_settings_from_lookup(
+    lookup: Callable[[str], str | None],
+) -> AffinitySettings:
+    """Build :class:`AffinitySettings` from a ``key -> raw str | None`` lookup."""
+    return AffinitySettings(
+        enabled=parse_routing_flag(lookup("ROUTING_AFFINITY_ENABLED"), default=True),
+        max_age_seconds=float(
+            _parse_non_negative_int(
+                "ROUTING_AFFINITY_MAX_AGE_SEC",
+                lookup("ROUTING_AFFINITY_MAX_AGE_SEC"),
+                24 * 60 * 60,
+            )
+        ),
+    )
+
+
+def apply_affinity_settings(settings: AffinitySettings) -> None:
+    """Apply *settings* to the module-level affinity knobs."""
     global AFFINITY_ENABLED, AFFINITY_MAX_AGE_SECONDS
-    AFFINITY_ENABLED = config_value("ROUTING_AFFINITY_ENABLED", "1") != "0"
-    AFFINITY_MAX_AGE_SECONDS = float(_env_int("ROUTING_AFFINITY_MAX_AGE_SEC", 24 * 60 * 60))
+    AFFINITY_ENABLED = settings.enabled
+    AFFINITY_MAX_AGE_SECONDS = settings.max_age_seconds
 
 
-_load_affinity_settings()
-on_change(_load_affinity_settings)
+def _load_affinity_settings_from_env() -> AffinitySettings:
+    """Read initial ``ROUTING_AFFINITY_*`` values from the environment."""
+    env_values = {
+        "ROUTING_AFFINITY_ENABLED": os.getenv("ROUTING_AFFINITY_ENABLED"),
+        "ROUTING_AFFINITY_MAX_AGE_SEC": os.getenv("ROUTING_AFFINITY_MAX_AGE_SEC"),
+    }
+    return load_affinity_settings_from_lookup(env_values.get)
+
+
+apply_affinity_settings(_load_affinity_settings_from_env())
 
 
 def _affinity_expiry(created_at: float, now: float) -> float:

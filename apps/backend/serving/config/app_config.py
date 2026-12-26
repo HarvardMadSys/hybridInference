@@ -46,6 +46,7 @@ import contextlib
 import math
 import os
 import secrets
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -69,6 +70,7 @@ from serving.utils import logging as logging_utils
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
+    from routing.config import RoutingConfig
     from serving.config.app_config_registry import ConfigEntry, DiscoveredReference
 
 logger = logging_utils.get_logger(__name__)
@@ -331,14 +333,30 @@ def _cookie_problem(key: str, raw: str | None) -> str | None:
     return inline_cookie_problem(key, raw)
 
 
+def _registered_static_default(key: str) -> str | None:
+    """Return the registered default of a static setting, or None when unset."""
+    entry = registry.static_entry(key)
+    return entry.default if entry is not None and entry.default else None
+
+
+def routing_config_from_serving_data(raw: Any) -> RoutingConfig:
+    """Validate a routing document using database-backed settings and static defaults."""
+    from routing.config import routing_config_from_data
+
+    return routing_config_from_data(
+        raw,
+        resolve_var=config_value,
+        resolve_default=_registered_static_default,
+    )
+
+
 def _catalog_default_router(rows: Mapping[str, ConfigRow]) -> str:
     """Mirror bootstrap using the proposed settings, including pending restarts."""
-    from routing.config import routing_config_from_data
     from serving.config.documents import parse
 
     raw = _resolve(rows, "ROUTING_POLICY", _document_entry("ROUTING_POLICY"))
     try:
-        name = routing_config_from_data(parse(raw or "")).default_router
+        name = routing_config_from_serving_data(parse(raw or "")).default_router
     except ValueError:
         # An invalid policy has its own diagnostic and falls back at boot.
         name = "fixed"
@@ -422,6 +440,48 @@ def _notify() -> None:
             listener()
         except Exception:
             logger.warning("Configuration listener %r failed", listener, exc_info=True)
+
+
+def _stored_effective_value(key: str) -> str | None:
+    """Return the active database-backed value for *key*, or None when unset in DB."""
+    row = _STATE.effective.get(key)
+    return row.value if row is not None else None
+
+
+def _sync_routing_settings() -> None:
+    """Push current configuration values downward into ``routing.*`` modules.
+
+    ``routing`` cannot import ``serving.config.app_config``, so ``app_config``
+    owns the downward sync on every ``_apply()`` and ``reset_state()``.
+    """
+    if _STATE.generation > 0:
+        from routing import endpoint_health, prefill_load, routers
+
+        prefill_load.apply_prefill_settings(
+            prefill_load.load_prefill_settings_from_lookup(config_value)
+        )
+        routers.apply_affinity_settings(routers.load_affinity_settings_from_lookup(config_value))
+        endpoint_health.apply_endpoint_health_settings(
+            endpoint_health.load_endpoint_health_settings_from_lookup(_stored_effective_value)
+        )
+        return
+
+    prefill_mod = sys.modules.get("routing.prefill_load")
+    if prefill_mod is not None:
+        prefill_mod.apply_prefill_settings(
+            prefill_mod.load_prefill_settings_from_lookup(config_value)
+        )
+    routers_mod = sys.modules.get("routing.routers")
+    if routers_mod is not None:
+        routers_mod.apply_affinity_settings(
+            routers_mod.load_affinity_settings_from_lookup(config_value)
+        )
+    health_mod = sys.modules.get("routing.endpoint_health")
+    if health_mod is not None:
+        health_mod.apply_endpoint_health_settings(None)
+
+
+on_change(_sync_routing_settings)
 
 
 # --- values ------------------------------------------------------------------

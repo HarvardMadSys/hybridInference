@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import json
 import logging
@@ -220,18 +221,37 @@ async def _should_force_chat_completions_streaming(
         return False
 
 
+_ROUTING_OPTION_METHODS = ("chat_completion", "stream_chat_completion")
+
+
+def _callable_accepts_routing_options(method: Any) -> bool:
+    if not callable(method):
+        return False
+    try:
+        return "routing_options" in inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@functools.lru_cache(maxsize=64)
+def _class_accepts_routing_options(router_cls: type[Any]) -> bool:
+    return any(
+        _callable_accepts_routing_options(getattr(router_cls, method_name, None))
+        for method_name in _ROUTING_OPTION_METHODS
+    )
+
+
 def _accepts_routing_options(router: Any) -> bool:
     """Return whether *router* declares an explicit ``routing_options`` parameter."""
-    for method_name in ("chat_completion", "stream_chat_completion"):
-        method = getattr(router, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            if "routing_options" in inspect.signature(method).parameters:
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
+    instance_dict = getattr(router, "__dict__", None)
+    if instance_dict is None or not any(
+        method_name in instance_dict for method_name in _ROUTING_OPTION_METHODS
+    ):
+        return _class_accepts_routing_options(type(router))
+    return any(
+        _callable_accepts_routing_options(getattr(router, method_name, None))
+        for method_name in _ROUTING_OPTION_METHODS
+    )
 
 
 def _answered_by_admission(route: Any) -> bool:

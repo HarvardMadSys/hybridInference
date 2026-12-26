@@ -161,3 +161,42 @@ def test_dispatch_record_and_engine_admission_read_attempt_context() -> None:
         fields = engine_admission.admission_lease_fields()
         assert fields["remote_ttft_ms"] == 150.0
         assert fields["session_id"] == "sess-1"
+
+
+def test_attempt_context_remains_stdlib_only_at_runtime() -> None:
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    module_path = (
+        Path(__file__).resolve().parents[4]
+        / "apps"
+        / "backend"
+        / "serving"
+        / "adapters"
+        / "attempt_context.py"
+    )
+    code = f"""
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("_isolated_attempt_context", {str(module_path)!r})
+assert spec is not None and spec.loader is not None
+ac = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = ac
+spec.loader.exec_module(ac)
+
+loaded_serving = [m for m in sys.modules if m == "serving" or m.startswith("serving.")]
+assert not loaded_serving, f"unexpected serving imports: {{loaded_serving}}"
+with ac.push_attempt_state(model="m"):
+    with ac.push_attempt_state():
+        assert ac.get_attempt_state().model == "m"
+        assert ac.is_attempt_field_set("model")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
