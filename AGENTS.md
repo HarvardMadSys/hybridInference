@@ -141,12 +141,26 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
 - [routing.hybrid.HybridRouter](apps/backend/routing/hybrid.py) is a concrete
   composition of a policy with backends, not the common interface. Bootstrap
   uses it only for a `router: fixed` model with both local and cloud candidates
-  and `router_params.hybrid_composition: true`; other Fixed models keep the
-  shared `FixedRouter`. Its `FixedPolicy` and `BackendSelection` can stay
-  internal, but keep public imports working if you rename them. It still
-  differs from `FixedRouter` in affinity, re-selection after a rejected primary
-  claim, and fallback circuit timing; resolve those before enabling it by
-  default.
+  and `router_params.hybrid_composition: true`; other Fixed models use a plain
+  `FixedRouter` over their bundle's own `route_table`. Its `FixedPolicy` and
+  `BackendSelection` can stay internal, but keep public imports working if you
+  rename them. It still differs from `FixedRouter` in affinity, re-selection
+  after a rejected primary claim, and fallback circuit timing; resolve those
+  before enabling it by default.
+- `LiveRoutingTable` ([routing_runtime/](apps/backend/serving/routing_runtime/))
+  is the sole runtime routing source of truth. Startup and live Admin/sync
+  updates compile and publish immutable `PublishedModelBundle` snapshots (each
+  carrying its own router, `pin_router`, `FixedRouter` `route_table`, and
+  compiled reasoning policy). Requests, shadow replays, and read-only lookups
+  check out a bundle under a reference-counted lease
+  ([checkout.py](apps/backend/serving/routing_runtime/checkout.py)) or read
+  published views ([view.py](apps/backend/serving/routing_runtime/view.py)); do
+  not reintroduce mutable per-model route mirrors. In-flight streams and
+  feedback finish on their leased bundle while retired routers and adapters
+  drain after active leases reach zero. At shutdown
+  ([bootstrap.py](apps/backend/serving/servers/bootstrap.py)), active
+  maintenance pauses and in-flight leases drain (with bounded abort on timeout)
+  before request loggers, spend ledgers, and database pools close.
 - Every attempt executes through a `LeafBackend`
   ([backends.py](apps/backend/routing/backends.py)): Fixed chat and stream,
   primary and fallback, RouteWise decisions and both hedge legs, and RouteWise's
@@ -167,7 +181,7 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   `llm_routewise.core` for algorithm primitives. Do not force it through the
   composition router, a Fixed domain split or a cloud-only pool.
 - For `router: nimbus`, omitting `router_params.routewise` or setting it to
-  `null` selects `FixedCloudBackend`. It uses the shared `FixedRouter` to pick
+  `null` selects `FixedCloudBackend`. It uses the bundle's `FixedRouter` to pick
   among `on_demand` cloud routes by weight and creates no RouteWise instance.
   An object (including `{}`) selects `RouteWiseCloudBackend`. Nimbus then
   manages the model's cloud `RouteWiseRouter`, which supports `quota` and

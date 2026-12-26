@@ -200,6 +200,10 @@ def build_router(
             router_cls, "dispatch_gate"
         ):
             kwargs["dispatch_gate"] = dependencies.dispatch_gate
+        if dependencies.quota_fetcher_resolver is not None and _accepts_parameter(
+            router_cls, "quota_fetcher_resolver"
+        ):
+            kwargs["quota_fetcher_resolver"] = dependencies.quota_fetcher_resolver
         return router_cls(**kwargs)
     return router_cls(params=validated)
 

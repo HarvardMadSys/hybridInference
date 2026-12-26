@@ -26,12 +26,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from serving.adapters import dynamic_keys
 from serving.config.app_config import config_value
 from serving.schemas_admin import ProviderQuotaResult
 from serving.utils.upstream_errors import mask_provider_key
+
+if TYPE_CHECKING:
+    from routing.routewise.quota import (
+        ProviderQuotaReport,
+        QuotaFetcher as RoutingQuotaFetcher,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -402,6 +408,37 @@ def _all_quota_fetchers() -> list[QuotaFetcherSpec]:
 def quota_fetcher(provider: str) -> QuotaFetcherSpec | None:
     """Return *provider*'s fetcher, an extension's before a built-in one, if any."""
     return _FETCHERS.get(provider) or _BUILT_IN_FETCHERS.get(provider)
+
+
+def resolve_serving_quota_fetcher(provider: str) -> RoutingQuotaFetcher | None:
+    """Resolve *provider*'s fetcher and adapt its output to ``ProviderQuotaReport``."""
+    spec = quota_fetcher(provider)
+    if spec is None:
+        return None
+
+    async def run() -> list[ProviderQuotaReport]:
+        from routing.routewise.quota import ProviderQuotaReport, QuotaUsageWindow
+
+        results = await spec.fetch(None, None)
+        return [
+            ProviderQuotaReport(
+                name=result.name,
+                ok=result.ok,
+                usages=tuple(
+                    QuotaUsageWindow(
+                        label=usage.label,
+                        unit=usage.unit,
+                        used=usage.used,
+                        limit=usage.limit,
+                        reset_at=usage.reset_at,
+                    )
+                    for usage in result.usages
+                ),
+            )
+            for result in results
+        ]
+
+    return run
 
 
 def reset_quota_fetchers() -> None:

@@ -177,7 +177,6 @@ METRICS: tuple[tuple[str, str], ...] = (
     ),
 )
 _COLUMNS = [column for column, _ in METRICS]
-_AGGREGATES = ", ".join(expression for _, expression in METRICS)
 
 # Fingerprint of :data:`METRICS`, recorded with each counted day. Any change to
 # what a day stores changes it, and the days counted before are filled again.

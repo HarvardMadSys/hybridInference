@@ -14,6 +14,13 @@ Routing has four layers, all under `apps/backend/routing/`:
 | Routing | `routers.py` (`FixedRouter`), `routewise/`, `hybrid.py` (`HybridRouter`), `nimbus.py` (`NimbusRouter`) | Chooses the endpoint for a request, admits it against capacity, walks the fallback order, and records endpoint health. |
 | Execution | `backends.py` (public re-exports), `backends_contract.py`, `backends_leaf.py`, `backends_tree.py`, `backends_domains.py`, `backends_routewise.py` + `dispatch.py` | Runs the one endpoint the router already chose, or delegates the request to a pool that chooses inside its own declared range. |
 
+Runtime publication and lifecycle live beside them in
+`apps/backend/serving/routing_runtime/`: `bundle.py` (`LiveRoutingTable`,
+`PublishedModelBundle`), `compiler.py` and `reconciler.py` (startup and live
+Admin/sync compilation), `checkout.py` (reference-counted request and shadow
+leases), `view.py` (read-only catalog and lookup views), and `reasoning.py`
+(compiled per-model reasoning policies).
+
 The operator guide's features live here:
 
 | Feature | Code |
@@ -36,7 +43,12 @@ routing source of truth. Each bundle carries its own router (built via
 `ModelRouterRegistry`), pin router, and `FixedRouter` `route_table`; live
 requests and read-only lookups never execute from a shared mutable table. A
 model with a bad strategy name or `router_params:` is skipped then and logged;
-the others serve. The
+the others serve. At shutdown, `bootstrap.shutdown()` pauses active router
+maintenance, drains in-flight bundle leases (or aborts remaining streams within
+a bounded grace window) while request loggers and spend ledgers stay open,
+flushes queued logs, spend counters and detached persistence writes, and then
+retires idle routers and closes their adapters before closing database pools.
+The
 [composable routing design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)
 has the current design.
 
@@ -122,9 +134,9 @@ for outbound admission: the route's resolved `deployment_type` (`self_hosted`
 or `provider_api`), unless a composition root passes `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.
 
-![HybridRouter and FixedPolicy dispatch through LocalBackend or FixedCloudBackend. Both scoped TreeBackend wrappers hold one shared FixedRouter, which executes the selected endpoint through its own LeafBackend and Adapter.](images/routing-fixed-composition.svg)
+![HybridRouter and FixedPolicy dispatch through LocalBackend or FixedCloudBackend. Both scoped TreeBackend wrappers hold one bundle-scoped FixedRouter, which executes the selected endpoint through its own LeafBackend and Adapter.](images/routing-fixed-composition.svg)
 
-*Fixed composition: two scoped pools, one shared FixedRouter.*
+*Fixed composition: two scoped pools, one bundle-scoped FixedRouter.*
 
 `FixedPolicy` plans the attempts. The primary is a `DelegatePool`, so the pool
 chooses inside its scope; every fallback is an `ExecuteEndpoint`, so the child
@@ -291,7 +303,7 @@ class RoundRobinRouter:
 
     # -- registry binding -------------------------------------------------
     def attach_route_table(self, route_table: RouteTableView) -> None:
-        """Bind the shared read-only route table after construction."""
+        """Bind the bundle's read-only route table after construction."""
         self.route_table = route_table
         self.refresh_route_table()
 

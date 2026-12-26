@@ -36,7 +36,15 @@ from .predictor import (
     BucketMeanOutputPredictor,
     BucketMeanPrediction,
 )
-from .quota import ProviderQuotaSnapshot, ProviderQuotaSnapshotStore, QuotaPool
+from .quota import (
+    ProviderQuotaReport,
+    ProviderQuotaSnapshot,
+    ProviderQuotaSnapshotStore,
+    QuotaFetcher,
+    QuotaFetcherResolver,
+    QuotaPool,
+    QuotaUsageWindow,
+)
 from .router import RouteWiseRouter
 
 __all__ = [
@@ -54,13 +62,17 @@ __all__ = [
     "LPSolution",
     "ProviderCandidate",
     "ProviderProfile",
+    "ProviderQuotaReport",
     "ProviderQuotaSnapshot",
     "ProviderQuotaSnapshotStore",
     "ProviderReservation",
     "ProviderType",
+    "QuotaFetcher",
+    "QuotaFetcherResolver",
     "QuotaPolicy",
     "QuotaPool",
     "QuotaSource",
+    "QuotaUsageWindow",
     "RouteWiseConfig",
     "RouteWiseRouter",
     "RoutingDecision",

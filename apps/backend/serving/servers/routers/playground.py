@@ -26,7 +26,6 @@ from serving.servers.auth import (
     publish_caller_role,
 )
 from serving.servers.concurrency import (
-    _admit_spend,
     admit_interactive_request,
     estimated_as,
 )
@@ -90,8 +89,6 @@ from serving.user_tags import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
-
-    from serving.spend_ledger import Reservation
 
 
 router = APIRouter(prefix="/internal/playground", tags=["Playground"])
@@ -220,42 +217,6 @@ async def _prepare_playground_spend_check(
         read_at=read_at,
     )
     return spend_check_of(user)
-
-
-async def _reserve_playground_spend(
-    request: Request,
-    user: dict[str, Any],
-    role: str,
-    op_store: Any,
-    router: Any,
-    embedding_adapters: dict[str, Any] | None,
-    model: str | None,
-) -> Reservation | None:
-    """Check the session user's account budget and reserve this request's estimate.
-
-    The playground runs on the console session, not an API key, so it cannot
-    reuse ``verify_api_key``'s gate. This is the ``X-On-Behalf-Of`` path: the
-    user's account quotas, with no key attributed, and the same 429 the API
-    surfaces return when over a limit. The check is then handed to the public
-    admission (:func:`serving.servers.concurrency._admit_spend`) with the
-    request's own model, so the reservation is its estimate rather than the flat
-    minimum. ``_playground_slot`` releases it once the response, stream
-    included, has been sent.
-
-    The check is :func:`~serving.servers.auth._gate`'s, in the ledger currency
-    like the estimate it reserves: a non-USD ledger compares the native limits
-    and counters, a USD one exactly what it always has.
-    """
-    if await _prepare_playground_spend_check(user, role, op_store) is None:
-        return None
-    return await _admit_spend(
-        request,
-        user,
-        model=model,
-        router=router,
-        embedding_adapters=embedding_adapters,
-        operation="playground",
-    )
 
 
 _internal_role = require_role("internal")

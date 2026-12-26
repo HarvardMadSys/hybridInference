@@ -14,6 +14,7 @@ from routing.routers import FixedRouter, RouteConfig
 from routing.strategies import validate_router_config
 from serving.adapters import provider_registry
 from serving.adapters.upstream_limiter import resolve_deployment_classification
+from serving.admin.provider_quotas import resolve_serving_quota_fetcher
 from serving.config import nimbus_catalog, nimbus_instances, nimbus_routes
 from serving.config.settings import VALID_ROLES
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
@@ -1310,10 +1311,15 @@ def _build_strategy_router_offline(
     health_reg = (
         shared_router.endpoint_health_registry if isinstance(shared_router, FixedRouter) else None
     )
+    registry_deps = getattr(registry, "_dependencies", None) if registry is not None else None
+    quota_fetcher_resolver = (
+        getattr(registry_deps, "quota_fetcher_resolver", None) or resolve_serving_quota_fetcher
+    )
     deps = (
         RouterBuildDependencies(
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
+            quota_fetcher_resolver=quota_fetcher_resolver,
         )
         if health_reg is not None
         else None
@@ -1442,6 +1448,7 @@ def _build_strategy_router_offline(
             params=validated_rw,
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
+            quota_fetcher_resolver=quota_fetcher_resolver,
             runtime_state=existing_rw_state,
             stage_runtime_state=True,
         )
@@ -1474,6 +1481,7 @@ def _build_strategy_router_offline(
             params=validated_np,
             health_registry=health_reg,
             dispatch_gate=ctx.security_gate,
+            quota_fetcher_resolver=quota_fetcher_resolver,
             runtime_state=existing_rw_state if validated_np.routewise is not None else None,
             stage_runtime_state=validated_np.routewise is not None,
         )
