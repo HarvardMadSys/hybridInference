@@ -25,6 +25,7 @@ from routing.nimbus import NimbusRoutingError
 from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
 from serving.adapters.nimbus_lease import close_nimbus_lease_clients
+from serving.admin.provider_quotas import resolve_serving_quota_fetcher
 from serving.auto_mode import (
     AutoMode,
     auto_mode_from_document,
@@ -1244,6 +1245,7 @@ async def initialize() -> AppServices:
     router_dependencies = RouterBuildDependencies(
         health_registry=endpoint_health_registry,
         dispatch_gate=security_gate,
+        quota_fetcher_resolver=resolve_serving_quota_fetcher,
     )
     router = FixedRouter(
         health_registry=endpoint_health_registry,

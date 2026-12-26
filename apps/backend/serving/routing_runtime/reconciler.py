@@ -12,6 +12,7 @@ from typing import Any
 from routing.dependencies import RouterBuildDependencies
 from routing.routers import FixedRouter, ManagedRouter
 from serving.adapters import dynamic_keys, provider_registry
+from serving.admin.provider_quotas import resolve_serving_quota_fetcher
 from serving.config import app_config, nimbus_routes, revisions
 from serving.config.offload_routes import offload_route_setting_key
 from serving.config.settings import VALID_ROLES
@@ -116,6 +117,9 @@ class RoutingReconciler:
                 registry._dependencies = RouterBuildDependencies(
                     health_registry=deps.health_registry,
                     dispatch_gate=self.security_gate,
+                    quota_fetcher_resolver=(
+                        deps.quota_fetcher_resolver or resolve_serving_quota_fetcher
+                    ),
                 )
         self._catalog_seeds: dict[str, CatalogModelSeed] = {}
         self._alias_to_catalog: dict[str, str] = {}

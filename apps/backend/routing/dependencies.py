@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from routing.endpoint_health import EndpointHealthRegistry
     from routing.protocols import OutboundDispatchGate
+    from routing.routewise.quota import QuotaFetcherResolver
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,3 +17,4 @@ class RouterBuildDependencies:
 
     health_registry: EndpointHealthRegistry
     dispatch_gate: OutboundDispatchGate | None = None
+    quota_fetcher_resolver: QuotaFetcherResolver | None = None
