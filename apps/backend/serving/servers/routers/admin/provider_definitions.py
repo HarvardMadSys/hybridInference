@@ -66,6 +66,7 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.provider_routes import (
+    _live_chat_routes,
     _refuse_query_or_fragment,
     _serves_without_keys,
     _validate_base_url,
@@ -355,10 +356,8 @@ def _runtime_provider_for_adapter(adapter: Any) -> str | None:
 
 def _runtime_route_providers(services) -> set[str]:
     """Return the providers that currently own at least one live route."""
-    router_obj = getattr(services, "router", None)
-    routes = getattr(router_obj, "routes", {}) if router_obj is not None else {}
     providers: set[str] = set()
-    for route in routes.values():
+    for route in _live_chat_routes(services).values():
         for adapter in _route_adapters(route):
             provider = _runtime_provider_for_adapter(adapter)
             if provider:
@@ -368,9 +367,7 @@ def _runtime_route_providers(services) -> set[str]:
 
 def _models_by_provider(services) -> dict[str, set[str]]:
     by_provider: dict[str, set[str]] = defaultdict(set)
-    router_obj = getattr(services, "router", None)
-    routes = getattr(router_obj, "routes", {}) if router_obj is not None else {}
-    for model_id, route in routes.items():
+    for model_id, route in _live_chat_routes(services).items():
         canonical_model_id = _canonical_model_id(str(model_id), route)
         if str(model_id) != canonical_model_id:
             continue

@@ -166,6 +166,21 @@ def _empty_services():
     return SimpleNamespace(router=SimpleNamespace(routes={}))
 
 
+def _publish(services):
+    """Move the routes to the published table, as startup does: the router keeps none."""
+    bundles = {
+        model_id: SimpleNamespace(model_id=model_id, model_type="chat", route=route)
+        for model_id, route in services.router.routes.items()
+    }
+    services.router.routes = {}
+    services.live_routing_table = SimpleNamespace(
+        initial_seed_completed=True,
+        all_bundles=lambda: bundles,
+        is_model_retired=lambda _model_id: False,
+    )
+    return services
+
+
 def _services_with_runtime_provider(provider: str, model_id: str = "runtime-model"):
     adapter = SimpleNamespace(
         config=SimpleNamespace(
@@ -1667,10 +1682,14 @@ async def test_the_same_base_url_is_not_a_change_and_is_not_probed(wiring):
 
 
 @pytest.mark.asyncio
-async def test_a_provider_models_route_to_cannot_move_or_go(wiring):
+@pytest.mark.parametrize("published", [False, True], ids=["standalone", "published"])
+async def test_a_provider_models_route_to_cannot_move_or_go(wiring, published):
     """Moving or deleting it would silently break the models routed to it."""
     store = _KeyStore({"acme": _acme_row()})
     services = _services_with_runtime_provider("acme")
+    if published:
+        services = _publish(services)
+        assert provider_definitions._runtime_route_providers(services) == {"acme"}
 
     with pytest.raises(HTTPException) as moved:
         await provider_definitions.update_provider_definition(
