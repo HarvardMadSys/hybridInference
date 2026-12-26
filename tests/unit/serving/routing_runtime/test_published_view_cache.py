@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import FrozenInstanceError, fields
+from collections.abc import Mapping
+from dataclasses import MISSING, FrozenInstanceError, fields, is_dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
@@ -668,3 +669,55 @@ def test_embedding_and_catalog_baseline_configs_and_router_params_are_frozen() -
         baseline.router_params["hybrid_composition"] = True  # type: ignore[index]
     with pytest.raises(TypeError):
         baseline.router_params["nested"]["threshold"] = 99
+
+
+def test_view_dataclasses_avoid_python311_mappingproxy_direct_defaults() -> None:
+    """Dataclass fields in ``view.py`` must use default_factory for MappingProxyType (Python 3.11)."""
+    # Python 3.11 rejects direct MappingProxyType defaults on dataclasses because
+    # MappingProxyType.__hash__ is None on 3.11.
+    view_dataclasses = [
+        obj
+        for obj in vars(view_mod).values()
+        if isinstance(obj, type) and is_dataclass(obj) and obj.__module__ == view_mod.__name__
+    ]
+    assert _FrozenModelConfig in view_dataclasses
+    for cls in view_dataclasses:
+        for f in fields(cls):
+            assert f.default is MISSING or not isinstance(f.default, (Mapping, list, dict, set)), (
+                f"{cls.__name__}.{f.name} uses direct mapping/container default {type(f.default)!r}; "
+                "use field(default_factory=...) for Python 3.11 compatibility"
+            )
+
+    default_cfg = _FrozenModelConfig(
+        id="default-model",
+        name="Default Model",
+        provider="openai_compat",
+        base_url="http://127.0.0.1:8000/v1",
+    )
+    assert default_cfg.reasoning_effort_map == {}
+    assert default_cfg.reasoning_effort_preset_map == {}
+    assert default_cfg.extra_headers == {}
+    assert default_cfg.extra_query == {}
+    assert default_cfg.extra_body == {}
+    assert default_cfg.route_metadata == {}
+    assert default_cfg.pricing == {
+        "prompt": "0",
+        "completion": "0",
+        "image": "0",
+        "request": "0",
+        "input_cache_reads": "0",
+        "input_cache_writes": "0",
+    }
+    for attr in (
+        "reasoning_effort_map",
+        "reasoning_effort_preset_map",
+        "pricing",
+        "extra_headers",
+        "extra_query",
+        "extra_body",
+        "route_metadata",
+    ):
+        val = getattr(default_cfg, attr)
+        assert isinstance(val, MappingProxyType), attr
+        with pytest.raises(TypeError):
+            val["k"] = "v"  # type: ignore[index]

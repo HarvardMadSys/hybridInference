@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -111,14 +111,14 @@ class _FrozenModelConfig:
     on_demand: bool = False
     supported_params: tuple[str, ...] = _DEFAULT_SUPPORTED_PARAMS
     reasoning_efforts: tuple[str, ...] = ()
-    reasoning_effort_map: Mapping[str, str] = _EMPTY_MAP
+    reasoning_effort_map: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
     strict_reasoning: bool = False
     default_reasoning_effort: str | None = None
     reasoning_off_mode: str = "effort_none"
     reasoning_effort_preset_label: str | None = None
-    reasoning_effort_preset_map: Mapping[str, str] = _EMPTY_MAP
+    reasoning_effort_preset_map: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
     reasoning_effort_declared: bool = True
-    pricing: Mapping[str, str] = _DEFAULT_PRICING
+    pricing: Mapping[str, str] = field(default_factory=lambda: _DEFAULT_PRICING)
     pricing_schedule: PricingSchedule | Mapping[str, Any] | None = None
     pricing_source: Mapping[str, str] | None = None
     pricing_currency: Literal["USD", "CNY"] = "USD"
@@ -126,9 +126,9 @@ class _FrozenModelConfig:
     use_bearer_auth: bool = True
     auth_header_name: str | None = None
     auth_format: str | None = None
-    extra_headers: Mapping[str, str] = _EMPTY_MAP
-    extra_query: Mapping[str, str] = _EMPTY_MAP
-    extra_body: Mapping[str, Any] = _EMPTY_MAP
+    extra_headers: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
+    extra_query: Mapping[str, str] = field(default_factory=lambda: _EMPTY_MAP)
+    extra_body: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     chat_path: str | None = None
     embeddings_path: str | None = None
     priority_scheduling: bool = False
@@ -137,7 +137,7 @@ class _FrozenModelConfig:
     admission_json_formats: bool = False
     null_cache_details_means_miss: bool = False
     provider_profile: str | None = None
-    route_metadata: Mapping[str, Any] = _EMPTY_MAP
+    route_metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     deployment_type: DeploymentType = "auto"
     deployment_type_inferred: bool = False
     provider_type: str = "on_demand"
