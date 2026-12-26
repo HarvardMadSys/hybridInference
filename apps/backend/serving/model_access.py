@@ -463,3 +463,41 @@ async def model_view_access_denial(
     if grant_scope and is_model_outside_grant_scope(canonical, user_ctx):
         return ModelAccessDenial.OUTSIDE_GRANT
     return None
+
+
+async def is_model_listed_for(
+    route: Any,
+    model_id: str,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+) -> bool:
+    """Return whether a model listing or agent catalog exposes ``route`` to ``user_ctx``.
+
+    Applies the inference path's own access check without an inference grant's
+    model list (``grant_scope=False``).
+    """
+    denial = await model_access_denial(
+        route,
+        model_id,
+        user_ctx,
+        visibility_resolver=visibility_resolver,
+        grant_scope=False,
+    )
+    return denial is None
+
+
+async def is_model_view_listed_for(
+    view: Any,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+) -> bool:
+    """Return whether a model listing or agent catalog exposes immutable ``view`` to ``user_ctx``."""
+    denial = await model_view_access_denial(
+        view,
+        user_ctx,
+        visibility_resolver=visibility_resolver,
+        grant_scope=False,
+    )
+    return denial is None
