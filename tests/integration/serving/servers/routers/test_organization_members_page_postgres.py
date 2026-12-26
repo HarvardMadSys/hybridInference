@@ -95,9 +95,7 @@ async def test_a_member_has_the_spend_of_today_of_seven_days_and_of_all_time_sin
             5.0,
             10.0,
         )
-        days = bob["spend_days"]
-        assert [point["day"] for point in days] == [_day(ago) for ago in range(6, -1, -1)]
-        assert [point["cost_usd"] for point in days] == [0, 0, 0, 3.0, 0, 0, 2.0]
+        assert "spend_days" not in bob
     by_week = await alice.get(f"{MEMBERS}?sort_by=week&order=desc", headers=headers)
     by_all = await alice.get(f"{MEMBERS}?sort_by=alltime&order=desc", headers=headers)
     assert by_week.json()["members"][0]["user_id"] == bob_id

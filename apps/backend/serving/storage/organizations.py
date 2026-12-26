@@ -1671,10 +1671,9 @@ class PostgresOrganizationsMixin:
         The requests, the tokens and ``cost`` are those from *first_day* to
         *last_day* (UTC). The spend of today, of the last
         :data:`TREND_DAYS` days, of this month and of all time is the same for
-        every period, with one value for each day of the trend (``spend_days``).
-        With no period (*first_day* and *last_day* None) none of the period's
-        figures is read, nor the trend: the request log is not scanned for a
-        page that shows neither, and each row has ``period_figures`` False.
+        every period. With no period (*first_day* and *last_day* None) none of
+        the period's figures is read: the request log is not scanned for a page
+        that shows none, and each row has ``period_figures`` False.
 
         Returns how many members match with the page. *user_id* keeps one
         member; *search* matches a name or an email; *status* is a key of
@@ -1797,39 +1796,15 @@ class PostgresOrganizationsMixin:
             f"ORDER BY {MEMBER_ORDER[sort_by]} {direction} NULLS LAST, s.user_id "
             f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
         )
-        async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                # The joins of these sums are estimated at billions of rows, so
-                # compiling them would take longer than running them.
-                await conn.execute(user_usage_rollup.NO_JIT_SQL)
-                total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
-                rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
-            if not with_period:
-                for row in rows:
-                    row["period_figures"] = False
-                return total, rows
-            days = await conn.fetch(
-                f"WITH {_SCOPE} "
-                f"SELECT c.user_id, c.day, c.cost_usd, {_AMOUNT} AS cost_amount "
-                "FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id "
-                f"WHERE c.user_id = ANY($3::text[]) AND c.day >= $4 AND {_SINCE_JOINED_DAY}",
-                organization_id,
-                params[1],
-                [row["user_id"] for row in rows],
-                trend_start.isoformat(),
-            )
-        spent_on = {(row["user_id"], row["day"]): row for row in days}
-        trend = [(trend_start + timedelta(days=offset)).isoformat() for offset in range(TREND_DAYS)]
-        for row in rows:
-            row["spend_days"] = [
-                {
-                    "day": day,
-                    "cost_usd": (spent_on.get((row["user_id"], day)) or {}).get("cost_usd") or 0,
-                    "cost_amount": (spent_on.get((row["user_id"], day)) or {}).get("cost_amount")
-                    or 0,
-                }
-                for day in trend
-            ]
+        async with self._pool.acquire() as conn, conn.transaction():
+            # The joins of these sums are estimated at billions of rows, so
+            # compiling them would take longer than running them.
+            await conn.execute(user_usage_rollup.NO_JIT_SQL)
+            total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
+            rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
+        if not with_period:
+            for row in rows:
+                row["period_figures"] = False
         return total, rows
 
     async def get_organization_usage(
