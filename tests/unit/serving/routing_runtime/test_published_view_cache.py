@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import datetime as dt
+from dataclasses import FrozenInstanceError, fields
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
 
 from routing import endpoint_health
+from serving.adapters.base import ModelConfig
 from serving.config import revisions
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.route_states import RouteStateResolver
 from serving.config.weight_overrides import WeightOverrideResolver
+from serving.pricing import PricingSchedule, effective_pricing
 from serving.routing_runtime import view as view_mod
 from serving.routing_runtime.seeding import CatalogModelSeed, CatalogRouteSeed
 from serving.routing_runtime.snapshot import RoutingModelSnapshot, SnapshotStamp
 from serving.routing_runtime.view import (
+    _FrozenModelConfig,
     build_catalog_baseline_view,
     build_readonly_routing_snapshot,
     resolve_readonly_model_view,
@@ -429,3 +435,236 @@ def test_catalog_baseline_view_cache_and_capability_baseline_guard(
     lb3 = build_catalog_baseline_view(legacy_seed)
     assert lb2.routes[0].config.context_length == 16384
     assert lb2 is lb3
+
+
+def test_frozen_model_config_matches_model_config_fields_exactly() -> None:
+    """``_FrozenModelConfig`` must mirror every field of ``ModelConfig`` without drift."""
+    assert {f.name for f in fields(ModelConfig)} == {f.name for f in fields(_FrozenModelConfig)}
+
+
+def test_cached_view_config_is_deeply_immutable_and_isolated_across_requests() -> None:
+    """Cached ``PublishedModelView`` configs reject every scalar and container mutation."""
+    services, _bundle, ep1, _ep2 = _make_chat_world("cache-model", aliases=("cache-model-alias",))
+    ep1.config.context_length = 8192
+    ep1.config.aliases = ["cache-model-alias"]
+    ep1.config.input_modalities = ["text", "image"]
+    ep1.config.output_modalities = ["text"]
+    ep1.config.supported_params = ["temperature", "reasoning_effort"]
+    ep1.config.reasoning_efforts = ["low", "high"]
+    ep1.config.reasoning_effort_map = {"low": "low", "high": "high"}
+    ep1.config.reasoning_effort_preset_map = {"default": "high"}
+    ep1.config.pricing = {"prompt": "0.14", "completion": "0.28"}
+    ep1.config.pricing_source = {"provider": "deepseek", "model": "deepseek-flash"}
+    ep1.config.extra_body = {"nested": {"flag": True, "items": [1, 2]}}
+    ep1.config.route_metadata = {
+        **ep1.config.route_metadata,
+        "nested": {"owner": "ops", "tags": ["a", "b"]},
+    }
+    ep1.config.quota_source = {"kind": "static", "meta": {"tier": 1}}
+    ep1.config.quota = {"limit": 100, "window": {"seconds": 60}}
+    ep1.config.concurrency = {"limit": 8, "burst": [1, 2]}
+    ep1.config.pricing_schedule = PricingSchedule.from_raw(
+        {
+            "effective_at": "2026-08-16T16:00:00Z",
+            "default": {"prompt": "0.22"},
+            "windows": [{"start": "17:00", "end": "18:00", "pricing": {"prompt": "0.44"}}],
+        }
+    )
+
+    view1 = resolve_readonly_model_view(services, "cache-model", services.router)
+    assert view1 is not None
+    cfg = view1.endpoints[0].config
+    assert isinstance(cfg, _FrozenModelConfig)
+    assert cfg.context_length == 8192
+
+    # Scalar attribute mutation is blocked by frozen dataclass.
+    with pytest.raises(FrozenInstanceError):
+        cfg.context_length = 17  # type: ignore[misc]
+
+    # Sequence fields are immutable tuples.
+    for seq_attr in (
+        "aliases",
+        "input_modalities",
+        "output_modalities",
+        "supported_params",
+        "reasoning_efforts",
+    ):
+        seq_val = getattr(cfg, seq_attr)
+        assert isinstance(seq_val, tuple), seq_attr
+        with pytest.raises(AttributeError):
+            seq_val.append("mutated")  # type: ignore[attr-defined]
+        with pytest.raises(TypeError):
+            seq_val[0] = "mutated"  # type: ignore[index]
+
+    # Top-level mapping fields are read-only MappingProxyType instances.
+    for map_attr in (
+        "pricing",
+        "pricing_source",
+        "reasoning_effort_map",
+        "reasoning_effort_preset_map",
+        "extra_headers",
+        "extra_query",
+        "extra_body",
+        "route_metadata",
+        "quota",
+        "quota_source",
+        "concurrency",
+    ):
+        map_val = getattr(cfg, map_attr)
+        assert isinstance(map_val, MappingProxyType), map_attr
+        with pytest.raises(TypeError):
+            map_val["injected"] = "bad"  # type: ignore[index]
+
+    # Nested containers inside extra_body, route_metadata, quota, concurrency, and PricingSchedule
+    # are also frozen.
+    with pytest.raises(TypeError):
+        cfg.extra_body["nested"]["flag"] = False
+    with pytest.raises(AttributeError):
+        cfg.extra_body["nested"]["items"].append(3)
+    with pytest.raises(TypeError):
+        cfg.route_metadata["nested"]["owner"] = "tampered"
+    with pytest.raises(AttributeError):
+        cfg.route_metadata["nested"]["tags"].append("c")
+    with pytest.raises(TypeError):
+        cfg.quota["window"]["seconds"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        cfg.quota_source["meta"]["tier"] = 99  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        cfg.concurrency["burst"].append(99)  # type: ignore[index]
+    assert isinstance(cfg.pricing_schedule, PricingSchedule)
+    with pytest.raises(TypeError):
+        cfg.pricing_schedule.default["prompt"] = "999"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        cfg.pricing_schedule.windows[0].pricing["prompt"] = "999"  # type: ignore[index]
+
+    # Raw dict pricing_schedule (e.g. duck-typed config stub) is also deeply frozen.
+    duck_cfg = view_mod._redacted_model_config(
+        SimpleNamespace(
+            id="duck",
+            name="Duck",
+            provider="prov",
+            base_url="http://127.0.0.1:9999/v1",
+            pricing={"prompt": "0.10", "completion": "0.20"},
+            pricing_schedule={
+                "effective_at": "2026-08-16T16:00:00Z",
+                "default": {"prompt": "0.20"},
+                "windows": [{"start": "01:00", "end": "02:00", "pricing": {"prompt": "0.30"}}],
+            },
+            extra_body={"nested": {"k": [1]}},
+            route_metadata={"nested": {"k": [2]}},
+            quota={"limit": 10},
+            quota_source={"kind": "static"},
+            concurrency={"limit": 4},
+        )
+    )
+    assert isinstance(duck_cfg, _FrozenModelConfig)
+    assert isinstance(duck_cfg.pricing_schedule, MappingProxyType)
+    with pytest.raises(TypeError):
+        duck_cfg.pricing_schedule["default"]["prompt"] = "999"
+    with pytest.raises(TypeError):
+        duck_cfg.pricing_schedule["windows"][0]["pricing"]["prompt"] = "999"
+    # effective_pricing still resolves frozen MappingProxyType pricing into a plain dict.
+    resolved_default = effective_pricing(
+        duck_cfg, at=dt.datetime(2026, 8, 17, 12, 0, tzinfo=dt.UTC)
+    )
+    assert isinstance(resolved_default, dict)
+    assert resolved_default["prompt"] == "0.20"
+    resolved_window = effective_pricing(duck_cfg, at=dt.datetime(2026, 8, 17, 1, 30, tzinfo=dt.UTC))
+    assert isinstance(resolved_window, dict)
+    assert resolved_window["prompt"] == "0.30"
+    # Before effective_at, falls back to base frozen pricing as a plain dict.
+    resolved_before = effective_pricing(duck_cfg, at=dt.datetime(2026, 8, 16, 15, 0, tzinfo=dt.UTC))
+    assert isinstance(resolved_before, dict)
+    assert resolved_before["prompt"] == "0.10"
+
+    # Subsequent reads via canonical id, via alias, and after security-gate invalidation
+    # all observe original values and untouched containers.
+    view_canonical = resolve_readonly_model_view(services, "cache-model", services.router)
+    view_alias = resolve_readonly_model_view(services, "cache-model-alias", services.router)
+    assert view_canonical is view1
+    assert view_alias is view1
+
+    services.security_gate.observe_local_role_tightening("cache-model", "pro")
+    view_role = resolve_readonly_model_view(services, "cache-model", services.router)
+    assert view_role is not None
+    assert view_role is not view1
+    assert view_role.endpoints[0].config.context_length == 8192
+    assert view_role.endpoints[0].config.pricing == {"prompt": "0.14", "completion": "0.28"}
+    assert view_role.endpoints[0].config.aliases == ("cache-model-alias",)
+
+    services.security_gate.observe_disabled_providers(frozenset({"prov-b"}))
+    view_disabled = resolve_readonly_model_view(services, "cache-model", services.router)
+    assert view_disabled is not None
+    assert view_disabled is not view_role
+    assert view_disabled.endpoints[0].config.context_length == 8192
+    assert view_disabled.endpoints[0].config.extra_body["nested"]["flag"] is True
+
+
+def test_embedding_and_catalog_baseline_configs_and_router_params_are_frozen() -> None:
+    """Embedding backend configs, catalog baseline configs, and baseline router_params reject mutation."""
+    services, _db, _op_store, _ = make_default_world()
+    emb_model = "embed-frozen"
+    emb1 = make_test_route_adapter(
+        emb_model, "emb-r1", 15431, provider="emb-prov", model_type="embedding"
+    )
+    emb1.config.pricing = {"prompt": "0.05", "completion": "0"}
+    emb1.config.route_metadata = {**emb1.config.route_metadata, "nested": {"x": [1]}}
+    fallback_adapter = FallbackEmbeddingAdapter(
+        [emb1],
+        dispatch_gate=services.security_gate,
+        model_id=emb_model,
+    )
+    bundle = build_test_model_bundle(
+        services,
+        emb_model,
+        [(emb1, 1.0)],
+        revision=1,
+        model_type="embedding",
+        embedding_adapter=fallback_adapter,
+    )
+    services.live_routing_table.publish(bundle, services=services)
+
+    seed = CatalogModelSeed(
+        model_id=emb_model,
+        model_type="embedding",
+        aliases=("embed-frozen-alias",),
+        required_role="free",
+        configured_strategy="fixed",
+        router_params={"hybrid_composition": False, "nested": {"threshold": 2}},
+        routes=(
+            CatalogRouteSeed(
+                route_id="emb-r1",
+                endpoint_id=emb1.config.endpoint_id,
+                yaml_weight=1.0,
+                adapter=emb1,
+            ),
+        ),
+    )
+
+    view = resolve_readonly_model_view(services, emb_model, services.router)
+    snap = build_readonly_routing_snapshot(
+        services.live_routing_table, catalog_seeds={emb_model: seed}
+    )
+    assert view is not None
+    emb_cfg = view.embedding_backend_configs[0]
+    assert isinstance(emb_cfg, _FrozenModelConfig)
+    with pytest.raises(FrozenInstanceError):
+        emb_cfg.context_length = 1  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        emb_cfg.pricing["prompt"] = "999"  # type: ignore[index]
+    with pytest.raises(TypeError):
+        emb_cfg.route_metadata["nested"]["x"] = [2]
+    assert effective_pricing(emb_cfg) == {"prompt": "0.05", "completion": "0"}
+
+    baseline = snap.catalog_baselines[emb_model]
+    base_cfg = baseline.routes[0].config
+    assert isinstance(base_cfg, _FrozenModelConfig)
+    with pytest.raises(FrozenInstanceError):
+        base_cfg.context_length = 1  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        base_cfg.pricing["prompt"] = "999"  # type: ignore[index]
+    assert isinstance(baseline.router_params, MappingProxyType)
+    with pytest.raises(TypeError):
+        baseline.router_params["hybrid_composition"] = True  # type: ignore[index]
+    with pytest.raises(TypeError):
+        baseline.router_params["nested"]["threshold"] = 99

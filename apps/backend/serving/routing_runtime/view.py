@@ -12,19 +12,22 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
+from serving.pricing import PricingSchedule, freeze_schedule
 from serving.protocols.text_completions import serves_text_completions
 
 from .fence import stricter_role
 from .snapshot import SnapshotStamp, freeze_value
 
 if TYPE_CHECKING:
+    from serving.adapters.base import Admission, DeploymentType
+
     from .bundle import LiveRoutingTable, PublishedModelBundle
     from .reasoning import CompiledReasoningPolicy
     from .seeding import CatalogModelSeed
@@ -47,57 +50,196 @@ __all__ = [
 ]
 
 
-def _redacted_model_config(cfg: Any) -> ModelConfig:
-    """Return a detached, credential-free ``ModelConfig`` copy for read-only views."""
+_EMPTY_MAP: Mapping[str, Any] = MappingProxyType({})
+_DEFAULT_MODALITIES: tuple[str, ...] = ("text",)
+_DEFAULT_SUPPORTED_PARAMS: tuple[str, ...] = ("temperature", "top_p", "max_tokens")
+_DEFAULT_PRICING: Mapping[str, str] = MappingProxyType(
+    {
+        "prompt": "0",
+        "completion": "0",
+        "image": "0",
+        "request": "0",
+        "input_cache_reads": "0",
+        "input_cache_writes": "0",
+    }
+)
+
+
+def _freeze_mapping(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or not value:
+        return _EMPTY_MAP
+    return freeze_value(value)
+
+
+def _freeze_optional_mapping(value: Any) -> Mapping[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    return freeze_value(value) if value else _EMPTY_MAP
+
+
+def _freeze_pricing_schedule(value: Any) -> PricingSchedule | Mapping[str, Any] | None:
+    if isinstance(value, PricingSchedule):
+        return freeze_schedule(value)
+    if value is None:
+        return None
+    return freeze_value(value)
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenModelConfig:
+    """Deeply immutable, credential-free read-only projection of ``ModelConfig``."""
+
+    id: str
+    name: str
+    provider: str
+    base_url: str
+    api_key: None = None
+    api_keys: None = None
+    model_type: str = "chat"
+    aliases: tuple[str, ...] = ()
+    provider_model_id: str | None = None
+    endpoint_id: str | None = None
+    quantization: str = "bf16"
+    input_modalities: tuple[str, ...] = _DEFAULT_MODALITIES
+    output_modalities: tuple[str, ...] = _DEFAULT_MODALITIES
+    context_length: int = 8192
+    max_output_length: int = 4096
+    token_limits_declared: bool = False
+    supports_tools: bool = False
+    supports_structured_output: bool = False
+    vllm_structured_outputs: bool = False
+    on_demand: bool = False
+    supported_params: tuple[str, ...] = _DEFAULT_SUPPORTED_PARAMS
+    reasoning_efforts: tuple[str, ...] = ()
+    reasoning_effort_map: Mapping[str, str] = _EMPTY_MAP
+    strict_reasoning: bool = False
+    default_reasoning_effort: str | None = None
+    reasoning_off_mode: str = "effort_none"
+    reasoning_effort_preset_label: str | None = None
+    reasoning_effort_preset_map: Mapping[str, str] = _EMPTY_MAP
+    reasoning_effort_declared: bool = True
+    pricing: Mapping[str, str] = _DEFAULT_PRICING
+    pricing_schedule: PricingSchedule | Mapping[str, Any] | None = None
+    pricing_source: Mapping[str, str] | None = None
+    pricing_currency: Literal["USD", "CNY"] = "USD"
+    processor: str | None = None
+    use_bearer_auth: bool = True
+    auth_header_name: str | None = None
+    auth_format: str | None = None
+    extra_headers: Mapping[str, str] = _EMPTY_MAP
+    extra_query: Mapping[str, str] = _EMPTY_MAP
+    extra_body: Mapping[str, Any] = _EMPTY_MAP
+    chat_path: str | None = None
+    embeddings_path: str | None = None
+    priority_scheduling: bool = False
+    admission: Admission | None = None
+    admission_lease_socket: str | None = None
+    admission_json_formats: bool = False
+    null_cache_details_means_miss: bool = False
+    provider_profile: str | None = None
+    route_metadata: Mapping[str, Any] = _EMPTY_MAP
+    deployment_type: DeploymentType = "auto"
+    deployment_type_inferred: bool = False
+    provider_type: str = "on_demand"
+    routewise_pool: str | None = None
+    quota_pool: str | None = None
+    concurrency_pool: str | None = None
+    quota_source: Mapping[str, Any] | None = None
+    quota: Mapping[str, Any] | None = None
+    concurrency: Mapping[str, Any] | None = None
+    include_usage_in_stream: bool = False
+    hides_reasoning: bool = False
+    openrouter_pinned_provider: str | None = None
+    openrouter_sort: str | None = None
+
+
+def _redacted_model_config(cfg: Any) -> _FrozenModelConfig:
+    """Return a detached, credential-free deeply immutable ``ModelConfig`` projection."""
+    if isinstance(cfg, _FrozenModelConfig) and (
+        cfg.api_key is None
+        and cfg.api_keys is None
+        and not cfg.extra_headers
+        and not cfg.extra_query
+    ):
+        return cfg
     if isinstance(cfg, ModelConfig):
-        return replace(
-            cfg,
+        return _FrozenModelConfig(
+            id=cfg.id,
+            name=cfg.name,
+            provider=cfg.provider,
+            base_url=cfg.base_url,
             api_key=None,
             api_keys=None,
-            aliases=list(cfg.aliases) if cfg.aliases is not None else [],
+            model_type=cfg.model_type,
+            aliases=tuple(cfg.aliases) if cfg.aliases is not None else (),
+            provider_model_id=cfg.provider_model_id,
+            endpoint_id=cfg.endpoint_id,
+            quantization=cfg.quantization,
             input_modalities=(
-                list(cfg.input_modalities) if cfg.input_modalities is not None else ["text"]
+                tuple(cfg.input_modalities)
+                if cfg.input_modalities is not None
+                else _DEFAULT_MODALITIES
             ),
             output_modalities=(
-                list(cfg.output_modalities) if cfg.output_modalities is not None else ["text"]
+                tuple(cfg.output_modalities)
+                if cfg.output_modalities is not None
+                else _DEFAULT_MODALITIES
             ),
+            context_length=cfg.context_length,
+            max_output_length=cfg.max_output_length,
+            token_limits_declared=cfg.token_limits_declared,
+            supports_tools=cfg.supports_tools,
+            supports_structured_output=cfg.supports_structured_output,
+            vllm_structured_outputs=cfg.vllm_structured_outputs,
+            on_demand=cfg.on_demand,
             supported_params=(
-                list(cfg.supported_params) if cfg.supported_params is not None else []
+                tuple(cfg.supported_params) if cfg.supported_params is not None else ()
             ),
             reasoning_efforts=(
-                list(cfg.reasoning_efforts) if cfg.reasoning_efforts is not None else []
+                tuple(cfg.reasoning_efforts) if cfg.reasoning_efforts is not None else ()
             ),
-            reasoning_effort_map=(
-                dict(cfg.reasoning_effort_map)
-                if isinstance(cfg.reasoning_effort_map, Mapping)
-                else {}
-            ),
-            reasoning_effort_preset_map=(
-                dict(cfg.reasoning_effort_preset_map)
-                if isinstance(cfg.reasoning_effort_preset_map, Mapping)
-                else {}
-            ),
-            pricing=dict(cfg.pricing) if isinstance(cfg.pricing, Mapping) else {},
-            pricing_source=(
-                dict(cfg.pricing_source) if isinstance(cfg.pricing_source, Mapping) else None
-            ),
-            extra_headers={},
-            extra_query={},
-            extra_body=freeze_value(cfg.extra_body) if isinstance(cfg.extra_body, Mapping) else {},
-            route_metadata=(
-                freeze_value(cfg.route_metadata) if isinstance(cfg.route_metadata, Mapping) else {}
-            ),
-            quota_source=(
-                freeze_value(cfg.quota_source) if isinstance(cfg.quota_source, Mapping) else None
-            ),
-            quota=freeze_value(cfg.quota) if isinstance(cfg.quota, Mapping) else None,
-            concurrency=(
-                freeze_value(cfg.concurrency) if isinstance(cfg.concurrency, Mapping) else None
-            ),
+            reasoning_effort_map=_freeze_mapping(cfg.reasoning_effort_map),
+            strict_reasoning=cfg.strict_reasoning,
+            default_reasoning_effort=cfg.default_reasoning_effort,
+            reasoning_off_mode=cfg.reasoning_off_mode,
+            reasoning_effort_preset_label=cfg.reasoning_effort_preset_label,
+            reasoning_effort_preset_map=_freeze_mapping(cfg.reasoning_effort_preset_map),
+            reasoning_effort_declared=cfg.reasoning_effort_declared,
+            pricing=_freeze_mapping(cfg.pricing),
+            pricing_schedule=_freeze_pricing_schedule(cfg.pricing_schedule),
+            pricing_source=_freeze_optional_mapping(cfg.pricing_source),
+            pricing_currency=cfg.pricing_currency,
+            processor=cfg.processor,
+            use_bearer_auth=cfg.use_bearer_auth,
+            auth_header_name=cfg.auth_header_name,
+            auth_format=cfg.auth_format,
+            extra_headers=_EMPTY_MAP,
+            extra_query=_EMPTY_MAP,
+            extra_body=_freeze_mapping(cfg.extra_body),
+            chat_path=cfg.chat_path,
+            embeddings_path=cfg.embeddings_path,
+            priority_scheduling=cfg.priority_scheduling,
+            admission=cfg.admission,
+            admission_lease_socket=cfg.admission_lease_socket,
+            admission_json_formats=cfg.admission_json_formats,
+            null_cache_details_means_miss=cfg.null_cache_details_means_miss,
+            provider_profile=cfg.provider_profile,
+            route_metadata=_freeze_mapping(cfg.route_metadata),
+            deployment_type=cfg.deployment_type,
+            deployment_type_inferred=cfg.deployment_type_inferred,
+            provider_type=cfg.provider_type,
+            routewise_pool=cfg.routewise_pool,
+            quota_pool=cfg.quota_pool,
+            concurrency_pool=cfg.concurrency_pool,
+            quota_source=_freeze_optional_mapping(cfg.quota_source),
+            quota=_freeze_optional_mapping(cfg.quota),
+            concurrency=_freeze_optional_mapping(cfg.concurrency),
+            include_usage_in_stream=cfg.include_usage_in_stream,
+            hides_reasoning=cfg.hides_reasoning,
+            openrouter_pinned_provider=cfg.openrouter_pinned_provider,
+            openrouter_sort=cfg.openrouter_sort,
         )
-    raw_pricing_source = getattr(cfg, "pricing_source", None)
-    raw_route_metadata = getattr(cfg, "route_metadata", None)
-    return ModelConfig(
+    return _FrozenModelConfig(
         id=str(getattr(cfg, "id", "")),
         name=str(getattr(cfg, "name", getattr(cfg, "id", ""))),
         provider=str(getattr(cfg, "provider", "")),
@@ -105,12 +247,12 @@ def _redacted_model_config(cfg: Any) -> ModelConfig:
         api_key=None,
         api_keys=None,
         model_type=str(getattr(cfg, "model_type", "chat")),
-        aliases=list(getattr(cfg, "aliases", ()) or ()),
+        aliases=tuple(getattr(cfg, "aliases", ()) or ()),
         provider_model_id=getattr(cfg, "provider_model_id", None),
         endpoint_id=getattr(cfg, "endpoint_id", None),
         quantization=str(getattr(cfg, "quantization", "bf16")),
-        input_modalities=list(getattr(cfg, "input_modalities", None) or ["text"]),
-        output_modalities=list(getattr(cfg, "output_modalities", None) or ["text"]),
+        input_modalities=tuple(getattr(cfg, "input_modalities", None) or _DEFAULT_MODALITIES),
+        output_modalities=tuple(getattr(cfg, "output_modalities", None) or _DEFAULT_MODALITIES),
         context_length=int(getattr(cfg, "context_length", 8192)),
         max_output_length=int(getattr(cfg, "max_output_length", 4096)),
         token_limits_declared=bool(getattr(cfg, "token_limits_declared", False)),
@@ -118,27 +260,50 @@ def _redacted_model_config(cfg: Any) -> ModelConfig:
         supports_structured_output=bool(getattr(cfg, "supports_structured_output", False)),
         vllm_structured_outputs=bool(getattr(cfg, "vllm_structured_outputs", False)),
         on_demand=bool(getattr(cfg, "on_demand", False)),
-        supported_params=list(getattr(cfg, "supported_params", ()) or ()),
-        reasoning_efforts=list(getattr(cfg, "reasoning_efforts", ()) or ()),
-        reasoning_effort_map=dict(getattr(cfg, "reasoning_effort_map", None) or {}),
+        supported_params=tuple(getattr(cfg, "supported_params", ()) or ()),
+        reasoning_efforts=tuple(getattr(cfg, "reasoning_efforts", ()) or ()),
+        reasoning_effort_map=_freeze_mapping(getattr(cfg, "reasoning_effort_map", None)),
         strict_reasoning=bool(getattr(cfg, "strict_reasoning", False)),
         default_reasoning_effort=getattr(cfg, "default_reasoning_effort", None),
         reasoning_off_mode=str(getattr(cfg, "reasoning_off_mode", "effort_none")),
         reasoning_effort_preset_label=getattr(cfg, "reasoning_effort_preset_label", None),
-        reasoning_effort_preset_map=dict(getattr(cfg, "reasoning_effort_preset_map", None) or {}),
-        reasoning_effort_declared=bool(getattr(cfg, "reasoning_effort_declared", True)),
-        pricing=dict(getattr(cfg, "pricing", None) or {}),
-        pricing_schedule=getattr(cfg, "pricing_schedule", None),
-        pricing_source=(
-            dict(raw_pricing_source) if isinstance(raw_pricing_source, Mapping) else None
+        reasoning_effort_preset_map=_freeze_mapping(
+            getattr(cfg, "reasoning_effort_preset_map", None)
         ),
+        reasoning_effort_declared=bool(getattr(cfg, "reasoning_effort_declared", True)),
+        pricing=_freeze_mapping(getattr(cfg, "pricing", None)),
+        pricing_schedule=_freeze_pricing_schedule(getattr(cfg, "pricing_schedule", None)),
+        pricing_source=_freeze_optional_mapping(getattr(cfg, "pricing_source", None)),
         pricing_currency=getattr(cfg, "pricing_currency", "USD"),
+        processor=getattr(cfg, "processor", None),
+        use_bearer_auth=bool(getattr(cfg, "use_bearer_auth", True)),
+        auth_header_name=getattr(cfg, "auth_header_name", None),
+        auth_format=getattr(cfg, "auth_format", None),
+        extra_headers=_EMPTY_MAP,
+        extra_query=_EMPTY_MAP,
+        extra_body=_freeze_mapping(getattr(cfg, "extra_body", None)),
+        chat_path=getattr(cfg, "chat_path", None),
+        embeddings_path=getattr(cfg, "embeddings_path", None),
+        priority_scheduling=bool(getattr(cfg, "priority_scheduling", False)),
+        admission=getattr(cfg, "admission", None),
+        admission_lease_socket=getattr(cfg, "admission_lease_socket", None),
+        admission_json_formats=bool(getattr(cfg, "admission_json_formats", False)),
+        null_cache_details_means_miss=bool(getattr(cfg, "null_cache_details_means_miss", False)),
+        provider_profile=getattr(cfg, "provider_profile", None),
+        route_metadata=_freeze_mapping(getattr(cfg, "route_metadata", None)),
         deployment_type=getattr(cfg, "deployment_type", "auto"),
         deployment_type_inferred=bool(getattr(cfg, "deployment_type_inferred", False)),
-        admission=getattr(cfg, "admission", None),
-        route_metadata=(
-            freeze_value(raw_route_metadata) if isinstance(raw_route_metadata, Mapping) else {}
-        ),
+        provider_type=str(getattr(cfg, "provider_type", "on_demand")),
+        routewise_pool=getattr(cfg, "routewise_pool", None),
+        quota_pool=getattr(cfg, "quota_pool", None),
+        concurrency_pool=getattr(cfg, "concurrency_pool", None),
+        quota_source=_freeze_optional_mapping(getattr(cfg, "quota_source", None)),
+        quota=_freeze_optional_mapping(getattr(cfg, "quota", None)),
+        concurrency=_freeze_optional_mapping(getattr(cfg, "concurrency", None)),
+        include_usage_in_stream=bool(getattr(cfg, "include_usage_in_stream", False)),
+        hides_reasoning=bool(getattr(cfg, "hides_reasoning", False)),
+        openrouter_pinned_provider=getattr(cfg, "openrouter_pinned_provider", None),
+        openrouter_sort=getattr(cfg, "openrouter_sort", None),
     )
 
 
@@ -173,7 +338,7 @@ class CatalogRouteBaselineView:
     base_url: str
     provider_model_id: str
     deployment_type: str
-    config: ModelConfig
+    config: _FrozenModelConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +377,7 @@ class PublishedEndpointView:
     is_lab_route: bool
     serves_text_completions: bool
     forwards_reasoning_effort: bool
-    config: ModelConfig
+    config: _FrozenModelConfig
     forwards_logprob_token_ids: bool = False
 
 
@@ -234,7 +399,7 @@ class PublishedModelView:
     active_endpoints: tuple[PublishedEndpointView, ...]
     eligible_endpoints: tuple[PublishedEndpointView, ...]
     has_embedding_adapter: bool
-    embedding_backend_configs: tuple[ModelConfig, ...]
+    embedding_backend_configs: tuple[_FrozenModelConfig, ...]
     capability_overrides: Mapping[str, Mapping[str, Any]]
     removed_routes: Mapping[str, RemovedRouteRecord]
     nimbus_params: Mapping[str, Any] | None
@@ -247,7 +412,7 @@ class PublishedModelView:
     uses_hybrid_composition: bool = False
 
     @property
-    def primary_embedding_config(self) -> ModelConfig | None:
+    def primary_embedding_config(self) -> _FrozenModelConfig | None:
         """Return the primary backend config of an embedding model, if available."""
         return self.embedding_backend_configs[0] if self.embedding_backend_configs else None
 
@@ -364,7 +529,7 @@ def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineV
         aliases=tuple(seed.aliases),
         required_role=seed.required_role,
         configured_strategy=seed.configured_strategy,
-        router_params=seed.router_params,
+        router_params=_freeze_mapping(seed.router_params),
         routes=tuple(routes),
     )
     if cacheable:
@@ -373,7 +538,9 @@ def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineV
     return view
 
 
-def _redacted_config_for_bundle_adapter(bundle: PublishedModelBundle, adapter: Any) -> ModelConfig:
+def _redacted_config_for_bundle_adapter(
+    bundle: PublishedModelBundle, adapter: Any
+) -> _FrozenModelConfig:
     cache = getattr(bundle, "_redacted_configs_by_adapter_id", None)
     if cache is None:
         return _redacted_model_config(adapter.config)
@@ -392,7 +559,7 @@ def _endpoint_view_from_compiled(
     configured_weight: float,
     effective_weight: float,
     admitted: bool,
-    redacted_config: ModelConfig | None = None,
+    redacted_config: _FrozenModelConfig | None = None,
 ) -> PublishedEndpointView:
     adapter = ep.adapter
     cfg = adapter.config
@@ -428,7 +595,7 @@ def _endpoint_view_from_adapter(
     configured_weight: float,
     effective_weight: float,
     admitted: bool,
-    redacted_config: ModelConfig | None = None,
+    redacted_config: _FrozenModelConfig | None = None,
 ) -> PublishedEndpointView:
     cfg = adapter.config
     meta = getattr(cfg, "route_metadata", None) or {}
@@ -481,12 +648,14 @@ def _collect_embedding_leaf_adapters(embedding_adapter: Any) -> tuple[Any, ...]:
     return tuple(leaves)
 
 
-def _embedding_backend_configs_for_bundle(bundle: PublishedModelBundle) -> tuple[ModelConfig, ...]:
+def _embedding_backend_configs_for_bundle(
+    bundle: PublishedModelBundle,
+) -> tuple[_FrozenModelConfig, ...]:
     cached = getattr(bundle, "_cached_embedding_configs", None)
     if cached is not None:
         return cached
     if bundle.embedding_adapter is None:
-        configs: tuple[ModelConfig, ...] = ()
+        configs: tuple[_FrozenModelConfig, ...] = ()
     else:
         configs = tuple(
             _redacted_config_for_bundle_adapter(bundle, leaf)

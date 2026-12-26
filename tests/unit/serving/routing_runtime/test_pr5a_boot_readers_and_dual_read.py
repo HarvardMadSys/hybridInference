@@ -912,11 +912,11 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
     assert "null-alias-model" in snap.models
     view = snap.models["null-alias-model"]
     assert view.aliases == ()
-    assert view.endpoints[0].config.aliases == []
-    assert view.endpoints[0].config.input_modalities == ["text"]
-    assert view.endpoints[0].config.output_modalities == ["text"]
-    assert view.endpoints[0].config.supported_params == []
-    assert view.endpoints[0].config.reasoning_efforts == []
+    assert view.endpoints[0].config.aliases == ()
+    assert view.endpoints[0].config.input_modalities == ("text",)
+    assert view.endpoints[0].config.output_modalities == ("text",)
+    assert view.endpoints[0].config.supported_params == ()
+    assert view.endpoints[0].config.reasoning_efforts == ()
     assert view.endpoints[0].config.reasoning_effort_map == {}
     assert view.endpoints[0].config.reasoning_effort_preset_map == {}
     assert configured_source_models(None, None, routing_snapshot=snap) == {"deepseek-flash"}
@@ -959,7 +959,7 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
         try:
             boot_snap = boot_services.routing_reconciler.readonly_snapshot()
             assert "null-alias-model" in boot_snap.models
-            assert boot_snap.models["null-alias-model"].endpoints[0].config.aliases == []
+            assert boot_snap.models["null-alias-model"].endpoints[0].config.aliases == ()
             assert discover_sources.called
             assert discover_sources.call_args.kwargs.get("routing_snapshot") is not None
             assert sync_cls.called
