@@ -100,7 +100,7 @@ An engine variant is `{"kind": "engine", "target": {"mode", "model",
 | Another route of the same model | route mode, `model` = source, `route_id` required (none would be an A/A test) | Exactly that route, through `LeafBackend` |
 | The staging gateway | route mode on the model's staging route, set to weight 0 | As above |
 | A different model | route mode, `model` = B, a `route_id`, or none for a deterministic weighted pick among B's live routes | `LeafBackend` |
-| A different router | router mode, `model` = B, an admin-only model with its own routes, router and a positive weight | B's live router: `get_cached_router(B)`, or the shared `FixedRouter` when `get_router_name(B) == "fixed"`, as `AppliedOffloadPolicies` resolves it; never `get_router`, which builds a router nobody starts |
+| A different router | router mode, `model` = B, an admin-only model with its own routes, router and a positive weight | B's live router from its published bundle in `LiveRoutingTable` (falling back to `get_cached_router(B)` or the standalone router only when no live table is active); never `get_router`, which builds a router nobody starts |
 
 **Route mode runs outside every router.** No router chose the endpoint, so the
 shadow records no endpoint health, takes no dispatch claim or half-open probe
@@ -231,12 +231,12 @@ classes, reading through and writing nowhere.
 
 | Service | In the shadow |
 |---|---|
-| `router` | `RouterView`: the live route table (`routes`) and batch route resolver, which the chat path reads; any other attribute raises |
+| `router` | `RouterView`: the live route table (`routes`, backed by `LiveRoutingTable` when active) and batch route resolver, which the chat path reads; any other attribute raises |
 | `model_router_registry` | `ShadowRegistry`: answers every model with the serving plan's dispatcher |
 | `log_store` | `ShadowLogStore`: truthy, since chat builds its row only when there is a log store, and never used: any attribute raises, so a new use cannot slip past the tests |
 | `completions_logger` | `CapturingLogger`, a `CompletionsLogger` whose `schedule_log` keeps the would-be `api_logs` row (the first, when a request logs two) and queues nothing |
 | `cost_tracker` | `CostTracker(op_store=None)`: prices the request and attaches the cost, records no spend |
-| `app_services` | `ShadowAppServices`: no auto mode, log store, runtime settings or experiments |
+| `app_services` | `ShadowAppServices`: no auto mode, log store, runtime settings or experiments; carries `live_routing_table` (and `router`) so shadow replays lease target bundles via `acquire_shadow_target_lease` instead of bypassing `LiveRoutingTable` |
 | `response_store` | `ShadowResponseStore`: reads pass through for `previous_response_id`, `persist_enabled` follows the live store, `save` does nothing |
 
 **The serving plan.** For an engine variant, `plan_engine` picks the target

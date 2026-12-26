@@ -91,6 +91,13 @@ A prompt-cache marker (`cache_control`) can leave out `ttl` or set it to `5m`.
 The gateway prices cache writes for five minutes only, so a marker with any
 other `ttl` gets a `400` if it would reach the provider.
 
+For models that list `reasoning_effort` values in `/v1/models`, pass
+`reasoning_effort` in Chat Completions or `reasoning.effort` in Responses (use
+`"none"` to turn reasoning off). In Anthropic's Messages API, pass
+`output_config.effort` for a level or `thinking: {"type": "disabled"}` to turn
+reasoning off. On models with strict reasoning enabled, an unsupported level
+returns `400` and a supported level with no online route returns `503`.
+
 ## Complete raw text
 
 `POST /v1/completions` is OpenAI's text-completions endpoint. The model continues
