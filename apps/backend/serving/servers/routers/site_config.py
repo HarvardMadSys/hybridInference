@@ -74,7 +74,9 @@ async def _deployment_state(
 # Feature flags that are off unless a deployment turns them on, each newer than
 # some console still in use. Consoles read a missing one as off.
 # Advertise consent collection only when the switch and policy are active.
-_OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra", "research_consent"})
+_OPT_IN_FEATURES = frozenset(
+    {"public_stats", "phone_auth", "openinfra", "research_consent", "rag_public"}
+)
 # Feature flags that are on unless a deployment turns them off, each newer than
 # some console still in use. Consoles read a missing one as on.
 _OPT_OUT_FEATURES = frozenset({"organizations"})
@@ -85,8 +87,8 @@ def _public_features(features: dict[str, Any]) -> dict[str, Any]:
 
     Consoles parse ``features`` strictly, so an older console would reject the
     whole document, and with it every page, over a key it does not know.
-    Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``)
-    while it is off, and an opt-out flag (``organizations``) while it is on,
+    Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``,
+    ``rag_public``) while it is off, and an opt-out flag (``organizations``) while it is on,
     keeps such a console working: it only ever sees the key on a deployment
     that changed the feature from its default, which needs a console that
     knows the feature anyway.

@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fetchWithAuth = vi.fn();
+const safeFetch = vi.fn();
 
 vi.mock('@/lib/api/client', () => ({
   fetchWithAuth: (...args: unknown[]) => fetchWithAuth(...args),
+  safeFetch: (...args: unknown[]) => safeFetch(...args),
   jsonOrThrow: vi.fn(),
 }));
 
@@ -27,6 +29,18 @@ beforeEach(() => {
 });
 
 describe('streamRagChat', () => {
+  it("sends a visitor's question without the session", async () => {
+    safeFetch.mockImplementation(async () => done());
+
+    await streamRagChat({ messages: [{ role: 'user', content: 'question' }], visitor: true });
+
+    expect(fetchWithAuth).not.toHaveBeenCalled();
+    const [url, init] = safeFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toMatch(/\/v1\/rag\/chat$/);
+    expect(init.credentials).toBe('omit');
+    expect(new Headers(init.headers).has('Authorization')).toBe(false);
+  });
+
   it('cuts an earlier turn to the length the server accepts, never the question', async () => {
     const question = 'q'.repeat(40_000);
 

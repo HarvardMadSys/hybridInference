@@ -33,6 +33,8 @@ export interface RuntimeSiteConfig {
     publicSignup: boolean;
     phoneAuth: boolean;
     rag: boolean;
+    /** Visitors who are not signed in may use the docs assistant too. */
+    ragPublic: boolean;
     agents: boolean;
     publicStats: boolean;
     /** The public OpenInfra page: live metrics of the deployment's own servers. */
@@ -76,6 +78,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     publicSignup: true,
     phoneAuth: false,
     rag: true,
+    ragPublic: false,
     agents: false,
     publicStats: false,
     openinfra: false,

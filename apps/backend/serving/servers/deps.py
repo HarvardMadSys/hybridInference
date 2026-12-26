@@ -481,6 +481,21 @@ async def get_current_user(
     return await _session_account(authorization, op_store, check_organization=True)
 
 
+async def get_current_user_if_signed_in(
+    authorization: str | None = Header(None),
+    op_store=Depends(get_operational_store),
+) -> dict[str, Any] | None:
+    """The signed-in account, or None for a request with no ``Authorization`` header.
+
+    For a route that also serves callers without an account. A header that is
+    sent must still pass :func:`get_current_user`: an expired token is a 401 the
+    console answers by refreshing it, never a silent drop to the anonymous case.
+    """
+    if authorization is None:
+        return None
+    return await get_current_user(authorization, op_store)
+
+
 async def get_current_user_to_sign_out(
     authorization: str | None = Header(None),
     op_store=Depends(get_operational_store),
