@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
 from serving.http import mask_sent_keys
+from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
 
 from .anthropic_translator import _normalize_tool_input
 from .base import ModelConfig, UsageInfo, converts_client_body
-from .dispatch_watch import report_usage
+from .dispatch_watch import report_first_token, report_hidden_reasoning, report_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -836,3 +840,115 @@ def report_usage_so_far(event: dict[str, Any], usage: dict[str, Any]) -> None:
             if key not in ("completion_tokens", "total_tokens")
         }
     report_usage(usage)
+
+
+class ClaudeChatStreamState:
+    """Shared SSE-to-OpenAI Chat streaming state for Anthropic and Vertex Claude adapters."""
+
+    def __init__(self, *, output_cap: int) -> None:
+        self.output_cap = output_cap
+        self.accumulator = ToolCallAccumulator()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cache_read_input_tokens = 0
+        self.cache_creation_input_tokens = 0
+        self.cache_read_reported = False
+        self.finish_reason = "stop"
+        self.saw_output = False
+        self.saw_end = False
+
+    def usage_so_far(self) -> dict[str, Any]:
+        """Return the OpenAI-shape usage dict accumulated so far."""
+        return build_final_usage(
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_read_input_tokens=self.cache_read_input_tokens,
+            cache_creation_input_tokens=self.cache_creation_input_tokens,
+            cache_read_reported=self.cache_read_reported,
+        )
+
+    def mark_done(self) -> None:
+        """Record an explicit ``[DONE]`` sentinel."""
+        self.saw_end = True
+
+    def handle_event(
+        self,
+        event: dict[str, Any],
+        *,
+        slot: Any,
+        headers: Mapping[str, str],
+    ) -> StreamEventResult:
+        """Process one decoded Claude SSE event and update stream counters/signals."""
+        # Before the handler keeps a tool call's JSON back: a router waiting on
+        # a first token must hear it now.
+        if not self.saw_output and is_output_event(event):
+            self.saw_output = True
+            report_first_token(slot)
+
+        result = handle_stream_event(event, self.accumulator, headers)
+
+        if result.hidden_reasoning:
+            report_hidden_reasoning(self.output_cap)
+        if result.input_tokens:
+            self.input_tokens = result.input_tokens
+        if result.output_tokens:
+            self.output_tokens = result.output_tokens
+        if result.cache_read_tokens:
+            self.cache_read_input_tokens = result.cache_read_tokens
+        if result.cache_read_reported:
+            self.cache_read_reported = True
+        if result.cache_write_tokens:
+            self.cache_creation_input_tokens = result.cache_write_tokens
+        if event.get("type") in USAGE_EVENTS:
+            report_usage_so_far(event, self.usage_so_far())
+
+        if result.finish_reason:
+            self.finish_reason = result.finish_reason
+        if result.finish_reason or result.is_done:
+            self.saw_end = True
+        return result
+
+    def ensure_finished(self, incomplete_error: str) -> None:
+        """Raise ``aiohttp.ClientError`` if the upstream closed without ending the stream."""
+        if not self.saw_end:
+            # A clean close is no proof the generation finished: report it,
+            # as openai_compat does, rather than end a cut-off answer as stop.
+            raise aiohttp.ClientError(incomplete_error)
+
+    def final_chunks(
+        self,
+        adapter: Any,
+        *,
+        completion_id: str,
+        routing: dict[str, Any] | None = None,
+    ) -> list[StreamChunk]:
+        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel."""
+        chunks: list[StreamChunk] = []
+        finish_reason = self.finish_reason
+        completed_tools = self.accumulator.get_completed(finish_reason)
+        if completed_tools:
+            chunks.append(
+                adapter.format_tool_chunk(
+                    completed_tools, adapter.config.id, completion_id=completion_id
+                )
+            )
+            # Do NOT override a "length" finish: a tool call truncated at
+            # max_tokens must stay "length" so the client sees max_tokens
+            # (truncated/unparseable arguments) rather than a spuriously
+            # complete tool call (same policy as openai_compat).
+            if finish_reason in (None, "", "stop"):
+                finish_reason = "tool_calls"
+
+        final_chunk: dict[str, Any] = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": adapter.config.id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            "usage": self.usage_so_far(),
+        }
+        if routing is not None:
+            final_chunk["_routing"] = routing
+        chunks.append(final_chunk)
+        chunks.append(done_sentinel())
+        return chunks

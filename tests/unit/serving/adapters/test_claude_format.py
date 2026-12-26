@@ -279,4 +279,87 @@ def test_a_cut_off_call_keeps_the_fragments_it_got():
     assert call["function"]["arguments"] == '{"path": "a'
 
 
+def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncated_tool():
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    adapter = SimpleNamespace(
+        config=SimpleNamespace(id="claude-sonnet"),
+        format_tool_chunk=lambda tools, model, *, completion_id=None: {
+            "id": completion_id,
+            "tool_calls": tools,
+            "model": model,
+        },
+    )
+    state = fmt.ClaudeChatStreamState(output_cap=2048)
+
+    with pytest.raises(aiohttp.ClientError, match="incomplete"):
+        state.ensure_finished("incomplete")
+
+    state.handle_event(
+        {
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 5}},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "lookup"},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"q": "hi'},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {"type": "content_block_stop", "index": 1},
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 12},
+        },
+        slot=None,
+        headers={},
+    )
+    state.ensure_finished("incomplete")
+
+    routing = {"provider": "vertex", "base_url": "https://v.example", "endpoint_id": "v:1"}
+    tool_chunk, final_chunk, sentinel = state.final_chunks(
+        adapter, completion_id="chatcmpl-shared-id", routing=routing
+    )
+    assert tool_chunk["id"] == "chatcmpl-shared-id"
+    assert tool_chunk["tool_calls"][0]["function"]["arguments"] == '{"q": "hi'
+    assert final_chunk["id"] == "chatcmpl-shared-id"
+    assert final_chunk["choices"][0]["finish_reason"] == "length"
+    assert final_chunk["usage"] == {
+        "prompt_tokens": 15,
+        "completion_tokens": 12,
+        "total_tokens": 27,
+        "cache_read_tokens": 5,
+    }
+    assert final_chunk["_routing"] == routing
+    assert sentinel == "data: [DONE]\n\n"
+
+
 # --- data URLs ------------------------------------------------------------------------

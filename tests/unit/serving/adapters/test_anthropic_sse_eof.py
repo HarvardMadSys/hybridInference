@@ -113,3 +113,53 @@ async def test_identity_passthrough_counts_an_unterminated_final_event(monkeypat
     assert out == body
     assert usage["output_tokens"] == 9
     assert usage["input_tokens"] == 11
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stream_chat_completion_shares_completion_id_across_text_tool_and_final_chunks(
+    monkeypatch,
+):
+    """Real AnthropicAdapter streams share one completion id across text, tool, and final chunks."""
+    body = (
+        _HEAD + b"event: content_block_start\n"
+        b'data: {"type":"content_block_start","index":1,"content_block":'
+        b'{"type":"tool_use","id":"toolu_1","name":"lookup"}}\n\n'
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":1,"delta":'
+        b'{"type":"input_json_delta","partial_json":"{\\"q\\":\\"hi\\"}"}}\n\n'
+        b"event: content_block_stop\n"
+        b'data: {"type":"content_block_stop","index":1}\n\n'
+        b"event: message_delta\n"
+        b'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},'
+        b'"usage":{"output_tokens":14}}\n\n'
+        b"event: message_stop\n"
+        b'data: {"type":"message_stop"}\n\n'
+    )
+    _serve(monkeypatch, body)
+
+    chunks = [
+        c
+        async for c in AnthropicAdapter(_cfg()).stream_chat_completion(
+            messages=[{"role": "user", "content": "hi"}], max_tokens=64, stream=True
+        )
+    ]
+
+    assert chunks[-1] == "data: [DONE]\n\n"
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
+    assert len(payloads) == 3
+    text_chunk, tool_chunk, final_chunk = payloads
+    assert text_chunk["id"].startswith("chatcmpl-")
+    assert {c["id"] for c in payloads} == {text_chunk["id"]}
+    assert text_chunk["choices"][0]["delta"]["content"] == "hi"
+    assert tool_chunk["choices"][0]["delta"]["tool_calls"][0]["function"] == {
+        "name": "lookup",
+        "arguments": '{"q":"hi"}',
+    }
+    assert final_chunk["choices"][0]["finish_reason"] == "tool_calls"
+    assert final_chunk["usage"] == {
+        "prompt_tokens": 11,
+        "completion_tokens": 14,
+        "total_tokens": 25,
+    }
+    assert "_routing" not in final_chunk

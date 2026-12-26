@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -31,7 +30,7 @@ from serving.http import (
     upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
-from serving.stream import StreamChunk, done_sentinel, new_completion_id
+from serving.stream import StreamChunk, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
 from serving.utils.tokens import dispatched_output_cap
@@ -43,17 +42,12 @@ if TYPE_CHECKING:
 from .anthropic_translator import extract_anthropic_usage_from_event
 from .base import BaseAdapter
 from .claude_format import (
-    USAGE_EVENTS,
-    ToolCallAccumulator,
-    build_final_usage,
+    ClaudeChatStreamState,
     chat_fields,
     convert_messages,
-    handle_stream_event,
-    is_output_event,
     map_stop_reason,
     parse_response_content,
     parse_usage,
-    report_usage_so_far,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -1083,34 +1077,16 @@ class AnthropicAdapter(BaseAdapter):
         }
 
         # What thinking this stream leaves out may cost: the max_tokens sent.
-        output_cap = dispatched_output_cap(
-            payload, "max_tokens", route_limit=self.config.max_output_length
+        state = ClaudeChatStreamState(
+            output_cap=dispatched_output_cap(
+                payload, "max_tokens", route_limit=self.config.max_output_length
+            )
         )
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
         timeout = stream_timeout()
         headers = self._upstream_headers(streaming=True)
-        accum = ToolCallAccumulator()
-
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_input_tokens = 0
-        cache_creation_input_tokens = 0
-        cache_read_reported = False
-
-        def usage_so_far() -> dict[str, Any]:
-            return build_final_usage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_input_tokens=cache_read_input_tokens,
-                cache_creation_input_tokens=cache_creation_input_tokens,
-                cache_read_reported=cache_read_reported,
-            )
-
-        finish_reason = "stop"
-        saw_output = False
-        saw_end = False
 
         # The slot is chained onto the response context manager so it is held for
         # the whole body iteration below — a generation in flight, not just an
@@ -1131,72 +1107,23 @@ class AnthropicAdapter(BaseAdapter):
                 ):
                     for payload in _data_lines(message):
                         if payload == "[DONE]":
-                            saw_end = True
+                            state.mark_done()
                             continue
                         try:
                             evt = json.loads(payload)
                         except json.JSONDecodeError:
                             continue
 
-                        # Before the handler keeps a tool call's JSON back: a
-                        # router waiting on a first token must hear it now.
-                        if not saw_output and is_output_event(evt):
-                            saw_output = True
-                            report_first_token(slot)
-
-                        result = handle_stream_event(evt, accum, headers)
-
-                        if result.hidden_reasoning:
-                            report_hidden_reasoning(output_cap)
-                        if result.input_tokens:
-                            input_tokens = result.input_tokens
-                        if result.output_tokens:
-                            output_tokens = result.output_tokens
-                        if result.cache_read_tokens:
-                            cache_read_input_tokens = result.cache_read_tokens
-                        if result.cache_read_reported:
-                            cache_read_reported = True
-                        if result.cache_write_tokens:
-                            cache_creation_input_tokens = result.cache_write_tokens
-                        if evt.get("type") in USAGE_EVENTS:
-                            report_usage_so_far(evt, usage_so_far())
-
+                        result = state.handle_event(evt, slot=slot, headers=headers)
                         if result.text_delta:
                             yield self.format_stream_chunk(
                                 result.text_delta, self.config.id, completion_id=completion_id
                             )
 
-                        if result.finish_reason:
-                            finish_reason = result.finish_reason
-                        if result.finish_reason or result.is_done:
-                            saw_end = True
+                state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
 
-                if not saw_end:
-                    # A clean close is no proof the generation finished: report it,
-                    # as openai_compat does, rather than end a cut-off answer as stop.
-                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
-
-        completed_tools = accum.get_completed(finish_reason)
-        if completed_tools:
-            yield self.format_tool_chunk(completed_tools, self.config.id)
-            # Do NOT override a "length" finish: a tool call truncated at
-            # max_tokens must stay "length" so the client sees max_tokens
-            # (truncated/unparseable arguments) rather than a spuriously
-            # complete tool call (same policy as openai_compat).
-            if finish_reason in (None, "", "stop"):
-                finish_reason = "tool_calls"
-
-        usage_obj = usage_so_far()
-        final_chunk: dict[str, Any] = {
-            "id": f"chatcmpl-{int(time.time() * 1000)}",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": usage_obj,
-        }
-        yield final_chunk
-        yield done_sentinel()
+        for chunk in state.final_chunks(self, completion_id=completion_id):
+            yield chunk
 
     # ------------------------------------------------------------------
     # Anthropic-format northbound -> identity passthrough
