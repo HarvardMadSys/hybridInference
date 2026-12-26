@@ -75,14 +75,77 @@ export const CONTINENTS = ['EU', 'AS', 'NA', 'SA', 'AF', 'OC', 'AN'];
 // Every formatter takes the `Intl` locale to write in; the default is the
 // page's original English. `useStatsFormat` binds them to the reader's language.
 
+const MAX_CACHE_ENTRIES = 64;
+
+const compactFormatters = new Map<string, Intl.NumberFormat>();
+const wholeFormatters = new Map<string, Intl.NumberFormat>();
+const dayFormatters = new Map<string, Intl.DateTimeFormat>();
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const displayNameFormatters = new Map<string, Intl.DisplayNames | null>();
+
+function getOrCreate<V>(cache: Map<string, V>, key: string, create: () => V): V {
+  if (cache.has(key)) {
+    const hit = cache.get(key) as V;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+  }
+  const value = create();
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+function compactFormatter(locale: string): Intl.NumberFormat {
+  return getOrCreate(
+    compactFormatters,
+    locale,
+    () => new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }),
+  );
+}
+
+function wholeFormatter(locale: string): Intl.NumberFormat {
+  return getOrCreate(wholeFormatters, locale, () => new Intl.NumberFormat(locale));
+}
+
+function dayFormatter(locale: string): Intl.DateTimeFormat {
+  return getOrCreate(
+    dayFormatters,
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }),
+  );
+}
+
+function dateFormatter(locale: string): Intl.DateTimeFormat {
+  return getOrCreate(
+    dateFormatters,
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }),
+  );
+}
+
 export function fmtCompact(n: number, locale = 'en-US'): string {
   return Math.abs(n) >= 10_000
-    ? new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(n)
-    : new Intl.NumberFormat(locale).format(Math.round(n));
+    ? compactFormatter(locale).format(n)
+    : wholeFormatter(locale).format(Math.round(n));
 }
 
 export function fmtWhole(n: number, locale = 'en-US'): string {
-  return new Intl.NumberFormat(locale).format(n);
+  return wholeFormatter(locale).format(n);
 }
 
 export function fmtPercent(share: number): string {
@@ -92,26 +155,29 @@ export function fmtPercent(share: number): string {
 
 export function fmtDay(iso: string, locale = 'en-US'): string {
   // Dates in the snapshot are UTC calendar days; render them as such.
-  return new Date(`${iso.slice(0, 10)}T00:00:00Z`).toLocaleDateString(locale, {
-    month: 'short',
-    day: 'numeric',
-    timeZone: 'UTC',
-  });
+  const parsed = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return 'Invalid Date';
+  return dayFormatter(locale).format(parsed);
 }
 
 export function fmtDate(iso: string, locale = 'en-US'): string {
-  return new Date(iso).toLocaleDateString(locale, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return 'Invalid Date';
+  return dateFormatter(locale).format(parsed);
 }
 
 function displayName(type: 'region' | 'language', locale: string, code: string): string | null {
+  const key = `${type} ${locale}`;
+  const formatter = getOrCreate<Intl.DisplayNames | null>(displayNameFormatters, key, () => {
+    try {
+      return new Intl.DisplayNames([locale], { type, fallback: 'none' });
+    } catch {
+      return null;
+    }
+  });
+  if (!formatter) return null;
   try {
-    const name = new Intl.DisplayNames([locale], { type, fallback: 'none' }).of(code);
-    return name ?? null;
+    return formatter.of(code) ?? null;
   } catch {
     return null;
   }
