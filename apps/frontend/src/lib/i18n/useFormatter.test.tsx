@@ -83,12 +83,19 @@ describe('useFormatter', () => {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       };
+      const localOpts: Intl.DateTimeFormatOptions = {
+        month: 'long',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      };
       for (let i = 0; i < 40; i++) {
         fmt.dateTime(Date.UTC(2026, 9, 1 + (i % 28), 8, i, 0), dateOpts);
+        fmt.dateTime(Date.UTC(2026, 9, 1 + (i % 28), 8, i, 0), localOpts);
         fmt.date(Date.UTC(2026, 9, 1 + (i % 28)), dateOpts);
         fmt.number(i * 100.5, numOpts);
       }
-      expect(buildDate).toHaveBeenCalledTimes(2);
+      expect(buildDate).toHaveBeenCalledTimes(3);
       expect(buildNumber).toHaveBeenCalledTimes(1);
 
       // Default calls (no options) stay on native toLocale* without constructing JS-cached wrappers.
@@ -97,7 +104,7 @@ describe('useFormatter', () => {
         fmt.date(Date.UTC(2026, 9, 1 + i));
         fmt.number(i * 100.5);
       }
-      expect(buildDate).toHaveBeenCalledTimes(2);
+      expect(buildDate).toHaveBeenCalledTimes(3);
       expect(buildNumber).toHaveBeenCalledTimes(1);
     } finally {
       buildDate.mockRestore();
@@ -138,6 +145,26 @@ describe('useFormatter', () => {
       expect(fmt.dateTime(sample, auditOpts)).toBe('Oct 17, 01:30 AM');
       process.env.TZ = 'America/Los_Angeles';
       expect(fmt.dateTime(sample, auditOpts)).toBe('Oct 16, 06:30 PM');
+
+      // Same-probe IANA zones with different spring DST dates (Beirut vs Cairo).
+      const winterDate = new Date('2026-01-20T12:00:00Z');
+      const aprilDate = new Date('2026-04-02T12:00:00Z');
+      process.env.TZ = 'Asia/Beirut';
+      expect(fmt.dateTime(winterDate, auditOpts)).toBe(
+        winterDate.toLocaleString('en-US', auditOpts),
+      );
+      process.env.TZ = 'Africa/Cairo';
+      expect(fmt.dateTime(aprilDate, auditOpts)).toBe(aprilDate.toLocaleString('en-US', auditOpts));
+
+      // timeStyle: 'long' and 'full' include host timezone names and must not go stale.
+      for (const style of ['long', 'full'] as const) {
+        process.env.TZ = 'Asia/Shanghai';
+        const shanghai = fmt.dateTime(sample, { timeStyle: style });
+        expect(shanghai).toBe(sample.toLocaleString('en-US', { timeStyle: style }));
+        process.env.TZ = 'Australia/Perth';
+        const perth = fmt.dateTime(sample, { timeStyle: style });
+        expect(perth).toBe(sample.toLocaleString('en-US', { timeStyle: style }));
+      }
     } finally {
       if (originalTz === undefined) {
         delete process.env.TZ;

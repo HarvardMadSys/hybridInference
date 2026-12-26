@@ -53,23 +53,8 @@ const DATE_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
 
 const MAX_CACHE_ENTRIES = 64;
 
-const explicitDateFormatters = new Map<string, Intl.DateTimeFormat>();
-const localDateFormatters = new Map<
-  string,
-  { formatter: Intl.DateTimeFormat; sampleDate: Date; sampleOffset: number }
->();
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 const numberFormatters = new Map<string, Intl.NumberFormat>();
-
-// Module-level reference dates spanning winter, summer, and historical DST so
-// host timezone switches invalidate cached local-timezone formatters without
-// per-call Date allocations.
-const JAN_PROBE = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
-const JUL_PROBE = new Date(Date.UTC(2026, 6, 15, 12, 0, 0));
-const HIST_PROBE = new Date(Date.UTC(1975, 6, 15, 12, 0, 0));
-let cachedEnvTz = '';
-let cachedJanOffset = Number.NaN;
-let cachedJulOffset = Number.NaN;
-let cachedHistOffset = Number.NaN;
 
 function getCached<V>(cache: Map<string, V>, key: string): V | undefined {
   const hit = cache.get(key);
@@ -90,23 +75,28 @@ function setCached<V>(cache: Map<string, V>, key: string, value: V): void {
   cache.set(key, value);
 }
 
-function syncHostTimeZone(): void {
-  const envTz = typeof process !== 'undefined' ? (process.env?.TZ ?? '') : '';
-  const janOffset = JAN_PROBE.getTimezoneOffset();
-  const julOffset = JUL_PROBE.getTimezoneOffset();
-  const histOffset = HIST_PROBE.getTimezoneOffset();
-  if (
-    envTz !== cachedEnvTz ||
-    janOffset !== cachedJanOffset ||
-    julOffset !== cachedJulOffset ||
-    histOffset !== cachedHistOffset
-  ) {
-    localDateFormatters.clear();
-    cachedEnvTz = envTz;
-    cachedJanOffset = janOffset;
-    cachedJulOffset = julOffset;
-    cachedHistOffset = histOffset;
+/**
+ * Project a Date's live local wall-clock fields onto a UTC timestamp so a
+ * UTC-bound `Intl.DateTimeFormat` can format local dates without caching the
+ * host timezone across OS/TZ changes.
+ */
+function toUtcWallClock(date: Date): number | Date {
+  const year = date.getFullYear();
+  const ms = Date.UTC(
+    year,
+    date.getMonth(),
+    date.getDate(),
+    date.getHours(),
+    date.getMinutes(),
+    date.getSeconds(),
+    date.getMilliseconds(),
+  );
+  if (year >= 0 && year < 100) {
+    const adjusted = new Date(ms);
+    adjusted.setUTCFullYear(year);
+    return adjusted;
   }
+  return ms;
 }
 
 function hasAnyDefinedKey(
@@ -134,41 +124,18 @@ function resolveDateOptions(
     : { ...options, ...DEFAULT_DATE_OPTIONS };
 }
 
-function getExplicitDateFormatter(
+function getDateFormatter(
   mode: 'dateTime' | 'date',
   locale: string,
   options: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
   const effective = resolveDateOptions(mode, options);
   const key = `${mode} ${locale} ${JSON.stringify(effective)}`;
-  let formatter = getCached(explicitDateFormatters, key);
+  let formatter = getCached(dateFormatters, key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(locale, effective);
-    setCached(explicitDateFormatters, key, formatter);
+    setCached(dateFormatters, key, formatter);
   }
-  return formatter;
-}
-
-function getLocalDateFormatter(
-  mode: 'dateTime' | 'date',
-  locale: string,
-  parsed: Date,
-  options: Intl.DateTimeFormatOptions,
-): Intl.DateTimeFormat {
-  syncHostTimeZone();
-  const effective = resolveDateOptions(mode, options);
-  const offset = parsed.getTimezoneOffset();
-  const key = `${mode} ${locale} ${offset} ${JSON.stringify(effective)}`;
-  const hit = getCached(localDateFormatters, key);
-  if (hit && hit.sampleDate.getTimezoneOffset() === hit.sampleOffset) {
-    return hit.formatter;
-  }
-  const formatter = new Intl.DateTimeFormat(locale, effective);
-  setCached(localDateFormatters, key, {
-    formatter,
-    sampleDate: new Date(parsed.getTime()),
-    sampleOffset: offset,
-  });
   return formatter;
 }
 
@@ -196,14 +163,27 @@ function formatDateValue(
     return mode === 'dateTime' ? parsed.toLocaleString(locale) : parsed.toLocaleDateString(locale);
   }
   if (options.timeZone !== undefined) {
-    return getExplicitDateFormatter(mode, locale, options).format(parsed);
+    return getDateFormatter(mode, locale, options).format(parsed);
   }
-  if (options.timeZoneName !== undefined) {
+  // Options that print the host timezone name/abbreviation must not be projected
+  // onto UTC or cached across host timezone changes.
+  if (
+    options.timeZoneName !== undefined ||
+    options.timeStyle === 'long' ||
+    options.timeStyle === 'full'
+  ) {
     return mode === 'dateTime'
       ? parsed.toLocaleString(locale, options)
       : parsed.toLocaleDateString(locale, options);
   }
-  return getLocalDateFormatter(mode, locale, parsed, options).format(parsed);
+  const wallClock = toUtcWallClock(parsed);
+  const wallMs = wallClock instanceof Date ? wallClock.getTime() : wallClock;
+  if (Number.isNaN(wallMs)) {
+    return mode === 'dateTime'
+      ? parsed.toLocaleString(locale, options)
+      : parsed.toLocaleDateString(locale, options);
+  }
+  return getDateFormatter(mode, locale, { ...options, timeZone: 'UTC' }).format(wallClock);
 }
 
 export interface Formatter {
