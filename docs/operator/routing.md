@@ -781,7 +781,12 @@ effort. Messages requests with explicit reasoning controls also skip the
 small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking
 alongside `output_config.effort`, which Claude Code sends, is no conflict in
 Messages: a native Anthropic endpoint gets both as sent, and for any other
-endpoint the request counts as thinking off and its effort is left out.
+endpoint the request counts as thinking off and its effort is left out. When a
+candidate model enables `strict_reasoning` (see
+[Strict reasoning selection](adding-models.md#strict-reasoning-selection)),
+Auto rechecks the chosen level after leasing the candidate's published bundle
+and skips candidates that cannot satisfy both the requested level and the
+request's other constraints.
 
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations

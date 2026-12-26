@@ -155,6 +155,22 @@ msgstr ""
 "提示词缓存标记（`cache_control`）可以省略 `ttl`，或把它设为 `5m`。"
 "网关只有五分钟缓存写入的价格，因此带有其他 `ttl` 的标记如果会被发送到提供方，就会返回 `400`。"
 
+#: ../user/api.md:91
+msgid ""
+"For models that list `reasoning_effort` values in `/v1/models`, pass "
+"`reasoning_effort` in Chat Completions or `reasoning.effort` in Responses "
+"(use `\"none\"` to turn reasoning off). In Anthropic's Messages API, pass "
+"`output_config.effort` for a level or `thinking: {\"type\": \"disabled\"}` "
+"to turn reasoning off. On models with strict reasoning enabled, an "
+"unsupported level returns `400` and a supported level with no online route "
+"returns `503`."
+msgstr ""
+"对于在 `/v1/models` 中列出了 `reasoning_effort` 取值的模型，可在 Chat Completions 中传入 "
+"`reasoning_effort`，或在 Responses 中传入 `reasoning.effort`（传入 `\"none\"` 可关闭推理）。"
+"在 Anthropic Messages API 中，传入 `output_config.effort` 指定档位，或传入 "
+"`thinking: {\"type\": \"disabled\"}` 关闭推理。对于启用严格推理档位筛选的模型，不支持的档位返回 "
+"`400`，受支持但当前没有在线路由的档位返回 `503`。"
+
 #: ../user/api.md:84
 msgid "Complete raw text"
 msgstr "补全原始文本"
