@@ -286,7 +286,11 @@ def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncate
 
     adapter = SimpleNamespace(
         config=SimpleNamespace(id="claude-sonnet"),
-        format_tool_chunk=lambda tools, model: {"tool_calls": tools, "model": model},
+        format_tool_chunk=lambda tools, model, *, completion_id=None: {
+            "id": completion_id,
+            "tool_calls": tools,
+            "model": model,
+        },
     )
     state = fmt.ClaudeChatStreamState(output_cap=2048)
 
@@ -344,6 +348,7 @@ def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncate
     tool_chunk, final_chunk, sentinel = state.final_chunks(
         adapter, completion_id="chatcmpl-shared-id", routing=routing
     )
+    assert tool_chunk["id"] == "chatcmpl-shared-id"
     assert tool_chunk["tool_calls"][0]["function"]["arguments"] == '{"q": "hi'
     assert final_chunk["id"] == "chatcmpl-shared-id"
     assert final_chunk["choices"][0]["finish_reason"] == "length"

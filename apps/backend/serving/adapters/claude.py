@@ -280,7 +280,9 @@ class ClaudeAdapter(BaseAdapter):
                     finish_reason = map_stop_reason(chunk_data.get("stop_reason", "end_turn"))
 
                     if tool_calls_list:
-                        yield self.format_tool_chunk(tool_calls_list, self.config.id)
+                        yield self.format_tool_chunk(
+                            tool_calls_list, self.config.id, completion_id=completion_id
+                        )
                         # Ensure finish_reason reflects tool_calls for OpenAI
                         # clients -- but never mask a "length" truncation.
                         if finish_reason in (None, "", "stop"):
@@ -302,6 +304,7 @@ class ClaudeAdapter(BaseAdapter):
                         cache_write_tokens=state.cache_creation_input_tokens,
                         cache_read_reported=state.cache_read_reported,
                         reasoning_tokens=thinking_tokens,
+                        completion_id=completion_id,
                     )
                     upstream_outcome = 200
                     yield done_sentinel()

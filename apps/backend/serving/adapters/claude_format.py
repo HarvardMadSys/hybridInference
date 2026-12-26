@@ -927,7 +927,11 @@ class ClaudeChatStreamState:
         finish_reason = self.finish_reason
         completed_tools = self.accumulator.get_completed(finish_reason)
         if completed_tools:
-            chunks.append(adapter.format_tool_chunk(completed_tools, adapter.config.id))
+            chunks.append(
+                adapter.format_tool_chunk(
+                    completed_tools, adapter.config.id, completion_id=completion_id
+                )
+            )
             # Do NOT override a "length" finish: a tool call truncated at
             # max_tokens must stay "length" so the client sees max_tokens
             # (truncated/unparseable arguments) rather than a spuriously
