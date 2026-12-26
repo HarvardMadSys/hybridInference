@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--contention-checks",
         action="store_true",
-        help="Run multi-worker shared-state contention, cross-PID overlap, and slot-release suite",
+        help="Run contention, cross-PID overlap and slot-release checks at the largest worker count",
     )
     p.add_argument("--skip-direct", action="store_true")
     p.add_argument("--skip-disconnect", action="store_true")
@@ -149,6 +150,8 @@ def parse_args_to_run_specs(argv: list[str] | None = None) -> tuple[list[RunSpec
         if len(workers_list) > 1 and args.output is not None:
             single_args = _replace_flag(single_args, "--output", str(args.output / f"w{w}"))
         spec, _ = _parse_single_run_spec(single_args)
+        if args.contention_checks and w != max(workers_list):
+            spec = replace(spec, data=replace(spec.data, contention_checks=False))
         specs.append(spec)
     return specs, bool(args.plan_only), bool(args.contention_checks)
 
@@ -447,7 +450,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         specs, plan_only, run_contention = parse_args_to_run_specs(argv)
         allocations = [validate_run_spec(s) for s in specs]
-        if run_contention and specs[-1].deployment.workers < 2:
+        top_spec = max(specs, key=lambda spec: spec.deployment.workers)
+        if run_contention and top_spec.deployment.workers < 2:
             raise ConfigError("--contention-checks requires --workers >= 2 with --topology ports")
         engine_plan = _inspect_engine_plan(specs[0])
     except ConfigError as exc:
@@ -507,7 +511,6 @@ def main(argv: list[str] | None = None) -> int:
             render_summary_markdown,
         )
 
-        top_spec = specs[-1]
         assert top_spec.observability.output_dir is not None
         out_root = (
             top_spec.observability.output_dir.parent

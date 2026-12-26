@@ -247,6 +247,25 @@ def test_multiworker_config_topology_and_cpu_plan_validation(tmp_path: Path) -> 
     assert specs[0].observability.output_dir == tmp_path / "sweep" / "w1"
     assert specs[1].observability.output_dir == tmp_path / "sweep" / "w2"
 
+    for sweep in ("1,2", "2,1", "2,3,1"):
+        args = [
+            "--scenario",
+            "streaming",
+            "--workers",
+            sweep,
+            "--topology",
+            "ports",
+            "--contention-checks",
+            "--plan-only",
+        ]
+        specs, _, requested = parse_args_to_run_specs(args)
+        assert requested and bench_cli_main(args) == 0
+        maximum = max(spec.deployment.workers for spec in specs)
+        for spec in specs:
+            expected = spec.deployment.workers == maximum
+            assert spec.data.contention_checks is expected
+            assert ("--contention-checks" in build_reproduce_command(spec)) is expected
+
     # Rejections: W>1 without ports, proxy, duplicate workers, --cases with W>1,
     # --contention-checks with W=1, insufficient gateway CPUs, SMT sibling collision.
     for argv, match in [
@@ -2945,7 +2964,31 @@ def test_review2_throughput_ports_acceptance_empty_telemetry_and_compare_boundar
     )
     assert rec_tp["verdict"]["valid"] is True
     assert rec_tp["verdict"]["target_pass"] is True
+    assert rec_tp["verdict"]["steady_queue_pass"] is True
     assert not any("target_worker_duration_s" in r for r in rec_tp["verdict"]["reasons"])
+
+    # The queue can grow through the measurement window even if all logs drain later.
+    rising = dict(raw_tp_ports)
+    rising["synchronized_queue_snapshots"] = [
+        (10.0, {"w0": 0}),
+        (30.0, {"w0": 20}),
+        (50.0, {"w0": 40}),
+    ]
+    reg = build_throughput_trial_record(
+        trial_id="rps1000-r2",
+        repeat_index=2,
+        raw_report=rising,
+        warmup_idle_rss_mb=180.0,
+        worker_pid=1001,
+        request_probe="detail",
+        check_mode="regression",
+        expected_workers=[t0["worker"]],
+        expected_accounting_mode="shared",
+        expected_config_version="v1",
+    )
+    assert reg["verdict"]["delivery_pass"] is True
+    assert reg["verdict"]["target_pass"] is None
+    assert reg["verdict"]["steady_queue_pass"] is False
 
     # 2. Full-path empty telemetry (all workers failed, combined_telemetry == {}) NEVER crashes through report writing!
     agg_empty = aggregate_worker_telemetry(
@@ -3079,6 +3122,7 @@ def test_review2_throughput_ports_acceptance_empty_telemetry_and_compare_boundar
                     "verdict": {
                         "valid": True,
                         "delivery_pass": dpass,
+                        "steady_queue_pass": True,
                         "accounted": True,
                         "target_pass": tpass,
                         "reasons": [] if dpass else ["breach"],
@@ -3222,7 +3266,7 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
             "completion_tokens": 1,
             "estimated": False,
             "has_content": False,
-            "spend_charged_days": ["2026-12-25"],
+            "spend_charged_days": [{"day": "2026-12-25", "requests": 1, "amount": "0.000017"}],
             "logged_day": "2026-12-25",
         },
         {
@@ -3239,7 +3283,7 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
             "completion_tokens": 1,
             "estimated": False,
             "has_content": False,
-            "spend_charged_days": ["2026-12-25"],
+            "spend_charged_days": [{"day": "2026-12-25", "requests": 1, "amount": "0.000017"}],
             "logged_day": "2026-12-25",
         },
     ]
@@ -3247,6 +3291,9 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
         {
             "bench_id": "r0",
             "status": 200,
+            "attempt_seq": 1,
+            "endpoint_alias": "primary",
+            "usage_reported": True,
             "outcome": "ok",
             "prompt_tokens": 16,
             "completion_tokens": 1,
@@ -3254,6 +3301,9 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
         {
             "bench_id": "r1",
             "status": 200,
+            "attempt_seq": 1,
+            "endpoint_alias": "primary",
+            "usage_reported": True,
             "outcome": "ok",
             "prompt_tokens": 16,
             "completion_tokens": 1,
@@ -3305,8 +3355,8 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
             "WorkerIndex": 1,
         },
     ]
-    t0 = _make_worker_telemetry(worker_id="w0", pid=2001)
-    t1 = _make_worker_telemetry(worker_id="w1", pid=2002)
+    t0 = _make_worker_telemetry(worker_id="w0", pid=2001, wall_sec=10.0)
+    t1 = _make_worker_telemetry(worker_id="w1", pid=2002, wall_sec=10.0)
     drain_w1_no_ledger = build_cluster_drain_state(
         expected_worker_ids=["w0", "w1"],
         window_telemetry_by_worker={"w0": t0, "w1": t1},
@@ -3380,10 +3430,10 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
     assert rec_all0["worker_coverage"]["idle_workers"] == ["w1"]
     assert rec_all0["worker_coverage"]["all_expected_active"] is False
     # Build unified streaming record -> skew has {"w0": 2, "w1": 0} and valid=False!
-    tr_idle = build_streaming_trial_record(
-        trial_id="c2-r1",
-        repeat_index=1,
-        load={
+    trial_args: dict[str, Any] = {
+        "trial_id": "c2-r1",
+        "repeat_index": 1,
+        "load": {
             "concurrency": 2,
             "avg_active_streams": 2.0,
             "peak_active_streams": 2,
@@ -3406,22 +3456,62 @@ def test_review2_worker_index_idle_coverage_per_pid_ledger_and_queue_clock_stick
                 "stream_read_errors": 0,
             },
         },
-        telemetry={},
-        rss={},
-        warmup_idle_rss_mb=None,
-        configured_window_s=10.0,
-        audit=rec_all0,
-        request_probe="detail",
-        workers_telemetry={"w0": t0, "w1": t1},
-        expected_workers=roster,
-        expected_accounting_mode="shared",
-        expected_config_version="v1",
-    )
+        "telemetry": {},
+        "rss": {},
+        "warmup_idle_rss_mb": None,
+        "configured_window_s": 10.0,
+        "workers_telemetry": {"w0": t0, "w1": t1},
+        "expected_workers": roster,
+        "expected_accounting_mode": "shared",
+        "expected_config_version": "v1",
+    }
+    tr_idle = build_streaming_trial_record(**trial_args, audit=rec_all0, request_probe="detail")
     assert tr_idle["cluster"]["worker_skew"]["per_worker_requests"] == {"w0": 2, "w1": 0}
     assert tr_idle["cluster"]["worker_skew"]["min"] == 0
     assert tr_idle["cluster"]["worker_skew"]["max"] == 2
     assert tr_idle["verdict"]["valid"] is False
     assert any("multi_worker_incomplete_coverage" in r for r in tr_idle["verdict"]["reasons"])
+
+    # A light probe has dispatch records but no per-request PID evidence.
+    light_samples, errors = merge_worker_probe_samples(
+        {
+            wid: dict(_mk_s(wid, pid, []), detail_enabled=False)
+            for wid, pid in (("w0", 2001), ("w1", 2002))
+        },
+        expected_workers=roster,
+        expected_accounting_mode="shared",
+    )
+    assert not errors
+    light = reconcile_trial(
+        requests=reqs_ok,
+        logs=logs,
+        samples=light_samples,
+        owners=owners,
+        before_counters={},
+        after_counters=after_c,
+        contract=contract,
+        request_probe="light",
+        upstream=upstream,
+        require_drain_evidence=False,
+        require_probe_evidence=True,
+    )
+    tr_light = build_streaming_trial_record(
+        **trial_args,
+        audit=light,
+        request_probe="light",
+        per_worker_load={"w0": 1, "w1": 1},
+    )
+    assert tr_light["verdict"]["valid"] is True, tr_light["verdict"]
+    assert tr_light["verdict"]["accounted"] is None
+    assert light["worker_coverage"]["all_expected_active"] is None
+    assert light["worker_coverage"]["idle_workers"] == []
+    assert tr_light["cluster"]["worker_skew"]["per_worker_requests"] == {"w0": None, "w1": None}
+
+    assert tr_light["verdict"]["steady_queue_pass"] is None
+    rising = build_streaming_trial_record(
+        **trial_args, audit=light, request_probe="light", queue_depth_samples=[0, 20, 40]
+    )
+    assert rising["verdict"]["steady_queue_pass"] is False
 
     # 4. Queue clock alignment: w0 at t=1s:10, t=2s:0 and w1 ONLY at t=2s:10 -> NEVER sums to 20!
     s0_q = {
@@ -3599,6 +3689,7 @@ def test_review3_compare_requires_three_passing_repeats_for_capacity_boundary(
                     "verdict": {
                         "valid": True,
                         "delivery_pass": dpass,
+                        "steady_queue_pass": True,
                         "accounted": True,
                         "target_pass": None,
                         "reasons": [] if dpass else ["breach"],
@@ -3654,6 +3745,24 @@ def test_review3_compare_requires_three_passing_repeats_for_capacity_boundary(
         0.9, rel=1e-4
     )
     assert cmp_3x["scaling"]["capacity_boundary_unavailable_reason"] is None
+
+    # Older bundles, rising queues and failed disconnect checks cannot certify capacity.
+    trial_path = c_3x / "trial.json"
+    original = trial_path.read_text()
+    for case in ("missing", "backlog", "disconnect"):
+        doc = json.loads(original)
+        verdict = doc["trials"][3]["verdict"]
+        if case == "missing":
+            verdict.pop("steady_queue_pass")
+        elif case == "backlog":
+            verdict["steady_queue_pass"] = False
+        else:
+            doc["verdict"]["disconnect_pass"] = False
+        trial_path.write_text(json.dumps(doc))
+        result = compare_runs(b_3x, c_3x, allow_diff={"workers"})["scaling"]
+        assert result["sustainable_capacity_scaling_efficiency"] is None, case
+        assert result["fixed_workload_throughput_ratio_by_key"]
+        assert case in result["capacity_boundary_unavailable_reason"]
 
 
 @pytest.mark.unit
@@ -4848,3 +4957,54 @@ def test_review3_missing_window_qsize_stays_none_and_snapshot_seq_must_advance()
         post_drain_snapshots_by_worker={"w0": t0_post_r2},
     )
     assert any("post_drain:reset_seq_changed_since_window:w0" in e for e in rseq_errs)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("workers", [1, 2])
+def test_ports_reconcile_late_mock_events_after_drain(
+    workers: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from benchmark.streaming import run
+
+    cluster = MagicMock()
+    cluster.workers = [MagicMock(worker_id=f"w{i}") for i in range(workers)]
+    cluster.samples_all.return_value = ({}, {}, None)
+    events = tmp_path / "events.json"
+    events.write_text('[{"seq":1}]')
+    records = tmp_path / "records.json"
+    records.write_text("[]")
+    drain = MagicMock(return_value=({}, {"active_streams": 0}, {}, 0.05, False, []))
+    monkeypatch.setattr(run, "_wait_backend_drain_cluster", drain)
+    monkeypatch.setattr(
+        run, "_snapshot_streaming_post_trial_async", AsyncMock(return_value=({}, [], 0))
+    )
+    monkeypatch.setattr(run, "merge_worker_probe_samples", lambda *a, **kw: ({}, []))
+    audit = MagicMock(return_value={})
+    monkeypatch.setattr(run, "reconcile_trial", audit)
+
+    def tail(url: str, **kwargs: Any) -> dict[str, Any]:
+        assert drain.called and url.endswith("/__mock__/events?after=1")
+        return {"events": [{"seq": 1}, {"seq": 2}, {"seq": 2}], "dropped_events": 3}
+
+    monkeypatch.setattr(run.harness, "_http_json", tail)
+    for previous in (1, 4):
+        run._finish_streaming_trial_audit_cluster(
+            db_handle=MagicMock(),
+            cluster=cluster,
+            mock_url="http://127.0.0.1:9998",
+            last_log_id=0,
+            before_counters={},
+            owners=[],
+            records_path=records,
+            mock_events_path=events,
+            contract=MagicMock(),
+            request_probe="detail",
+            window_tel_by_worker={},
+            expected_accounting_mode="shared",
+            mock_dropped_events=previous,
+        )
+        evidence = audit.call_args.kwargs
+        assert evidence["upstream"] == [{"seq": 1}, {"seq": 2}]
+        assert evidence["drain_state"]["mock_dropped_events"] == max(3, previous)

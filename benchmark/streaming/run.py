@@ -996,6 +996,39 @@ def _begin_streaming_trial_audit_cluster(
     return before, last_id
 
 
+def _post_drain_mock_events(
+    mock_events_path: Path, mock_url: str, mock_dropped_events: int | None
+) -> tuple[list[dict[str, Any]] | None, int | None]:
+    """Include attempts completed after the Go client stopped polling the mock."""
+    mock_events = (
+        json.loads(mock_events_path.read_text(encoding="utf-8"))
+        if mock_events_path.is_file()
+        else None
+    )
+    if isinstance(mock_events, list):
+        seen_seqs = {
+            int(ev["seq"])
+            for ev in mock_events
+            if isinstance(ev, dict)
+            and isinstance(ev.get("seq"), int)
+            and not isinstance(ev.get("seq"), bool)
+        }
+        last_seq = max(seen_seqs, default=0)
+        ev_resp = harness._http_json(f"{mock_url}/__mock__/events?after={last_seq}", timeout=10.0)
+        if isinstance(ev_resp, dict) and isinstance(ev_resp.get("events"), list):
+            for ev in ev_resp["events"]:
+                seq = ev.get("seq") if isinstance(ev, dict) else None
+                if isinstance(seq, int) and not isinstance(seq, bool):
+                    if seq in seen_seqs:
+                        continue
+                    seen_seqs.add(seq)
+                mock_events.append(ev)
+            dropped_after = ev_resp.get("dropped_events")
+            if isinstance(dropped_after, int) and not isinstance(dropped_after, bool):
+                mock_dropped_events = max(mock_dropped_events or 0, dropped_after)
+    return mock_events, mock_dropped_events
+
+
 def _finish_streaming_trial_audit_cluster(
     *,
     db_handle: DatabaseHandle,
@@ -1045,10 +1078,8 @@ def _finish_streaming_trial_audit_cluster(
     req_rows = (
         json.loads(records_path.read_text(encoding="utf-8")) if records_path.is_file() else None
     )
-    mock_events = (
-        json.loads(mock_events_path.read_text(encoding="utf-8"))
-        if mock_events_path.is_file()
-        else None
+    mock_events, mock_dropped_events = _post_drain_mock_events(
+        mock_events_path, mock_url, mock_dropped_events
     )
     drain_state = build_cluster_drain_state(
         expected_worker_ids=[w.worker_id for w in cluster.workers],
@@ -1241,32 +1272,9 @@ def _finish_streaming_trial_audit(
     req_rows = (
         json.loads(records_path.read_text(encoding="utf-8")) if records_path.is_file() else None
     )
-    mock_events = (
-        json.loads(mock_events_path.read_text(encoding="utf-8"))
-        if mock_events_path.is_file()
-        else None
+    mock_events, mock_dropped_events = _post_drain_mock_events(
+        mock_events_path, mock_url, mock_dropped_events
     )
-    if isinstance(mock_events, list):
-        seen_seqs = {
-            int(ev["seq"])
-            for ev in mock_events
-            if isinstance(ev, dict)
-            and isinstance(ev.get("seq"), int)
-            and not isinstance(ev.get("seq"), bool)
-        }
-        last_seq = max(seen_seqs, default=0)
-        ev_resp = harness._http_json(f"{mock_url}/__mock__/events?after={last_seq}", timeout=10.0)
-        if isinstance(ev_resp, dict) and isinstance(ev_resp.get("events"), list):
-            for ev in ev_resp["events"]:
-                seq = ev.get("seq") if isinstance(ev, dict) else None
-                if isinstance(seq, int) and not isinstance(seq, bool):
-                    if seq in seen_seqs:
-                        continue
-                    seen_seqs.add(seq)
-                mock_events.append(ev)
-            dropped_after = ev_resp.get("dropped_events")
-            if isinstance(dropped_after, int) and not isinstance(dropped_after, bool):
-                mock_dropped_events = max(mock_dropped_events or 0, dropped_after)
     drain_state = build_drain_state(
         window_telemetry=window_tel,
         post_drain_telemetry=post_tel,

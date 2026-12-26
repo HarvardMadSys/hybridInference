@@ -1381,6 +1381,15 @@ def reconcile_trial(
             and all(wid in active_workers for wid in expected_worker_ids),
         }
 
+        if request_probe in ("light", None):
+            # Dispatch and occasional busy/cancel samples do not count all executions.
+            for ev in per_worker_evidence.values():
+                ev["handled_requests"] = None
+            worker_coverage["unknown_workers"] = idle_workers
+            worker_coverage["idle_workers"] = []
+            if idle_workers:
+                worker_coverage["all_expected_active"] = None
+
     # Compare account / key / project counter deltas.
     collapsed_deltas, neg_buckets = _counter_summary_by_kind(
         before_map, after_map, bucketed=bucketed

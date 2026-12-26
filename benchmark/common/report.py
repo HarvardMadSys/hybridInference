@@ -701,13 +701,13 @@ def _evaluate_streaming_verdict(
             accounted = None
 
     target_pass: bool | None = None
+    has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
+        log_q_raw,
+        queue_depth_samples,
+        window_s=eff_dur,
+        request_probe=request_probe,
+    )
     if check_mode == "acceptance":
-        has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
-            log_q_raw,
-            queue_depth_samples,
-            window_s=eff_dur,
-            request_probe=request_probe,
-        )
         exact_active_ok = (
             (active_ns_raw >= 1000 * measured_ns_raw)
             if has_exact_active_ns
@@ -769,6 +769,7 @@ def _evaluate_streaming_verdict(
         "delivery_pass": delivery_pass,
         "accounted": accounted,
         "target_pass": target_pass,
+        "steady_queue_pass": backlog_ok if has_backlog_evidence else None,
         "legacy_pass": legacy_pass,
         "reasons": reasons,
     }
@@ -902,6 +903,10 @@ def _build_worker_entries_and_cluster(
         actual_cnt: int | None = None
         if isinstance(audit_per_worker, dict) and isinstance(audit_per_worker.get(wid), dict):
             ev = audit_per_worker[wid]
+            # Explicitly unknown execution cannot be inferred from scheduled dispatches.
+            if "handled_requests" in ev and ev["handled_requests"] is None:
+                load_counts[wid] = None
+                continue
             raw_handled = ev.get("handled_requests")
             if isinstance(raw_handled, int) and not isinstance(raw_handled, bool):
                 actual_cnt = raw_handled
@@ -1552,13 +1557,13 @@ def build_throughput_trial_record(
                 if isinstance(q_val, int) and not isinstance(q_val, bool):
                     tp_queue_samples.append(q_val)
     target_pass: bool | None = None
+    has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
+        log_q_raw,
+        tp_queue_samples,
+        window_s=go_win_s or seconds,
+        request_probe=request_probe,
+    )
     if check_mode == "acceptance":
-        has_backlog_evidence, backlog_ok, backlog_reasons = _evaluate_steady_queue_backlog(
-            log_q_raw,
-            tp_queue_samples,
-            window_s=go_win_s or seconds,
-            request_probe=request_probe,
-        )
         exact_rps_ok = (
             (completed_in_win * 1_000_000 >= 1000 * go_win_us_raw)
             if has_exact_rps_counts
@@ -1679,6 +1684,7 @@ def build_throughput_trial_record(
             "valid": valid,
             "delivery_pass": delivery_pass,
             "accounted": accounted,
+            "steady_queue_pass": backlog_ok if has_backlog_evidence else None,
             "target_pass": target_pass,
             "legacy_pass": legacy_pass_val,
             "reasons": reasons,

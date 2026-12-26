@@ -125,6 +125,13 @@ make bench ARGS="--scenario throughput --workers 1,2 --topology ports --accounti
 uv run python -m benchmark.common.contention --workers 2 --accounting shared --output "$out/contention.json"
 ```
 
+- For a worker sweep, `--contention-checks` applies only to the largest worker
+  count, independent of order. Only that run's reproduction command includes it.
+  With the light probe, dispatch counts remain available, but per-worker
+  execution counts are unknown.
+- Scaling comparisons require bounded queue evidence during the measurement
+  window. A missing or failing `steady_queue_pass` or a failed disconnect check
+  limits the comparison to fixed workloads.
 - **Per-worker identity & control plane**: Every worker process carries a unique
   `worker_id`, real OS `pid`, `generation`, `config_version`, and live
   `accounting_mode` reported by `/__bench__/telemetry`, `/__bench__/begin`,

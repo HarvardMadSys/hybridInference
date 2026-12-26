@@ -322,6 +322,8 @@ def compare_runs(
                 return None, "unaccounted_run"
             if v_doc.get("contention_pass") is False:
                 return None, "contention_failed"
+            if v_doc.get("disconnect_pass") is False:
+                return None, "disconnect_failed"
             trials_list = trials_doc.get("trials") or []
             rungs: dict[float, list[dict[str, Any]]] = {}
             for t_obj in trials_list:
@@ -351,6 +353,13 @@ def compare_runs(
                         continue
                     if tv.get("contention_pass") is False:
                         return None, "contention_failed"
+                    # Successful drain does not prove the queue kept up during the window.
+                    if tv.get("steady_queue_pass") is not True:
+                        return None, (
+                            "steady_queue_backlog"
+                            if tv.get("steady_queue_pass") is False
+                            else "missing_steady_queue_evidence"
+                        )
                     trial_passed = (
                         tv.get("delivery_pass") is True
                         and tv.get("accounted") is True
