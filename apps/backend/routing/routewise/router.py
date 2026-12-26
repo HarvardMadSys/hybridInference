@@ -53,6 +53,7 @@ from routing.backends import LeafBackend
 from routing.dispatch import DispatchMismatchError, binding_for_adapter, execution_adapter
 from routing.endpoint_health import EndpointHealthRegistry, is_client_error_status
 from routing.endpoints import endpoint_id_for_adapter
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import (
     ROUTE_REFUSAL_CIRCUIT_OPEN,
@@ -598,6 +599,7 @@ class RouteWiseRouter:
         *,
         dispatch_gate: Any | None = None,
         quota_fetcher_resolver: QuotaFetcherResolver | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: RouteWiseRuntimeState | None = None,
         stage_runtime_state: bool = False,
     ) -> None:
@@ -606,6 +608,7 @@ class RouteWiseRouter:
         )
         self._dispatch_gate = dispatch_gate
         self._quota_fetcher_resolver = quota_fetcher_resolver
+        self._task_tracker = task_tracker
         self._staged_runtime_state = bool(stage_runtime_state)
         self._staged_concurrency_limits: dict[str, int] = {}
         self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
@@ -3188,6 +3191,7 @@ class RouteWiseRouter:
                             primary_release_handoff=reservation.hand_off,
                             backup_after_primary_failure=_primary_failure_starts_backup,
                             fork_bundle_lease=fork_bundle_lease,
+                            task_tracker=self._task_tracker,
                         )
                     return decision
                 except BaseException:

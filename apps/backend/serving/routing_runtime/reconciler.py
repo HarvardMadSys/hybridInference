@@ -10,12 +10,14 @@ from types import MappingProxyType
 from typing import Any
 
 from routing.dependencies import RouterBuildDependencies
+from routing.observability import noop_task_tracker
 from routing.routers import FixedRouter, ManagedRouter
 from serving.adapters import dynamic_keys, provider_registry
 from serving.admin.provider_quotas import resolve_serving_quota_fetcher
 from serving.config import app_config, nimbus_routes, revisions
 from serving.config.offload_routes import offload_route_setting_key
 from serving.config.settings import VALID_ROLES
+from serving.observability import detached_tasks
 from serving.servers.registry import _make_adapter
 from serving.servers.routewise_compat import routewise_router_for
 from serving.utils.logging import get_logger
@@ -114,12 +116,18 @@ class RoutingReconciler:
         if registry is not None and getattr(registry, "_dependencies", None) is not None:
             deps = registry._dependencies
             if getattr(deps, "dispatch_gate", None) is not self.security_gate:
+                task_tracker = (
+                    deps.task_tracker
+                    if deps.task_tracker is not noop_task_tracker
+                    else detached_tasks.track
+                )
                 registry._dependencies = RouterBuildDependencies(
                     health_registry=deps.health_registry,
                     dispatch_gate=self.security_gate,
                     quota_fetcher_resolver=(
                         deps.quota_fetcher_resolver or resolve_serving_quota_fetcher
                     ),
+                    task_tracker=task_tracker,
                 )
         self._catalog_seeds: dict[str, CatalogModelSeed] = {}
         self._alias_to_catalog: dict[str, str] = {}

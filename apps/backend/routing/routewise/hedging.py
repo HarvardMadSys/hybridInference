@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 from llm_routewise.core import CheckpointBackupDispatch, CheckpointBackupSelector
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.routers import drop_tracebacks
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
@@ -24,7 +25,6 @@ from routing.streaming import (
 from routing.telemetry import failed_attempt, routing_chunk
 from serving.adapters import dispatch_watch
 from serving.adapters.base import BaseAdapter
-from serving.observability import detached_tasks
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -100,6 +100,7 @@ class HedgedAdapter(BaseAdapter):
         primary_release_handoff: Callable[[], Callable[[], None]] | None = None,
         backup_after_primary_failure: Callable[[BaseException], bool] | None = None,
         fork_bundle_lease: Callable[[], Any] | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
     ) -> None:
         if event_sink is None:
             raise TypeError("event_sink is required")
@@ -128,6 +129,7 @@ class HedgedAdapter(BaseAdapter):
         self.primary_release_handoff = primary_release_handoff
         self.backup_after_primary_failure = backup_after_primary_failure
         self._fork_bundle_lease = fork_bundle_lease
+        self._task_tracker = task_tracker
         self._primary_released = False
         self._stream_primary_cleanup_task: asyncio.Task[None] | None = None
         self.checkpoint_backup_selector = checkpoint_backup_selector
@@ -248,6 +250,12 @@ class HedgedAdapter(BaseAdapter):
         if release is not None:
             release()
 
+    async def _close_generator(self, gen: AsyncGenerator[Any, None]) -> None:
+        if self._task_tracker is noop_task_tracker:
+            await _safe_aclose(gen)
+        else:
+            await _safe_aclose(gen, task_tracker=self._task_tracker)
+
     def _schedule_stream_primary_cleanup(
         self,
         primary_gen: AsyncGenerator[str, None],
@@ -296,7 +304,7 @@ class HedgedAdapter(BaseAdapter):
                     await _safe_await_task(primary_next_task)
                     if primary_next_task is not None and not primary_next_task.done():
                         _cancel_task(primary_next_task)
-                    await _safe_aclose(primary_gen)
+                    await self._close_generator(primary_gen)
             finally:
                 _release_primary_once()
 
@@ -314,7 +322,7 @@ class HedgedAdapter(BaseAdapter):
             bind_task = getattr(bundle_lease, "bind_task", None)
             if callable(bind_task):
                 bind_task(task, replace=True)
-        detached_tasks.track(task, name="hedge_cleanup")
+        self._task_tracker(task, name="hedge_cleanup")
         self._stream_primary_cleanup_task = task
 
         def _on_primary_cleanup_done(done_task: asyncio.Task[Any]) -> None:
@@ -338,7 +346,7 @@ class HedgedAdapter(BaseAdapter):
                 bind_task = getattr(bundle_lease, "bind_task", None)
                 if callable(bind_task):
                     bind_task(fallback, replace=True)
-            detached_tasks.track(fallback, name="hedge_cleanup")
+            self._task_tracker(fallback, name="hedge_cleanup")
             self._stream_primary_cleanup_task = fallback
 
             def _on_primary_fallback_done(fb_task: asyncio.Task[Any]) -> None:
@@ -386,7 +394,7 @@ class HedgedAdapter(BaseAdapter):
             if next_task is not None and not next_task.done():
                 _cancel_task(next_task)
             if close_generator and gen_to_close is not None:
-                await _safe_aclose(gen_to_close)
+                await self._close_generator(gen_to_close)
         finally:
             self._stream_backup_released = True
             self._finish_backup(dispatch)
@@ -459,7 +467,7 @@ class HedgedAdapter(BaseAdapter):
             bind_task = getattr(bundle_lease, "bind_task", None)
             if callable(bind_task):
                 bind_task(task, replace=True)
-        detached_tasks.track(task, name="hedge_cleanup")
+        self._task_tracker(task, name="hedge_cleanup")
         self._stream_backup_cleanup_task = task
 
         def _on_backup_cleanup_done(done_task: asyncio.Task[Any]) -> None:
@@ -483,7 +491,7 @@ class HedgedAdapter(BaseAdapter):
                 bind_task = getattr(bundle_lease, "bind_task", None)
                 if callable(bind_task):
                     bind_task(fallback, replace=True)
-            detached_tasks.track(fallback, name="hedge_cleanup")
+            self._task_tracker(fallback, name="hedge_cleanup")
             self._stream_backup_cleanup_task = fallback
 
             def _on_backup_fallback_done(fb_task: asyncio.Task[Any]) -> None:
@@ -727,7 +735,7 @@ class HedgedAdapter(BaseAdapter):
                         continue
                     if gen is not None and id(gen) not in seen:
                         seen.add(id(gen))
-                        await _safe_aclose(gen)
+                        await self._close_generator(gen)
             finally:
                 # A caller cancellation while closing an earlier generator must
                 # not strand the backup reservation behind this cleanup loop.
@@ -1104,7 +1112,11 @@ def _consume_task_result(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
-async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
+async def _safe_aclose(
+    gen: AsyncGenerator[Any, None],
+    *,
+    task_tracker: TaskTracker = noop_task_tracker,
+) -> None:
     """Close a losing async generator without masking caller cancellation.
 
     A generator may raise ``CancelledError`` from its own cleanup even when
@@ -1112,7 +1124,7 @@ async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
     must not abort the winning stream.  A cancellation delivered to this
     task, however, remains observable to the caller.
     """
-    close_task = detached_tasks.track(asyncio.ensure_future(gen.aclose()), name="hedge_cleanup")
+    close_task = task_tracker(asyncio.ensure_future(gen.aclose()), name="hedge_cleanup")
     try:
         await asyncio.shield(close_task)
     except asyncio.CancelledError:

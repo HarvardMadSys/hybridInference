@@ -34,6 +34,7 @@ from routing.backends import CloudBackend, FixedCloudBackend, LocalBackend, Rout
 from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.pool_attempts import (
     AttemptLedger,
@@ -395,12 +396,14 @@ class NimbusRouter:
         health_registry: Any = None,
         dispatch_gate: Any = None,
         quota_fetcher_resolver: QuotaFetcherResolver | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: Any = None,
         stage_runtime_state: bool = False,
     ) -> None:
         self._health_registry = health_registry
         self._dispatch_gate = dispatch_gate
         self._quota_fetcher_resolver = quota_fetcher_resolver
+        self._task_tracker = task_tracker
         self._runtime_state = runtime_state
         self._stage_runtime_state = bool(stage_runtime_state)
         self._params = params
@@ -517,6 +520,7 @@ class NimbusRouter:
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
                 quota_fetcher_resolver=self._quota_fetcher_resolver,
+                task_tracker=self._task_tracker,
             )
             if self._health_registry is not None
             else None
@@ -534,6 +538,7 @@ class NimbusRouter:
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
                 quota_fetcher_resolver=self._quota_fetcher_resolver,
+                task_tracker=self._task_tracker,
                 runtime_state=self._runtime_state,
                 stage_runtime_state=self._stage_runtime_state,
             )
@@ -551,6 +556,11 @@ class NimbusRouter:
                 router._quota_fetcher_resolver = self._quota_fetcher_resolver
                 if getattr(router.quota_snapshots, "_resolver", None) is None:
                     router.quota_snapshots._resolver = self._quota_fetcher_resolver
+            if (
+                self._task_tracker is not noop_task_tracker
+                and getattr(router, "_task_tracker", noop_task_tracker) is noop_task_tracker
+            ):
+                router._task_tracker = self._task_tracker
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,

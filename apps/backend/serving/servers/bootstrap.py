@@ -53,9 +53,10 @@ from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.extensions import load_backend_extensions
 from serving.http import AsyncHTTPClient
-from serving.observability import alert_runtime
+from serving.observability import alert_runtime, detached_tasks
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
+from serving.observability.routing_sink import ServingHealthAlertSink
 from serving.servers.routewise_compat import (
     ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
@@ -1235,7 +1236,10 @@ async def initialize() -> AppServices:
         fence_secret=_alert_history_fence_secret(),
     )
 
-    endpoint_health_registry = EndpointHealthRegistry()
+    endpoint_health_registry = EndpointHealthRegistry(
+        alert_sink=ServingHealthAlertSink(),
+        task_tracker=detached_tasks.track,
+    )
     from serving.routing_runtime.bundle import LiveRoutingTable
     from serving.routing_runtime.fence import RoutingSecurityGate
     from serving.routing_runtime.reconciler import RoutingReconciler
@@ -1246,6 +1250,7 @@ async def initialize() -> AppServices:
         health_registry=endpoint_health_registry,
         dispatch_gate=security_gate,
         quota_fetcher_resolver=resolve_serving_quota_fetcher,
+        task_tracker=detached_tasks.track,
     )
     router = FixedRouter(
         health_registry=endpoint_health_registry,

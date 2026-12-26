@@ -14,6 +14,12 @@ from typing import Any
 import aiohttp
 
 from routing.engine_wait import EngineWaitExpired
+from routing.observability import (
+    EndpointHealthAlertSink,
+    NullHealthAlertSink,
+    TaskTracker,
+    noop_task_tracker,
+)
 from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamSaturated
@@ -24,10 +30,6 @@ from serving.exceptions import (
     UpstreamStreamIdleError,
     operator_safe_error,
 )
-from serving.observability import detached_tasks
-from serving.observability.alert_history import hooks as alert_history
-from serving.observability.alerts import AlertSeverity, alert_on_transition, interrupt_settle
-from serving.observability.state_alert_policy import circuit_open_policy
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -502,7 +504,7 @@ def _detail_str(s: str | None, *, limit: int = 500) -> str | None:
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
-def _fire_and_forget(coro: Any) -> bool:
+def _fire_and_forget(coro: Any, *, task_tracker: TaskTracker = noop_task_tracker) -> bool:
     """Schedule an alert delivery without holding up the failing request.
 
     Keeps a strong reference for the task's lifetime (asyncio holds only weak
@@ -528,7 +530,7 @@ def _fire_and_forget(coro: Any) -> bool:
     task = loop.create_task(coro)
     _ALERT_TASKS.add(task)
     task.add_done_callback(_ALERT_TASKS.discard)
-    detached_tasks.track(task, name="alert_send")
+    task_tracker(task, name="alert_send")
     return True
 
 
@@ -691,8 +693,16 @@ class _CircuitBreaker:
         cooldown_seconds: float | None = None,
         min_availability: float | None = None,
         caller_window_seconds: float | None = None,
+        alert_sink: EndpointHealthAlertSink | None = None,
+        task_tracker: TaskTracker | None = None,
     ) -> None:
         self.provider = provider
+        self._alert_sink: EndpointHealthAlertSink = (
+            alert_sink if alert_sink is not None else NullHealthAlertSink()
+        )
+        self._task_tracker: TaskTracker = (
+            task_tracker if task_tracker is not None else noop_task_tracker
+        )
         self.state = _CircuitState.CLOSED
         self.failure_threshold = int(
             config_value(
@@ -1042,19 +1052,18 @@ class _CircuitBreaker:
                 # must not start a settle on an open circuit. The same fence is
                 # asked again when the settle is confirmed and when its card is
                 # sent.
-                policy = circuit_open_policy()
+                policy = self._alert_sink.circuit_policy()
                 _fire_and_forget(
-                    alert_on_transition(
+                    self._alert_sink.report_transition(
                         key=f"circuit_open:{self.provider}",
                         breached=False,
-                        severity=AlertSeverity.ERROR,
                         title="Provider circuit opened",
                         context=dict,
                         cooldown_sec=policy.cooldown_sec,
-                        kind="state",
                         settle_sec=policy.settle_sec,
                         fence=self._is_closed,
-                    )
+                    ),
+                    task_tracker=self._task_tracker,
                 )
 
     def _is_closed(self) -> bool:
@@ -1156,11 +1165,11 @@ class _CircuitBreaker:
             # The circuit reopened, so a close still settling from its last
             # recovery is not a recovery after all. Reported here, before any
             # gate below can hold the page back: a held-back trip never reaches
-            # ``alert_on_transition``, and the settle timer would otherwise post
+            # ``report_transition``, and the settle timer would otherwise post
             # "Recovered" while the circuit is open again. A close whose own
             # report has not run yet is not settling, so this cannot cancel it;
             # that report's fence (``_is_closed``) refuses it instead.
-            interrupt_settle(f"circuit_open:{self.provider}")
+            self._alert_sink.interrupt_settle(f"circuit_open:{self.provider}")
 
             # A subscription usage-limit outage re-trips on every half-open probe
             # until the provider's window resets. Fire one alert per outage and
@@ -1210,7 +1219,7 @@ class _CircuitBreaker:
             # mute an unrelated outage on the same endpoint for up to the floor —
             # the same trade the ``max()`` re-arm below already makes, and bounded
             # the same way, because the stamp only advances once per floor.
-            policy = circuit_open_policy()
+            policy = self._alert_sink.circuit_policy()
             paging_off = not policy.page_on_usage_limit and (
                 usage_limit is not None or plan_limit_recent
             )
@@ -1273,12 +1282,10 @@ class _CircuitBreaker:
                 )
                 # The trip is still a fact for alert history, held back here
                 # before it could reach the alert path.
-                alert_history.external_decision(
+                self._alert_sink.record_suppressed(
                     f"circuit_open:{self.provider}",
                     reason="policy_disabled" if alerting_off or paging_off else "rate_limited",
-                    severity=AlertSeverity.ERROR,
                     title="Provider circuit opened",
-                    kind="state",
                     context={
                         "provider": self.provider,
                         "consecutive_failures": self.consecutive_failures,
@@ -1347,7 +1354,8 @@ class _CircuitBreaker:
             # running loop (sync caller / test) the unscheduled coroutine is closed
             # rather than surfacing later as a never-awaited RuntimeWarning.
             scheduled = _fire_and_forget(
-                self._send_circuit_alert(context, suppress_epoch, generation)
+                self._send_circuit_alert(context, suppress_epoch, generation),
+                task_tracker=self._task_tracker,
             )
             # Nothing was scheduled, so release the in-flight guard we
             # optimistically set — unless a newer generation already claimed it.
@@ -1378,14 +1386,12 @@ class _CircuitBreaker:
             # Route the breach through the transition tracker so the incident
             # opens (and later closes via on_success's breached=False) on the
             # control plane; its return is whether a page was actually sent.
-            delivered = await alert_on_transition(
+            delivered = await self._alert_sink.report_transition(
                 key=f"circuit_open:{self.provider}",
                 breached=True,
-                severity=AlertSeverity.ERROR,
                 title="Provider circuit opened",
                 context=lambda: context,
-                cooldown_sec=circuit_open_policy().cooldown_sec,
-                kind="state",
+                cooldown_sec=self._alert_sink.circuit_policy().cooldown_sec,
             )
         finally:
             if suppress_epoch is not None:
@@ -1421,7 +1427,18 @@ class _CircuitBreaker:
 class EndpointHealthRegistry:
     """Own passive health and circuit state for endpoint identifiers."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        alert_sink: EndpointHealthAlertSink | None = None,
+        task_tracker: TaskTracker | None = None,
+    ) -> None:
+        self._alert_sink: EndpointHealthAlertSink = (
+            alert_sink if alert_sink is not None else NullHealthAlertSink()
+        )
+        self._task_tracker: TaskTracker = (
+            task_tracker if task_tracker is not None else noop_task_tracker
+        )
         self._health: dict[str, _ProviderHealth] = {}
         self._circuits: dict[str, _CircuitBreaker] = {}
         # Monotonic instant each endpoint last had an upstream-auth page
@@ -1440,7 +1457,11 @@ class EndpointHealthRegistry:
     def _ensure_circuit_locked(self, endpoint_id: str) -> _CircuitBreaker:
         circuit = self._circuits.get(endpoint_id)
         if circuit is None:
-            circuit = self._circuits[endpoint_id] = _CircuitBreaker(endpoint_id)
+            circuit = self._circuits[endpoint_id] = _CircuitBreaker(
+                endpoint_id,
+                alert_sink=self._alert_sink,
+                task_tracker=self._task_tracker,
+            )
         return circuit
 
     def allow_request(self, endpoint_id: str) -> bool:
@@ -1691,12 +1712,10 @@ class EndpointHealthRegistry:
             if not throttled:
                 self._auth_alert_at[endpoint_id] = now
         if throttled:
-            alert_history.external_decision(
+            self._alert_sink.record_suppressed(
                 _auth_alert_key(endpoint_id),
                 reason="rate_limited",
-                severity=AlertSeverity.ERROR,
                 title=_AUTH_ALERT_TITLE,
-                kind="state",
                 context={"endpoint_id": endpoint_id, "status": status},
             )
             return
@@ -1710,15 +1729,14 @@ class EndpointHealthRegistry:
         if detail:
             context["upstream_error"] = detail
         _fire_and_forget(
-            alert_on_transition(
+            self._alert_sink.report_transition(
                 key=_auth_alert_key(endpoint_id),
                 breached=True,
-                severity=AlertSeverity.ERROR,
                 title=_AUTH_ALERT_TITLE,
                 context=lambda: context,
                 cooldown_sec=_AUTH_ALERT_COOLDOWN_SEC,
-                kind="state",
-            )
+            ),
+            task_tracker=self._task_tracker,
         )
 
     def _resolve_auth_misconfig(self, endpoint_id: str) -> None:
@@ -1750,17 +1768,16 @@ class EndpointHealthRegistry:
             },
         )
         _fire_and_forget(
-            alert_on_transition(
+            self._alert_sink.report_transition(
                 key=_auth_alert_key(endpoint_id),
                 breached=False,
-                severity=AlertSeverity.ERROR,
                 title=_AUTH_ALERT_TITLE,
                 # Never called: ``alert_on_transition`` builds its own context
                 # for a resolution, so this only has to be a valid callable.
                 context=lambda: {},
                 cooldown_sec=_AUTH_ALERT_COOLDOWN_SEC,
-                kind="state",
-            )
+            ),
+            task_tracker=self._task_tracker,
         )
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
