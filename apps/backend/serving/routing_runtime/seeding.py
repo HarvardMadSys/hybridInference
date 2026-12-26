@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
@@ -71,6 +71,9 @@ class CatalogModelSeed:
     configured_strategy: str
     router_params: Mapping[str, Any]
     routes: tuple[CatalogRouteSeed, ...]
+    _cached_baseline_view: Any = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
