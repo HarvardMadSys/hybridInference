@@ -377,6 +377,9 @@ class PublishedModelBundle:
         self._drained = False
         self._on_drained: Any | None = None
         self._on_lease_zero: Callable[[PublishedModelBundle], None] | None = None
+        self._redacted_configs_by_adapter_id: dict[int, Any] = {}
+        self._cached_projected_view: tuple[Any, Any] | None = None
+        self._cached_embedding_configs: tuple[Any, ...] | None = None
 
     def set_lease_zero_callback(
         self, callback: Callable[[PublishedModelBundle], None] | None
