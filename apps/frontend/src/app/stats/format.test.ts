@@ -219,4 +219,32 @@ describe('cached Intl formatters', () => {
       buildDisplay.mockRestore();
     }
   });
+
+  it('bounds DisplayNames cache with LRU eviction for data-driven language codes', () => {
+    const DisplayNames = Intl.DisplayNames;
+    function constructDisplay(locales: Intl.LocalesArgument, options: Intl.DisplayNamesOptions) {
+      return new DisplayNames(locales, options);
+    }
+    const buildDisplay = vi.spyOn(Intl, 'DisplayNames').mockImplementation(constructDisplay);
+
+    try {
+      // Seed a cold code and a hot code, then flood >64 distinct invalid/custom codes
+      // so the cold entry is evicted while 'en' stays cached.
+      languageName('cold_tag_0!', 'en');
+      languageName('en', 'en');
+      for (let i = 0; i < 80; i++) {
+        if (i === 40) languageName('en', 'en');
+        languageName(`invalid_lang_${i}!`, 'en');
+      }
+      const callsBeforeRecheck = buildDisplay.mock.calls.length;
+      // 'en' remained hot in the 64-entry LRU cache.
+      expect(languageName('en', 'en').native).toBeNull();
+      expect(buildDisplay).toHaveBeenCalledTimes(callsBeforeRecheck);
+      // 'cold_tag_0!' was evicted and must re-attempt Intl.DisplayNames construction.
+      expect(languageName('cold_tag_0!', 'en')).toEqual({ name: 'cold_tag_0!', native: null });
+      expect(buildDisplay).toHaveBeenCalledTimes(callsBeforeRecheck + 1);
+    } finally {
+      buildDisplay.mockRestore();
+    }
+  });
 });

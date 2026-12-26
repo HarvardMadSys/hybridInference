@@ -51,8 +51,63 @@ const DATE_OPTION_KEYS: ReadonlyArray<keyof Intl.DateTimeFormatOptions> = [
   'timeStyle',
 ];
 
-const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+const MAX_CACHE_ENTRIES = 64;
+
+const explicitDateFormatters = new Map<string, Intl.DateTimeFormat>();
+const localDateFormatters = new Map<
+  string,
+  { formatter: Intl.DateTimeFormat; sampleDate: Date; sampleOffset: number }
+>();
 const numberFormatters = new Map<string, Intl.NumberFormat>();
+
+// Module-level reference dates spanning winter, summer, and historical DST so
+// host timezone switches invalidate cached local-timezone formatters without
+// per-call Date allocations.
+const JAN_PROBE = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+const JUL_PROBE = new Date(Date.UTC(2026, 6, 15, 12, 0, 0));
+const HIST_PROBE = new Date(Date.UTC(1975, 6, 15, 12, 0, 0));
+let cachedEnvTz = '';
+let cachedJanOffset = Number.NaN;
+let cachedJulOffset = Number.NaN;
+let cachedHistOffset = Number.NaN;
+
+function getCached<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCached<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
+function syncHostTimeZone(): void {
+  const envTz = typeof process !== 'undefined' ? (process.env?.TZ ?? '') : '';
+  const janOffset = JAN_PROBE.getTimezoneOffset();
+  const julOffset = JUL_PROBE.getTimezoneOffset();
+  const histOffset = HIST_PROBE.getTimezoneOffset();
+  if (
+    envTz !== cachedEnvTz ||
+    janOffset !== cachedJanOffset ||
+    julOffset !== cachedJulOffset ||
+    histOffset !== cachedHistOffset
+  ) {
+    localDateFormatters.clear();
+    cachedEnvTz = envTz;
+    cachedJanOffset = janOffset;
+    cachedJulOffset = julOffset;
+    cachedHistOffset = histOffset;
+  }
+}
 
 function hasAnyDefinedKey(
   options: Intl.DateTimeFormatOptions | undefined,
@@ -62,39 +117,67 @@ function hasAnyDefinedKey(
   return keys.some((key) => options[key] !== undefined);
 }
 
-function getDateFormatter(
+function resolveDateOptions(
+  mode: 'dateTime' | 'date',
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormatOptions {
+  if (mode === 'dateTime') {
+    return hasAnyDefinedKey(options, DATE_TIME_OPTION_KEYS)
+      ? options
+      : { ...options, ...DEFAULT_DATE_TIME_OPTIONS };
+  }
+  if (options.timeStyle !== undefined) {
+    throw new TypeError("Invalid option 'timeStyle' for date-only formatting");
+  }
+  return hasAnyDefinedKey(options, DATE_OPTION_KEYS)
+    ? options
+    : { ...options, ...DEFAULT_DATE_OPTIONS };
+}
+
+function getExplicitDateFormatter(
   mode: 'dateTime' | 'date',
   locale: string,
-  options?: Intl.DateTimeFormatOptions,
+  options: Intl.DateTimeFormatOptions,
 ): Intl.DateTimeFormat {
-  let effective = options;
-  if (mode === 'dateTime') {
-    if (!hasAnyDefinedKey(options, DATE_TIME_OPTION_KEYS)) {
-      effective = { ...options, ...DEFAULT_DATE_TIME_OPTIONS };
-    }
-  } else {
-    if (options?.timeStyle !== undefined) {
-      throw new TypeError("Invalid option 'timeStyle' for date-only formatting");
-    }
-    if (!hasAnyDefinedKey(options, DATE_OPTION_KEYS)) {
-      effective = { ...options, ...DEFAULT_DATE_OPTIONS };
-    }
-  }
-  const key = `${mode} ${locale} ${effective ? JSON.stringify(effective) : ''}`;
-  let formatter = dateFormatters.get(key);
+  const effective = resolveDateOptions(mode, options);
+  const key = `${mode} ${locale} ${JSON.stringify(effective)}`;
+  let formatter = getCached(explicitDateFormatters, key);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat(locale, effective);
-    dateFormatters.set(key, formatter);
+    setCached(explicitDateFormatters, key, formatter);
   }
   return formatter;
 }
 
-function getNumberFormatter(locale: string, options?: Intl.NumberFormatOptions): Intl.NumberFormat {
-  const key = `${locale} ${options ? JSON.stringify(options) : ''}`;
-  let formatter = numberFormatters.get(key);
+function getLocalDateFormatter(
+  mode: 'dateTime' | 'date',
+  locale: string,
+  parsed: Date,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  syncHostTimeZone();
+  const effective = resolveDateOptions(mode, options);
+  const offset = parsed.getTimezoneOffset();
+  const key = `${mode} ${locale} ${offset} ${JSON.stringify(effective)}`;
+  const hit = getCached(localDateFormatters, key);
+  if (hit && hit.sampleDate.getTimezoneOffset() === hit.sampleOffset) {
+    return hit.formatter;
+  }
+  const formatter = new Intl.DateTimeFormat(locale, effective);
+  setCached(localDateFormatters, key, {
+    formatter,
+    sampleDate: new Date(parsed.getTime()),
+    sampleOffset: offset,
+  });
+  return formatter;
+}
+
+function getNumberFormatter(locale: string, options: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const key = `${locale} ${JSON.stringify(options)}`;
+  let formatter = getCached(numberFormatters, key);
   if (!formatter) {
     formatter = new Intl.NumberFormat(locale, options);
-    numberFormatters.set(key, formatter);
+    setCached(numberFormatters, key, formatter);
   }
   return formatter;
 }
@@ -107,7 +190,20 @@ function formatDateValue(
 ): string {
   const parsed = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(parsed.getTime())) return 'Invalid Date';
-  return getDateFormatter(mode, locale, options).format(parsed);
+  // Default formatting (no options) already uses the engine's native fast path
+  // and always tracks host timezone changes.
+  if (options === undefined) {
+    return mode === 'dateTime' ? parsed.toLocaleString(locale) : parsed.toLocaleDateString(locale);
+  }
+  if (options.timeZone !== undefined) {
+    return getExplicitDateFormatter(mode, locale, options).format(parsed);
+  }
+  if (options.timeZoneName !== undefined) {
+    return mode === 'dateTime'
+      ? parsed.toLocaleString(locale, options)
+      : parsed.toLocaleDateString(locale, options);
+  }
+  return getLocalDateFormatter(mode, locale, parsed, options).format(parsed);
 }
 
 export interface Formatter {
@@ -132,7 +228,10 @@ export function useFormatter(): Formatter {
     () => ({
       dateTime: (value, options) => formatDateValue('dateTime', intl, value, options),
       date: (value, options) => formatDateValue('date', intl, value, options),
-      number: (value, options) => getNumberFormatter(intl, options).format(value),
+      number: (value, options) =>
+        options === undefined
+          ? value.toLocaleString(intl)
+          : getNumberFormatter(intl, options).format(value),
     }),
     [intl],
   );

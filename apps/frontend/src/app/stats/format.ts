@@ -75,55 +75,67 @@ export const CONTINENTS = ['EU', 'AS', 'NA', 'SA', 'AF', 'OC', 'AN'];
 // Every formatter takes the `Intl` locale to write in; the default is the
 // page's original English. `useStatsFormat` binds them to the reader's language.
 
+const MAX_CACHE_ENTRIES = 64;
+
 const compactFormatters = new Map<string, Intl.NumberFormat>();
 const wholeFormatters = new Map<string, Intl.NumberFormat>();
 const dayFormatters = new Map<string, Intl.DateTimeFormat>();
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 const displayNameFormatters = new Map<string, Intl.DisplayNames | null>();
 
-function compactFormatter(locale: string): Intl.NumberFormat {
-  let formatter = compactFormatters.get(locale);
-  if (!formatter) {
-    formatter = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 });
-    compactFormatters.set(locale, formatter);
+function getOrCreate<V>(cache: Map<string, V>, key: string, create: () => V): V {
+  if (cache.has(key)) {
+    const hit = cache.get(key) as V;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
   }
-  return formatter;
+  const value = create();
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+  return value;
+}
+
+function compactFormatter(locale: string): Intl.NumberFormat {
+  return getOrCreate(
+    compactFormatters,
+    locale,
+    () => new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }),
+  );
 }
 
 function wholeFormatter(locale: string): Intl.NumberFormat {
-  let formatter = wholeFormatters.get(locale);
-  if (!formatter) {
-    formatter = new Intl.NumberFormat(locale);
-    wholeFormatters.set(locale, formatter);
-  }
-  return formatter;
+  return getOrCreate(wholeFormatters, locale, () => new Intl.NumberFormat(locale));
 }
 
 function dayFormatter(locale: string): Intl.DateTimeFormat {
-  let formatter = dayFormatters.get(locale);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(locale, {
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    });
-    dayFormatters.set(locale, formatter);
-  }
-  return formatter;
+  return getOrCreate(
+    dayFormatters,
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }),
+  );
 }
 
 function dateFormatter(locale: string): Intl.DateTimeFormat {
-  let formatter = dateFormatters.get(locale);
-  if (!formatter) {
-    formatter = new Intl.DateTimeFormat(locale, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      timeZone: 'UTC',
-    });
-    dateFormatters.set(locale, formatter);
-  }
-  return formatter;
+  return getOrCreate(
+    dateFormatters,
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        timeZone: 'UTC',
+      }),
+  );
 }
 
 export function fmtCompact(n: number, locale = 'en-US'): string {
@@ -156,15 +168,13 @@ export function fmtDate(iso: string, locale = 'en-US'): string {
 
 function displayName(type: 'region' | 'language', locale: string, code: string): string | null {
   const key = `${type} ${locale}`;
-  let formatter = displayNameFormatters.get(key);
-  if (formatter === undefined) {
+  const formatter = getOrCreate<Intl.DisplayNames | null>(displayNameFormatters, key, () => {
     try {
-      formatter = new Intl.DisplayNames([locale], { type, fallback: 'none' });
+      return new Intl.DisplayNames([locale], { type, fallback: 'none' });
     } catch {
-      formatter = null;
+      return null;
     }
-    displayNameFormatters.set(key, formatter);
-  }
+  });
   if (!formatter) return null;
   try {
     return formatter.of(code) ?? null;

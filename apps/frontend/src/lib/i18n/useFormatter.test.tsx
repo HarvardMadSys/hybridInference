@@ -90,8 +90,100 @@ describe('useFormatter', () => {
       }
       expect(buildDate).toHaveBeenCalledTimes(2);
       expect(buildNumber).toHaveBeenCalledTimes(1);
+
+      // Default calls (no options) stay on native toLocale* without constructing JS-cached wrappers.
+      for (let i = 0; i < 10; i++) {
+        fmt.dateTime(Date.UTC(2026, 9, 1 + i, 8, 0, 0));
+        fmt.date(Date.UTC(2026, 9, 1 + i));
+        fmt.number(i * 100.5);
+      }
+      expect(buildDate).toHaveBeenCalledTimes(2);
+      expect(buildNumber).toHaveBeenCalledTimes(1);
     } finally {
       buildDate.mockRestore();
+      buildNumber.mockRestore();
+    }
+  });
+
+  it('tracks system timezone changes for local-timezone custom options', () => {
+    const originalTz = process.env.TZ;
+    const sample = new Date('2026-10-17T01:30:00Z');
+    const auditOpts: Intl.DateTimeFormatOptions = {
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    };
+    const auditNumericOpts: Intl.DateTimeFormatOptions = {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    };
+    const { result } = renderFormatter('en');
+    const fmt = result.current;
+
+    try {
+      for (const tz of ['UTC', 'America/Los_Angeles', 'Asia/Shanghai', 'UTC']) {
+        process.env.TZ = tz;
+        expect(fmt.dateTime(sample, auditOpts)).toBe(sample.toLocaleString('en-US', auditOpts));
+        expect(fmt.dateTime(sample, auditNumericOpts)).toBe(
+          sample.toLocaleString('en-US', auditNumericOpts),
+        );
+        expect(fmt.date(sample, { month: 'short', day: 'numeric' })).toBe(
+          sample.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+        );
+      }
+      process.env.TZ = 'UTC';
+      expect(fmt.dateTime(sample, auditOpts)).toBe('Oct 17, 01:30 AM');
+      process.env.TZ = 'America/Los_Angeles';
+      expect(fmt.dateTime(sample, auditOpts)).toBe('Oct 16, 06:30 PM');
+    } finally {
+      if (originalTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTz;
+      }
+    }
+  });
+
+  it('bounds formatter caches with LRU eviction', () => {
+    const NumberFormat = Intl.NumberFormat;
+    function constructNumber(locales?: Intl.LocalesArgument, options?: Intl.NumberFormatOptions) {
+      return new NumberFormat(locales, options);
+    }
+    const buildNumber = vi.spyOn(Intl, 'NumberFormat').mockImplementation(constructNumber);
+
+    try {
+      const { result } = renderFormatter('en');
+      const fmt = result.current;
+      const hotOpts: Intl.NumberFormatOptions = {
+        style: 'currency',
+        currency: 'USD',
+        minimumFractionDigits: 1,
+      };
+      const coldOpts: Intl.NumberFormatOptions = {
+        style: 'currency',
+        currency: 'EUR',
+        minimumFractionDigits: 1,
+      };
+      // Populate coldOpts first, then hotOpts, then flood 70 unique option shapes
+      // while touching hotOpts midway so coldOpts is evicted and hotOpts stays cached.
+      fmt.number(10, coldOpts);
+      fmt.number(10, hotOpts);
+      for (let i = 0; i < 70; i++) {
+        if (i === 35) fmt.number(10, hotOpts);
+        fmt.number(10, {
+          minimumSignificantDigits: 1 + (i % 10),
+          maximumSignificantDigits: 10 + Math.floor(i / 10),
+        });
+      }
+      const callsBeforeRecheck = buildNumber.mock.calls.length;
+      fmt.number(20, hotOpts);
+      expect(buildNumber).toHaveBeenCalledTimes(callsBeforeRecheck);
+      fmt.number(20, coldOpts);
+      expect(buildNumber).toHaveBeenCalledTimes(callsBeforeRecheck + 1);
+    } finally {
       buildNumber.mockRestore();
     }
   });
