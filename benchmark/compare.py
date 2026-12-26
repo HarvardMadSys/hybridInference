@@ -113,6 +113,18 @@ def _diff_metric(
     }
 
 
+def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float | None:
+    cluster = trial.get("cluster")
+    if isinstance(cluster, dict) and isinstance(cluster.get("cluster_cpu_percent"), (int, float)):
+        return float(cluster["cluster_cpu_percent"])
+    workers = [
+        float(w["cpu_percent"])
+        for w in (trial.get("workers") or [])
+        if isinstance(w, dict) and isinstance(w.get("cpu_percent"), (int, float))
+    ]
+    return float(sum(workers)) if workers else None
+
+
 def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for trial in trials:
@@ -241,8 +253,8 @@ def compare_runs(
                 unit="ms",
             )
         metrics["cpu_percent"] = _diff_metric(
-            [float((t.get("workers") or [{}])[0].get("cpu_percent", 0.0)) for t in bt],
-            [float((t.get("workers") or [{}])[0].get("cpu_percent", 0.0)) for t in ct],
+            [v for t in bt if (v := _trial_cluster_cpu_percent(t)) is not None],
+            [v for t in ct if (v := _trial_cluster_cpu_percent(t)) is not None],
             direction="lower_is_better",
             unit="pp",
         )
@@ -276,6 +288,144 @@ def compare_runs(
         )
         pairs.append({"key": key, "base_n": len(bt), "candidate_n": len(ct), "metrics": metrics})
 
+    base_w = _dig(base_manifest, ("run_spec", "deployment", "workers")) or 1
+    cand_w = _dig(cand_manifest, ("run_spec", "deployment", "workers")) or 1
+    scaling_summary: dict[str, Any] | None = None
+    if isinstance(base_w, int) and isinstance(cand_w, int) and base_w > 0 and cand_w != base_w:
+        scale_factor = cand_w / base_w
+        throughput_metric = (
+            "delivered_frames_per_sec" if scenario == "streaming" else "complete_rps"
+        )
+        fixed_ratio_by_key: dict[str, float | None] = {}
+        for pair in pairs:
+            m = pair["metrics"].get(throughput_metric) or {}
+            bm = (m.get("base") or {}).get("median")
+            cm = (m.get("candidate") or {}).get("median")
+            if isinstance(bm, (int, float)) and bm > 0 and isinstance(cm, (int, float)):
+                fixed_ratio_by_key[pair["key"]] = round(cm / bm, 4)
+            else:
+                fixed_ratio_by_key[pair["key"]] = None
+
+        # Sustainable capacity scaling efficiency requires BOTH sides to be calibrated, valid,
+        # reconciled (accounted=True), pass contention/target checks, and exhibit a strictly
+        # monotone stable rung sequence up to a ceiling followed by a cleanly failing higher rung
+        # (never mixed pass/fail on the same rung, nor lower-rung failure + higher-rung pass).
+        def _qualified_capacity_boundary(
+            manifest_doc: dict[str, Any], trials_doc: dict[str, Any]
+        ) -> tuple[float | None, str | None]:
+            if manifest_doc.get("calibration_status") != "calibrated":
+                return None, "uncalibrated_run"
+            v_doc = trials_doc.get("verdict") or {}
+            if not v_doc.get("valid"):
+                return None, "invalid_run"
+            if v_doc.get("accounted") is not True:
+                return None, "unaccounted_run"
+            if v_doc.get("contention_pass") is False:
+                return None, "contention_failed"
+            if v_doc.get("disconnect_pass") is False:
+                return None, "disconnect_failed"
+            trials_list = trials_doc.get("trials") or []
+            rungs: dict[float, list[dict[str, Any]]] = {}
+            for t_obj in trials_list:
+                if scenario == "streaming":
+                    rung_key = (t_obj.get("streaming") or {}).get("concurrency")
+                else:
+                    rung_key = (t_obj.get("short") or {}).get("target_rps")
+                if not isinstance(rung_key, (int, float)) or isinstance(rung_key, bool):
+                    return None, "missing_rung_key"
+                rungs.setdefault(float(rung_key), []).append(t_obj)
+            if not rungs:
+                return None, "no_trials"
+
+            highest_passing_cap: float | None = None
+            highest_passing_repeats = 0
+            saw_breach_after_pass = False
+            saw_any_breach = False
+            for rkey in sorted(rungs):
+                rung_trials = rungs[rkey]
+                pass_vals: list[float] = []
+                fail_valid = 0
+                invalid_cnt = 0
+                for t_obj in rung_trials:
+                    tv = t_obj.get("verdict") or {}
+                    if not tv.get("valid"):
+                        invalid_cnt += 1
+                        continue
+                    if tv.get("contention_pass") is False:
+                        return None, "contention_failed"
+                    # Successful drain does not prove the queue kept up during the window.
+                    if tv.get("steady_queue_pass") is not True:
+                        return None, (
+                            "steady_queue_backlog"
+                            if tv.get("steady_queue_pass") is False
+                            else "missing_steady_queue_evidence"
+                        )
+                    trial_passed = (
+                        tv.get("delivery_pass") is True
+                        and tv.get("accounted") is True
+                        and tv.get("target_pass") is not False
+                    )
+                    if trial_passed:
+                        val = (
+                            (t_obj.get("streaming") or {}).get("delivered_frames_per_sec")
+                            if scenario == "streaming"
+                            else (t_obj.get("short") or {}).get("complete_rps")
+                        )
+                        if not isinstance(val, (int, float)) or isinstance(val, bool):
+                            return None, "missing_throughput_metric"
+                        pass_vals.append(float(val))
+                    else:
+                        fail_valid += 1
+
+                if invalid_cnt > 0:
+                    return None, "invalid_trial_in_rung"
+                if pass_vals and fail_valid > 0:
+                    return None, "inconsistent_rung_pass_fail"
+                if pass_vals:
+                    if saw_any_breach:
+                        return None, "non_monotone_capacity_rungs"
+                    highest_passing_cap = float(statistics.median(pass_vals))
+                    highest_passing_repeats = len(pass_vals)
+                else:
+                    saw_any_breach = True
+                    if highest_passing_cap is not None:
+                        saw_breach_after_pass = True
+
+            if highest_passing_cap is None:
+                return None, "no_passing_qualified_trial"
+            if highest_passing_repeats < 3:
+                return (
+                    None,
+                    f"insufficient_passing_repeats_for_capacity_boundary({highest_passing_repeats}<3)",
+                )
+            if not saw_breach_after_pass:
+                return None, "no_higher_rung_capacity_breach"
+            return round(highest_passing_cap, 4), None
+
+        base_cap, base_cap_reason = _qualified_capacity_boundary(base_manifest, base_trials_doc)
+        cand_cap, cand_cap_reason = _qualified_capacity_boundary(cand_manifest, cand_trials_doc)
+        if base_cap is not None and base_cap > 0 and cand_cap is not None:
+            sustained_eff: float | None = round(cand_cap / (scale_factor * base_cap), 4)
+            cap_reason: str | None = None
+            comp_kind = "qualified_sustainable_capacity_boundary"
+        else:
+            sustained_eff = None
+            cap_reason = f"base:{base_cap_reason or 'ok'},candidate:{cand_cap_reason or 'ok'}"
+            comp_kind = "fixed_workload_ratio_not_capacity_boundary"
+
+        scaling_summary = {
+            "comparison_kind": comp_kind,
+            "base_workers": base_w,
+            "candidate_workers": cand_w,
+            "worker_scale_factor": round(scale_factor, 4),
+            "throughput_metric": throughput_metric,
+            "fixed_workload_throughput_ratio_by_key": fixed_ratio_by_key,
+            "base_qualified_capacity": base_cap,
+            "candidate_qualified_capacity": cand_cap,
+            "sustainable_capacity_scaling_efficiency": sustained_eff,
+            "capacity_boundary_unavailable_reason": cap_reason,
+        }
+
     return {
         "schema_version": 1,
         "compatible": True,
@@ -287,6 +437,7 @@ def compare_runs(
         "allow_diff": sorted(allow_diff),
         "mismatches": [],
         "pairs": pairs,
+        "scaling": scaling_summary,
     }
 
 

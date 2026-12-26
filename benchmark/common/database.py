@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -163,6 +164,11 @@ def managed_database(
     if db_mode not in ("private-tmpfs", "private-disk"):
         raise ConfigError(f"unsupported db_mode: {db_mode!r}")
 
+    if shutil.which("docker") is None:
+        raise ConfigError(
+            f"db_mode={db_mode!r} requires 'docker' on PATH for private PostgreSQL 15 containers"
+        )
+
     password = secrets.token_hex(24)
     env = {**os.environ, "POSTGRES_PASSWORD": password}
     docker_cmd = ["docker", "run", "--rm", "-d"]
@@ -229,7 +235,10 @@ def managed_database(
             block_device=resolved_block,
             sampled_device=sampled_dev,
             io_available=io_avail,
-            volume_info={"backing": "tmpfs" if db_mode == "private-tmpfs" else "docker_disk"},
+            volume_info={
+                "runtime": "docker",
+                "backing": "docker_tmpfs" if db_mode == "private-tmpfs" else "docker_disk",
+            },
         )
         _migrate_database(handle)
         yield handle

@@ -7,6 +7,7 @@ evidence, and client-to-server request ID mappings without recording payloads or
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from datetime import date, timedelta
 from functools import wraps
@@ -26,7 +27,14 @@ from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.utils import context
 
 
-def install(app: Any, detail: bool, skip_log: bool) -> None:
+def install(
+    app: Any,
+    detail: bool,
+    skip_log: bool,
+    *,
+    worker_id: str = "w0",
+    generation: int = 1,
+) -> None:
     """Capture bounded per-trial samples without recording payloads, identities, or SQL text."""
     from fastapi.responses import JSONResponse
 
@@ -311,10 +319,15 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
             cancelled,
         ):
             collection.clear()
-        return {"mode": mode.current()}
+        return {
+            "mode": mode.current(),
+            "worker_id": worker_id,
+            "pid": os.getpid(),
+            "generation": int(generation),
+        }
 
     @app.get("/__bench__/progress")
-    async def progress() -> dict[str, Any]:
+    async def progress(phase: str = "steady") -> dict[str, Any]:
         reports = spend_ledger.handoff_report()
         pending = app.state.services.completions_logger.pending()
         reserved = sum(
@@ -324,6 +337,11 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
         )
         reserved += sum(r.get("holdings", {}).get("active", 0) for r in reports)
         point = {
+            "worker_id": worker_id,
+            "pid": os.getpid(),
+            "generation": int(generation),
+            "mode": mode.current(),
+            "phase": phase,
             "elapsed_ms": (perf_counter_ns() - origin) // 1000000,
             "persisted": len(writes),
             "scheduled": len(writes) + len(enqueued),
@@ -338,6 +356,10 @@ def install(app: Any, detail: bool, skip_log: bool) -> None:
     async def snapshot() -> JSONResponse:
         return JSONResponse(
             {
+                "worker_id": worker_id,
+                "pid": os.getpid(),
+                "generation": int(generation),
+                "mode": mode.current(),
                 "detail_enabled": detail,
                 "skip_log": skip_log,
                 "us": samples,

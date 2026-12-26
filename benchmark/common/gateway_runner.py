@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import gc
 import math
+import os
 import resource
 import sys
 import time
@@ -93,6 +94,16 @@ class _LatencyHistogram:
             "max": round(self._max_ms, 3),
         }
 
+    def sparse_histogram(self) -> dict[str, Any]:
+        """Export exact piecewise-v1 sparse bucket counts for lossless multi-worker merging."""
+        return {
+            "version": "piecewise-v1",
+            "unit": "ms",
+            "count": self._count,
+            "max_ms": round(self._max_ms, 3),
+            "buckets": [[idx, int(cnt)] for idx, cnt in enumerate(self._buckets) if cnt],
+        }
+
 
 def _pool_stats(pool: Any | None) -> dict[str, int] | None:
     if pool is None:
@@ -130,6 +141,11 @@ class _PoolTelemetry:
             "hold_time_ms": self.hold_time.summary(),
             "sql_exec_ms": self.sql_exec.summary(),
             "acquire_errors": self.acquire_errors,
+            "histograms": {
+                "acquire_wait_ms": self.acquire_wait.sparse_histogram(),
+                "hold_time_ms": self.hold_time.sparse_histogram(),
+                "sql_exec_ms": self.sql_exec.sparse_histogram(),
+            },
         }
 
 
@@ -184,10 +200,22 @@ class _BenchTelemetry:
     """In-process white-box counters collected inside the gateway event loop."""
 
     def __init__(
-        self, *, configured_loop: str = "uvloop", configured_http: str = "httptools"
+        self,
+        *,
+        configured_loop: str = "uvloop",
+        configured_http: str = "httptools",
+        worker_id: str = "w0",
+        generation: int = 1,
+        config_version: str = "v1",
     ) -> None:
         self._configured_loop = configured_loop
         self._configured_http = configured_http
+        self._worker_id = worker_id
+        self._generation = int(generation)
+        self._config_version = config_version
+        self._ready_at_unix_ms: int | None = None
+        self._reset_seq = 0
+        self._snapshot_seq = 0
         self._lag_hist = _LatencyHistogram()
         self._request_pool_tel = _PoolTelemetry()
         self._general_pool_tel = _PoolTelemetry()
@@ -197,6 +225,30 @@ class _BenchTelemetry:
         self._task: asyncio.Task[None] | None = None
         self._base_log_dropped = self._base_log_failed = 0
         self.reset()
+
+    def worker_identity(self) -> dict[str, Any]:
+        """Return live process identity, generation, accounting mode, and CPU affinity."""
+        try:
+            from serving.shared_spend import mode as spend_mode
+
+            accounting_mode = str(spend_mode.current())
+        except Exception:
+            accounting_mode = "unknown"
+        allowed_cpus: list[int] | None = None
+        if hasattr(os, "sched_getaffinity"):
+            with contextlib.suppress(OSError):
+                allowed_cpus = sorted(os.sched_getaffinity(0))
+        return {
+            "worker_id": self._worker_id,
+            "pid": os.getpid(),
+            "generation": self._generation,
+            "config_version": self._config_version,
+            "accounting_mode": accounting_mode,
+            "ready_at_unix_ms": self._ready_at_unix_ms,
+            "allowed_cpus": allowed_cpus,
+            "reset_seq": self._reset_seq,
+            "snapshot_seq": self._snapshot_seq,
+        }
 
     def record_database_busy(self) -> None:
         self._database_busy_errors += 1
@@ -275,6 +327,7 @@ class _BenchTelemetry:
         if pools:
             self._install_pool_hooks(app)
         gc.callbacks.append(self._on_gc)
+        self._ready_at_unix_ms = int(time.time() * 1000)
         self.reset(app)
         self._task = asyncio.create_task(self._sample_loop(app))
 
@@ -295,6 +348,7 @@ class _BenchTelemetry:
             self._task = None
 
     def reset(self, app: Any | None = None) -> None:
+        self._reset_seq += 1
         self._lag_hist.reset()
         self._gc_counts = [0, 0, 0]
         self._gc_total_by_gen = [0.0, 0.0, 0.0]
@@ -318,6 +372,7 @@ class _BenchTelemetry:
     def snapshot(self, app: Any) -> dict[str, Any]:
         from serving.http import AsyncHTTPClient
 
+        self._snapshot_seq += 1
         self._sample_peaks(app)
         now_u, now_m = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
         user_s = max(0.0, now_u.ru_utime - self._base_usage.ru_utime)
@@ -332,6 +387,7 @@ class _BenchTelemetry:
         q_obj = getattr(clogger, "_queue", None) if clogger else None
         conn = getattr(getattr(AsyncHTTPClient._shared, "_session", None), "connector", None)
         return {
+            "worker": self.worker_identity(),
             "runtime": {
                 "event_loop_class": f"{type(loop).__module__}.{type(loop).__qualname__}",
                 "configured_loop": self._configured_loop,
@@ -339,6 +395,7 @@ class _BenchTelemetry:
                 "gc_enabled": gc.isenabled(),
             },
             "event_loop_lag_ms": self._lag_hist.summary(),
+            "event_loop_lag_histogram": self._lag_hist.sparse_histogram(),
             "rusage": {
                 "user_sec": round(user_s, 4),
                 "sys_sec": round(sys_s, 4),
@@ -390,6 +447,9 @@ def build_bench_app(
     configured_http: str = "httptools",
     disable_gc: bool = False,
     instrument_pools: bool = True,
+    worker_id: str = "w0",
+    generation: int = 1,
+    config_version: str = "v1",
 ) -> Any:
     """Wrap the production FastAPI app with benchmark-only local telemetry endpoints."""
     from fastapi.responses import JSONResponse
@@ -398,7 +458,13 @@ def build_bench_app(
     from serving.storage.pools import DatabaseBusyError
 
     app = create_app()
-    telemetry = _BenchTelemetry(configured_loop=configured_loop, configured_http=configured_http)
+    telemetry = _BenchTelemetry(
+        configured_loop=configured_loop,
+        configured_http=configured_http,
+        worker_id=worker_id,
+        generation=generation,
+        config_version=config_version,
+    )
     if (orig_busy := app.exception_handlers.get(DatabaseBusyError)) is not None:
 
         async def _counted_busy(request: Any, exc: Any) -> Any:
@@ -429,7 +495,7 @@ def build_bench_app(
     @app.post("/__bench__/reset")
     async def bench_reset() -> JSONResponse:
         telemetry.reset(app)
-        return JSONResponse({"ok": True})
+        return JSONResponse({"ok": True, "worker": telemetry.worker_identity()})
 
     @app.get("/__bench__/telemetry")
     async def bench_telemetry() -> JSONResponse:
@@ -453,6 +519,9 @@ def main() -> None:
     )
     p.add_argument("--request-probe", choices=("detail", "light", "no-log"))
     p.add_argument("--request-pool", type=int)
+    p.add_argument("--worker-id", default="w0")
+    p.add_argument("--generation", type=int, default=1)
+    p.add_argument("--config-version", default="v1")
     args = p.parse_args()
     if args.request_probe and args.host != "127.0.0.1":
         p.error("request probes require loopback")
@@ -466,11 +535,20 @@ def main() -> None:
         configured_http=args.http,
         disable_gc=args.disable_gc,
         instrument_pools=args.request_probe != "light",
+        worker_id=args.worker_id,
+        generation=args.generation,
+        config_version=args.config_version,
     )
     if args.request_probe:
         from benchmark.common.probe import install
 
-        install(app, args.request_probe != "light", args.request_probe == "no-log")
+        install(
+            app,
+            args.request_probe != "light",
+            args.request_probe == "no-log",
+            worker_id=args.worker_id,
+            generation=args.generation,
+        )
     uvicorn.Server(
         uvicorn.Config(
             app,

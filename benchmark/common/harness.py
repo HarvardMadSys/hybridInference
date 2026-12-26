@@ -234,6 +234,7 @@ async def _seed_db(
     fault_models: bool = False,
     stream_usage: bool = False,
     single_project: bool = False,
+    accounting_mode: str | None = None,
     secondary_mock_url: str | None = None,
     db_host: str | None = None,
     db_port: int | None = None,
@@ -273,6 +274,8 @@ async def _seed_db(
             await conn.execute(
                 "TRUNCATE TABLE api_logs, user_daily_cost, api_keys, users RESTART IDENTITY CASCADE"
             )
+            if accounting_mode is not None:
+                await conn.execute("UPDATE spend_accounting SET mode=$1 WHERE id", accounting_mode)
         catalog = {
             "models": [
                 {
@@ -479,6 +482,9 @@ def _start_gateway(
     db_port: int | None = None,
     db_user: str | None = None,
     db_password: str | None = None,
+    worker_id: str = "w0",
+    generation: int = 1,
+    config_version: str = "v1",
 ) -> tuple[subprocess.Popen[Any], str, dict[str, Any]]:
     from tests.fixtures.postgres import FENCE_SECRET
 
@@ -512,23 +518,33 @@ def _start_gateway(
         args.loop,
         "--http",
         args.http,
+        "--worker-id",
+        worker_id,
+        "--generation",
+        str(int(generation)),
+        "--config-version",
+        config_version,
         *(["--disable-gc"] if args.disable_gc else []),
     ]
     if getattr(args, "request_pool", None):
         cmd.extend(["--request-pool", str(args.request_pool)])
     if getattr(args, "request_probe", None):
         cmd.extend(["--request-probe", args.request_probe])
-    log_path = tmpdir / "gateway.log"
+    log_name = "gateway.log" if worker_id == "w0" else f"gateway_{worker_id}.log"
+    log_path = tmpdir / log_name
     with log_path.open("w", encoding="utf-8") as fh:
         proc = subprocess.Popen(
             cmd, cwd=str(REPO_ROOT), env=gw_env, stdout=fh, stderr=subprocess.STDOUT
         )
         try:
             _wait_http_ok(f"{gw_url}/health", timeout_sec=60.0, proc=proc)
-            runtime = _http_json(f"{gw_url}/__bench__/telemetry").get("runtime") or {}
+            tel = _http_json(f"{gw_url}/__bench__/telemetry")
+            runtime = tel.get("runtime") or {}
+            if isinstance(tel.get("worker"), dict):
+                runtime = {**runtime, "worker": tel["worker"]}
         except BaseException:
             _terminate(proc)
             fh.flush()
             tail = log_path.read_text(encoding="utf-8")[-2000:] if log_path.exists() else ""
-            raise RuntimeError(f"gateway failed to boot:\n{tail}") from None
+            raise RuntimeError(f"gateway failed to boot ({worker_id}):\n{tail}") from None
     return proc, gw_url, runtime

@@ -23,8 +23,14 @@ import asyncpg
 
 from benchmark.common import harness as base
 from benchmark.common.cluster import (
+    MultiRssPoller,
+    ResourceScope,
+    WorkerCluster,
+    aggregate_worker_telemetry,
+    merge_worker_probe_samples,
     resolve_go_engine,
     sample_idle_rss_mb,
+    validate_worker_snapshots,
 )
 from benchmark.common.config import (
     ConfigError,
@@ -44,6 +50,7 @@ from benchmark.common.config import (
 from benchmark.common.database import DatabaseHandle, managed_database
 from benchmark.common.reconcile import (
     UsageContract,
+    build_cluster_drain_state,
     build_drain_state,
     reconcile_trial,
     snapshot_counters,
@@ -432,26 +439,154 @@ def reconcile(
     return res
 
 
+def _compute_throughput_rates(
+    *,
+    db_stats: dict[str, Any],
+    seconds: float,
+    logs_count: int,
+    progress: dict[str, Any],
+    samples: dict[str, Any] | None,
+    request_probe: str,
+) -> dict[str, Any]:
+    """Compute DB and steady-window timeline rates while preserving unknown (None) values."""
+    rates: dict[str, Any] = {
+        k: db_stats[k] / seconds for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
+    }
+    raw_timeline = (samples.get("timeline") or []) if isinstance(samples, dict) else []
+    points = [
+        p
+        for p in raw_timeline
+        if isinstance(p, dict)
+        and p.get("phase") != "drain"
+        and isinstance(p.get("elapsed_ms"), (int, float))
+        and not isinstance(p.get("elapsed_ms"), bool)
+        and float(p["elapsed_ms"]) < seconds * 1000.0
+    ]
+    missing_reasons: list[str] = []
+    queue_growth: float | None = None
+    persisted_in_window: float | None = None
+
+    if points:
+        last_pt = points[-1]
+        elapsed_ms = float(last_pt["elapsed_ms"])
+        complete_roster = last_pt.get("complete_roster", True) is not False
+        logs_obj = last_pt.get("logs") if isinstance(last_pt.get("logs"), dict) else {}
+        queued_val = logs_obj.get("queued")
+        persisted_val = last_pt.get("persisted")
+        has_valid_elapsed = elapsed_ms > 0
+        has_valid_queued = (
+            complete_roster
+            and has_valid_elapsed
+            and isinstance(queued_val, (int, float))
+            and not isinstance(queued_val, bool)
+        )
+        has_valid_persisted = (
+            complete_roster
+            and has_valid_elapsed
+            and isinstance(persisted_val, (int, float))
+            and not isinstance(persisted_val, bool)
+        )
+        if has_valid_queued:
+            queue_growth = float(queued_val) * 1000.0 / elapsed_ms
+        elif request_probe != "no-log":
+            missing_reasons.append(
+                "incomplete_steady_timeline_tail"
+                if not complete_roster
+                else "missing_steady_timeline_queued"
+            )
+        if request_probe != "light":
+            if has_valid_persisted:
+                persisted_in_window = float(persisted_val) * 1000.0 / elapsed_ms
+            elif request_probe != "no-log":
+                missing_reasons.append(
+                    "incomplete_steady_timeline_tail"
+                    if not complete_roster
+                    else "missing_steady_timeline_persisted"
+                )
+        if any(p.get("complete_roster") is False for p in points) and request_probe != "no-log":
+            missing_reasons.append("incomplete_steady_timeline_roster")
+
+    rates["enqueue"] = (
+        progress["scheduled"] / seconds
+        if request_probe != "light" and "scheduled" in progress
+        else None
+    )
+    rates["persisted"] = logs_count / seconds
+    rates["queue_growth"] = queue_growth
+    rates["persisted_in_window"] = persisted_in_window
+    if missing_reasons:
+        rates["steady_timeline_missing_reasons"] = list(dict.fromkeys(missing_reasons))
+    return rates
+
+
 async def get(url, method="GET"):
     """Call a local benchmark endpoint without blocking the event loop."""
     return await asyncio.to_thread(base._http_json, url, method=method, timeout=30)
 
 
-async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon=None, owners=None):
-    """Run one fixed-rate trial and save its report."""
+async def trial(
+    args,
+    engine,
+    mock,
+    rate,
+    seconds,
+    prefix,
+    gw=None,
+    db=None,
+    mon=None,
+    owners=None,
+    *,
+    cluster: WorkerCluster | None = None,
+):
+    """Run one fixed-rate benchmark trial and save its report."""
     report = {"target": rate, "seconds": seconds, "prefix": prefix}
-    if gw:
+    has_gw = cluster is not None or gw is not None
+    if has_gw:
         prior = await snapshot_counters(db, bucketed=True)
         last_id = await db.fetchval("SELECT coalesce(max(id), 0) FROM api_logs")
-        probe = gw + "/__bench__/"
         before = await snapshot(mon, args.db)
     await get(mock + "/__mock__/drain")
-    if gw:
+    expected_reset_seqs: dict[str, int] | None = None
+    reset_val_errors: list[str] = []
+    if cluster is not None:
+        await asyncio.to_thread(cluster.begin_all, expected_accounting_mode=args.mode)
+        reset_res, reset_errs, _ = await asyncio.to_thread(
+            cluster.reset_all,
+            expected_accounting_mode=args.mode,
+            expected_config_version=getattr(args, "config_version", "v1"),
+        )
+        if reset_errs:
+            raise RuntimeError(f"worker reset_all failed: {reset_errs}")
+        expected_reset_seqs = {}
+        for w in cluster.workers:
+            r = reset_res.get(w.worker_id)
+            seq_val = (
+                r["worker"].get("reset_seq")
+                if isinstance(r, dict) and isinstance(r.get("worker"), dict)
+                else None
+            )
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                expected_reset_seqs[w.worker_id] = seq_val
+            else:
+                reset_val_errors.append(f"reset:missing_worker_reset_seq:{w.worker_id}")
+        rss_multi = MultiRssPoller(
+            cluster.pids_by_worker,
+            interval_sec=float(getattr(args, "sample_interval_sec", 0.5)),
+        )
+        rss_multi.start()
+        rss_single = None
+    elif gw is not None:
+        probe = gw + "/__bench__/"
         if (await get(probe + "begin", "POST"))["mode"] != args.mode:
             raise RuntimeError("accounting mode mismatch")
         await get(probe + "reset", "POST")
-        rss = base._RssPoller(args.pid)
-        rss.start()
+        rss_single = base._RssPoller(args.pid)
+        rss_single.start()
+        rss_multi = None
+    else:
+        rss_single = None
+        rss_multi = None
+
     cmd = []
     if (
         getattr(args, "load_cpu", None)
@@ -459,14 +594,18 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
         and platform.system() == "Linux"
     ):
         cmd.extend(["taskset", "-c", args.load_cpu])
+    cmd.extend([str(engine), "requests"])
+    if cluster is not None:
+        if len(cluster.urls) == 1:
+            cmd.extend(["--url", cluster.urls[0]])
+        else:
+            cmd.extend(["--urls", ",".join(cluster.urls)])
+    else:
+        cmd.extend(["--url", gw or mock])
     cmd.extend(
         [
-            str(engine),
-            "requests",
-            "--url",
-            gw or mock,
             "--model",
-            base.BENCH_MODEL_ID if gw else base.BENCH_UPSTREAM_MODEL,
+            base.BENCH_MODEL_ID if has_gw else base.BENCH_UPSTREAM_MODEL,
             "--prefix",
             prefix,
             "--rate",
@@ -484,23 +623,48 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     with tempfile.TemporaryDirectory(prefix="bench_req_meta_") as meta_dir:
         meta_path = Path(meta_dir) / f"{prefix}_meta.json"
         cmd.extend(["--meta-file", str(meta_path)])
-        if gw:
+        if has_gw:
             cmd.extend(["--keys", str(args.keys)])
-        if gw:
             disk_start, start = _disk_sample(getattr(args, "block", None))
         pg = []
         analytics = []
         window_gateway = None
+        window_tels_by_worker: dict[str, dict[str, Any] | None] | None = None
+        barrier_skew_ms: float | None = None
+        worker_val_errors: list[str] = list(reset_val_errors)
+        queue_series_by_worker: dict[str, list[tuple[float, int]]] = (
+            {w.worker_id: [] for w in cluster.workers} if cluster is not None else {}
+        )
+        synchronized_queue_snapshots: list[tuple[float, dict[str, int | None]]] = []
         rss_win_end = None
         go_meta: dict | None = None
         with tempfile.TemporaryFile() as output:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=output)
             try:
-                if gw:
+                if has_gw:
                     while proc.returncode is None:
                         now = time.monotonic()
                         if window_gateway is None and now - start >= seconds:
-                            window_gateway = await get(probe + "telemetry")
+                            if cluster is not None:
+                                win_tels, tel_errs, barrier_skew_ms = await asyncio.to_thread(
+                                    cluster.telemetry_all
+                                )
+                                window_tels_by_worker = win_tels
+                                for wid, err in tel_errs.items():
+                                    worker_val_errors.append(f"worker_telemetry_error:{wid}({err})")
+                                valid_tels = {
+                                    k: v for k, v in win_tels.items() if isinstance(v, dict)
+                                }
+                                window_gateway = (
+                                    valid_tels["w0"]
+                                    if len(cluster.workers) == 1 and "w0" in valid_tels
+                                    else aggregate_worker_telemetry(
+                                        per_worker_telemetry=valid_tels,
+                                        expected_worker_ids=[w.worker_id for w in cluster.workers],
+                                    )["combined_telemetry"]
+                                )
+                            else:
+                                window_gateway = await get(probe + "telemetry")
                             rss_win_end = time.monotonic() - start
                         wait_s = 0.5
                         if window_gateway is None:
@@ -511,7 +675,27 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                         except TimeoutError:
                             now = time.monotonic()
                             if window_gateway is None and now - start >= seconds:
-                                window_gateway = await get(probe + "telemetry")
+                                if cluster is not None:
+                                    win_tels, tel_errs, barrier_skew_ms = await asyncio.to_thread(
+                                        cluster.telemetry_all
+                                    )
+                                    window_tels_by_worker = win_tels
+                                    for wid, err in tel_errs.items():
+                                        worker_val_errors.append(
+                                            f"worker_telemetry_error:{wid}({err})"
+                                        )
+                                    valid_tels = {
+                                        k: v for k, v in win_tels.items() if isinstance(v, dict)
+                                    }
+                                    window_gateway = (
+                                        valid_tels["w0"]
+                                        if len(cluster.workers) == 1 and "w0" in valid_tels
+                                        else aggregate_worker_telemetry(
+                                            per_worker_telemetry=valid_tels
+                                        )["combined_telemetry"]
+                                    )
+                                else:
+                                    window_gateway = await get(probe + "telemetry")
                                 rss_win_end = time.monotonic() - start
                                 continue
                             pg.append(
@@ -528,7 +712,39 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                                 )
                             )
                             if len(pg) % 2 == 0:
-                                await get(probe + "progress")
+                                if cluster is not None:
+                                    progs_tick, p_tick_errs, _ = await asyncio.to_thread(
+                                        cluster.progress_all, phase="steady"
+                                    )
+                                    elapsed_q = time.monotonic() - start
+                                    for wid, err in p_tick_errs.items():
+                                        worker_val_errors.append(
+                                            f"progress:worker_error:{wid}({err})"
+                                        )
+                                    p_tick_val = validate_worker_snapshots(
+                                        expected_workers=cluster.expected_roster(),
+                                        snapshots_by_worker=progs_tick,
+                                        expected_accounting_mode=args.mode,
+                                        stage="progress",
+                                    )
+                                    worker_val_errors.extend(p_tick_val["reasons"])
+                                    q_snap: dict[str, int | None] = {}
+                                    for w in cluster.workers:
+                                        pt = progs_tick.get(w.worker_id)
+                                        if isinstance(pt, dict):
+                                            q = (pt.get("logs") or {}).get("queued")
+                                            if isinstance(q, int) and not isinstance(q, bool):
+                                                queue_series_by_worker[w.worker_id].append(
+                                                    (elapsed_q, q)
+                                                )
+                                                q_snap[w.worker_id] = q
+                                            else:
+                                                q_snap[w.worker_id] = None
+                                        else:
+                                            q_snap[w.worker_id] = None
+                                    synchronized_queue_snapshots.append((elapsed_q, q_snap))
+                                else:
+                                    await get(probe + "progress")
                                 if args.analytics:
                                     t = time.monotonic()
                                     await db.fetch("""SELECT provider, sum(cost_usd) FROM api_logs
@@ -542,49 +758,182 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                     await proc.wait()
             if meta_path.is_file():
                 go_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if gw:
+            if has_gw:
                 t_load_done = time.monotonic()
-                # Capture steady-state CPU/LoopLag/RSS before background log/ledger drain so
-                # slow draining never dilutes steady-state CPU% or RSS averages.
                 drain_error: str | None = None
                 backend_drain_timed_out = False
                 post_drain_gateway = None
+                post_tels_by_worker: dict[str, dict[str, Any] | None] | None = None
                 progress: dict = {}
+                progs_by_worker: dict[str, dict[str, Any] | None] | None = None
                 try:
                     if window_gateway is None:
-                        window_gateway = await get(probe + "telemetry")
+                        if cluster is not None:
+                            win_tels, tel_errs, barrier_skew_ms = await asyncio.to_thread(
+                                cluster.telemetry_all
+                            )
+                            window_tels_by_worker = win_tels
+                            for wid, err in tel_errs.items():
+                                worker_val_errors.append(f"worker_telemetry_error:{wid}({err})")
+                            valid_tels = {k: v for k, v in win_tels.items() if isinstance(v, dict)}
+                            window_gateway = (
+                                valid_tels["w0"]
+                                if len(cluster.workers) == 1 and "w0" in valid_tels
+                                else aggregate_worker_telemetry(per_worker_telemetry=valid_tels)[
+                                    "combined_telemetry"
+                                ]
+                            )
+                        else:
+                            window_gateway = await get(probe + "telemetry")
                         rss_win_end = t_load_done - start
                     until = time.monotonic() + 45
+                    sticky_drain_val_errs: list[str] = []
                     while True:
-                        progress = await get(probe + "progress")
-                        logs_obj = progress.get("logs")
-                        logs_done = isinstance(logs_obj, dict) and logs_obj.get("finished") is True
-                        ledgers = progress.get("ledgers")
-                        ledgers_done = isinstance(ledgers, list) and all(
-                            isinstance(ledger, dict) and ledger.get("finished") is True
-                            for ledger in ledgers
-                        )
-                        if logs_done and progress.get("reserved") == 0 and ledgers_done:
-                            post_drain_gateway = await get(probe + "telemetry")
-                            upstream_acq = (post_drain_gateway.get("upstream_http") or {}).get(
-                                "acquired"
+                        if cluster is not None:
+                            progs_by_worker, p_errs, _ = await asyncio.to_thread(
+                                cluster.progress_all, phase="drain"
                             )
-                            req_pool_in_use = (
-                                (post_drain_gateway.get("db_pools") or {}).get("request_pool") or {}
-                            ).get("in_use")
-                            log_qsize = (post_drain_gateway.get("log_queue") or {}).get("qsize")
-                            if (
-                                upstream_acq in (0, None)
-                                and req_pool_in_use in (0, None)
-                                and log_qsize in (0, None)
-                            ):
-                                break
+                            p_drain_val = validate_worker_snapshots(
+                                expected_workers=cluster.expected_roster(),
+                                snapshots_by_worker=progs_by_worker,
+                                expected_accounting_mode=args.mode,
+                                stage="progress_drain",
+                            )
+                            if p_drain_val["reasons"]:
+                                sticky_drain_val_errs.extend(p_drain_val["reasons"])
+                            if not p_errs and p_drain_val["valid"]:
+                                all_progs_done = True
+                                for w in cluster.workers:
+                                    p = progs_by_worker.get(w.worker_id) or {}
+                                    logs_obj = p.get("logs")
+                                    logs_done = (
+                                        isinstance(logs_obj, dict)
+                                        and logs_obj.get("finished") is True
+                                    )
+                                    ledgers = p.get("ledgers")
+                                    ledgers_done = isinstance(ledgers, list) and all(
+                                        isinstance(lg, dict) and lg.get("finished") is True
+                                        for lg in ledgers
+                                    )
+                                    if not (logs_done and p.get("reserved") == 0 and ledgers_done):
+                                        all_progs_done = False
+                                        break
+                                if all_progs_done:
+                                    post_tels_by_worker, t_errs, _ = await asyncio.to_thread(
+                                        cluster.telemetry_all
+                                    )
+                                    t_post_val = validate_worker_snapshots(
+                                        expected_workers=cluster.expected_roster(),
+                                        snapshots_by_worker=post_tels_by_worker,
+                                        expected_accounting_mode=args.mode,
+                                        expected_config_version=getattr(
+                                            args, "config_version", "v1"
+                                        ),
+                                        expected_reset_seqs=expected_reset_seqs,
+                                        stage="post_drain",
+                                        require_config_version=True,
+                                    )
+                                    if t_post_val["reasons"]:
+                                        sticky_drain_val_errs.extend(t_post_val["reasons"])
+                                    if not t_errs and t_post_val["valid"]:
+                                        all_tels_done = True
+                                        for w in cluster.workers:
+                                            pt = post_tels_by_worker.get(w.worker_id) or {}
+                                            up_acq = (pt.get("upstream_http") or {}).get("acquired")
+                                            req_in = (
+                                                (pt.get("db_pools") or {}).get("request_pool") or {}
+                                            ).get("in_use")
+                                            lq = (pt.get("log_queue") or {}).get("qsize")
+                                            if not (up_acq == 0 and req_in == 0 and lq == 0):
+                                                all_tels_done = False
+                                                break
+                                        if all_tels_done:
+                                            valid_post = {
+                                                k: v
+                                                for k, v in post_tels_by_worker.items()
+                                                if isinstance(v, dict)
+                                            }
+                                            post_drain_gateway = (
+                                                valid_post["w0"]
+                                                if len(cluster.workers) == 1 and "w0" in valid_post
+                                                else aggregate_worker_telemetry(
+                                                    per_worker_telemetry=valid_post,
+                                                    expected_worker_ids=[
+                                                        w.worker_id for w in cluster.workers
+                                                    ],
+                                                )["combined_telemetry"]
+                                            )
+                                            progress = (
+                                                progs_by_worker.get("w0") or {}
+                                                if len(cluster.workers) == 1
+                                                else {
+                                                    "scheduled": sum(
+                                                        int((p or {}).get("scheduled", 0))
+                                                        for p in progs_by_worker.values()
+                                                    ),
+                                                    "persisted": sum(
+                                                        int((p or {}).get("persisted", 0))
+                                                        for p in progs_by_worker.values()
+                                                    ),
+                                                    "reserved": sum(
+                                                        int((p or {}).get("reserved", 0))
+                                                        for p in progs_by_worker.values()
+                                                    ),
+                                                    "workers": progs_by_worker,
+                                                }
+                                            )
+                                            break
+                        else:
+                            progress = await get(probe + "progress")
+                            logs_obj = progress.get("logs")
+                            logs_done = (
+                                isinstance(logs_obj, dict) and logs_obj.get("finished") is True
+                            )
+                            ledgers = progress.get("ledgers")
+                            ledgers_done = isinstance(ledgers, list) and all(
+                                isinstance(ledger, dict) and ledger.get("finished") is True
+                                for ledger in ledgers
+                            )
+                            if logs_done and progress.get("reserved") == 0 and ledgers_done:
+                                post_drain_gateway = await get(probe + "telemetry")
+                                upstream_acq = (post_drain_gateway.get("upstream_http") or {}).get(
+                                    "acquired"
+                                )
+                                req_pool_in_use = (
+                                    (post_drain_gateway.get("db_pools") or {}).get("request_pool")
+                                    or {}
+                                ).get("in_use")
+                                log_qsize = (post_drain_gateway.get("log_queue") or {}).get("qsize")
+                                if (
+                                    upstream_acq in (0, None)
+                                    and req_pool_in_use in (0, None)
+                                    and log_qsize in (0, None)
+                                ):
+                                    break
                         if time.monotonic() > until:
                             backend_drain_timed_out = True
-                            if post_drain_gateway is None:
+                            if cluster is not None and post_tels_by_worker is None:
+                                post_tels_by_worker, _, _ = await asyncio.to_thread(
+                                    cluster.telemetry_all
+                                )
+                                valid_post = {
+                                    k: v
+                                    for k, v in post_tels_by_worker.items()
+                                    if isinstance(v, dict)
+                                }
+                                post_drain_gateway = (
+                                    aggregate_worker_telemetry(per_worker_telemetry=valid_post)[
+                                        "combined_telemetry"
+                                    ]
+                                    if valid_post
+                                    else None
+                                )
+                            elif post_drain_gateway is None and gw is not None:
                                 post_drain_gateway = await get(probe + "telemetry")
                             break
                         await asyncio.sleep(0.05)
+                    if sticky_drain_val_errs:
+                        worker_val_errors.extend(sticky_drain_val_errs)
                 except Exception as exc:
                     drain_error = repr(exc)
                     backend_drain_timed_out = True
@@ -596,6 +945,60 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                     network_drain_s = round(max(0.0, t_load_done - (start + seconds)), 4)
                 backend_drain_s = round(max(0.0, stop - t_load_done), 4)
                 pg_stats_flush_s = 1.1
+                if rss_multi is not None:
+                    rss_by_worker, rss_series_by_worker = rss_multi.stop(
+                        win_start=0.0, win_end=rss_win_end
+                    )
+                    sync_rss_snaps = rss_multi.synchronized_snapshots()
+                    rss_timeline = rss_multi.timeline()
+                    agg_rss = (
+                        rss_by_worker["w0"]
+                        if len(cluster.workers) == 1 and "w0" in rss_by_worker
+                        else aggregate_worker_telemetry(
+                            per_worker_telemetry={
+                                k: v
+                                for k, v in (window_tels_by_worker or {}).items()
+                                if isinstance(v, dict)
+                            },
+                            per_worker_rss=rss_by_worker,
+                            per_worker_rss_timelines=rss_series_by_worker,
+                            synchronized_rss_snapshots=sync_rss_snaps,
+                            expected_worker_ids=[w.worker_id for w in cluster.workers],
+                            win_start=0.0,
+                            win_end=rss_win_end,
+                        )["cluster_rss"]
+                    )
+                else:
+                    assert rss_single is not None
+                    agg_rss = rss_single.stop(win_start=0.0, win_end=rss_win_end)
+                    rss_timeline = rss_single.timeline()
+                    rss_by_worker = None
+                    rss_series_by_worker = None
+                    sync_rss_snaps = None
+
+                if cluster is not None and window_tels_by_worker is not None:
+                    snap_val = validate_worker_snapshots(
+                        expected_workers=cluster.expected_roster(),
+                        snapshots_by_worker=window_tels_by_worker,
+                        expected_accounting_mode=args.mode,
+                        expected_config_version=getattr(args, "config_version", "v1"),
+                        expected_reset_seqs=expected_reset_seqs,
+                        stage="window",
+                        require_config_version=True,
+                    )
+                    worker_val_errors.extend(snap_val["reasons"])
+                    if post_tels_by_worker is not None:
+                        post_val = validate_worker_snapshots(
+                            expected_workers=cluster.expected_roster(),
+                            snapshots_by_worker=post_tels_by_worker,
+                            expected_accounting_mode=args.mode,
+                            expected_config_version=getattr(args, "config_version", "v1"),
+                            expected_reset_seqs=expected_reset_seqs,
+                            stage="post_drain",
+                            require_config_version=True,
+                        )
+                        worker_val_errors.extend(post_val["reasons"])
+
                 report.update(
                     analytics_ms=distribution(analytics),
                     drain_s=max(0, elapsed - seconds),
@@ -604,13 +1007,26 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                     pg_stats_flush_s=pg_stats_flush_s,
                     disk_sample_s=elapsed,
                     pg_samples=pg,
-                    rss=rss.stop(win_start=0.0, win_end=rss_win_end),
-                    rss_timeline=rss.timeline(),
+                    rss=agg_rss,
+                    rss_timeline=rss_timeline,
                     gateway=window_gateway,
                     post_drain_gateway=post_drain_gateway,
                     final=progress,
                     meta=go_meta,
                 )
+                if cluster is not None:
+                    report["gateway_by_worker"] = window_tels_by_worker
+                    report["post_drain_gateway_by_worker"] = post_tels_by_worker
+                    report["rss_by_worker"] = rss_by_worker
+                    report["rss_series_by_worker"] = rss_series_by_worker
+                    report["queue_series_by_worker"] = queue_series_by_worker
+                    report["synchronized_rss_snapshots"] = sync_rss_snaps
+                    report["synchronized_queue_snapshots"] = synchronized_queue_snapshots
+                    report["expected_reset_seqs"] = expected_reset_seqs
+                    report["warmup_idle_rss_by_worker"] = getattr(
+                        args, "_warmup_idle_rss_by_worker", None
+                    )
+                    report["telemetry_barrier_skew_ms"] = barrier_skew_ms
                 if drain_error is not None:
                     report["drain_error"] = drain_error
                     report["backend_drain_timed_out"] = True
@@ -621,13 +1037,27 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 report["db"] = db_stats((*before, disk_start), (*after, disk_end), elapsed)
                 if drain_error is None:
                     try:
-                        samples = await get(probe + "samples")
+                        if cluster is not None:
+                            s_by_w, s_errs, _ = await asyncio.to_thread(cluster.samples_all)
+                            for wid, err in s_errs.items():
+                                worker_val_errors.append(f"worker_samples_error:{wid}({err})")
+                            samples, p_val_errs = merge_worker_probe_samples(
+                                s_by_w,
+                                expected_workers=cluster.expected_roster(),
+                                expected_accounting_mode=args.mode,
+                                window_ms=seconds * 1000.0,
+                            )
+                            worker_val_errors.extend(p_val_errs)
+                        else:
+                            samples = await get(probe + "samples")
                     except Exception as exc:
                         drain_error = repr(exc)
                         report["drain_error"] = drain_error
                         samples = None
                 else:
                     samples = None
+                if worker_val_errors:
+                    report["worker_validation_errors"] = list(dict.fromkeys(worker_val_errors))
                 if isinstance(samples, dict):
                     report.update(
                         timeline=samples.get("timeline") or [],
@@ -643,11 +1073,11 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             rows = json.load(output)
     drained = await get(mock + "/__mock__/drain")
     report["load"] = load_stats(rows, drained, seconds, args.slo_ms, meta=go_meta)
-    if gw and isinstance(drained.get("events"), list):
+    if has_gw and isinstance(drained.get("events"), list):
         ev_name = f"{prefix}_mock_events.json"
         (args.output / ev_name).write_text(json.dumps(drained["events"]))
         report["evidence"] = {"mock_events_file": ev_name, "events_count": len(drained["events"])}
-    if gw:
+    if has_gw:
         logs = await db.fetch(
             """SELECT request_id, user_id,
              key_id AS col_key_id,
@@ -666,17 +1096,31 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             last_id,
         )
         reservations_after = await db.fetchval("SELECT count(*) FROM spend_reservations")
-        drain_state = build_drain_state(
-            window_telemetry=report.get("gateway"),
-            post_drain_telemetry=report.get("post_drain_gateway"),
-            progress=progress,
-            mock_stats=drained,
-            reservations_after=reservations_after,
-            backend_drain_timed_out=backend_drain_timed_out,
-            mock_dropped_timings=drained.get("dropped_timings"),
-            mock_dropped_events=drained.get("dropped_events"),
-            mock_total_requests=drained.get("total_requests"),
-        )
+        if cluster is not None:
+            drain_state = build_cluster_drain_state(
+                expected_worker_ids=[w.worker_id for w in cluster.workers],
+                window_telemetry_by_worker=window_tels_by_worker or {},
+                post_drain_telemetry_by_worker=post_tels_by_worker or {},
+                progress_by_worker=progs_by_worker or {},
+                mock_stats=drained,
+                reservations_after=reservations_after,
+                backend_drain_timed_out=backend_drain_timed_out,
+                mock_dropped_timings=drained.get("dropped_timings"),
+                mock_dropped_events=drained.get("dropped_events"),
+                mock_total_requests=drained.get("total_requests"),
+            )
+        else:
+            drain_state = build_drain_state(
+                window_telemetry=report.get("gateway"),
+                post_drain_telemetry=report.get("post_drain_gateway"),
+                progress=progress,
+                mock_stats=drained,
+                reservations_after=reservations_after,
+                backend_drain_timed_out=backend_drain_timed_out,
+                mock_dropped_timings=drained.get("dropped_timings"),
+                mock_dropped_events=drained.get("dropped_events"),
+                mock_total_requests=drained.get("total_requests"),
+            )
         upstream_evidence = drained.get("events")
         report["audit"] = reconcile(
             rows,
@@ -697,44 +1141,51 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             autovacuum_count,autoanalyze_count,pg_table_size(relid) heap_bytes,pg_indexes_size(relid) index_bytes
             FROM pg_stat_user_tables WHERE relname IN ('api_logs','user_daily_cost','api_key_daily_cost','spend_counters','spend_reservations')""")
         ]
-        report["rates"] = {
-            k: report["db"][k] / seconds
-            for k in ("xact_commit", "tup_inserted", "tup_updated", "wal")
-        }
-        points = (
-            [p for p in (samples.get("timeline") or []) if p["elapsed_ms"] <= seconds * 1000]
-            if isinstance(samples, dict)
-            else []
+        report["rates"] = _compute_throughput_rates(
+            db_stats=report["db"],
+            seconds=seconds,
+            logs_count=len(logs),
+            progress=progress,
+            samples=samples,
+            request_probe=args.request_probe,
         )
-        report["rates"].update(
-            enqueue=(
-                progress["scheduled"] / seconds
-                if args.request_probe != "light" and "scheduled" in progress
-                else None
-            ),
-            persisted=len(logs) / seconds,
-            queue_growth=(points[-1]["logs"]["queued"] * 1000 / points[-1]["elapsed_ms"])
-            if points
-            else None,
-        )
-        report["rates"]["persisted_in_window"] = (
-            points[-1]["persisted"] * 1000 / points[-1]["elapsed_ms"]
-            if points and args.request_probe != "light"
-            else None
-        )
+        if report["rates"].get("steady_timeline_missing_reasons"):
+            report.setdefault("worker_validation_errors", []).extend(
+                report["rates"]["steady_timeline_missing_reasons"]
+            )
+            report["worker_validation_errors"] = list(
+                dict.fromkeys(report["worker_validation_errors"])
+            )
         report["db"]["wal_per_success"] = (
             report["db"]["wal"] / report["load"]["ok"] if report["load"]["ok"] else None
         )
-        report["accounted"] = False if report.get("drain_error") else report["audit"]["accounted"]
+        report["accounted"] = (
+            False
+            if report.get("drain_error") or report.get("worker_validation_errors")
+            else report["audit"]["accounted"]
+        )
         report["complete"] = (
             not report.get("drain_error")
+            and not report.get("worker_validation_errors")
             and report["accounted"] is True
             and args.request_probe != "no-log"
             and report["load"]["ok"] == report["load"]["scheduled"]
             and report["load"]["ok"] == report["audit"]["rows"]
             and report["load"]["added_ms"]["n"] == report["load"]["ok"]
         )
-    (args.output / f"{prefix}.json").write_text(json.dumps(report, indent=1))
+    # Keep raw run JSON compact (strip large series arrays already written to timeline.ndjson).
+    disk_report = {
+        k: v
+        for k, v in report.items()
+        if k
+        not in (
+            "rss_series_by_worker",
+            "queue_series_by_worker",
+            "synchronized_rss_snapshots",
+            "synchronized_queue_snapshots",
+        )
+    }
+    (args.output / f"{prefix}.json").write_text(json.dumps(disk_report, indent=1))
     print(
         prefix,
         report["load"]["outcomes"],
@@ -863,93 +1314,226 @@ async def _gateway_trials(args, tmp, engine, mock, *, faults):
                     args.prefill,
                 )
                 await db.execute("ANALYZE api_logs")
-            gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args, **seed_kwargs)
-            try:
-                args.pid = gw_proc.pid
-                if (
-                    getattr(args, "gateway_cpu", None)
-                    and not getattr(args, "shared_cpus", False)
-                    and platform.system() == "Linux"
-                ):
-                    subprocess.run(
-                        ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
-                        check=True,
-                        stdout=subprocess.DEVNULL,
+            worker_count = 1 if faults else max(1, int(getattr(args, "workers", 1)))
+            use_cluster = (not faults) and (
+                worker_count > 1 or getattr(args, "topology", "single") == "ports"
+            )
+            if use_cluster:
+                gw_cpus = _parse_cpu_csv(getattr(args, "gateway_cpu", None))
+                with ResourceScope() as scope:
+                    cluster = WorkerCluster.start(
+                        tmpdir=tmp,
+                        db_name=name,
+                        api_key_secret=api,
+                        jwt_secret=jwt,
+                        gw_args=args,
+                        worker_count=worker_count,
+                        gw_cpus=gw_cpus,
+                        shared_cpus=bool(getattr(args, "shared_cpus", False)),
+                        expected_accounting_mode=args.mode,
+                        config_version=getattr(args, "config_version", "v1"),
+                        scope=scope,
+                        **seed_kwargs,
                     )
-                if faults:
-                    from benchmark.throughput.cases import exercise
-
-                    cases = await exercise(
-                        db,
-                        gw,
-                        mock,
-                        args.keys.read_text().splitlines(),
-                        list(owners),
-                        gw_proc,
-                        get,
-                        counters,
-                    )
-                    (args.output / "cases.json").write_text(json.dumps(cases, indent=1))
-                    return
-                (args.output / "config.json").write_text(
-                    json.dumps(
-                        dict(
-                            settings=settings,
-                            runtime=runtime,
-                            **{
-                                k: (str(v) if isinstance(v, Path) else v)
-                                for k, v in vars(args).items()
-                                if k not in {"keys", "output", "pid", "db", "block"}
-                                and not k.startswith("_")
-                            },
-                        ),
-                        indent=1,
-                    )
-                )
-                run_reports = []
-                warmup_idle_rss_mb = None
-                repeats = int(getattr(args, "repeats", 1))
-                for i, rate in enumerate(args.rates):
-                    for rep in range(repeats):
-                        sfx = f"{i}" if repeats == 1 else f"{i}_r{rep + 1}"
-                        warm_res = await trial(
-                            args, engine, mock, rate, args.warm, f"warm{sfx}", gw, db, mon, owners
+                    w0 = cluster.workers[0]
+                    args.pid = w0.pid
+                    runtime = w0.runtime
+                    (args.output / "config.json").write_text(
+                        json.dumps(
+                            dict(
+                                settings=settings,
+                                runtime=runtime,
+                                workers_roster=cluster.expected_roster(),
+                                **{
+                                    k: (str(v) if isinstance(v, Path) else v)
+                                    for k, v in vars(args).items()
+                                    if k not in {"keys", "output", "pid", "db", "block"}
+                                    and not k.startswith("_")
+                                },
+                            ),
+                            indent=1,
                         )
-                        if warm_res.get("drain_error") or (
-                            (warm_res.get("audit") or {}).get("issues") or {}
-                        ).get("drain_timeout"):
-                            raise RuntimeError(
-                                f"warmup warm{sfx} failed to drain cleanly (see warm{sfx}.json)"
+                    )
+                    run_reports = []
+                    warmup_idle_rss_mb = None
+                    repeats = int(getattr(args, "repeats", 1))
+                    for i, rate in enumerate(args.rates):
+                        for rep in range(repeats):
+                            sfx = f"{i}" if repeats == 1 else f"{i}_r{rep + 1}"
+                            warm_res = await trial(
+                                args,
+                                engine,
+                                mock,
+                                rate,
+                                args.warm,
+                                f"warm{sfx}",
+                                None,
+                                db,
+                                mon,
+                                owners,
+                                cluster=cluster,
                             )
-                        if warmup_idle_rss_mb is None:
-                            warmup_idle_rss_mb = sample_idle_rss_mb(args.pid)
-                        res = await trial(
-                            args, engine, mock, rate, args.seconds, f"run{sfx}", gw, db, mon, owners
-                        )
-                        run_reports.append((f"rps{rate}-r{rep + 1}", rep + 1, res))
-                args._run_meta = {
-                    "settings": settings,
-                    "runtime": runtime,
-                    "warmup_idle_rss_mb": warmup_idle_rss_mb,
-                    "worker_pid": args.pid,
-                    "run_reports": run_reports,
-                    "sampled_device": getattr(args, "sampled_device", None),
-                    "io_available": bool(
-                        getattr(args, "block", None) is not None and args.block.is_file()
-                    ),
-                }
-                (args.output / "auth-plan.json").write_text(
-                    json.dumps(
-                        await (
-                            inspect_auth(name, db, handle)
-                            if handle is not None
-                            else inspect_auth(name, db)
+                            if warm_res.get("drain_error") or (
+                                (warm_res.get("audit") or {}).get("issues") or {}
+                            ).get("drain_timeout"):
+                                raise RuntimeError(
+                                    f"warmup warm{sfx} failed to drain cleanly (see warm{sfx}.json)"
+                                )
+                            if warmup_idle_rss_mb is None:
+                                idle_map = await asyncio.to_thread(cluster.sample_idle_rss_all)
+                                args._warmup_idle_rss_by_worker = idle_map
+                                valid_idles = [
+                                    v for v in idle_map.values() if isinstance(v, (int, float))
+                                ]
+                                warmup_idle_rss_mb = (
+                                    round(sum(valid_idles), 2)
+                                    if len(valid_idles) == len(cluster.workers)
+                                    else None
+                                )
+                            res = await trial(
+                                args,
+                                engine,
+                                mock,
+                                rate,
+                                args.seconds,
+                                f"run{sfx}",
+                                None,
+                                db,
+                                mon,
+                                owners,
+                                cluster=cluster,
+                            )
+                            run_reports.append((f"rps{rate}-r{rep + 1}", rep + 1, res))
+                    args._run_meta = {
+                        "settings": settings,
+                        "runtime": runtime,
+                        "workers_roster": cluster.expected_roster(),
+                        "warmup_idle_rss_mb": warmup_idle_rss_mb,
+                        "worker_pid": w0.pid,
+                        "run_reports": run_reports,
+                        "sampled_device": getattr(args, "sampled_device", None),
+                        "io_available": bool(
+                            getattr(args, "block", None) is not None and args.block.is_file()
                         ),
-                        indent=1,
+                        "database_info": handle.to_sanitized_dict() if handle is not None else None,
+                    }
+                    (args.output / "auth-plan.json").write_text(
+                        json.dumps(
+                            await (
+                                inspect_auth(name, db, handle)
+                                if handle is not None
+                                else inspect_auth(name, db)
+                            ),
+                            indent=1,
+                        )
                     )
-                )
-            finally:
-                base._terminate(gw_proc)
+            else:
+                gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args, **seed_kwargs)
+                try:
+                    args.pid = gw_proc.pid
+                    if (
+                        getattr(args, "gateway_cpu", None)
+                        and not getattr(args, "shared_cpus", False)
+                        and platform.system() == "Linux"
+                    ):
+                        subprocess.run(
+                            ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                        )
+                    if faults:
+                        from benchmark.throughput.cases import exercise
+
+                        cases = await exercise(
+                            db,
+                            gw,
+                            mock,
+                            args.keys.read_text().splitlines(),
+                            list(owners),
+                            gw_proc,
+                            get,
+                            counters,
+                        )
+                        (args.output / "cases.json").write_text(json.dumps(cases, indent=1))
+                        return
+                    (args.output / "config.json").write_text(
+                        json.dumps(
+                            dict(
+                                settings=settings,
+                                runtime=runtime,
+                                **{
+                                    k: (str(v) if isinstance(v, Path) else v)
+                                    for k, v in vars(args).items()
+                                    if k not in {"keys", "output", "pid", "db", "block"}
+                                    and not k.startswith("_")
+                                },
+                            ),
+                            indent=1,
+                        )
+                    )
+                    run_reports = []
+                    warmup_idle_rss_mb = None
+                    repeats = int(getattr(args, "repeats", 1))
+                    for i, rate in enumerate(args.rates):
+                        for rep in range(repeats):
+                            sfx = f"{i}" if repeats == 1 else f"{i}_r{rep + 1}"
+                            warm_res = await trial(
+                                args,
+                                engine,
+                                mock,
+                                rate,
+                                args.warm,
+                                f"warm{sfx}",
+                                gw,
+                                db,
+                                mon,
+                                owners,
+                            )
+                            if warm_res.get("drain_error") or (
+                                (warm_res.get("audit") or {}).get("issues") or {}
+                            ).get("drain_timeout"):
+                                raise RuntimeError(
+                                    f"warmup warm{sfx} failed to drain cleanly (see warm{sfx}.json)"
+                                )
+                            if warmup_idle_rss_mb is None:
+                                warmup_idle_rss_mb = sample_idle_rss_mb(args.pid)
+                            res = await trial(
+                                args,
+                                engine,
+                                mock,
+                                rate,
+                                args.seconds,
+                                f"run{sfx}",
+                                gw,
+                                db,
+                                mon,
+                                owners,
+                            )
+                            run_reports.append((f"rps{rate}-r{rep + 1}", rep + 1, res))
+                    args._run_meta = {
+                        "settings": settings,
+                        "runtime": runtime,
+                        "warmup_idle_rss_mb": warmup_idle_rss_mb,
+                        "worker_pid": args.pid,
+                        "run_reports": run_reports,
+                        "sampled_device": getattr(args, "sampled_device", None),
+                        "io_available": bool(
+                            getattr(args, "block", None) is not None and args.block.is_file()
+                        ),
+                        "database_info": handle.to_sanitized_dict() if handle is not None else None,
+                    }
+                    (args.output / "auth-plan.json").write_text(
+                        json.dumps(
+                            await (
+                                inspect_auth(name, db, handle)
+                                if handle is not None
+                                else inspect_auth(name, db)
+                            ),
+                            indent=1,
+                        )
+                    )
+                finally:
+                    base._terminate(gw_proc)
         finally:
             await db.close()
             await mon.close()
@@ -1000,6 +1584,10 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         repeats=exp.repeats,
         accounts=data.accounts,
         request_pool=dep.request_pool,
+        workers=dep.workers,
+        topology=dep.topology,
+        config_version=spec.routing.config_version,
+        sample_interval_sec=obs.sample_interval_sec,
         limit=traf.in_flight_limit,
         slo_ms=traf.slo_ms,
         frames=traf.frames,
@@ -1028,6 +1616,7 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
     assert engine_info is not None
     warmup_idle_rss_mb = meta.get("warmup_idle_rss_mb")
     worker_pid = meta.get("worker_pid")
+    workers_roster = meta.get("workers_roster")
     unified_trials = []
     timelines = {}
     for trial_id, rep_idx, rep_data in meta.get("run_reports", []):
@@ -1042,6 +1631,9 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
                 frames=args.frames,
                 window_tolerance_pct=exp.window_tolerance_pct,
                 check_mode=exp.check_mode,
+                expected_workers=workers_roster,
+                expected_accounting_mode=data.accounting_mode,
+                expected_config_version=spec.routing.config_version,
             )
         )
         t_rows = [{"stage": "rss", **pt} for pt in (rep_data.get("rss_timeline") or [])]
@@ -1049,21 +1641,33 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         timelines[trial_id] = t_rows
 
     direct_rep = getattr(args, "_direct_report", None)
+    db_info_raw = meta.get("database_info") if isinstance(meta.get("database_info"), dict) else None
+    manifest_db = (
+        {
+            **db_info_raw,
+            "durability": meta.get("settings") or db_info_raw.get("durability") or {},
+            "sampled_device": meta.get("sampled_device", db_info_raw.get("sampled_device")),
+            "io_available": meta.get("io_available", db_info_raw.get("io_available", False)),
+        }
+        if db_info_raw is not None
+        else {
+            "mode": data.db_mode,
+            "db_name": getattr(args, "db", None),
+            "private_container": False,
+            "durability": meta.get("settings") or {},
+            "sampled_device": meta.get("sampled_device"),
+            "io_available": meta.get("io_available", False),
+            "volume_info": {"backing": "unknown"},
+        }
+    )
     manifest = build_manifest(
         spec=spec,
         allocation=allocation,
         engine=engine_info,
-        database={
-            "mode": data.db_mode,
-            "db_name": getattr(args, "db", None),
-            "private_container": True,
-            "durability": meta.get("settings") or {},
-            "sampled_device": meta.get("sampled_device"),
-            "io_available": meta.get("io_available", False),
-            "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
-        },
+        database=manifest_db,
         runtime=meta.get("runtime") or {},
         calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
+        workers_roster=workers_roster,
         rlimit_nofile=nofile,
     )
     return write_run_bundle(
@@ -1247,19 +1851,32 @@ def main():
             t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
             timelines[tid] = t_rows
         direct_rep = getattr(args, "_direct_report", None)
+        db_info_raw = (
+            meta.get("database_info") if isinstance(meta.get("database_info"), dict) else None
+        )
+        manifest_db = (
+            {
+                **db_info_raw,
+                "durability": meta.get("settings") or db_info_raw.get("durability") or {},
+                "sampled_device": meta.get("sampled_device", db_info_raw.get("sampled_device")),
+                "io_available": meta.get("io_available", db_info_raw.get("io_available", False)),
+            }
+            if db_info_raw is not None
+            else {
+                "mode": "private-disk" if args.disk else "private-tmpfs",
+                "db_name": getattr(args, "db", None),
+                "private_container": False,
+                "durability": meta.get("settings") or {},
+                "sampled_device": meta.get("sampled_device"),
+                "io_available": meta.get("io_available", False),
+                "volume_info": {"backing": "unknown"},
+            }
+        )
         manifest = build_manifest(
             spec=spec,
             allocation=allocation,
             engine=engine_info,
-            database={
-                "mode": "private-disk" if args.disk else "private-tmpfs",
-                "db_name": getattr(args, "db", None),
-                "private_container": True,
-                "durability": meta.get("settings") or {},
-                "sampled_device": meta.get("sampled_device"),
-                "io_available": meta.get("io_available", False),
-                "volume_info": {"backing": "docker_disk" if args.disk else "tmpfs"},
-            },
+            database=manifest_db,
             runtime=meta.get("runtime") or {},
             calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
             rlimit_nofile=nofile,

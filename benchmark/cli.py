@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan-only", action="store_true", help="Print validated plan and exit")
     p.add_argument("--output", type=Path, help="New output directory for versioned report bundle")
 
-    p.add_argument("--workers", type=int, default=1)
+    p.add_argument(
+        "--workers",
+        default="1",
+        help="Worker process count or comma-separated sweep (e.g. 2 or 1,2,4 with --topology ports)",
+    )
     p.add_argument("--topology", choices=("single", "ports", "proxy"), default="single")
     p.add_argument("--cpu-plan", type=Path, help="Path to role-based JSON CPU plan (version 1)")
     p.add_argument(
@@ -95,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--single-project", action="store_true")
     p.add_argument("--analytics", action="store_true")
     p.add_argument("--cases", action="store_true")
+    p.add_argument(
+        "--contention-checks",
+        action="store_true",
+        help="Run contention, cross-PID overlap and slot-release checks at the largest worker count",
+    )
     p.add_argument("--skip-direct", action="store_true")
     p.add_argument("--skip-disconnect", action="store_true")
 
@@ -112,10 +122,78 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool]:
-    """Parse CLI arguments into a frozen ``RunSpec`` plus ``plan_only`` flag."""
+def _parse_workers_list(raw: Any) -> tuple[int, ...]:
+    vals = (raw,) if isinstance(raw, int) else _parse_int_csv(str(raw), "--workers")
+    if any(w < 1 for w in vals):
+        raise ConfigError(f"--workers must contain positive integers: {raw!r}")
+    if len(set(vals)) != len(vals):
+        raise ConfigError(
+            "duplicate values in --workers are not allowed; use --repeats for repeated trials"
+        )
+    return vals
+
+
+def parse_args_to_run_specs(argv: list[str] | None = None) -> tuple[list[RunSpec], bool, bool]:
+    """Parse CLI arguments into one or more frozen ``RunSpec`` objects (for ``--workers 1,2``)."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    workers_list = _parse_workers_list(args.workers)
+    if len(workers_list) > 1 and args.topology != "ports":
+        raise ConfigError(
+            f"multi-worker sweep --workers {args.workers!r} requires --topology ports"
+        )
+    specs: list[RunSpec] = []
+    for w in workers_list:
+        sub_argv = list(argv) if argv is not None else sys.argv[1:]
+        # Replace --workers value with single integer w for clean per-W RunSpec construction.
+        single_args = _replace_flag(sub_argv, "--workers", str(w))
+        if len(workers_list) > 1 and args.output is not None:
+            single_args = _replace_flag(single_args, "--output", str(args.output / f"w{w}"))
+        spec, _ = _parse_single_run_spec(single_args)
+        if args.contention_checks and w != max(workers_list):
+            spec = replace(spec, data=replace(spec.data, contention_checks=False))
+        specs.append(spec)
+    return specs, bool(args.plan_only), bool(args.contention_checks)
+
+
+def _replace_flag(argv: list[str], flag: str, new_value: str) -> list[str]:
+    out: list[str] = []
+    replaced = False
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == flag and i + 1 < len(argv):
+            out.extend([flag, new_value])
+            replaced = True
+            i += 2
+            continue
+        if tok.startswith(f"{flag}="):
+            out.append(f"{flag}={new_value}")
+            replaced = True
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if not replaced:
+        out.extend([flag, new_value])
+    return out
+
+
+def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool]:
+    """Parse CLI arguments into a single frozen ``RunSpec`` plus ``plan_only`` flag."""
+    specs, plan_only, _ = parse_args_to_run_specs(argv)
+    if len(specs) != 1:
+        raise ConfigError(
+            f"expected a single --workers value, got {len(specs)}; use parse_args_to_run_specs for sweeps"
+        )
+    return specs[0], plan_only
+
+
+def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool]:
+    """Parse CLI arguments with a single integer ``--workers`` into a frozen ``RunSpec``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    workers_val = _parse_workers_list(args.workers)[0]
 
     if args.suite and args.scenario:
         raise ConfigError("specify either --suite or --scenario, not both")
@@ -156,7 +234,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             else base.experiment.drain_timeout_sec,
         )
         dep = DeploymentSpec(
-            workers=args.workers,
+            workers=workers_val,
             topology=args.topology,
             cpu_plan=cpu_plan or base.deployment.cpu_plan,
             loop=args.loop,
@@ -206,6 +284,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             single_project=args.single_project,
             analytics=args.analytics,
             cases=args.cases,
+            contention_checks=args.contention_checks,
             price_per_million=base.data.price_per_million,
         )
         return (
@@ -275,7 +354,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             drain_timeout_sec=args.drain_timeout_sec if args.drain_timeout_sec is not None else 0.0,
         ),
         deployment=DeploymentSpec(
-            workers=args.workers,
+            workers=workers_val,
             topology=args.topology,
             cpu_plan=cpu_plan or auto_shared_cpu_plan(),
             loop=args.loop,
@@ -319,6 +398,7 @@ def parse_args_to_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             single_project=args.single_project,
             analytics=args.analytics,
             cases=args.cases,
+            contention_checks=args.contention_checks,
             price_per_million="1",
         ),
         routing=RoutingSpec(router=args.router),
@@ -368,35 +448,119 @@ def _inspect_engine_plan(spec: RunSpec) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """Execute ``python -m benchmark``."""
     try:
-        spec, plan_only = parse_args_to_run_spec(argv)
-        allocation = validate_run_spec(spec)
-        engine_plan = _inspect_engine_plan(spec)
+        specs, plan_only, run_contention = parse_args_to_run_specs(argv)
+        allocations = [validate_run_spec(s) for s in specs]
+        top_spec = max(specs, key=lambda spec: spec.deployment.workers)
+        if run_contention and top_spec.deployment.workers < 2:
+            raise ConfigError("--contention-checks requires --workers >= 2 with --topology ports")
+        engine_plan = _inspect_engine_plan(specs[0])
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
     if plan_only:
-        plan = build_execution_plan(spec, allocation, engine_plan=engine_plan)
-        print(json.dumps(plan, indent=2))
+        if len(specs) == 1:
+            plan = build_execution_plan(specs[0], allocations[0], engine_plan=engine_plan)
+            if run_contention:
+                plan["contention_checks"] = True
+            print(json.dumps(plan, indent=2))
+        else:
+            plans = [
+                build_execution_plan(s, a, engine_plan=engine_plan)
+                for s, a in zip(specs, allocations, strict=True)
+            ]
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "plan_only": True,
+                        "worker_sweep": [s.deployment.workers for s in specs],
+                        "contention_checks": run_contention,
+                        "plans": plans,
+                    },
+                    indent=2,
+                )
+            )
         return 0
 
-    if spec.observability.output_dir is None:
+    if any(s.observability.output_dir is None for s in specs):
         print("config error: --output <dir> is required unless --plan-only is set", file=sys.stderr)
         return 2
 
-    if spec.experiment.scenario == "streaming":
-        from benchmark.streaming.run import run_from_spec
+    for spec, allocation in zip(specs, allocations, strict=True):
+        if spec.experiment.scenario == "streaming":
+            from benchmark.streaming.run import run_from_spec
 
-        run_from_spec(spec, allocation)
-        return 0
-    if spec.experiment.scenario == "throughput":
-        from benchmark.throughput.run import run_from_spec
+            run_from_spec(spec, allocation)
+        elif spec.experiment.scenario == "throughput":
+            from benchmark.throughput.run import run_from_spec
 
-        run_from_spec(spec, allocation)
-        return 0
+            run_from_spec(spec, allocation)
+        else:
+            print(
+                f"config error: unsupported scenario {spec.experiment.scenario!r}", file=sys.stderr
+            )
+            return 2
 
-    print(f"config error: unsupported scenario {spec.experiment.scenario!r}", file=sys.stderr)
-    return 2
+    if run_contention:
+        from benchmark.common.contention import run_contention_suite
+        from benchmark.common.report import (
+            _aggregate_run_verdict,
+            _atomic_write_json,
+            _atomic_write_text,
+            render_summary_markdown,
+        )
+
+        assert top_spec.observability.output_dir is not None
+        out_root = (
+            top_spec.observability.output_dir.parent
+            if len(specs) > 1
+            else top_spec.observability.output_dir
+        )
+        cont_res = run_contention_suite(
+            workers=top_spec.deployment.workers,
+            accounting_mode=top_spec.data.accounting_mode,
+            db_mode="private-disk" if top_spec.data.db_mode == "private-disk" else "private-tmpfs",
+            cpu_plan=top_spec.deployment.cpu_plan,
+            engine_bin=top_spec.deployment.engine_bin,
+            allow_stale_engine=top_spec.deployment.allow_stale_engine,
+            output_path=out_root / "contention_checks.json",
+        )
+        # Fold contention_checks into manifest.json, trial.json, and summary.md without clobbering
+        # already-written timeline.ndjson or histograms.json.
+        target_bundle_dir = top_spec.observability.output_dir
+        manifest_path = target_bundle_dir / "manifest.json"
+        trial_path = target_bundle_dir / "trial.json"
+        if manifest_path.is_file() and trial_path.is_file():
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            trial_doc = json.loads(trial_path.read_text(encoding="utf-8"))
+            manifest_doc["contention_checks"] = cont_res
+            trials_list = list(trial_doc.get("trials") or [])
+            overall_verdict = _aggregate_run_verdict(
+                trials_list,
+                scenario=str(manifest_doc.get("scenario", "streaming")),
+                calibration=manifest_doc.get("calibration"),
+                calibration_status=manifest_doc.get("calibration_status"),
+                disconnect_check=manifest_doc.get("disconnect_check"),
+                contention_checks=cont_res,
+            )
+            trial_doc["verdict"] = overall_verdict
+            trial_doc["contention_checks"] = cont_res
+            _atomic_write_json(manifest_path, manifest_doc)
+            _atomic_write_json(trial_path, trial_doc)
+            _atomic_write_text(
+                target_bundle_dir / "summary.md",
+                render_summary_markdown(
+                    manifest_doc,
+                    trials_list,
+                    overall_verdict,
+                    disconnect_check=manifest_doc.get("disconnect_check"),
+                ),
+            )
+        if not cont_res["all_passed"]:
+            return 1
+
+    return 0
 
 
 if __name__ == "__main__":

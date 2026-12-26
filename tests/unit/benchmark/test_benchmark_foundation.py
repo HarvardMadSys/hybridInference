@@ -225,9 +225,16 @@ def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="streaming"),
-                deployment=DeploymentSpec(workers=2),
+                deployment=DeploymentSpec(workers=2, topology="single"),
             ),
-            "only workers=1",
+            "requires topology='ports'",
+        ),
+        (
+            RunSpec(
+                experiment=ExperimentSpec(scenario="streaming"),
+                deployment=DeploymentSpec(workers=2, topology="proxy"),
+            ),
+            "not supported yet",
         ),
         (
             RunSpec(
@@ -726,7 +733,6 @@ def test_streaming_config_fidelity_and_unsupported_flags(
 ) -> None:
     """Streaming rejects unsupported flags and faithfully passes request_pool, accounts, interval=0."""
     for argv, match in [
-        (["--scenario", "streaming", "--accounting", "shared", "--plan-only"], "shared accounting"),
         (["--scenario", "streaming", "--prefill", "1000000", "--plan-only"], "--prefill"),
         (["--scenario", "streaming", "--analytics", "--plan-only"], "--analytics"),
         (["--scenario", "streaming", "--cases", "--plan-only"], "--cases"),
@@ -734,6 +740,13 @@ def test_streaming_config_fidelity_and_unsupported_flags(
         spec, _ = parse_args_to_run_spec(argv)
         with pytest.raises(ConfigError, match=match):
             validate_run_spec(spec)
+
+    # Streaming supports --accounting shared as well as local.
+    shared_stream_spec, _ = parse_args_to_run_spec(
+        ["--scenario", "streaming", "--accounting", "shared", "--plan-only"]
+    )
+    validate_run_spec(shared_stream_spec)
+    assert shared_stream_spec.data.accounting_mode == "shared"
 
     # Streaming supports --request-probe detail|light|no-log for per-request reconciliation.
     for probe_mode in ("detail", "light", "no-log"):

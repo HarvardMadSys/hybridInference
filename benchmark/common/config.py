@@ -159,6 +159,7 @@ class DataSpec:
     single_project: bool = False
     analytics: bool = False
     cases: bool = False
+    contention_checks: bool = False
     price_per_million: str = "1"
 
 
@@ -331,8 +332,17 @@ def validate_cpu_plan(
         raise ConfigError(f"unsupported CPU plan version {plan.version}")
 
     if plan.shared:
+        gw_slice = (
+            plan.gateway[:workers]
+            if len(plan.gateway) >= workers
+            else (
+                tuple(plan.gateway[i % len(plan.gateway)] for i in range(workers))
+                if plan.gateway
+                else ()
+            )
+        )
         active = {
-            "gateway": plan.gateway[:workers] if plan.gateway else (),
+            "gateway": gw_slice,
             "load": plan.load,
             "mock": plan.mock,
         }
@@ -469,16 +479,17 @@ def validate_run_spec(
 
     if dep.workers < 1:
         raise ConfigError("workers must be >= 1")
-    if dep.workers > 1:
-        raise ConfigError(
-            f"multi-worker execution (workers={dep.workers}) is not supported yet; "
-            "only workers=1 is currently supported"
-        )
     if dep.topology not in _VALID_TOPOLOGIES:
         raise ConfigError(f"unsupported topology {dep.topology!r}")
-    if dep.topology != "single":
+    if dep.topology == "proxy":
         raise ConfigError(
-            f"topology {dep.topology!r} is not supported yet; only topology='single' is supported"
+            "topology 'proxy' is not supported yet; use topology='ports' for multi-worker runs "
+            "or topology='single' for single-worker runs"
+        )
+    if dep.workers > 1 and dep.topology != "ports":
+        raise ConfigError(
+            f"multi-worker execution (workers={dep.workers}) requires topology='ports' "
+            f"(got topology={dep.topology!r})"
         )
     if dep.loop not in _VALID_LOOPS:
         raise ConfigError(f"unsupported loop {dep.loop!r}")
@@ -538,10 +549,6 @@ def validate_run_spec(
             raise ConfigError("streaming frames must be >= 1 and latencies >= 0")
         if traf.prompt_bytes < 1:
             raise ConfigError("prompt_bytes must be >= 1")
-        if data.accounting_mode != "local":
-            raise ConfigError(
-                "streaming shared accounting is not supported yet; use --accounting local"
-            )
         if data.prefill_rows != 0:
             raise ConfigError("streaming does not support --prefill yet")
         if data.analytics:
@@ -586,6 +593,11 @@ def validate_run_spec(
         ):
             raise ConfigError(
                 "direct calibration planned requests exceed Go engine cap of 2,000,000"
+            )
+        if data.cases and dep.workers > 1:
+            raise ConfigError(
+                "throughput --cases is single-worker only; use --contention-checks or "
+                "python -m benchmark.common.contention for multi-worker shared-state checks"
             )
         if data.cases and (
             data.accounts < 24 or data.single_project or obs.request_probe != "detail"

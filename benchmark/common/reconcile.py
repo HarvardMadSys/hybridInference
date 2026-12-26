@@ -302,6 +302,123 @@ def build_drain_state(
     }
 
 
+def build_cluster_drain_state(
+    *,
+    expected_worker_ids: Sequence[str],
+    window_telemetry_by_worker: Mapping[str, Mapping[str, Any] | None],
+    post_drain_telemetry_by_worker: Mapping[str, Mapping[str, Any] | None],
+    progress_by_worker: Mapping[str, Mapping[str, Any] | None],
+    mock_stats: Mapping[str, Any] | None,
+    reservations_after: int | None,
+    backend_drain_timed_out: bool = False,
+    mock_dropped_timings: int | None = None,
+    mock_dropped_events: int | None = None,
+    mock_total_requests: int | None = None,
+) -> dict[str, Any]:
+    """Assemble post-drain state across W workers while reading shared DB & Mock once.
+
+    Any missing worker telemetry or progress leaves the corresponding aggregate field as
+    ``None`` so strict reconciliation rejects missing evidence instead of assuming zero.
+    """
+    wids = list(expected_worker_ids)
+    if not wids:
+        return build_drain_state(
+            window_telemetry=None,
+            post_drain_telemetry=None,
+            progress=None,
+            mock_stats=mock_stats,
+            reservations_after=reservations_after,
+            backend_drain_timed_out=backend_drain_timed_out,
+            mock_dropped_timings=mock_dropped_timings,
+            mock_dropped_events=mock_dropped_events,
+            mock_total_requests=mock_total_requests,
+        )
+
+    all_win = [window_telemetry_by_worker.get(w) for w in wids]
+    all_post = [post_drain_telemetry_by_worker.get(w) for w in wids]
+    all_prog = [progress_by_worker.get(w) for w in wids]
+
+    def _sum_nested(docs: Sequence[Mapping[str, Any] | None], *path: str) -> int | None:
+        total = 0
+        for doc in docs:
+            cur: Any = doc
+            for key in path:
+                if not isinstance(cur, Mapping):
+                    return None
+                cur = cur.get(key)
+            val = _int_or_none(cur)
+            if val is None:
+                return None
+            total += val
+        return total
+
+    win_drops = _sum_nested(all_win, "log_queue", "dropped_window")
+    win_failed = _sum_nested(all_win, "log_queue", "failed_window")
+    post_qsize = _sum_nested(all_post, "log_queue", "qsize")
+    post_drops = _sum_nested(all_post, "log_queue", "dropped_window")
+    post_failed = _sum_nested(all_post, "log_queue", "failed_window")
+
+    if all(v is None for v in (win_drops, win_failed, post_qsize, post_drops, post_failed)):
+        log_queue: dict[str, Any] | None = None
+    else:
+        log_queue = {
+            "qsize": post_qsize,
+            "dropped_window": win_drops,
+            "failed_window": win_failed,
+            "post_drain_dropped_window": post_drops,
+            "post_drain_failed_window": post_failed,
+        }
+
+    prog_reserved = _sum_nested(all_prog, "reserved")
+    logs_finished_vals = [
+        _bool_or_none((p.get("logs") or {}).get("finished"))
+        if isinstance(p, Mapping) and isinstance(p.get("logs"), Mapping)
+        else None
+        for p in all_prog
+    ]
+    logs_finished = None if any(v is None for v in logs_finished_vals) else all(logs_finished_vals)
+
+    ledgers_all: list[Any] | None = []
+    ledgers_by_worker: dict[str, list[Any] | None] = {}
+    for wid, p in zip(expected_worker_ids, all_prog, strict=True):
+        if not isinstance(p, Mapping) or not isinstance(p.get("ledgers"), list):
+            ledgers_by_worker[wid] = None
+            ledgers_all = None
+        else:
+            w_ledgers = list(p["ledgers"])
+            ledgers_by_worker[wid] = w_ledgers
+            if ledgers_all is not None:
+                ledgers_all.extend(w_ledgers)
+
+    return {
+        "reservations_after": _int_or_none(reservations_after),
+        "progress_reserved": prog_reserved,
+        "ledgers": ledgers_all,
+        "ledgers_by_worker": ledgers_by_worker,
+        "log_queue": log_queue,
+        "logs_finished": logs_finished,
+        "upstream_http_acquired": _sum_nested(all_post, "upstream_http", "acquired"),
+        "request_pool_in_use": _sum_nested(all_post, "db_pools", "request_pool", "in_use"),
+        "mock_active_streams": (
+            _int_or_none(mock_stats.get("active_streams"))
+            if isinstance(mock_stats, Mapping)
+            else None
+        ),
+        "mock_total_requests": (
+            _int_or_none(mock_total_requests)
+            if mock_total_requests is not None
+            else (
+                _int_or_none(mock_stats.get("total_requests"))
+                if isinstance(mock_stats, Mapping)
+                else None
+            )
+        ),
+        "mock_dropped_timings": _int_or_none(mock_dropped_timings),
+        "mock_dropped_events": _int_or_none(mock_dropped_events),
+        "backend_drain_timed_out": bool(backend_drain_timed_out),
+    }
+
+
 def _build_streaming_padding(target_bytes: int) -> str:
     if target_bytes <= 64:
         return ""
@@ -476,6 +593,10 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
     usage_completion = (
         row.get("usage_completion") if "usage_completion" in row else row.get("UsageCompletion")
     )
+    raw_widx = row.get("worker_index") if "worker_index" in row else row.get("WorkerIndex")
+    worker_index = (
+        int(raw_widx) if isinstance(raw_widx, int) and not isinstance(raw_widx, bool) else None
+    )
     return {
         "bench_id": bench_id,
         "account": account,
@@ -483,6 +604,7 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "status": status,
         "finish_unix_us": finish,
         "phase": phase,
+        "worker_index": worker_index,
         "frames_seen": int(frames_seen) if isinstance(frames_seen, int) else None,
         "expected_frames": int(expected_frames) if isinstance(expected_frames, int) else None,
         "saw_done": bool(saw_done) if isinstance(saw_done, bool) else None,
@@ -652,6 +774,79 @@ def reconcile_trial(
     if unattr_charges > 0:
         issues["unattributed_charge"] += unattr_charges
 
+    worker_attr = (
+        sample_map.get("worker_attribution")
+        if isinstance(sample_map.get("worker_attribution"), Mapping)
+        else None
+    )
+    per_worker_raw = (
+        sample_map.get("per_worker") if isinstance(sample_map.get("per_worker"), Mapping) else {}
+    )
+    write_worker_by_rid: Mapping[str, str] = (
+        worker_attr.get("write_worker_by_rid")
+        if worker_attr and isinstance(worker_attr.get("write_worker_by_rid"), Mapping)
+        else {}
+    )
+    map_workers_by_cid: Mapping[str, Sequence[str]] = (
+        worker_attr.get("map_workers_by_cid")
+        if worker_attr and isinstance(worker_attr.get("map_workers_by_cid"), Mapping)
+        else {}
+    )
+    charge_workers_by_cid: Mapping[str, Sequence[str]] = (
+        worker_attr.get("charge_workers_by_cid")
+        if worker_attr and isinstance(worker_attr.get("charge_workers_by_cid"), Mapping)
+        else {}
+    )
+    busy_workers_by_cid: Mapping[str, Sequence[str]] = (
+        worker_attr.get("busy_workers_by_cid")
+        if worker_attr and isinstance(worker_attr.get("busy_workers_by_cid"), Mapping)
+        else {}
+    )
+    cancel_workers_by_cid: Mapping[str, Sequence[str]] = (
+        worker_attr.get("cancel_workers_by_cid")
+        if worker_attr and isinstance(worker_attr.get("cancel_workers_by_cid"), Mapping)
+        else {}
+    )
+    expected_worker_ids: list[str] = (
+        [str(w) for w in (worker_attr.get("expected_worker_ids") or ())]
+        if worker_attr is not None
+        else []
+    )
+    if worker_attr is not None:
+        dup_writes = list(worker_attr.get("duplicate_worker_writes") or ())
+        if dup_writes:
+            issues["duplicate_worker_write"] += len(dup_writes)
+        dup_cancels = list(worker_attr.get("duplicate_worker_cancels") or ())
+        if dup_cancels:
+            issues["duplicate_worker_cancel"] += len(dup_cancels)
+
+    per_worker_evidence: dict[str, dict[str, Any]] = {}
+
+    def _worker_ev(wid: str) -> dict[str, Any]:
+        if wid not in per_worker_evidence:
+            pw_meta = (
+                per_worker_raw.get(wid) if isinstance(per_worker_raw.get(wid), Mapping) else {}
+            )
+            per_worker_evidence[wid] = {
+                "worker_id": wid,
+                "pid": pw_meta.get("pid"),
+                "planned_requests": 0,
+                "handled_requests": 0,
+                "mapped_requests": 0,
+                "writes": 0,
+                "charges": 0,
+                "cancellations": 0,
+                "busy": 0,
+                "mismatches": 0,
+            }
+        return per_worker_evidence[wid]
+
+    if worker_attr is not None:
+        for wid in expected_worker_ids:
+            _worker_ev(wid)
+        for wid in sorted(per_worker_raw):
+            _worker_ev(str(wid))
+
     persisted: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     seen_server_req_ids: set[str] = set()
     for log in raw_logs:
@@ -669,6 +864,8 @@ def reconcile_trial(
                 seen_server_req_ids.add(srv_id)
 
     seen_bench_ids: set[str] = set()
+    consumed_write_rids: set[str] = set()
+    consumed_charge_cids: set[str] = set()
     expected_counts: Counter[tuple[str, str]] = Counter()
     expected_amounts: Counter[tuple[str, str]] = Counter()
     expected_bucket_counts: Counter[tuple[str, str, str]] = Counter()
@@ -697,6 +894,11 @@ def reconcile_trial(
             seen_bench_ids.add(uid)
 
         matches = persisted.pop(uid, [])
+        consumed_charge_cids.add(uid)
+        for _mlog in matches:
+            _mrid = str(_mlog.get("request_id") or "")
+            if _mrid and _mrid in writes_map:
+                consumed_write_rids.add(_mrid)
         raw_attempts = upstream_by_id.pop(uid, [])
         attempts = (
             _validate_attempt_sequence(raw_attempts, issues)
@@ -722,6 +924,49 @@ def reconcile_trial(
             if has_upstream or matches or observed_charges:
                 issues["dropped_request_activity"] += 1
             continue
+
+        if worker_attr is not None:
+            for _ewid in expected_worker_ids:
+                _worker_ev(_ewid)
+            exp_wid = f"w{req['worker_index']}" if req["worker_index"] is not None else None
+            if exp_wid is not None:
+                _worker_ev(exp_wid)["planned_requests"] += 1
+            elif len(expected_worker_ids) > 1:
+                issues["missing_worker_index"] += 1
+            map_ws = {str(w) for w in (map_workers_by_cid.get(uid) or ())}
+            charge_ws = {str(w) for w in (charge_workers_by_cid.get(uid) or ())}
+            cancel_ws = {str(w) for w in (cancel_workers_by_cid.get(uid) or ())}
+            busy_ws = {str(w) for w in (busy_workers_by_cid.get(uid) or ())}
+            write_ws = {
+                str(write_worker_by_rid[rid])
+                for log in matches
+                if (rid := str(log.get("request_id") or "")) in write_worker_by_rid
+            }
+            for w_obs in map_ws:
+                _worker_ev(w_obs)["mapped_requests"] += 1
+            for w_obs in write_ws:
+                _worker_ev(w_obs)["writes"] += 1
+            for w_obs in charge_ws:
+                _worker_ev(w_obs)["charges"] += 1
+            for w_obs in cancel_ws:
+                _worker_ev(w_obs)["cancellations"] += 1
+            for w_obs in busy_ws:
+                _worker_ev(w_obs)["busy"] += 1
+            all_obs_ws = map_ws | charge_ws | cancel_ws | busy_ws | write_ws
+            for w_obs in all_obs_ws:
+                _worker_ev(w_obs)["handled_requests"] += 1
+            if len(all_obs_ws) > 1:
+                issues["cross_worker_attribution_mismatch"] += 1
+                for w_obs in all_obs_ws:
+                    _worker_ev(w_obs)["mismatches"] += 1
+                if exp_wid is not None and exp_wid not in all_obs_ws:
+                    _worker_ev(exp_wid)["mismatches"] += 1
+            elif len(all_obs_ws) == 1 and exp_wid is not None:
+                actual_wid = next(iter(all_obs_ws))
+                if actual_wid != exp_wid:
+                    issues["worker_attribution_mismatch"] += 1
+                    _worker_ev(exp_wid)["mismatches"] += 1
+                    _worker_ev(actual_wid)["mismatches"] += 1
 
         success = result == "ok"
         # HTTP 4xx/5xx responses (e.g. 504 with "timeout" in body) already carry an observed
@@ -1084,6 +1329,66 @@ def reconcile_trial(
         issues["unexpected"] += sum(len(v) for v in persisted.values())
     if upstream_by_id:
         issues["unexpected_upstream_attempt"] += sum(len(v) for v in upstream_by_id.values())
+    if require_probe_evidence and has_writes_map and request_probe not in ("light", None):
+        for extra_rid in writes_map:
+            if str(extra_rid) not in consumed_write_rids:
+                issues["unexpected_probe_write"] += 1
+    if has_charges_map and request_probe not in ("light", None):
+        for extra_cid, extra_chs in charges_map.items():
+            if str(extra_cid) not in consumed_charge_cids:
+                extra_cnt = len(extra_chs) if isinstance(extra_chs, (list, tuple)) else 1
+                if extra_cnt > 0:
+                    issues["unexpected_probe_charge"] += extra_cnt
+
+    worker_coverage: dict[str, Any] | None = None
+    if worker_attr is not None:
+        exp_set = set(expected_worker_ids)
+        active_workers = sorted(
+            wid
+            for wid, ev in per_worker_evidence.items()
+            if (
+                ev["handled_requests"]
+                + ev["mapped_requests"]
+                + ev["writes"]
+                + ev["charges"]
+                + ev["cancellations"]
+                + ev["busy"]
+            )
+            > 0
+        )
+        idle_workers = [wid for wid in expected_worker_ids if wid not in active_workers]
+        unexpected_active = [wid for wid in active_workers if exp_set and wid not in exp_set]
+        if unexpected_active:
+            issues["unexpected_worker_execution"] += len(unexpected_active)
+        if require_probe_evidence and request_probe == "detail":
+            for _wid, ev in per_worker_evidence.items():
+                actual_total = (
+                    ev["handled_requests"]
+                    + ev["mapped_requests"]
+                    + ev["writes"]
+                    + ev["charges"]
+                    + ev["cancellations"]
+                    + ev["busy"]
+                )
+                if ev["planned_requests"] > 0 and actual_total == 0:
+                    issues["planned_worker_unobserved"] += 1
+        worker_coverage = {
+            "expected_workers": expected_worker_ids,
+            "active_workers": active_workers,
+            "idle_workers": idle_workers,
+            "unexpected_active_workers": unexpected_active,
+            "all_expected_active": bool(expected_worker_ids)
+            and all(wid in active_workers for wid in expected_worker_ids),
+        }
+
+        if request_probe in ("light", None):
+            # Dispatch and occasional busy/cancel samples do not count all executions.
+            for ev in per_worker_evidence.values():
+                ev["handled_requests"] = None
+            worker_coverage["unknown_workers"] = idle_workers
+            worker_coverage["idle_workers"] = []
+            if idle_workers:
+                worker_coverage["all_expected_active"] = None
 
     # Compare account / key / project counter deltas.
     collapsed_deltas, neg_buckets = _counter_summary_by_kind(
@@ -1154,21 +1459,53 @@ def reconcile_trial(
             issues["drain_timeout"] += 1
         if drain_state.get("logs_finished") is False and request_probe != "no-log":
             issues["unflushed_logs"] += 1
-        ledgers = drain_state.get("ledgers")
-        if isinstance(ledgers, list):
-            if not ledgers and (
-                expected_micro_usd_total > 0
-                or charged_micro_usd_total > 0
-                or any(bool(v) for v in charges_map.values())
+        ledgers_by_worker = drain_state.get("ledgers_by_worker")
+        if isinstance(ledgers_by_worker, Mapping) and len(ledgers_by_worker) > 0:
+            active_billing_workers: set[str] = set()
+            for wid, ev in per_worker_evidence.items():
+                if ev["charges"] > 0:
+                    active_billing_workers.add(wid)
+            for _cid, wlist in charge_workers_by_cid.items():
+                for w_name in wlist or ():
+                    active_billing_workers.add(str(w_name))
+            for wid, w_ledgers in ledgers_by_worker.items():
+                if w_ledgers is None:
+                    missing_evidence.append(f"missing_worker_ledger_state:{wid}")
+                    continue
+                if not isinstance(w_ledgers, list):
+                    missing_evidence.append(f"missing_worker_ledger_state:{wid}")
+                    continue
+                if not w_ledgers and wid in active_billing_workers:
+                    issues["missing_active_ledger"] += 1
+                for ledger in w_ledgers:
+                    if not (
+                        isinstance(ledger, Mapping)
+                        and ledger.get("confirmed") is True
+                        and ledger.get("finished") is True
+                    ):
+                        issues["unconfirmed_ledger"] += 1
+            if (
+                not any(bool(wl) for wl in ledgers_by_worker.values() if isinstance(wl, list))
+                and not active_billing_workers
+                and (expected_micro_usd_total > 0 or charged_micro_usd_total > 0)
             ):
                 issues["missing_active_ledger"] += 1
-            for ledger in ledgers:
-                if not (
-                    isinstance(ledger, Mapping)
-                    and ledger.get("confirmed") is True
-                    and ledger.get("finished") is True
+        else:
+            ledgers = drain_state.get("ledgers")
+            if isinstance(ledgers, list):
+                if not ledgers and (
+                    expected_micro_usd_total > 0
+                    or charged_micro_usd_total > 0
+                    or any(bool(v) for v in charges_map.values())
                 ):
-                    issues["unconfirmed_ledger"] += 1
+                    issues["missing_active_ledger"] += 1
+                for ledger in ledgers:
+                    if not (
+                        isinstance(ledger, Mapping)
+                        and ledger.get("confirmed") is True
+                        and ledger.get("finished") is True
+                    ):
+                        issues["unconfirmed_ledger"] += 1
         log_q = drain_state.get("log_queue")
         if isinstance(log_q, Mapping) and request_probe != "no-log":
             win_drop = _int_or_none(log_q.get("dropped_window"))
@@ -1230,4 +1567,6 @@ def reconcile_trial(
         "upstream_http_acquired_after": upstream_http_acquired,
         "request_pool_in_use_after": request_pool_in_use,
         "client_end_to_commit_ack_ms": distribution_ms(commit_lags_us),
+        "per_worker_evidence": per_worker_evidence if worker_attr is not None else None,
+        "worker_coverage": worker_coverage,
     }
