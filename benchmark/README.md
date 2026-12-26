@@ -1,5 +1,7 @@
 # Gateway benchmarks
 
+For the separate console benchmark, see [Frontend benchmarks](frontend/README.md).
+
 Run these commands from the repository root on Linux with uv, Go (or a verified
 prebuilt Go engine binary) and Docker available. Each benchmark starts a local
 gateway worker and a local mock upstream. The Go load generator, mock, gateway
