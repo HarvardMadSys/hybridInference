@@ -60,7 +60,6 @@ function named(model: string): BatchHealth {
         paused: 0,
         held: 0,
         retrying: 0,
-        ready_owners: 0,
         oldest_ready_at: null,
         next_retry_at: null,
         interactive: 0,
