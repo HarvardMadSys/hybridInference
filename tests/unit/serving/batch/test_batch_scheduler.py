@@ -449,7 +449,7 @@ def running_here(scheduler: BatchScheduler) -> int:
     store records the item's end: before reading the worker's status, wait
     for this count as well as for the store.
     """
-    return sum(scheduler._running.values())
+    return scheduler.status_snapshot()["items_running"]
 
 
 # -- draining ---------------------------------------------------------------------
@@ -1642,8 +1642,11 @@ async def test_the_status_snapshot_names_each_model_held_back_here_and_why(worke
 
     snapshot = scheduler.status_snapshot()
     assert snapshot["worker_id"] == "worker-a"
-    assert (snapshot["running"], snapshot["draining"]) == (False, False)
-    assert running_here(scheduler) == 0
+    assert (snapshot["running"], snapshot["draining"], snapshot["items_running"]) == (
+        False,
+        False,
+        0,
+    )
     assert snapshot["model_holds"] == []
     assert snapshot["probing"] == []
     assert snapshot["cooldown_failures"] == 3

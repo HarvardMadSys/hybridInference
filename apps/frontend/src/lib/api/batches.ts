@@ -776,6 +776,8 @@ export interface BatchWorkerSnapshot {
   enabled: boolean | null;
   /** Handing its work over for a release: it claims nothing new. */
   draining: boolean;
+  items_running: number;
+  models_running: Record<string, number>;
   /** Models it gives no new claims until `until`: after failures in a row, or queued upstream. */
   model_holds: { model_id: string; reason: 'failures' | 'queued'; until: number }[];
   models_waiting_for_capacity: { model_id: string; since: number }[];

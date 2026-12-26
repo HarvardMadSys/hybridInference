@@ -53,6 +53,8 @@ function worker(overrides: Partial<BatchWorkerSnapshot> = {}): BatchWorkerSnapsh
     running: true,
     enabled: true,
     draining: false,
+    items_running: 0,
+    models_running: {},
     model_holds: [],
     models_waiting_for_capacity: [],
     probing: [],

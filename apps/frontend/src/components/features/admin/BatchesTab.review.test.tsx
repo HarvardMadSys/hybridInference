@@ -162,6 +162,8 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
       running: true,
       enabled: true,
       draining: false,
+      items_running: 0,
+      models_running: {},
       model_holds: [],
       models_waiting_for_capacity: [],
       probing: [],

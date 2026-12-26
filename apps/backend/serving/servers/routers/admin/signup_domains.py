@@ -97,6 +97,7 @@ def _signup_domain_to_schema(row: dict[str, Any]) -> SignupAllowedDomain:
         is_wildcard=bool(row.get("is_wildcard")),
         created_at=row.get("created_at"),
         created_by=row.get("created_by"),
+        created_by_email=row.get("created_by_email"),
     )
 
 
