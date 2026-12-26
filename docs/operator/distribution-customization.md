@@ -82,6 +82,7 @@ switch for each feature; its **JSON** view shows the whole document.
 |---|---|
 | `features.public_signup: false` | Closes sign-up in the API and the console, whatever the ordinary sign-up switch says |
 | `features.rag: false` | Turns off the RAG endpoints |
+| `features.rag_public: true` | Lets visitors who aren't signed in ask the docs assistant, at a limited rate; see [Docs RAG Assistant](rag-chat.md#letting-visitors-ask-without-an-account) |
 | `features.organizations: false` | Turns off **Admin → Organizations**, the organization console and their API routes, which return 404. Refused while an organization exists; see [Turn organizations off](organizations.md#turn-organizations-off) |
 | `features.openinfra: true` | Publishes at `/openinfra` the GPU fleet and engine metrics that OpenInfra reporters collect. The `OPENINFRA_INGEST_TOKEN` setting controls collection; see [OpenInfra](openinfra.md) |
 | `features.public_stats: true` | Allows publication under an installed policy. See [Public usage statistics](#public-usage-statistics). |

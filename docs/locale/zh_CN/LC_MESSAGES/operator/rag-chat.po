@@ -130,6 +130,30 @@ msgstr ""
 " 和 `RAG_INDEX_PATH`。"
 
 #: ../operator/rag-chat.md:59
+msgid "Letting visitors ask without an account"
+msgstr "允许访客无需账户提问"
+
+#: ../operator/rag-chat.md:59
+msgid "By default only signed-in users can ask. To open the assistant to everyone, turn on **Docs assistant for visitors** in **Admin → Settings → General → Site & features** (`features.rag_public: true`). The header then links to `/chat` for signed-out visitors too."
+msgstr "默认只有已登录的用户可以提问。要向所有人开放助手，请在 **Admin → Settings → General → Site & features** 中打开 **Docs assistant for visitors**（`features.rag_public: true`）。此后未登录的访客也会在页眉看到指向 `/chat` 的链接。"
+
+#: ../operator/rag-chat.md:59
+msgid "**Rate:** one question every 4 seconds from an IP address, or from an IPv6 `/64`. A question asked sooner gets `429` with `Retry-After`. Signed-in users aren't held to it. Behind a proxy, the gateway must be [set up to see client addresses](trusted-proxies-and-client-ips.md), or all visitors share one rate."
+msgstr "**频率：** 每个 IP 地址（IPv6 为每个 `/64`）每 4 秒一个问题。提前提问会得到带 `Retry-After` 的 `429`。已登录的用户不受此限制。在代理之后，网关必须[配置为能看到客户端地址](trusted-proxies-and-client-ips.md)，否则所有访客共用一个频率。"
+
+#: ../operator/rag-chat.md:59
+msgid "**Cost:** a visitor's question is billed to the `RAG_API_KEY` account and takes its concurrency. Its daily quota is the most all visitors can spend together in a day, so set one you accept. Once it's spent, visitors get `429` and signed-in users aren't affected."
+msgstr "**费用：** 访客的提问计入 `RAG_API_KEY` 账户，并占用它的并发。该账户的每日额度就是所有访客一天合计最多能花的费用，请设为您能接受的值。额度用完后，访客得到 `429`，已登录的用户不受影响。"
+
+#: ../operator/rag-chat.md:59
+msgid "**Logs:** visitors' questions are logged like any request, under that account."
+msgstr "**日志：** 访客的提问与其他请求一样记录在该账户名下。"
+
+#: ../operator/rag-chat.md:59
+msgid "`GET /v1/rag/status` and the MCP server still need an account."
+msgstr "`GET /v1/rag/status` 和 MCP 服务器仍然需要账户。"
+
+#: ../operator/rag-chat.md:59
 msgid "Setting it up"
 msgstr "搭建"
 
@@ -212,8 +236,8 @@ msgid "Endpoints"
 msgstr "端点"
 
 #: ../operator/rag-chat.md:100
-msgid "Both authenticate with the dashboard JWT, which the chat page already has."
-msgstr "两者都用控制台 JWT 认证，聊天页面已经持有它。"
+msgid "Both authenticate with the dashboard JWT, which the chat page already has. The chat endpoint also takes requests with no `Authorization` header where [visitors may ask](#letting-visitors-ask-without-an-account)."
+msgstr "两者都用控制台 JWT 认证，聊天页面已经持有它。在[允许访客提问](#letting-visitors-ask-without-an-account)的部署上，聊天端点也接受不带 `Authorization` 头的请求。"
 
 #: ../operator/rag-chat.md:102
 msgid ""

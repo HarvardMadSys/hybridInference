@@ -118,6 +118,17 @@ describe('Header', () => {
     expect(labels).toEqual(['Stats', 'OpenInfra', 'Example Project']);
   });
 
+  it('links guests to the docs assistant only where visitors may ask it', () => {
+    featuresOverride = { rag: true, ragPublic: false };
+    const { unmount } = render(<Header />);
+    expect(screen.queryByRole('link', { name: 'Docs Assistant' })).not.toBeInTheDocument();
+    unmount();
+
+    featuresOverride = { rag: true, ragPublic: true };
+    render(<Header />);
+    expect(screen.getByRole('link', { name: 'Docs Assistant' })).toHaveAttribute('href', '/chat');
+  });
+
   it('offers the links under a Menu button for a phone', () => {
     authState = { isAuthenticated: true, user: { id: 'ada', user_name: 'Ada', role: 'free' } };
 

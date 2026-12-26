@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAuth } from '@/components/providers';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { Button } from '@/components/ui/Button';
 import { Markdown } from '@/components/ui/Markdown';
@@ -60,7 +61,7 @@ function SourceChips({ sources, docsUrl }: { sources: RagSource[]; docsUrl: stri
   );
 }
 
-function ChatView() {
+function ChatView({ visitor = false }: { visitor?: boolean }) {
   const t = useT();
   const runtimeBranding = useBranding();
   const exampleQuestions = [
@@ -139,6 +140,7 @@ function ChatView() {
       try {
         await streamRagChat({
           messages: [...history, { role: 'user', content: question }],
+          visitor,
           signal: controller.signal,
           onSources: (sources) => setMessages((prev) => updateLast(prev, { sources })),
           onToken: (delta) => {
@@ -168,7 +170,7 @@ function ChatView() {
         abortRef.current = null;
       }
     },
-    [isStreaming, messages, t],
+    [isStreaming, messages, t, visitor],
   );
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
@@ -298,7 +300,12 @@ function ChatView() {
 
 export default function ChatPage() {
   const t = useT();
+  const { state } = useAuth();
   const { features } = useSiteConfig();
+  // While the session loads, ProtectedRoute shows its spinner to everyone.
+  if (features.rag && features.ragPublic && !state.loading && !state.isAuthenticated) {
+    return <ChatView visitor />;
+  }
   return (
     <ProtectedRoute>
       {features.rag ? (

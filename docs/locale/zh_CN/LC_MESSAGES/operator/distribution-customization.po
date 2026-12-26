@@ -289,6 +289,16 @@ msgid "Turns off the RAG endpoints"
 msgstr "关闭 RAG 端点"
 
 #: ../operator/distribution-customization.md
+msgid "`features.rag_public: true`"
+msgstr ""
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Lets visitors who aren't signed in ask the docs assistant, at a limited "
+"rate; see [Docs RAG Assistant](rag-chat.md#letting-visitors-ask-without-an-account)"
+msgstr "允许未登录的访客以受限的频率向文档助手提问；见[文档 RAG 助手](rag-chat.md#letting-visitors-ask-without-an-account)"
+
+#: ../operator/distribution-customization.md
 msgid "`features.organizations: false`"
 msgstr ""
 

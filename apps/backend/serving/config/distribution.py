@@ -52,6 +52,10 @@ class DistributionFeatures(_ManifestModel):
     # True/None defer to the effective runtime/environment signup setting.
     public_signup: bool | None = None
     rag: bool | None = None
+    # Opt-in: let visitors who are not signed in ask the docs assistant
+    # (POST /v1/rag/chat), on the RAG_API_KEY account and one question every few
+    # seconds per address. None and False keep it to signed-in accounts.
+    rag_public: bool | None = None
     # Opt-in: publish aggregate usage stats at /stats (GET /public-stats).
     # None and False keep them private.
     public_stats: bool | None = None
