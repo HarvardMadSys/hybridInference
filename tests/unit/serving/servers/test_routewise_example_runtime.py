@@ -167,7 +167,7 @@ def _example_providers(tmp_path: Path):
 
     servers, ports = [], []
     try:
-        for text, delay in (("ROUTED_TO_PREMIUM", 0.0), ("ROUTED_TO_BUDGET", 80.0)):
+        for text, delay in (("ROUTED_TO_PREMIUM", 0.0), ("ROUTED_TO_BUDGET", 250.0)):
             server, port = _start_example_fixture(text, delay)
             servers.append(server)
             ports.append(port)
@@ -535,6 +535,30 @@ def ask(client):
     return response.json()["choices"][0]["message"]["content"], None
 
 
+def all_endpoints_probed():
+    services = getattr(app.state, "services", None)
+    if services is None:
+        return False
+    router = None
+    live_table = getattr(services, "live_routing_table", None)
+    if live_table is not None:
+        bundle = live_table.resolve("routewise-demo")
+        if bundle is not None:
+            router = bundle.router
+    if router is None:
+        registry = getattr(services, "model_router_registry", None)
+        if registry is not None:
+            router = registry.get_router("routewise-demo")
+    if router is None or not getattr(router, "_endpoint_adapter", None):
+        return False
+    now = time.time()
+    profiles = getattr(router, "_latency_profiles", {})
+    return all(
+        (prof := profiles.get(ep)) is not None and prof.total_count(now) > 0
+        for ep in router._endpoint_adapter
+    )
+
+
 # TestClient as a context manager runs the real lifespan: bootstrap builds the
 # routers, starts them, and the RouteWise probe loop begins polling upstreams.
 with TestClient(app) as client:
@@ -543,13 +567,16 @@ with TestClient(app) as client:
         print(json.dumps({"settled": None, "error": f"/v1/models {models.status_code}"}))
         sys.exit(0)
 
-    # Before the first probe cycle both endpoints are unprofiled and cost breaks
-    # the tie, so wait for the measurements rather than judging the cold answer.
+    # Before the first full probe cycle completes across every endpoint,
+    # unprofiled endpoints carry the 5s fallback and cost breaks ties; wait for
+    # all endpoints to be probed and for the expected winner to surface rather
+    # than starting the stability batch mid-probe.
     seen = None
     while time.monotonic() < deadline:
-        seen, error = ask(client)
-        if seen == expect:
-            break
+        if all_endpoints_probed():
+            seen, error = ask(client)
+            if seen == expect:
+                break
         time.sleep(0.1)
 
     # Then require the choice to be STABLE. One sighting proves nothing: a mixed
@@ -678,8 +705,8 @@ class TestRouteWiseExampleProbeLifecycle:
 
     def test_alpha_zero_serves_budget_and_a_restart_at_one_serves_premium(self, tmp_path):
         with _example_providers(tmp_path) as bound:
-            cheap_cfg = _example_with_alpha(bound, tmp_path, 0.0, probe_interval=0.2)
-            fast_cfg = _example_with_alpha(bound, tmp_path, 1.0, probe_interval=0.2)
+            cheap_cfg = _example_with_alpha(bound, tmp_path, 0.0, probe_interval=0.5)
+            fast_cfg = _example_with_alpha(bound, tmp_path, 1.0, probe_interval=0.5)
             # Two separate processes: neither shares measurements with the other.
             with ThreadPoolExecutor(max_workers=2) as pool:
                 cheap_future = pool.submit(_boot_and_ask, cheap_cfg, "ROUTED_TO_BUDGET")
