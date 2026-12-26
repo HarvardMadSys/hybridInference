@@ -117,6 +117,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from serving.adapters import attempt_context
 from serving.adapters.base import (
     DeploymentType,
     ExplicitDeploymentType,
@@ -921,7 +922,10 @@ class UpstreamConcurrencyLimiter:
             UpstreamQueueWaitExpired: The dispatch's queue deadline passed while
                 it was held.
         """
-        hold = req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD)
+        hold = attempt_context.resolve_attempt_field(
+            "engine_hold",
+            lambda: req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD),
+        )
         if not isinstance(hold, EngineHold):
             report_sent()
             return _INERT_SLOT
@@ -988,7 +992,10 @@ class UpstreamConcurrencyLimiter:
         context = req_ctx.get()
         if context.get(req_ctx.UPSTREAM_NO_WAIT) is True:
             return 0.0, True
-        deadline = context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE)
+        deadline = attempt_context.resolve_attempt_field(
+            "queue_deadline",
+            lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
+        )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             return self._acquire_timeout, False
         return float(deadline) - time.monotonic(), True
@@ -1027,7 +1034,10 @@ class UpstreamConcurrencyLimiter:
         context = req_ctx.get()
         if context.get(req_ctx.UPSTREAM_NO_WAIT) is True:
             return 0.0, True
-        deadline = context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE)
+        deadline = attempt_context.resolve_attempt_field(
+            "queue_deadline",
+            lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
+        )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             return self._acquire_timeout, False
         remaining = float(deadline) - time.monotonic()

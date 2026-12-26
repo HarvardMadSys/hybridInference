@@ -581,8 +581,6 @@ async def test_affinity_cannot_override_a_planned_target(
     Letting affinity win sends the retry back to the replica that just failed and
     skips the planned candidate entirely.
     """
-    from serving.utils import context as req_ctx
-
     first_local = _adapter(
         _LOCAL_ENDPOINT,
         provider="local",
@@ -599,8 +597,12 @@ async def test_affinity_cannot_override_a_planned_target(
     router = _registry(shared).get_router(_MODEL_ID)
     assert isinstance(router, HybridRouter)
 
-    with req_ctx.push(affinity_key="conversation"):
-        response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="affinity")
+    response = await router.chat_completion(
+        _MODEL_ID,
+        _MESSAGES,
+        routing_options=RoutingRequestOptions(affinity_key="conversation"),
+        request_id="affinity",
+    )
 
     assert response["_routing"]["endpoint_id"] == f"{_MODEL_ID}:local-11500"
     assert first_local.chat_calls == 1

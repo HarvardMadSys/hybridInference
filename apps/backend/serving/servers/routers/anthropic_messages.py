@@ -856,12 +856,20 @@ class _RoutedMessagesDispatcher:
             oai_params["session_id"] = self.session_id
         if stream:
             oai_params["stream"] = True
+        ctx = req_ctx.get()
         oai_params["routing_options"] = RoutingRequestOptions(
             required_modalities=self.modalities,
             endpoint_scope=self.endpoint_scope,
             affinity=not isinstance(self.router, CloudBackend),
-            caller_role=self.caller_role,
+            caller_role=self.caller_role or ctx.get(req_ctx.USER_ROLE) or None,
             model_role_exempt=self.model_role_exempt,
+            affinity_key=ctx.get("affinity_key") or None,
+            caller_id=req_ctx.caller(),
+            caller_label=req_ctx.caller_label(),
+            bundle_lease=(
+                (self.lease_scope.lease if self.lease_scope is not None else None)
+                or req_ctx.get_bundle_lease()
+            ),
         )
         return oai_messages, oai_params
 
@@ -3702,6 +3710,7 @@ async def _execute_messages_bound(
             else openai_plan_tokens
         )
         modalities = message_modalities(body)
+        plan_caller_role = req_ctx.get().get(req_ctx.USER_ROLE) or None
         asked = nimbus.surface_plan(
             canonical,
             openai_plan_tokens,
@@ -3710,6 +3719,7 @@ async def _execute_messages_bound(
             required_modalities=modalities,
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
+            caller_role=plan_caller_role,
         )
         cloud_endpoints = asked.cloud
         too_long_flag = asked.too_long
@@ -3730,6 +3740,7 @@ async def _execute_messages_bound(
                         declared_session.session_id if declared_session is not None else None
                     ),
                     request_id=request_id,
+                    caller_role=plan_caller_role,
                 )
                 cloud_endpoints = frozenset(
                     ep_id
@@ -4152,6 +4163,8 @@ async def _execute_messages_bound(
             return
         if failure_may_lose_prefix_cache(kwargs.get("exc")):
             prefill_load.forget_endpoint(endpoint_id)
+        kwargs.setdefault("caller_id", req_ctx.caller())
+        kwargs.setdefault("caller_label", req_ctx.caller_label())
         health_registry.record_failure(endpoint_id, **kwargs)
 
     def _begin_prefill():
@@ -4418,7 +4431,9 @@ async def _execute_messages_bound(
                             # that the upstream accepted the connection.
                             health_success_recorded = True
                             if owns_endpoint_lifecycle:
-                                health_registry.record_success(dispatch_endpoint_id)
+                                health_registry.record_success(
+                                    dispatch_endpoint_id, caller_id=req_ctx.caller()
+                                )
                                 # Prefill is done once content flows; the prompt
                                 # is resident, so the endpoint is decoding and
                                 # its prefix is safe to remember.
@@ -5260,7 +5275,7 @@ async def _execute_messages_bound(
         # Declined by its admission process: the cloud serves it, and logs it.
         return await _serve_on_cloud(admission_spill, fork_source=execution)
     if owns_endpoint_lifecycle:
-        health_registry.record_success(dispatch_endpoint_id)
+        health_registry.record_success(dispatch_endpoint_id, caller_id=req_ctx.caller())
     if auto_selection is not None and isinstance(resp, dict) and "model" in resp:
         resp["model"] = auto_selection.requested
 

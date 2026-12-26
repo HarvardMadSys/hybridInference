@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.protocols import RoutingRequestOptions
 from routing.routers import (
     AFFINITY_MAX_AGE_SECONDS,
     AFFINITY_SWEEP_THRESHOLD,
@@ -14,7 +15,6 @@ from routing.routers import (
     _Affinity,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -69,20 +69,19 @@ def test_busy_pin_is_redrawn_once_it_reaches_max_age():
     heavy = _EchoAdapter(_cfg("m", provider="HEAVY", base_url="http://HEAVY"))
     light = _EchoAdapter(_cfg("m", provider="LIGHT", base_url="http://LIGHT"))
     r.register_route("m", [(heavy, 1.0), (light, 1e-9)])
-    req_ctx.set({"affinity_key": "u1"})
 
     r._record_affinity_and_return("m", light, "u1")
     pin = r._affinity[("u1", "m")]
     pin.created_at -= AFFINITY_MAX_AGE_SECONDS - 10
 
     # Ten seconds of life left: honored, but the renewal stops at the cap.
-    assert r._select_adapter("m") is light
+    assert r._select_adapter("m", affinity_key="u1") is light
     assert pin.expires_at == pin.created_at + AFFINITY_MAX_AGE_SECONDS
 
     # Eleven seconds later the cap has passed, however busy the caller stayed.
     pin.created_at -= 11
     pin.expires_at -= 11
-    assert r._select_adapter("m") is heavy
+    assert r._select_adapter("m", affinity_key="u1") is heavy
     fresh = r._affinity[("u1", "m")]
     assert fresh is not pin
     assert fresh.endpoint_id == endpoint_id_for_adapter(heavy)
@@ -97,13 +96,12 @@ def test_max_age_zero_turns_the_cap_off(monkeypatch):
     r = FixedRouter()
     a = _EchoAdapter(_cfg("m", provider="A"))
     r.register_route("m", [(a, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
 
     r._record_affinity_and_return("m", a, "u1")
     pin = r._affinity[("u1", "m")]
     pin.created_at -= 10 * 86400  # kept busy for ten days
     before = time.monotonic()
-    assert r._select_adapter("m") is a
+    assert r._select_adapter("m", affinity_key="u1") is a
     assert pin.expires_at >= before + AFFINITY_TTL_SECONDS
 
 
@@ -114,12 +112,11 @@ def test_pinned_endpoint_disabled_drops_entry():
     b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
     r.register_route("m", [(a, 0.5), (b, 0.5)])
 
-    req_ctx.set({"affinity_key": "u1"})
     r._affinity[("u1", "m")] = _Affinity(
         endpoint_id="GHOST",
         expires_at=time.monotonic() + 60,
     )
-    chosen = r._select_adapter("m")
+    chosen = r._select_adapter("m", affinity_key="u1")
     assert chosen in {a, b}
     assert r._affinity[("u1", "m")].endpoint_id != "GHOST"
 
@@ -133,8 +130,7 @@ def test_disabled_via_env(monkeypatch):
     r = FixedRouter()
     a = _EchoAdapter(_cfg("m", provider="A"))
     r.register_route("m", [(a, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-    r._select_adapter("m")
+    r._select_adapter("m", affinity_key="u1")
     assert r._affinity == {}
 
 
@@ -151,9 +147,8 @@ def test_concurrent_acquires_yield_one_entry():
     barrier = threading.Barrier(20)
 
     def _worker() -> None:
-        req_ctx.set({"affinity_key": "u_race"})
         barrier.wait()
-        sel = r._select_adapter("m")
+        sel = r._select_adapter("m", affinity_key="u_race")
         if sel is not None:
             chosen.append(sel)
 
@@ -182,8 +177,7 @@ def test_affinity_cap_evicts_least_recently_used_entry(monkeypatch):
     r._record_affinity_and_return("m", a, "u3")
 
     # Touch u1 via _select_adapter so it moves to the MRU tail; u2 is now LRU.
-    req_ctx.set({"affinity_key": "u1"})
-    assert r._select_adapter("m") is a
+    assert r._select_adapter("m", affinity_key="u1") is a
 
     r._record_affinity_and_return("m", a, "u4")
     assert set(r._affinity) == {("u1", "m"), ("u3", "m"), ("u4", "m")}
@@ -206,8 +200,7 @@ def test_max_age_capped_expired_pin_is_reclaimed_before_evicting_live_pin(monkey
 
     # Age u1 to 10 seconds before AFFINITY_MAX_AGE_SECONDS and renew it so it moves to the tail.
     r._affinity[("u1", "m")].created_at = fake_now[0] - (rr.AFFINITY_MAX_AGE_SECONDS - 10.0)
-    req_ctx.set({"affinity_key": "u1"})
-    assert r._select_adapter("m") is a
+    assert r._select_adapter("m", affinity_key="u1") is a
     assert list(r._affinity)[-1] == ("u1", "m")
 
     # Advance past u1's capped expiry (15s < 60s sweep interval and < 300s TTL for u2..u4).
@@ -261,10 +254,9 @@ def test_early_expiry_heap_is_compacted_under_drop_churn(monkeypatch):
     # Case 1: full churn leaving zero active pins clears the heap completely.
     for i in range(5000):
         uid = f"ephemeral-{i}"
-        req_ctx.set({"affinity_key": uid})
         r._record_affinity_and_return("m", a, uid)
-        assert r._select_adapter("m") is a
-        r._drop_affinity("m", "A")
+        assert r._select_adapter("m", affinity_key=uid) is a
+        r._drop_affinity("m", "A", affinity_key=uid)
 
     assert len(r._affinity) == 0
     assert len(r._early_affinity_tracked) == 0
@@ -275,9 +267,8 @@ def test_early_expiry_heap_is_compacted_under_drop_churn(monkeypatch):
         r._record_affinity_and_return("m", a, f"keep-{i}")
     for i in range(5000):
         uid = f"churn-{i}"
-        req_ctx.set({"affinity_key": uid})
         r._record_affinity_and_return("m", a, uid)
-        r._drop_affinity("m", "A")
+        r._drop_affinity("m", "A", affinity_key=uid)
 
     assert len(r._early_affinity_tracked) == 10
     assert len(r._early_affinity_expiries) <= r._EARLY_EXPIRY_COMPACT_MIN
@@ -334,7 +325,6 @@ async def test_only_the_pinned_endpoints_failure_drops_the_pin(stream: bool, pin
     a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
     b = _FailAdapter(_cfg("m", provider="B", base_url="http://B"))
     r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "u1"})
     r._affinity[("u1", "m")] = _Affinity(endpoint_id=pinned, expires_at=time.monotonic() + 300)
     if pinned == "A":
         r.prefill_load.acquire("A", 10_000_000, affinity_key="other")
@@ -342,10 +332,16 @@ async def test_only_the_pinned_endpoints_failure_drops_the_pin(stream: bool, pin
         r._weighted_draw = lambda model_id, allowed, **_: b
 
     messages = [{"role": "user", "content": "hi"}]
+    options = RoutingRequestOptions(affinity_key="u1")
     if stream:
-        assert [chunk async for chunk in r.stream_chat_completion("m", messages)]
+        assert [
+            chunk
+            async for chunk in r.stream_chat_completion("m", messages, routing_options=options)
+        ]
     else:
-        assert (await r.chat_completion("m", messages))["_routing"]["endpoint_id"] == "A"
+        assert (await r.chat_completion("m", messages, routing_options=options))["_routing"][
+            "endpoint_id"
+        ] == "A"
 
     pin = r._affinity.get(("u1", "m"))
     assert (pin.endpoint_id if pin else None) == ("A" if pinned == "A" else None)

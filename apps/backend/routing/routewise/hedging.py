@@ -23,9 +23,8 @@ from routing.streaming import (
     has_non_empty_content,
 )
 from routing.telemetry import failed_attempt, routing_chunk
-from serving.adapters import dispatch_watch
+from serving.adapters import attempt_context, dispatch_watch
 from serving.adapters.base import BaseAdapter
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -101,6 +100,8 @@ class HedgedAdapter(BaseAdapter):
         backup_after_primary_failure: Callable[[BaseException], bool] | None = None,
         fork_bundle_lease: Callable[[], Any] | None = None,
         task_tracker: TaskTracker = noop_task_tracker,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         if event_sink is None:
             raise TypeError("event_sink is required")
@@ -130,6 +131,8 @@ class HedgedAdapter(BaseAdapter):
         self.backup_after_primary_failure = backup_after_primary_failure
         self._fork_bundle_lease = fork_bundle_lease
         self._task_tracker = task_tracker
+        self._caller_id = caller_id
+        self._caller_label = caller_label
         self._primary_released = False
         self._stream_primary_cleanup_task: asyncio.Task[None] | None = None
         self.checkpoint_backup_selector = checkpoint_backup_selector
@@ -299,7 +302,7 @@ class HedgedAdapter(BaseAdapter):
 
         async def _run_primary_cleanup_body() -> None:
             try:
-                with req_ctx.push_bundle_lease(bundle_lease):
+                with attempt_context.push_bundle_lease(bundle_lease):
                     _cancel_primary_next_once()
                     await _safe_await_task(primary_next_task)
                     if primary_next_task is not None and not primary_next_task.done():
@@ -441,7 +444,7 @@ class HedgedAdapter(BaseAdapter):
 
         async def _run_backup_cleanup_body() -> None:
             try:
-                with req_ctx.push_bundle_lease(bundle_lease):
+                with attempt_context.push_bundle_lease(bundle_lease):
                     _cancel_backup_next_once()
                     await self._finish_stream_backup(
                         next_task=next_task,
@@ -503,6 +506,30 @@ class HedgedAdapter(BaseAdapter):
 
         task.add_done_callback(_on_backup_cleanup_done)
 
+    def _record_sink_success(self, endpoint_id: str) -> None:
+        if self._caller_id is not None:
+            self.event_sink.record_success(endpoint_id, caller_id=self._caller_id)
+        else:
+            self.event_sink.record_success(endpoint_id)
+
+    def _record_sink_failure(
+        self,
+        endpoint_id: str,
+        *,
+        reason: str,
+        exc: BaseException,
+    ) -> None:
+        if self._caller_id is not None or self._caller_label is not None:
+            self.event_sink.record_failure(
+                endpoint_id,
+                reason=reason,
+                exc=exc,
+                caller_id=self._caller_id,
+                caller_label=self._caller_label,
+            )
+        else:
+            self.event_sink.record_failure(endpoint_id, reason=reason, exc=exc)
+
     # ---------------------------------------------------------------
     # Non-streaming race
     # ---------------------------------------------------------------
@@ -516,7 +543,7 @@ class HedgedAdapter(BaseAdapter):
 
         When backup wins, ``self.config`` is swapped to the backup adapter's
         config so that RouteWise execution reads the real winner's provider/endpoint_id
-        for ``_routing`` metadata and ``req_ctx``.
+        for ``_routing`` metadata.
         """
         primary_endpoint = _endpoint_id_from_adapter(self.primary)
 
@@ -576,7 +603,7 @@ class HedgedAdapter(BaseAdapter):
                     exc = task.exception()
                     if exc is not None:
                         if task is primary_task:
-                            self.event_sink.record_failure(
+                            self._record_sink_failure(
                                 primary_endpoint,
                                 reason=exc.__class__.__name__,
                                 exc=exc,
@@ -602,7 +629,7 @@ class HedgedAdapter(BaseAdapter):
                         else:
                             if not isinstance(exc, HedgeBackupUnavailable):
                                 backup_endpoint = _endpoint_id_from_adapter(self.backup)
-                                self.event_sink.record_failure(
+                                self._record_sink_failure(
                                     backup_endpoint,
                                     reason=exc.__class__.__name__,
                                     exc=exc,
@@ -612,12 +639,12 @@ class HedgedAdapter(BaseAdapter):
                         # Winner found -- cancel the loser.
                         winner_result = task.result()
                         if task is primary_task:
-                            self.event_sink.record_success(primary_endpoint)
+                            self._record_sink_success(primary_endpoint)
                             # self.config stays as primary.config (already correct).
                             backup_task.cancel()
                             await _safe_await_task(backup_task)
                         else:
-                            self.event_sink.record_success(_endpoint_id_from_adapter(self.backup))
+                            self._record_sink_success(_endpoint_id_from_adapter(self.backup))
                             # Swap config so RouteWise attributes to the real winner.
                             assert self.backup is not None
                             self.config = self.backup.config
@@ -691,18 +718,9 @@ class HedgedAdapter(BaseAdapter):
             )
 
             # After the race, self.config has been swapped to the winner's
-            # config (backup.config if backup won).  Update req_ctx so that
-            # completions.py caches the correct provider/endpoint_id on the
-            # first chunk it reads from us.
-            winner_endpoint_id = getattr(self.config, "endpoint_id", None)
-            winner_base_url = getattr(self.config, "base_url", None)
-            req_ctx.update(
-                {
-                    "provider": self.config.provider,
-                    "endpoint_id": winner_endpoint_id,
-                    "base_url": winner_base_url,
-                }
-            )
+            # config (backup.config if backup won). When backup won, emit a
+            # synthetic routing chunk so stream consumers update RoutingInfo
+            # and request-context attribution to the winning route.
             if self.backup_won:
                 yield routing_chunk(self)
 
@@ -909,7 +927,7 @@ class HedgedAdapter(BaseAdapter):
                         primary_next_task = None
                         # Its answer, if any, will not be relayed.
                         dispatch_watch.report_attempt_ended(primary_leg)
-                        self.event_sink.record_failure(
+                        self._record_sink_failure(
                             primary_endpoint, reason=e.__class__.__name__, exc=e
                         )
                         self._record_leg_failure(self.primary, primary_endpoint, e)
@@ -960,9 +978,7 @@ class HedgedAdapter(BaseAdapter):
                         )
                         if not isinstance(e, HedgeBackupUnavailable):
                             endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                            self.event_sink.record_failure(
-                                endpoint, reason=e.__class__.__name__, exc=e
-                            )
+                            self._record_sink_failure(endpoint, reason=e.__class__.__name__, exc=e)
                             self._record_leg_failure(self.backup, endpoint, e)
                         backup_next_task = None
 
@@ -970,7 +986,7 @@ class HedgedAdapter(BaseAdapter):
                 if primary_has_content and backup_has_content:
                     # Tiebreaker: primary wins.
                     _decided(primary_leg)
-                    self.event_sink.record_success(primary_endpoint)
+                    self._record_sink_success(primary_endpoint)
                     # self.config stays as primary.config (already correct).
                     self._winner_started_at = schedule_start
                     self._schedule_stream_backup_cleanup(
@@ -982,7 +998,7 @@ class HedgedAdapter(BaseAdapter):
                     return primary_gen, backup_gen, primary_buffer
                 elif primary_has_content:
                     _decided(primary_leg)
-                    self.event_sink.record_success(primary_endpoint)
+                    self._record_sink_success(primary_endpoint)
                     self._winner_started_at = schedule_start
                     self._schedule_stream_backup_cleanup(
                         next_task=backup_next_task,
@@ -994,7 +1010,7 @@ class HedgedAdapter(BaseAdapter):
                 elif backup_has_content:
                     _decided(backup_leg)
                     endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                    self.event_sink.record_success(endpoint)
+                    self._record_sink_success(endpoint)
                     # Swap config so RouteWise attributes to the real winner.
                     assert self.backup is not None
                     self.config = self.backup.config
@@ -1049,7 +1065,7 @@ class HedgedAdapter(BaseAdapter):
 
             # Return primary's buffer (even if empty -- no content from either).
             _decided(primary_leg)
-            self.event_sink.record_success(primary_endpoint)
+            self._record_sink_success(primary_endpoint)
             self._winner_started_at = schedule_start
             _cancel_task(race_deadline_task)
             return primary_gen, backup_gen, primary_buffer

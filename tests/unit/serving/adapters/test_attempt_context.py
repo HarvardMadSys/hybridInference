@@ -1,0 +1,163 @@
+"""Unit tests for ``serving.adapters.attempt_context`` and its ``req_ctx`` bridge."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import pytest
+
+from serving.adapters import attempt_context, dispatch_watch, engine_admission, upstream_limiter
+from serving.utils import context as req_ctx
+
+pytestmark = pytest.mark.unit
+
+
+def test_push_attempt_state_inherits_omitted_and_overrides_explicit_none() -> None:
+    assert attempt_context.raw_attempt_state() is None
+    assert attempt_context.get_attempt_state() == attempt_context.AttemptDispatchState()
+
+    watch = object()
+    hold = object()
+    with attempt_context.push_attempt_state(
+        model="m1",
+        provider="p1",
+        priority=10,
+        queue_deadline=123.0,
+        dispatch_watch=watch,
+        engine_hold=hold,
+    ):
+        outer = attempt_context.get_attempt_state()
+        assert outer.model == "m1"
+        assert outer.provider == "p1"
+        assert outer.priority == 10
+        assert outer.queue_deadline == 123.0
+        assert outer.dispatch_watch is watch
+        assert outer.engine_hold is hold
+        assert attempt_context.is_attempt_field_set("queue_deadline")
+        assert not attempt_context.is_attempt_field_set("admission_terms")
+
+        # Omitted keys inherit; explicit None overrides outer values.
+        with attempt_context.push_attempt_state(queue_deadline=None, engine_hold=None):
+            inner = attempt_context.get_attempt_state()
+            assert inner.model == "m1"
+            assert inner.provider == "p1"
+            assert inner.priority == 10
+            assert inner.dispatch_watch is watch
+            assert inner.queue_deadline is None
+            assert inner.engine_hold is None
+            assert attempt_context.is_attempt_field_set("queue_deadline")
+            assert attempt_context.is_attempt_field_set("engine_hold")
+
+        restored = attempt_context.get_attempt_state()
+        assert restored == outer
+
+    assert attempt_context.raw_attempt_state() is None
+    assert not attempt_context.is_attempt_field_set("model")
+
+
+def test_push_attempt_state_rejects_unknown_fields() -> None:
+    with (
+        pytest.raises(TypeError, match="Unknown AttemptDispatchState"),
+        attempt_context.push_attempt_state(nonexistent_field=1),
+    ):
+        pass
+
+
+def test_explicit_none_in_attempt_state_does_not_leak_outer_req_ctx() -> None:
+    limiter = upstream_limiter.UpstreamConcurrencyLimiter(
+        initial_limit=1, max_limit=1, acquire_timeout=10.0
+    )
+    outer_deadline = time.monotonic() + 0.2
+    outer_hold = upstream_limiter.EngineHold(1)
+
+    with req_ctx.push(
+        **{
+            req_ctx.UPSTREAM_QUEUE_DEADLINE: outer_deadline,
+            req_ctx.UPSTREAM_ENGINE_HOLD: outer_hold,
+        }
+    ):
+        # Outside any attempt_state push, req_ctx values remain visible.
+        _, deadline_bound = limiter._queue_wait()
+        assert deadline_bound is True
+
+        # Inside a router push that explicitly clears queue_deadline and engine_hold,
+        # outer req_ctx values must not leak through.
+        with attempt_context.push_attempt_state(queue_deadline=None, engine_hold=None):
+            wait, deadline_bound = limiter._queue_wait()
+            assert wait == 10.0
+            assert deadline_bound is False
+            assert (
+                attempt_context.resolve_attempt_field(
+                    "engine_hold", lambda: req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD)
+                )
+                is None
+            )
+
+        # Inside a push that omits queue_deadline (e.g. RouteWise model/provider only),
+        # non-router req_ctx values remain readable.
+        with attempt_context.push_attempt_state(model="m", provider="p"):
+            _, deadline_bound = limiter._queue_wait()
+            assert deadline_bound is True
+
+
+def test_bundle_lease_contextvar_is_shared_between_attempt_context_and_req_ctx() -> None:
+    lease = object()
+    assert attempt_context.get_bundle_lease() is None
+    assert req_ctx.get_bundle_lease() is None
+
+    with req_ctx.push_bundle_lease(lease, bind_task=False):
+        assert attempt_context.get_bundle_lease() is lease
+        assert req_ctx.get_bundle_lease() is lease
+
+    with attempt_context.push_bundle_lease(lease, bind_task=False):
+        assert attempt_context.get_bundle_lease() is lease
+        assert req_ctx.get_bundle_lease() is lease
+
+    assert attempt_context.get_bundle_lease() is None
+    assert req_ctx.get_bundle_lease() is None
+
+
+def test_validate_upstream_send_invokes_both_attempt_and_req_ctx_validators() -> None:
+    calls: list[tuple[str, Any, str | None]] = []
+
+    def attempt_validator(adapter: Any, key: str | None) -> None:
+        calls.append(("attempt", adapter, key))
+
+    def ctx_validator(adapter: Any, key: str | None) -> None:
+        calls.append(("ctx", adapter, key))
+
+    adapter = object()
+    with (
+        req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: ctx_validator}),
+        attempt_context.push_attempt_state(send_validator=attempt_validator),
+    ):
+        req_ctx.validate_upstream_send(adapter, api_key="k1")
+
+    assert calls == [("attempt", adapter, "k1"), ("ctx", adapter, "k1")]
+
+    # Identical validator registered in both is invoked only once.
+    calls.clear()
+    with (
+        req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: attempt_validator}),
+        attempt_context.push_attempt_state(send_validator=attempt_validator),
+    ):
+        req_ctx.validate_upstream_send(adapter, api_key="k2")
+
+    assert calls == [("attempt", adapter, "k2")]
+
+
+def test_dispatch_record_and_engine_admission_read_attempt_context() -> None:
+    record = dispatch_watch.DispatchRecord()
+    terms = engine_admission.AdmissionTerms(remote_ttft_ms=150.0, session_id="sess-1")
+
+    with (
+        req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}),
+        attempt_context.push_attempt_state(provider="cloud-a", admission_terms=terms),
+    ):
+        dispatch_watch.report_sent()
+        assert record.provider == "cloud-a"
+        assert engine_admission.admission_session() == "sess-1"
+        fields = engine_admission.admission_lease_fields()
+        assert fields["remote_ttft_ms"] == 150.0
+        assert fields["session_id"] == "sess-1"

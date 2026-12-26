@@ -98,6 +98,11 @@ class _BoundLeaseScope:
     def __init__(self, lease: Any | None) -> None:
         self._lease = lease
 
+    @property
+    def lease(self) -> Any | None:
+        """Return the bound bundle lease, if any."""
+        return self._lease
+
     def push_context(self) -> AbstractContextManager[None]:
         """Push the bound lease into ``req_ctx`` without binding helper tasks as lease owners."""
         return req_ctx.push_bundle_lease(self._lease, bind_task=False)
@@ -340,6 +345,11 @@ class BoundRequestExecution:
             raise RuntimeError(f"Cannot {action} after lease handoff")
         if self._released:
             raise RuntimeError(f"Cannot {action} after execution release")
+
+    @property
+    def lease(self) -> Any | None:
+        """Return the active bundle lease bound to this execution, if any."""
+        return self._lease
 
     def lease_scope(self) -> _BoundLeaseScope:
         """Return a read-only lease scope helper for dispatchers on this execution."""

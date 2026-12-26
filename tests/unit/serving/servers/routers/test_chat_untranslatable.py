@@ -94,7 +94,7 @@ async def client(anthropic_test_app, monkeypatch):
 
     monkeypatch.setattr(alerts, "alert_slack", AsyncMock())
     callers = cycle(["key-a", "key-b"])
-    monkeypatch.setattr(health, "_caller_key", lambda: next(callers))
+    monkeypatch.setattr(health, "_caller_key", lambda _caller_id=None: next(callers))
     anthropic_test_app.include_router(completions.router)
     anthropic_test_app.include_router(responses.router)
     async with AsyncClient(

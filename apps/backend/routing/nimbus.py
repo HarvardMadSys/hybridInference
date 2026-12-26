@@ -53,13 +53,13 @@ from routing.routers import (
     _serves_caller,
     adapter_supports_modalities,
 )
-from serving.adapters.engine_admission import AdmissionTerms, admission_context
+from serving.adapters import attempt_context
+from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     engine_address,
     is_local_endpoint,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -775,6 +775,7 @@ class NimbusRouter:
             required_modalities=base.required_modalities,
             session_id=params.get("session_id"),
             request_id=params.get("request_id"),
+            caller_role=base.caller_role,
         )
         return _Plan(
             base=base,
@@ -803,6 +804,7 @@ class NimbusRouter:
         required_modalities: frozenset[str] = frozenset(),
         session_id: str | None = None,
         request_id: str | None = None,
+        caller_role: str | None = None,
     ) -> AdmissionSurfacePlan:
         """Plan a request for a surface that dispatches its own adapter.
 
@@ -836,7 +838,11 @@ class NimbusRouter:
                 in_range = formats
             local, too_long_local = self._fitting(model_id, in_range, prompt_tokens)
         cloud, too_long_cloud, capped = self._cloud_range(
-            model_id, imposed, prompt_tokens, required_modalities
+            model_id,
+            imposed,
+            prompt_tokens,
+            required_modalities,
+            caller_role=caller_role,
         )
         line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
@@ -888,6 +894,8 @@ class NimbusRouter:
         imposed: frozenset[str] | None,
         prompt_tokens: int,
         required_modalities: frozenset[str],
+        *,
+        caller_role: str | None = None,
     ) -> tuple[frozenset[str], frozenset[str], bool]:
         """Return the cloud endpoints a step may use now, those too small, and whether the cap cut it."""
         fixed, _local_pool, cloud_pool = self._require_attached()
@@ -896,7 +904,8 @@ class NimbusRouter:
         cloud = frozenset(
             endpoint
             for adapter in self._adapters()
-            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud and _serves_caller(adapter)
+            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud
+            and _serves_caller(adapter, caller_role=caller_role)
         )
         cloud, too_long = self._fitting(model_id, cloud, prompt_tokens)
         cap = self._params.cloud_max_input_tokens
@@ -911,7 +920,11 @@ class NimbusRouter:
     def _cloud_options(self, model_id: str, plan: _Plan) -> RoutingRequestOptions | None:
         """Return the cloud step's options with its range worked out now, or None for none."""
         cloud, _too_long, _capped = self._cloud_range(
-            model_id, plan.imposed, plan.prompt_tokens, plan.base.required_modalities
+            model_id,
+            plan.imposed,
+            plan.prompt_tokens,
+            plan.base.required_modalities,
+            caller_role=plan.base.caller_role,
         )
         # The shared router's affinity belongs to the caller's local engine.
         return replace(plan.base, endpoint_scope=cloud, affinity=False) if cloud else None
@@ -1093,7 +1106,7 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     return await fixed.chat_completion(
                         model_id, messages, routing_options=routing_options, **params
                     )
@@ -1118,7 +1131,7 @@ class NimbusRouter:
 
             step = _Step(decision=self.decision_metadata(model_id, local=True))
             if plan.local is not None:
-                with req_ctx.push(**admission_context(plan.terms)):
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
                     response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
                 if response is not None:
                     return step.served(response, _LOCAL)
@@ -1160,7 +1173,7 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     async with aclosing(
                         fixed.stream_chat_completion(
                             model_id, messages, routing_options=routing_options, **params
@@ -1208,7 +1221,7 @@ class NimbusRouter:
                 outcome = StreamOutcome()
                 # Pushed around the whole step, as the shared router pushes its own
                 # dispatch terms around a stream: the adapter reads them as it sends.
-                with req_ctx.push(**admission_context(plan.terms)):
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
                     async with run(
                         local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
                     ) as chunks:

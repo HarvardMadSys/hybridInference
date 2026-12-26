@@ -48,6 +48,7 @@ from serving.utils.tokens import (
     estimate_text_tokens,
 )
 
+from . import attempt_context
 from .base import (
     BaseAdapter,
     UsageInfo,
@@ -1833,7 +1834,10 @@ class OpenAICompatAdapter(BaseAdapter):
             return
         from serving.utils import context as req_ctx
 
-        priority = req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY)
+        priority = attempt_context.resolve_attempt_field(
+            "priority",
+            lambda: req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY),
+        )
         # Absent means no router published one -- a direct adapter call, a warmup
         # probe. Upstream's own default is the right answer then.
         if isinstance(priority, int) and not isinstance(priority, bool):

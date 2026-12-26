@@ -14,10 +14,11 @@ from routing.prefill_load import (
     PrefillLoadTracker,
     estimate_prefill_tokens,
 )
+from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter, _Affinity
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.dispatch_watch import report_sent
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -423,7 +424,6 @@ def test_router_fallback_still_avoids_the_dropped_pin(monkeypatch):
     a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
     b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
     r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "whale"})
     r._affinity[("whale", "m")] = _Affinity(endpoint_id="A", expires_at=time.monotonic() + 300)
     r.prefill_load.acquire("A", 10_000_000)  # pin is dropped for backlog
 
@@ -434,7 +434,7 @@ def test_router_fallback_still_avoids_the_dropped_pin(monkeypatch):
 
     # Deterministic across draws: 'A' is excluded from the fallback pool.
     for _ in range(20):
-        assert r._select_adapter("m", prefill_tokens=500_000) is b
+        assert r._select_adapter("m", prefill_tokens=500_000, affinity_key="whale") is b
 
 
 @pytest.mark.unit
@@ -447,28 +447,28 @@ async def test_router_warm_session_keeps_its_endpoint_under_parallel_turns():
     a = _KeepAliveAdapter(_cfg("m", provider="A", base_url="http://A", context_length=window))
     b = _KeepAliveAdapter(_cfg("m", provider="B", base_url="http://B", context_length=window))
     r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "whale"})
 
     # Establish a warm, pinned session on A with a large prompt.
     r._affinity[("whale", "m")] = _Affinity(endpoint_id="A", expires_at=time.monotonic() + 300)
     big = [{"role": "user", "content": "x" * 2_000_000}]  # ~500k tokens
-    gen = r.stream_chat_completion("m", big)
+    gen = r.stream_chat_completion(
+        "m", big, routing_options=RoutingRequestOptions(affinity_key="whale")
+    )
     await gen.__anext__()
     await gen.__anext__()  # keep-alive: this turn is still prefilling on A
     assert r.prefill_load.dispatched_backlog("A") == 500_000
 
     # A second turn arrives while the first is in flight. Its own load must not
     # push it off A.
-    assert r._select_adapter("m", prefill_tokens=500_000) is a
+    assert r._select_adapter("m", prefill_tokens=500_000, affinity_key="whale") is a
     await gen.aclose()
     r = FixedRouter()
     a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
     b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
     r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "u1"})
     r._affinity[("u1", "m")] = _Affinity(endpoint_id="A", expires_at=time.monotonic() + 300)
     for _ in range(20):
-        assert r._select_adapter("m") is a
+        assert r._select_adapter("m", affinity_key="u1") is a
 
 
 @pytest.mark.unit
@@ -545,10 +545,14 @@ async def test_stream_fallback_releases_both_leases():
 
     # Pin the primary to BAD. Left to a weighted draw this test would pick GOOD
     # first half the time and silently never exercise the fallback path at all.
-    req_ctx.set({"affinity_key": "u1"})
     r._affinity[("u1", "m")] = _Affinity(endpoint_id="BAD", expires_at=time.monotonic() + 300)
 
-    chunks = [chunk async for chunk in r.stream_chat_completion("m", messages)]
+    chunks = [
+        chunk
+        async for chunk in r.stream_chat_completion(
+            "m", messages, routing_options=RoutingRequestOptions(affinity_key="u1")
+        )
+    ]
 
     # A fallback actually happened: BAD was tried, then GOOD served the stream.
     assert any("BAD" in str(c) for c in chunks)
@@ -609,13 +613,13 @@ class _PriorityCapturingAdapter(BaseAdapter):
         self.seen: list[Any] = []
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        self.seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+        self.seen.append(attempt_context.get_attempt_state().priority)
         return self.format_response(content="ok", model=self.config.id)
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[str, None]:
-        self.seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+        self.seen.append(attempt_context.get_attempt_state().priority)
         yield self.format_stream_chunk(model=self.config.id, content="ok")
 
 
@@ -675,7 +679,8 @@ async def test_priority_does_not_outlive_the_dispatch():
 
     await r.chat_completion("m", [{"role": "user", "content": "x" * 400}])
 
-    assert req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY) is None
+    assert attempt_context.get_attempt_state().priority is None
+    assert attempt_context.raw_attempt_state() is None
 
 
 @pytest.mark.unit
@@ -692,14 +697,16 @@ async def test_unrelated_conversation_does_not_inherit_the_warm_discount():
     r = FixedRouter()
     adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
     r.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
+    options = RoutingRequestOptions(affinity_key="u1")
 
     first = "conversation one. " + "x" * (4 * 300_000)
     second = "conversation two. " + "y" * (4 * 300_000)
-    await r.chat_completion("m", [{"role": "user", "content": first}])
-    await r.chat_completion("m", [{"role": "user", "content": second}])
+    await r.chat_completion("m", [{"role": "user", "content": first}], routing_options=options)
+    await r.chat_completion("m", [{"role": "user", "content": second}], routing_options=options)
     # ...while the real continuation of the *second* one still gets the discount.
-    await r.chat_completion("m", [{"role": "user", "content": second + "z" * 400}])
+    await r.chat_completion(
+        "m", [{"role": "user", "content": second + "z" * 400}], routing_options=options
+    )
 
     assert adapter.seen == [
         prefill_load.PRIORITY_ELEPHANT,
@@ -844,7 +851,7 @@ async def test_overlapping_turns_do_not_preempt_the_request_warming_the_cache():
     r = FixedRouter()
     adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
     r.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
+    options = RoutingRequestOptions(affinity_key="u1")
     huge = "x" * (4 * 300_000)
 
     # First turn is still in flight: acquire without releasing.
@@ -856,12 +863,16 @@ async def test_overlapping_turns_do_not_preempt_the_request_warming_the_cache():
         fingerprint=prefill_load.conversation_fingerprint(first_turn),
         anchor=prefill_load.prompt_anchor(first_turn),
     )
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
+    await r.chat_completion(
+        "m", [{"role": "user", "content": huge + "x" * 400}], routing_options=options
+    )
     assert adapter.seen == [prefill_load.PRIORITY_ELEPHANT]
 
     # Once it completes, the continuation is the interactive delta it really is.
     r.prefill_load.release(in_flight, prefill_confirmed=True)
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 800}])
+    await r.chat_completion(
+        "m", [{"role": "user", "content": huge + "x" * 800}], routing_options=options
+    )
     assert adapter.seen[-1] == prefill_load.PRIORITY_INTERACTIVE
 
 
@@ -874,12 +885,16 @@ async def test_streaming_confirms_the_prefix_at_first_token():
     r = FixedRouter()
     adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
     r.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
+    options = RoutingRequestOptions(affinity_key="u1")
     huge = "x" * (4 * 300_000)
 
-    async for _ in r.stream_chat_completion("m", [{"role": "user", "content": huge}]):
+    async for _ in r.stream_chat_completion(
+        "m", [{"role": "user", "content": huge}], routing_options=options
+    ):
         pass
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
+    await r.chat_completion(
+        "m", [{"role": "user", "content": huge + "x" * 400}], routing_options=options
+    )
 
     assert adapter.seen == [prefill_load.PRIORITY_ELEPHANT, prefill_load.PRIORITY_INTERACTIVE]
 
@@ -1315,7 +1330,6 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
     r = FixedRouter()
     bad = _FailAdapter(_cfg("m", provider="BAD", base_url="http://BAD"))
     r.register_route("m", [(bad, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
     messages = [{"role": "user", "content": "x" * (4 * 300_000)}]
     r.prefill_load.release(
         r.prefill_load.acquire(
@@ -1329,7 +1343,9 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
     )
 
     with pytest.raises(RuntimeError, match="fail"):
-        await r.chat_completion("m", messages)
+        await r.chat_completion(
+            "m", messages, routing_options=RoutingRequestOptions(affinity_key="u1")
+        )
 
     assert (
         r.prefill_load.uncached_estimate(

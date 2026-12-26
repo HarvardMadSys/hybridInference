@@ -740,14 +740,16 @@ def route_admission_terms(
     plan = getattr(planner, "surface_plan", None)
     if not callable(plan):
         return None
-    return plan(
-        route.model_id,
-        prefill_tokens,
-        asks=dict(asks),
-        required_modalities=frozenset(required_modalities),
-        session_id=session_id,
-        request_id=request_id,
-    ).terms
+    plan_kwargs: dict[str, Any] = {
+        "asks": dict(asks),
+        "required_modalities": frozenset(required_modalities),
+        "session_id": session_id,
+        "request_id": request_id,
+    }
+    caller_role = req_ctx.get().get(req_ctx.USER_ROLE) or None
+    if caller_role is not None:
+        plan_kwargs["caller_role"] = caller_role
+    return plan(route.model_id, prefill_tokens, **plan_kwargs).terms
 
 
 def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
@@ -1053,12 +1055,18 @@ class EngineDispatch:
         experiment let it in, so the user's role is not asked for.
         """
         out = dict(params)
+        ctx = req_ctx.get()
         options = out.get("routing_options") or RoutingRequestOptions()
         out["routing_options"] = dataclasses.replace(
             options,
             endpoint_scope=self._bind_reasoning(out, options),
             batch=False,
             model_role_exempt=True,
+            affinity_key=options.affinity_key or ctx.get("affinity_key") or None,
+            caller_id=options.caller_id or req_ctx.caller(),
+            caller_label=options.caller_label or req_ctx.caller_label(),
+            caller_role=options.caller_role or ctx.get(req_ctx.USER_ROLE) or None,
+            bundle_lease=self._bundle_lease or options.bundle_lease or req_ctx.get_bundle_lease(),
         )
         self._namespace_session(out)
         return out
@@ -1117,7 +1125,7 @@ class ShadowHealth:
     def end_dispatch(self, claim: DispatchClaim | None) -> None:
         """Hand back nothing: no claim holds a probe."""
 
-    def record_success(self, endpoint_id: str) -> None:
+    def record_success(self, endpoint_id: str, *, caller_id: str | None = None) -> None:
         """Record nothing."""
 
     def record_failure(
@@ -1127,6 +1135,8 @@ class ShadowHealth:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         """Keep what the target failed with, and record nothing.
 
