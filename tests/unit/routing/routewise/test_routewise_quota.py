@@ -420,3 +420,61 @@ def test_quota_fetcher_resolver_threads_through_build_router() -> None:
         dependencies=deps,
     )
     assert nimbus._quota_fetcher_resolver is resolver
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_quota_report_protocol_accepts_both_routing_and_serving_models() -> None:
+    from routing.routewise.quota import QuotaFetcher, QuotaReportLike
+
+    reset_at = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    routing_report = ProviderQuotaReport(
+        name="chutes",
+        ok=True,
+        usages=(
+            QuotaUsageWindow(
+                label="Daily requests",
+                unit="requests",
+                used=5.0,
+                limit=100.0,
+                reset_at=reset_at,
+            ),
+        ),
+    )
+    serving_report = ProviderQuotaResult(
+        name="chutes",
+        display_name="Chutes",
+        key_configured=True,
+        ok=True,
+        usages=[
+            ProviderQuotaUsage(
+                label="Daily requests",
+                unit="requests",
+                used=15.0,
+                limit=100.0,
+                reset_at=reset_at,
+            )
+        ],
+    )
+    r1: QuotaReportLike = routing_report
+    r2: QuotaReportLike = serving_report
+    assert r1.name == "chutes" and r2.name == "chutes"
+
+    async def fetch_routing() -> list[ProviderQuotaReport]:
+        return [routing_report]
+
+    async def fetch_serving() -> list[ProviderQuotaResult]:
+        return [serving_report]
+
+    f1: QuotaFetcher = fetch_routing
+    f2: QuotaFetcher = fetch_serving
+
+    store1 = ProviderQuotaSnapshotStore(fetchers={"chutes": f1})
+    await store1.refresh_once([_store_source()])
+    snap1 = store1.get(_store_source())
+    assert snap1 is not None and snap1.used == 5.0
+
+    store2 = ProviderQuotaSnapshotStore(fetchers={"chutes": f2})
+    await store2.refresh_once([_store_source()])
+    snap2 = store2.get(_store_source())
+    assert snap2 is not None and snap2.used == 15.0

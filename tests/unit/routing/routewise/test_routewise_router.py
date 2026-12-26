@@ -389,6 +389,50 @@ class TestRouteWiseRouterScaffold:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig(), worker_count=1)
         assert "test-model" in router.route_candidates
 
+    def test_workers_env_var_does_not_trigger_multiworker_guard(self, monkeypatch):
+        """WORKERS alone is not a worker-count env key (parity with serving.utils.workers)."""
+        from routing.dependencies import RouterBuildDependencies
+        from routing.endpoint_health import EndpointHealthRegistry
+        from routing.strategies import build_router
+        from serving.utils.workers import configured_worker_count
+
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("WORKERS", "4")
+
+        conc_adapter = _make_adapter(
+            endpoint_id="test-model:conc",
+            provider_type="concurrency",
+            concurrency={"limit": 2},
+        )
+        quota_adapter = _make_adapter(
+            endpoint_id="test-model:quota",
+            provider_type="quota",
+            quota={"limit": 100},
+            quota_source={
+                "provider": "chutes",
+                "usage_label": "Daily requests",
+                "unit": "requests",
+            },
+        )
+        api_adapter = _make_adapter(endpoint_id="test-model:api", provider_type="on_demand")
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(conc_adapter, 1.0), (quota_adapter, 1.0), (api_adapter, 1.0)])
+
+        direct_router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
+        assert "test-model" in direct_router.route_candidates
+
+        assert configured_worker_count() is None
+        deps = RouterBuildDependencies(
+            health_registry=EndpointHealthRegistry(),
+            worker_count=configured_worker_count() or 1,
+        )
+        built_router = build_router("routewise", {}, dependencies=deps)
+        assert isinstance(built_router, RouteWiseRouter)
+        assert built_router._worker_count == 1
+        built_router.attach_route_table(fr, model_scope={"test-model"})
+        assert "test-model" in built_router.route_candidates
+
     def _two_model_table(self):
         """Return a shared table holding this router's model plus a foreign one."""
         mine = _make_adapter(model_id="mine", endpoint_id="mine:api")

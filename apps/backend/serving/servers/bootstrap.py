@@ -1250,7 +1250,7 @@ async def initialize() -> AppServices:
         dispatch_gate=security_gate,
         quota_fetcher_resolver=resolve_serving_quota_fetcher,
         task_tracker=detached_tasks.track,
-        worker_count=configured_worker_count(),
+        worker_count=configured_worker_count() or 1,
     )
     router = FixedRouter(
         health_registry=endpoint_health_registry,

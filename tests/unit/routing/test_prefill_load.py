@@ -1357,3 +1357,39 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
         )
         > prefill_load.ELEPHANT_TOKENS
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("false", False),
+        ("off", False),
+        ("no", False),
+        ("0", False),
+        ("FALSE", False),
+        (" off ", False),
+        ("n", False),
+        ("f", False),
+        ("true", True),
+        ("on", True),
+        ("yes", True),
+        ("1", True),
+        (None, True),
+    ],
+)
+def test_prefill_aware_enabled_flag_parsing(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool
+) -> None:
+    """Boolean flag parsing handles word forms in both lookup and standalone env loading."""
+    lookup_settings = prefill_load.load_prefill_settings_from_lookup(
+        {"ROUTING_PREFILL_AWARE_ENABLED": raw}.get
+    )
+    assert lookup_settings.prefill_aware_enabled is expected
+
+    if raw is None:
+        monkeypatch.delenv("ROUTING_PREFILL_AWARE_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROUTING_PREFILL_AWARE_ENABLED", raw)
+    env_settings = prefill_load._load_settings_from_env()
+    assert env_settings.prefill_aware_enabled is expected

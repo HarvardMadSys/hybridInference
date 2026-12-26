@@ -497,6 +497,84 @@ def test_endpoint_health_settings_sync_from_app_config_and_fallback_to_env(
     assert health_after_reset.alpha == 0.1
 
 
+def test_endpoint_health_db_override_ignores_invalid_env_var(config_env, monkeypatch) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "invalid")
+    app_config._apply(
+        {"CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "7")},
+        boot=True,
+    )
+
+    registry = endpoint_health.EndpointHealthRegistry()
+    registry.ensure("ep")
+    assert registry._circuits["ep"].failure_threshold == 7
+
+
+@pytest.mark.parametrize(
+    ("key", "db_value", "attr_owner", "attr_name", "expected"),
+    [
+        ("ROUTER_HEALTH_EWMA_ALPHA", "0.25", "health", "alpha", 0.25),
+        ("CIRCUIT_FAILURE_THRESHOLD", "7", "breaker", "failure_threshold", 7),
+        ("CIRCUIT_COOLDOWN_SECONDS", "45.5", "breaker", "cooldown_seconds", 45.5),
+        ("CIRCUIT_MIN_AVAILABILITY", "0.85", "breaker", "min_availability", 0.85),
+        ("CIRCUIT_CALLER_WINDOW_SECONDS", "120.0", "breaker", "caller_window_seconds", 120.0),
+    ],
+)
+def test_endpoint_health_db_override_precedence_over_invalid_env_all_fields(
+    config_env,
+    monkeypatch,
+    key: str,
+    db_value: str,
+    attr_owner: str,
+    attr_name: str,
+    expected: int | float,
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    monkeypatch.setenv(key, "not-a-number")
+    app_config._apply({key: row(key, db_value)}, boot=True)
+
+    registry = endpoint_health.EndpointHealthRegistry()
+    registry.ensure("ep")
+    target = registry._health["ep"] if attr_owner == "health" else registry._circuits["ep"]
+    assert getattr(target, attr_name) == expected
+
+
+def test_endpoint_health_all_five_db_overrides_survive_all_invalid_env_vars(
+    config_env, monkeypatch
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    for key in (
+        "ROUTER_HEALTH_EWMA_ALPHA",
+        "CIRCUIT_FAILURE_THRESHOLD",
+        "CIRCUIT_COOLDOWN_SECONDS",
+        "CIRCUIT_MIN_AVAILABILITY",
+        "CIRCUIT_CALLER_WINDOW_SECONDS",
+    ):
+        monkeypatch.setenv(key, "invalid")
+
+    app_config._apply(
+        {
+            "ROUTER_HEALTH_EWMA_ALPHA": row("ROUTER_HEALTH_EWMA_ALPHA", "0.2"),
+            "CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "9"),
+            "CIRCUIT_COOLDOWN_SECONDS": row("CIRCUIT_COOLDOWN_SECONDS", "12.5"),
+            "CIRCUIT_MIN_AVAILABILITY": row("CIRCUIT_MIN_AVAILABILITY", "0.65"),
+            "CIRCUIT_CALLER_WINDOW_SECONDS": row("CIRCUIT_CALLER_WINDOW_SECONDS", "90.0"),
+        },
+        boot=True,
+    )
+
+    registry = endpoint_health.EndpointHealthRegistry()
+    registry.ensure("ep")
+    assert registry._health["ep"].alpha == 0.2
+    assert registry._circuits["ep"].failure_threshold == 9
+    assert registry._circuits["ep"].cooldown_seconds == 12.5
+    assert registry._circuits["ep"].min_availability == 0.65
+    assert registry._circuits["ep"].caller_window_seconds == 90.0
+
+
 def test_routing_config_from_serving_data_uses_db_and_static_defaults(
     config_env, monkeypatch
 ) -> None:

@@ -56,6 +56,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from routing._flags import parse_routing_flag
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -179,9 +180,11 @@ def load_prefill_settings_from_lookup(
     lookup: Callable[[str], str | None],
 ) -> PrefillLoadSettings:
     """Build :class:`PrefillLoadSettings` from a ``key -> raw str | None`` lookup."""
-    enabled_raw = lookup("ROUTING_PREFILL_AWARE_ENABLED")
     return PrefillLoadSettings(
-        prefill_aware_enabled=(enabled_raw if enabled_raw is not None else "1") != "0",
+        prefill_aware_enabled=parse_routing_flag(
+            lookup("ROUTING_PREFILL_AWARE_ENABLED"),
+            default=True,
+        ),
         elephant_tokens=_parse_non_negative_int(
             "ROUTING_PREFILL_ELEPHANT_TOKENS",
             lookup("ROUTING_PREFILL_ELEPHANT_TOKENS"),

@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
 
+from routing._flags import parse_routing_flag
 from routing.backends import LeafBackend
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
 from routing.endpoint_health import (
@@ -311,9 +312,8 @@ def load_affinity_settings_from_lookup(
     lookup: Callable[[str], str | None],
 ) -> AffinitySettings:
     """Build :class:`AffinitySettings` from a ``key -> raw str | None`` lookup."""
-    enabled_raw = lookup("ROUTING_AFFINITY_ENABLED")
     return AffinitySettings(
-        enabled=(enabled_raw if enabled_raw is not None else "1") != "0",
+        enabled=parse_routing_flag(lookup("ROUTING_AFFINITY_ENABLED"), default=True),
         max_age_seconds=float(
             _parse_non_negative_int(
                 "ROUTING_AFFINITY_MAX_AGE_SEC",

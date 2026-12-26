@@ -1324,7 +1324,7 @@ def _build_strategy_router_offline(
         if registry_task_tracker is not None and registry_task_tracker is not noop_task_tracker
         else detached_tasks.track
     )
-    worker_count = configured_worker_count()
+    worker_count = configured_worker_count() or 1
     deps = (
         RouterBuildDependencies(
             health_registry=health_reg,

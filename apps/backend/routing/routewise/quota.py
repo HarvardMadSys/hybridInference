@@ -32,12 +32,60 @@ import threading
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol
 
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from .candidates import QuotaPolicy, QuotaSource
+
+
+class QuotaUsageWindowLike(Protocol):
+    """Structural contract for one provider-reported quota usage window."""
+
+    @property
+    def label(self) -> str:
+        """Usage window label matched against ``QuotaSource.usage_label``."""
+        ...
+
+    @property
+    def unit(self) -> str:
+        """Usage unit matched against ``QuotaSource.unit``."""
+        ...
+
+    @property
+    def used(self) -> float | None:
+        """Amount consumed in this window, or ``None`` if unavailable."""
+        ...
+
+    @property
+    def limit(self) -> float | None:
+        """Window quota ceiling, or ``None`` if unlimited or unavailable."""
+        ...
+
+    @property
+    def reset_at(self) -> datetime | None:
+        """Timestamp when the window resets, if reported by the provider."""
+        ...
+
+
+class QuotaReportLike(Protocol):
+    """Structural contract for a provider quota snapshot payload."""
+
+    @property
+    def name(self) -> str:
+        """Provider identifier matched against ``QuotaSource.provider``."""
+        ...
+
+    @property
+    def ok(self) -> bool:
+        """Whether the quota fetch succeeded."""
+        ...
+
+    @property
+    def usages(self) -> Sequence[QuotaUsageWindowLike]:
+        """Reported usage windows for the provider."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +108,7 @@ class ProviderQuotaReport:
     usages: tuple[QuotaUsageWindow, ...] = ()
 
 
-QuotaFetcher = Callable[[], Awaitable[Sequence[Any]]]
+QuotaFetcher = Callable[[], Awaitable[Sequence[QuotaReportLike]]]
 QuotaFetcherResolver = Callable[[str], QuotaFetcher | None]
 logger = get_logger(__name__)
 
@@ -213,7 +261,7 @@ class ProviderQuotaSnapshotStore:
     def _store_provider_results(
         self,
         sources: list[QuotaSource],
-        results: Sequence[Any],
+        results: Sequence[QuotaReportLike],
     ) -> None:
         now = datetime.now(UTC)
         updates: dict[QuotaSource, ProviderQuotaSnapshot] = {}
@@ -380,7 +428,7 @@ class QuotaPool:
 
 
 def _find_usage(
-    results: Sequence[Any],
+    results: Sequence[QuotaReportLike],
     source: QuotaSource,
 ) -> tuple[float, float, datetime | None] | None:
     for result in results:

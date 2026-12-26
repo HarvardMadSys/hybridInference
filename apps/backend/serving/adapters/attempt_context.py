@@ -13,11 +13,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+    from serving.adapters.engine_admission import AdmissionTerms
+    from serving.adapters.upstream_limiter import EngineHold
 
 __all__ = [
     "AttemptDispatchState",
@@ -31,8 +34,6 @@ __all__ = [
     "validate_upstream_send",
 ]
 
-_UNSET: Any = object()
-
 
 @dataclass(frozen=True, slots=True)
 class AttemptDispatchState:
@@ -42,8 +43,8 @@ class AttemptDispatchState:
     priority: int | None = None
     queue_deadline: float | None = None
     dispatch_watch: Any | None = None
-    engine_hold: Any | None = None
-    admission_terms: Any | None = None
+    engine_hold: EngineHold | None = None
+    admission_terms: AdmissionTerms | None = None
     model: str | None = None
     provider: str | None = None
 
@@ -101,43 +102,8 @@ def push_attempt_state(**updates: Any) -> Iterator[None]:
 
     base = _attempt_state.get() or _EMPTY_STATE
     explicit = _attempt_explicit_fields.get()
-    next_state = AttemptDispatchState(
-        send_validator=(
-            base.send_validator
-            if updates.get("send_validator", _UNSET) is _UNSET
-            else updates["send_validator"]
-        ),
-        priority=(
-            base.priority if updates.get("priority", _UNSET) is _UNSET else updates["priority"]
-        ),
-        queue_deadline=(
-            base.queue_deadline
-            if updates.get("queue_deadline", _UNSET) is _UNSET
-            else updates["queue_deadline"]
-        ),
-        dispatch_watch=(
-            base.dispatch_watch
-            if updates.get("dispatch_watch", _UNSET) is _UNSET
-            else updates["dispatch_watch"]
-        ),
-        engine_hold=(
-            base.engine_hold
-            if updates.get("engine_hold", _UNSET) is _UNSET
-            else updates["engine_hold"]
-        ),
-        admission_terms=(
-            base.admission_terms
-            if updates.get("admission_terms", _UNSET) is _UNSET
-            else updates["admission_terms"]
-        ),
-        model=base.model if updates.get("model", _UNSET) is _UNSET else updates["model"],
-        provider=(
-            base.provider if updates.get("provider", _UNSET) is _UNSET else updates["provider"]
-        ),
-    )
-    next_explicit = explicit | frozenset(
-        key for key, value in updates.items() if value is not _UNSET
-    )
+    next_state = replace(base, **updates)
+    next_explicit = explicit | frozenset(updates)
     state_token = _attempt_state.set(next_state)
     explicit_token = _attempt_explicit_fields.set(next_explicit)
     try:

@@ -610,45 +610,49 @@ def apply_endpoint_health_settings(settings: EndpointHealthSettings | None) -> N
     _APPLIED_HEALTH_SETTINGS = settings
 
 
-def _read_env_health_settings() -> EndpointHealthSettings:
-    """Read raw endpoint health thresholds from the environment."""
-    env_values = {
-        "ROUTER_HEALTH_EWMA_ALPHA": os.getenv("ROUTER_HEALTH_EWMA_ALPHA"),
-        "CIRCUIT_FAILURE_THRESHOLD": os.getenv("CIRCUIT_FAILURE_THRESHOLD"),
-        "CIRCUIT_COOLDOWN_SECONDS": os.getenv("CIRCUIT_COOLDOWN_SECONDS"),
-        "CIRCUIT_MIN_AVAILABILITY": os.getenv("CIRCUIT_MIN_AVAILABILITY"),
-        "CIRCUIT_CALLER_WINDOW_SECONDS": os.getenv("CIRCUIT_CALLER_WINDOW_SECONDS"),
-    }
-    return load_endpoint_health_settings_from_lookup(env_values.get)
+def _resolve_optional_float(
+    applied_val: float | None,
+    read_env: Callable[[], str | None],
+) -> float | None:
+    if applied_val is not None:
+        return applied_val
+    raw = read_env()
+    return float(raw) if raw is not None else None
+
+
+def _resolve_optional_int(
+    applied_val: int | None,
+    read_env: Callable[[], str | None],
+) -> int | None:
+    if applied_val is not None:
+        return applied_val
+    raw = read_env()
+    return int(raw) if raw is not None else None
 
 
 def _active_health_settings() -> EndpointHealthSettings:
     """Return active health settings, honoring applied overrides then live env."""
     applied = _APPLIED_HEALTH_SETTINGS
-    env = _read_env_health_settings()
-    if applied is None:
-        return env
     return EndpointHealthSettings(
-        ewma_alpha=applied.ewma_alpha if applied.ewma_alpha is not None else env.ewma_alpha,
-        failure_threshold=(
-            applied.failure_threshold
-            if applied.failure_threshold is not None
-            else env.failure_threshold
+        ewma_alpha=_resolve_optional_float(
+            applied.ewma_alpha if applied is not None else None,
+            lambda: os.getenv("ROUTER_HEALTH_EWMA_ALPHA"),
         ),
-        cooldown_seconds=(
-            applied.cooldown_seconds
-            if applied.cooldown_seconds is not None
-            else env.cooldown_seconds
+        failure_threshold=_resolve_optional_int(
+            applied.failure_threshold if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_FAILURE_THRESHOLD"),
         ),
-        min_availability=(
-            applied.min_availability
-            if applied.min_availability is not None
-            else env.min_availability
+        cooldown_seconds=_resolve_optional_float(
+            applied.cooldown_seconds if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_COOLDOWN_SECONDS"),
         ),
-        caller_window_seconds=(
-            applied.caller_window_seconds
-            if applied.caller_window_seconds is not None
-            else env.caller_window_seconds
+        min_availability=_resolve_optional_float(
+            applied.min_availability if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_MIN_AVAILABILITY"),
+        ),
+        caller_window_seconds=_resolve_optional_float(
+            applied.caller_window_seconds if applied is not None else None,
+            lambda: os.getenv("CIRCUIT_CALLER_WINDOW_SECONDS"),
         ),
     )
 

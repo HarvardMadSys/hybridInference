@@ -345,3 +345,39 @@ async def test_only_the_pinned_endpoints_failure_drops_the_pin(stream: bool, pin
 
     pin = r._affinity.get(("u1", "m"))
     assert (pin.endpoint_id if pin else None) == ("A" if pinned == "A" else None)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("false", False),
+        ("off", False),
+        ("no", False),
+        ("0", False),
+        ("FALSE", False),
+        (" off ", False),
+        ("n", False),
+        ("f", False),
+        ("true", True),
+        ("on", True),
+        ("yes", True),
+        ("1", True),
+        (None, True),
+    ],
+)
+def test_routing_affinity_enabled_flag_parsing(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool
+) -> None:
+    """Boolean flag parsing handles word forms in both lookup and standalone env loading."""
+    from routing import routers as rr
+
+    lookup_settings = rr.load_affinity_settings_from_lookup({"ROUTING_AFFINITY_ENABLED": raw}.get)
+    assert lookup_settings.enabled is expected
+
+    if raw is None:
+        monkeypatch.delenv("ROUTING_AFFINITY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("ROUTING_AFFINITY_ENABLED", raw)
+    env_settings = rr._load_affinity_settings_from_env()
+    assert env_settings.enabled is expected

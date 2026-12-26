@@ -121,7 +121,8 @@ class RoutingReconciler:
             worker_count = (
                 existing_worker_count
                 if isinstance(existing_worker_count, int)
-                else configured_worker_count()
+                and not isinstance(existing_worker_count, bool)
+                else configured_worker_count() or 1
             )
             if (
                 getattr(deps, "dispatch_gate", None) is not self.security_gate
