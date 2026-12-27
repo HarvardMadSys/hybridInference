@@ -36,6 +36,7 @@ import {
   createProviderRouteCandidate,
   deleteProviderRoute,
   deleteProviderRouteCandidate,
+  listModelProviderRoutes,
   listOffloadRoutes,
   listRouteWeights,
   listProviderKeys,
@@ -2369,11 +2370,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   // Refresh only this model, including after a partially successful bulk save.
   const refreshCoverage = async (model: string) => {
     try {
-      const { routes } = await listProviderRoutes();
-      replaceModelRoutes(
-        model,
-        routes.filter((route) => route.model_id === model),
-      );
+      const { routes } = await listModelProviderRoutes(model);
+      replaceModelRoutes(model, routes);
     } catch {
       toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
     }

@@ -3890,6 +3890,21 @@ export async function listProviderRoutes(): Promise<ListProviderRoutesResponse> 
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 
+export async function listModelProviderRoutes(
+  modelId: string,
+): Promise<ListProviderRoutesResponse> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/routing/provider-routes/${encodeURIComponent(modelId)}`,
+  );
+  const data = await jsonOrThrow<ListProviderRoutesResponse>(resp);
+  // The caller replaces this model's entire group of routes in the catalog.
+  if (data.model_id !== modelId || data.routes.some((route) => route.model_id !== modelId)) {
+    throw new Error('Received routes for a different model');
+  }
+  return data;
+}
+
 export interface RouteEffortPreset {
   label: string;
   reasoning_effort_map: Record<string, string>;
