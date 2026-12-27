@@ -149,6 +149,58 @@ def test_each_smtp_failure_says_whose_it_is(error, stage, kind):
     assert email._smtp_failure_kind(error, stage, "noreply@localhost") == kind
 
 
+@pytest.mark.parametrize(
+    "code,text,invalid",
+    [
+        (550, b"5.1.1 User unknown", True),
+        (553, b"5.1.3 Bad address syntax", True),
+        # A limit, a policy, the sender or a full mailbox: it may be reached later.
+        (550, b"No such user here", False),
+        (550, b"5.1.8 Sender address rejected: Domain not found", False),
+        (550, b"relay not permitted", False),
+        (550, b"5.4.5 Daily user sending limit exceeded", False),
+        (550, b"5.7.1 Refused by policy", False),
+        (552, b"5.2.2 Mailbox full", False),
+        (450, b"4.2.1 Try again later", False),
+        (452, b"Too many recipients", False),
+    ],
+)
+def test_only_a_bad_address_is_reported_invalid(code, text, invalid):
+    error = smtplib.SMTPRecipientsRefused({"user@example.org": (code, text)})
+
+    assert email._smtp_address_invalid(error) is invalid
+
+
+@pytest.mark.parametrize(
+    "error", [smtplib.SMTPDataError(550, b"5.1.1 no"), smtplib.SMTPRecipientsRefused({})]
+)
+def test_another_failure_does_not_call_the_address_invalid(error):
+    assert not email._smtp_address_invalid(error)
+
+
+def test_a_connection_that_ends_badly_after_the_message_is_accepted_still_sent_it(
+    unconfigured, monkeypatch
+):
+    """Recorded as failed, it would be mailed again by a retry."""
+
+    class ClosesBadly(Mock):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            raise smtplib.SMTPResponseException(421, b"closing")
+
+    for name in ("smtp_host", "smtp_user", "smtp_password"):
+        monkeypatch.setattr(settings, name, "x")
+    server = ClosesBadly()
+    monkeypatch.setattr(email.smtplib, "SMTP", lambda *_a, **_k: server)
+    assert email.deliver_email("user@example.org", "s", "<p>b</p>").sent
+
+    server.send_message.side_effect = smtplib.SMTPDataError(554, b"no")
+    server.__class__.__exit__ = lambda *_exc: None
+    assert not email.deliver_email("user@example.org", "s", "<p>b</p>").sent
+
+
 def test_a_sender_the_server_cannot_take_is_the_settings_failure():
     """No message leaves with it, so it must alert though a recipient's does not."""
     error, sender = smtplib.SMTPNotSupportedError("no"), "noreply@例え.jp"

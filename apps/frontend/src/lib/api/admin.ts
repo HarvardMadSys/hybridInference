@@ -1691,8 +1691,14 @@ export interface CreateBroadcastResponse {
 export interface BroadcastListItem {
   id: string;
   subject: string;
+  // scheduled, sending, sent, failed or cancelled; a retry waits as
+  // retry_scheduled and runs as retrying.
   status: string;
   recipient_count: number;
+  // Recipients by status.
+  sent_count: number;
+  failed_count: number;
+  pending_count: number;
   scheduled_at: string | null;
   sent_at: string | null;
   created_by: string;
@@ -1714,10 +1720,18 @@ export interface BroadcastRecipientItem {
   sent_at: string | null;
 }
 
+export type BroadcastRecipientStatus = 'sent' | 'failed' | 'pending';
+
 export interface BroadcastDetailResponse {
   broadcast: BroadcastListItem;
   recipients: BroadcastRecipientItem[];
+  // Recipients with the requested status, or all of them.
   total_recipients: number;
+  // Why deliveries failed, the most frequent reasons first.
+  failure_reasons: { error: string; count: number }[];
+  // Failed recipients a retry would mail: not an address the provider reported
+  // as undeliverable, nor an account deleted or suspended since.
+  retryable_count: number;
 }
 
 export async function previewBroadcast(
@@ -1761,13 +1775,32 @@ export async function getBroadcastDetail(
   id: string,
   limit = 100,
   offset = 0,
+  status: BroadcastRecipientStatus | null = null,
 ): Promise<BroadcastDetailResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (status) params.set('status', status);
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/broadcast-email/${encodeURIComponent(id)}?${params}`,
   );
   return jsonOrThrow<BroadcastDetailResponse>(resp);
+}
+
+/** Send an ended broadcast again to its failed recipients, now or at `scheduledAt`. */
+export async function retryFailedBroadcast(
+  id: string,
+  scheduledAt: string | null,
+): Promise<CreateBroadcastResponse> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/broadcast-email/${encodeURIComponent(id)}/retry-failed`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scheduled_at: scheduledAt }),
+    },
+  );
+  return jsonOrThrow<CreateBroadcastResponse>(resp);
 }
 
 export async function cancelBroadcast(id: string): Promise<void> {

@@ -23,7 +23,7 @@ async def test_scheduled_job_registers_coroutine_and_fires_once(monkeypatch) -> 
     """A near-future DateTrigger broadcast fires exactly once, without error."""
     calls: list[str] = []
 
-    async def _recorder(broadcast_id: str) -> None:
+    async def _recorder(broadcast_id: str, _attempt: int) -> None:
         calls.append(broadcast_id)
 
     monkeypatch.setattr(email_scheduler, "execute_broadcast", _recorder)
@@ -51,7 +51,7 @@ async def test_an_overdue_broadcast_is_still_sent(monkeypatch) -> None:
     """A time already past, or a busy event loop, delays a broadcast; it never drops it."""
     calls: list[str] = []
 
-    async def _recorder(broadcast_id: str) -> None:
+    async def _recorder(broadcast_id: str, _attempt: int) -> None:
         calls.append(broadcast_id)
 
     monkeypatch.setattr(email_scheduler, "execute_broadcast", _recorder)

@@ -3638,11 +3638,20 @@ class CreateBroadcastResponse(BaseModel):
     scheduled_at: datetime | None
 
 
+class RetryBroadcastRequest(BaseModel):
+    scheduled_at: datetime | None = Field(None, description="When to retry; now when omitted.")
+
+
 class BroadcastListItem(BaseModel):
     id: str
     subject: str
     status: str
     recipient_count: int
+    # Recipients by status. Their sum can be below recipient_count, which an
+    # account purged since still counts towards.
+    sent_count: int
+    failed_count: int
+    pending_count: int
     scheduled_at: datetime | None
     sent_at: datetime | None
     created_by: str
@@ -3662,10 +3671,24 @@ class BroadcastRecipientItem(BaseModel):
     sent_at: datetime | None
 
 
+class BroadcastFailureReason(BaseModel):
+    error: str
+    count: int
+
+
 class BroadcastDetailResponse(BaseModel):
     broadcast: BroadcastListItem
     recipients: list[BroadcastRecipientItem]
-    total_recipients: int
+    total_recipients: int = Field(description="Recipients with the requested status, or all.")
+    failure_reasons: list[BroadcastFailureReason] = Field(
+        description="Why deliveries failed, the most frequent reasons first."
+    )
+    retryable_count: int = Field(
+        description=(
+            "Failed recipients a retry would mail: not those whose address the provider "
+            "reported as undeliverable, nor accounts deleted or suspended since."
+        )
+    )
 
 
 # ============================================================

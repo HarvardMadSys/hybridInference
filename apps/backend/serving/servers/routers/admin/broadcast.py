@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio as _asyncio
 import json as _json
 import uuid as _uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.schemas_admin import (
     BroadcastDetailResponse,
+    BroadcastFailureReason,
     BroadcastListItem,
     BroadcastPreviewRequest,
     BroadcastPreviewResponse,
@@ -19,6 +20,7 @@ from serving.schemas_admin import (
     CreateBroadcastRequest,
     CreateBroadcastResponse,
     ListBroadcastsResponse,
+    RetryBroadcastRequest,
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
@@ -29,12 +31,39 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.utils.email import deliver_email, render_broadcast_template
-from serving.utils.email_scheduler import cancel_broadcast_job, schedule_broadcast
+from serving.utils.email_scheduler import (
+    RETRY_ACCOUNT_SQL,
+    cancel_broadcast_job,
+    schedule_broadcast,
+)
 
 if TYPE_CHECKING:
     from decimal import Decimal
 
 router = APIRouter(prefix="/admin")
+
+#: What the console shows of a broadcast ``b``, with its recipients by status.
+_BROADCAST_COLUMNS = """
+    b.id, b.subject, b.recipient_count,
+    CASE b.retry_state WHEN 'scheduled' THEN 'retry_scheduled' WHEN 'sending' THEN 'retrying'
+         ELSE b.status END AS status, b.scheduled_at, b.sent_at,
+    b.created_by, b.created_at, c.sent_count, c.failed_count, c.pending_count
+"""
+_BROADCAST_COUNTS = """
+    CROSS JOIN LATERAL (
+        SELECT COUNT(*) FILTER (WHERE r.status = 'sent') AS sent_count,
+               COUNT(*) FILTER (WHERE r.status = 'failed') AS failed_count,
+               COUNT(*) FILTER (WHERE r.status = 'pending') AS pending_count
+        FROM email_broadcast_recipients AS r
+        WHERE r.broadcast_id = b.id
+    ) AS c
+"""
+#: The recipients ``r`` of broadcast ``b`` that a retry mails.
+_RETRYABLE = f"r.status = 'failed' AND {RETRY_ACCOUNT_SQL}"
+#: How many different failure reasons the detail route lists.
+_MAX_FAILURE_REASONS = 20
+#: The statuses a broadcast ends in.
+_ENDED = frozenset({"sent", "failed", "cancelled"})
 
 
 def _recipient_where(
@@ -287,30 +316,19 @@ async def list_broadcasts(
         total_row = await conn.fetchrow("SELECT COUNT(*) as cnt FROM email_broadcasts")
         total = total_row["cnt"] if total_row else 0
         rows = await conn.fetch(
-            """
-            SELECT id, subject, status, recipient_count, scheduled_at, sent_at,
-                   created_by, created_at
-            FROM email_broadcasts
-            ORDER BY created_at DESC
-            LIMIT $1 OFFSET $2
+            f"""
+            SELECT {_BROADCAST_COLUMNS}
+            FROM (
+                SELECT * FROM email_broadcasts ORDER BY created_at DESC LIMIT $1 OFFSET $2
+            ) AS b
+            {_BROADCAST_COUNTS}
+            ORDER BY b.created_at DESC
             """,
             limit,
             offset,
         )
 
-    broadcasts = [
-        BroadcastListItem(
-            id=r["id"],
-            subject=r["subject"],
-            status=r["status"],
-            recipient_count=r["recipient_count"],
-            scheduled_at=r["scheduled_at"],
-            sent_at=r["sent_at"],
-            created_by=r["created_by"],
-            created_at=r["created_at"],
-        )
-        for r in rows
-    ]
+    broadcasts = [BroadcastListItem(**dict(r)) for r in rows]
     return ListBroadcastsResponse(total=total, broadcasts=broadcasts)
 
 
@@ -319,10 +337,11 @@ async def get_broadcast_detail(
     broadcast_id: str,
     limit: int = 100,
     offset: int = 0,
+    status: Literal["pending", "sent", "failed"] | None = None,
     admin: str = Depends(verify_admin_access),
     pool=Depends(get_db_pool),
 ):
-    """Get broadcast details with per-recipient status (paginated)."""
+    """Get broadcast details with per-recipient status (paginated, optionally one status)."""
     if pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
@@ -331,45 +350,58 @@ async def get_broadcast_detail(
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
-            SELECT id, subject, status, recipient_count, scheduled_at, sent_at,
-                   created_by, created_at
-            FROM email_broadcasts WHERE id = $1
+            f"""
+            SELECT {_BROADCAST_COLUMNS}
+            FROM email_broadcasts AS b
+            {_BROADCAST_COUNTS}
+            WHERE b.id = $1
             """,
             broadcast_id,
         )
         if not row:
             raise HTTPException(status_code=404, detail="Broadcast not found")
 
-        total_row = await conn.fetchrow(
-            "SELECT COUNT(*) as cnt FROM email_broadcast_recipients WHERE broadcast_id = $1",
-            broadcast_id,
-        )
-        total_recipients = total_row["cnt"] if total_row else 0
-
         recipient_rows = await conn.fetch(
             """
             SELECT user_id, email, status, error, sent_at
             FROM email_broadcast_recipients
-            WHERE broadcast_id = $1
+            WHERE broadcast_id = $1 AND ($4::text IS NULL OR status = $4)
             ORDER BY id
             LIMIT $2 OFFSET $3
             """,
             broadcast_id,
             limit,
             offset,
+            status,
         )
 
-    broadcast = BroadcastListItem(
-        id=row["id"],
-        subject=row["subject"],
-        status=row["status"],
-        recipient_count=row["recipient_count"],
-        scheduled_at=row["scheduled_at"],
-        sent_at=row["sent_at"],
-        created_by=row["created_by"],
-        created_at=row["created_at"],
-    )
+        reason_rows = []
+        retryable_count = 0
+        if row["failed_count"]:
+            reason_rows = await conn.fetch(
+                """
+                SELECT COALESCE(error, 'unknown error') AS error, COUNT(*) AS count
+                FROM email_broadcast_recipients
+                WHERE broadcast_id = $1 AND status = 'failed'
+                GROUP BY 1
+                ORDER BY 2 DESC, 1
+                LIMIT $2
+                """,
+                broadcast_id,
+                _MAX_FAILURE_REASONS,
+            )
+            retryable_count = await conn.fetchval(
+                f"""
+                SELECT COUNT(*)
+                FROM email_broadcast_recipients AS r
+                JOIN email_broadcasts AS b ON b.id = r.broadcast_id
+                WHERE r.broadcast_id = $1 AND {_RETRYABLE}
+                """,
+                broadcast_id,
+            )
+
+    broadcast = BroadcastListItem(**dict(row))
+    counts = {name: getattr(broadcast, f"{name}_count") for name in ("sent", "failed", "pending")}
     recipients = [
         BroadcastRecipientItem(
             user_id=r["user_id"],
@@ -383,8 +415,130 @@ async def get_broadcast_detail(
     return BroadcastDetailResponse(
         broadcast=broadcast,
         recipients=recipients,
-        total_recipients=total_recipients,
+        total_recipients=counts[status] if status else sum(counts.values()),
+        failure_reasons=[BroadcastFailureReason(**dict(r)) for r in reason_rows],
+        retryable_count=retryable_count,
     )
+
+
+@router.post("/broadcast-email/{broadcast_id}/retry-failed", response_model=CreateBroadcastResponse)
+async def retry_failed_deliveries(
+    broadcast_id: str,
+    req: RetryBroadcastRequest,
+    actor: AuditActor = Depends(get_admin_audit_actor),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
+):
+    """Send an ended broadcast again to the recipients it failed to reach, now or later.
+
+    Only recipients recorded as ``failed`` are mailed. One still ``pending``
+    from a send that was cancelled or interrupted is not: the mail may have
+    gone out, or the administrator stopped it. Locking the broadcast makes a
+    second click wait, then find the retry and be refused.
+
+    A delivery whose answer was lost, such as one that timed out, is recorded
+    as failed although it may have arrived; a retry mails that recipient again.
+    """
+    if pool is None or op_store is None:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    async with pool.acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            "SELECT COALESCE(retry_state, status) AS status, attempt "
+            "FROM email_broadcasts WHERE id = $1 FOR UPDATE",
+            broadcast_id,
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Broadcast not found")
+        if row["status"] not in _ENDED:
+            raise HTTPException(
+                status_code=409, detail=f"Cannot retry a broadcast with status '{row['status']}'"
+            )
+        attempt = row["attempt"] + 1
+        # The last error stays on the row until the retry replaces it.
+        retried = await conn.fetchval(
+            f"""
+            WITH retried AS (
+                UPDATE email_broadcast_recipients AS r
+                SET status = 'pending', attempt = $2, address_invalid = FALSE
+                FROM email_broadcasts AS b
+                WHERE b.id = r.broadcast_id AND r.broadcast_id = $1 AND {_RETRYABLE}
+                RETURNING r.id
+            )
+            SELECT COUNT(*) FROM retried
+            """,
+            broadcast_id,
+            attempt,
+        )
+        if not retried:
+            raise HTTPException(
+                status_code=409, detail="This broadcast has no failed delivery to retry"
+            )
+        await conn.execute(
+            "UPDATE email_broadcasts "
+            "SET retry_state = 'scheduled', attempt = $2, scheduled_at = $3 WHERE id = $1",
+            broadcast_id,
+            attempt,
+            req.scheduled_at,
+        )
+
+    try:
+        schedule_broadcast(broadcast_id, req.scheduled_at, attempt)
+    except Exception as exc:
+        # Nothing would send it: leave it as it was, to be retried again.
+        async with pool.acquire() as conn:
+            await _cancel_retry(conn, broadcast_id)
+        raise HTTPException(
+            status_code=503, detail=f"Failed to register the retry with the scheduler: {exc}"
+        ) from exc
+
+    await log_admin_action(
+        op_store,
+        action="broadcast_email_retry",
+        details={
+            "broadcast_id": broadcast_id,
+            "attempt": attempt,
+            "recipient_count": retried,
+            "scheduled_at": req.scheduled_at.isoformat() if req.scheduled_at else None,
+        },
+        actor=actor,
+        target=AuditTarget("broadcast", broadcast_id),
+    )
+    return CreateBroadcastResponse(
+        id=broadcast_id,
+        status="retry_scheduled",
+        recipient_count=retried,
+        scheduled_at=req.scheduled_at,
+    )
+
+
+async def _cancel_retry(conn: Any, broadcast_id: str) -> int | None:
+    """Stop a retry that waits or runs, and return its attempt; ``None`` if there is none.
+
+    The broadcast is left as it ended before. The recipients of a retry that
+    has not started are failed again, with their last error, so that they can
+    be retried later; a running one does so itself once its batch is out. They
+    are read after the broadcast is locked, so they are that attempt's.
+    """
+    async with conn.transaction():
+        attempt = await conn.fetchval(
+            "UPDATE email_broadcasts SET retry_state = NULL "
+            "WHERE id = $1 AND retry_state = 'scheduled' RETURNING attempt",
+            broadcast_id,
+        )
+        if attempt is not None:
+            await conn.execute(
+                "UPDATE email_broadcast_recipients SET status = 'failed' "
+                "WHERE broadcast_id = $1 AND attempt = $2 AND status = 'pending'",
+                broadcast_id,
+                attempt,
+            )
+            return attempt
+        return await conn.fetchval(
+            "UPDATE email_broadcasts SET retry_state = NULL "
+            "WHERE id = $1 AND retry_state = 'sending' RETURNING attempt",
+            broadcast_id,
+        )
 
 
 @router.delete("/broadcast-email/{broadcast_id}")
@@ -402,6 +556,9 @@ async def cancel_broadcast(
     sends stops before its next batch: mail already sent stays sent, and the
     batch in progress (at most ``BATCH_SIZE`` recipients) still goes out. This
     also ends a broadcast whose process was killed while it was sending.
+
+    Cancelling a retry leaves the broadcast as it was before the retry, and
+    fails again the recipients it did not reach.
     """
     if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -412,7 +569,8 @@ async def cancel_broadcast(
             "WHERE id = $1 AND status IN ('scheduled', 'sending') RETURNING id",
             broadcast_id,
         )
-        if cancelled is None:
+        attempt = 0 if cancelled else await _cancel_retry(conn, broadcast_id)
+        if attempt is None:
             row = await conn.fetchrow(
                 "SELECT status FROM email_broadcasts WHERE id = $1", broadcast_id
             )
@@ -423,7 +581,7 @@ async def cancel_broadcast(
                 detail=f"Cannot cancel broadcast with status '{row['status']}'",
             )
 
-    cancel_broadcast_job(broadcast_id)
+    cancel_broadcast_job(broadcast_id, attempt)
     await log_admin_action(
         op_store,
         action="broadcast_email_cancel",
