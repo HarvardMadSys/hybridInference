@@ -1,8 +1,8 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createTestQueryClient, renderWithQueryClient } from '@/test-utils/query';
 import { chooseOption } from '@/test-utils/select';
 
 import { ModelReservationSection } from './ModelReservationSection';
@@ -45,19 +45,6 @@ type QueuedUpdate = {
   effective_required_role: Role;
   reserved_for: string[];
 };
-
-function createTestQueryClient() {
-  return new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-}
-
-function renderWithQueryClient(ui: React.ReactElement, queryClient = createTestQueryClient()) {
-  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
-}
 
 describe('ModelVisibilitySection', () => {
   const onToast = vi.fn();
