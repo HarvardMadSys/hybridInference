@@ -68,6 +68,7 @@ from serving.adapters.anthropic_translator import (
     openai_usage_record,
     stream_messages_from_chat,
 )
+from serving.adapters.base import BaseAdapter
 from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -176,7 +177,14 @@ from serving.servers.surface_http import (
     timeout_probe,
 )
 from serving.storage.utils import json_safe
-from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
+from serving.stream import (
+    PreparedSSEEvent,
+    ReusableTimeout,
+    StreamQueue,
+    StreamText,
+    decode_sse_json,
+    pump_stream,
+)
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import is_caller_error_status
@@ -277,6 +285,9 @@ def _load_stream_limits() -> None:
 _load_stream_limits()
 on_change(_load_stream_limits)
 _STREAM_SENTINEL: Any = object()
+_NO_DEFERRED_MSG: Any = object()
+_MAX_MSG_SSE_BATCH_FRAMES = 16
+_MAX_MSG_SSE_BATCH_BYTES = 16384
 
 
 # --- Anthropic-format error envelope ---------------------------------------
@@ -898,32 +909,50 @@ class _RoutedMessagesDispatcher:
             raise
         return messages_from_chat(oai_resp, body, usage_sink)
 
-    async def stream_messages(
+    def stream_messages(
         self,
         body: dict[str, Any],
         *,
         request_id: str,
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
-    ) -> AsyncGenerator[bytes, None]:
-        """Dispatch a streaming Messages call through the selected router."""
+        _prepared_events: bool = False,
+    ) -> AsyncGenerator[Any, None]:
+        """Dispatch a streaming Messages call through the selected router.
+
+        Returns ``stream_messages_from_chat`` directly (plain ``def`` with a lazy
+        opener) to eliminate an outer per-frame async-generator trampoline while
+        deferring router dispatch until the first ``__anext__`` inside the stream
+        reader task.
+        """
         del extra_headers
-        oai_messages, oai_params = self._prepare_openai_call(
-            body, request_id=request_id, stream=True
-        )
-        with self._lease_ctx():
-            raw_upstream = self.router.stream_chat_completion(
-                self.canonical, oai_messages, **oai_params
+
+        def _open_upstream() -> tuple[
+            AsyncGenerator[Any, None], list[dict[str, Any]], dict[str, Any]
+        ]:
+            oai_messages, oai_params = self._prepare_openai_call(
+                body, request_id=request_id, stream=True
             )
-        upstream = (
-            self.lease_scope.wrap_stream(raw_upstream)
-            if self.lease_scope is not None
-            else raw_upstream
+            with self._lease_ctx():
+                raw_upstream = self.router.stream_chat_completion(
+                    self.canonical, oai_messages, **oai_params
+                )
+            upstream = (
+                self.lease_scope.wrap_stream(raw_upstream)
+                if self.lease_scope is not None
+                else raw_upstream
+            )
+            return upstream, oai_messages, oai_params
+
+        return stream_messages_from_chat(
+            None,
+            body,
+            None,
+            None,
+            usage_sink,
+            prepared_events=_prepared_events,
+            open_upstream=_open_upstream,
         )
-        relay = stream_messages_from_chat(upstream, body, oai_messages, oai_params, usage_sink)
-        async with contextlib.aclosing(relay) as frames:
-            async for frame in frames:
-                yield frame
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -4294,127 +4323,131 @@ async def _execute_messages_bound(
             if messages_stream is not None:
                 messages_stream.bind_current_task()
             try:
-                async with contextlib.aclosing(_run_messages_stream_gen()) as inner_frames:
-                    async for frame in inner_frames:
-                        yield frame
-            finally:
-                if messages_stream is not None:
-                    messages_stream.release_stream_lease()
-
-        async def _run_messages_stream_gen():
-            # Bound to this generator's execution: see _begin_prefill.
-            prefill_lease = _begin_prefill()
-            request_usage: dict[str, Any] = {
-                "input_tokens": 0,
-                "output_tokens": 0,
-            }
-            # Marked by the outbound limiter when the request leaves the gateway
-            # (``dispatch_watch.report_sent``); see the usage resolution below.
-            upstream_dispatch = DispatchRecord()
-            stream_failed = False
-            # Declined to the cloud before any frame (_Spill).
-            spilled = False
-            sent_frames = False
-            stream_status_code: int = 200
-            stream_error_message: str | None = None
-            stream_error_operator: str | None = None
-            stream_exception: BaseException | None = None
-            stream_cancelled = False
-            # Whether the upstream's own output count reached the stream: the
-            # terminal message_delta's usage, which a cut-off stream lacks.
-            usage_reported = False
-            # Whether the upstream has said that its message is complete.
-            message_ended = False
-            # Whether this stream's success has already been reported to the
-            # health registry. Recorded once, on the first content delta.
-            health_success_recorded = False
-            ttft_ms: int | None = None
-            ttft_buffer = b""
-            response_acc: dict | None = None
-            sse_parser = _MessagesSSEParser()
-            # The client is sent whole events, so that a heartbeat, or the error
-            # that ends the stream, always stands between two of them.
-            whole_events = WholeEvents()
-            last_sent = time.monotonic()
-            # An auto request's stream names the auto model, not the one serving it.
-            renamer = (
-                AnthropicStreamModelRenamer(auto_selection.requested)
-                if auto_selection is not None
-                else None
-            )
-            gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
-            try:
-                if (
-                    owns_endpoint_lifecycle
-                    and security_gate is not None
-                    and services.dispatch is None
-                ):
-                    security_gate.check_attempt(
-                        model_id=gate_model_id,
-                        endpoint_id=dispatch_endpoint_id,
-                        adapter=adapter,
-                        messages=prefill_messages,
-                        params={
-                            "tools": prefill_tools,
-                            "_estimated_input_tokens": prefill_tokens,
-                        },
-                        caller_role=caller_role_for_gate,
-                        model_role_exempt=model_role_exempt,
-                    )
-                upstream = dispatch_target.stream_messages(
-                    body,
-                    request_id=request_id,
-                    usage_sink=request_usage,
-                    extra_headers=forwarded_headers,
+                # Bound to this generator's execution: see _begin_prefill.
+                prefill_lease = _begin_prefill()
+                request_usage: dict[str, Any] = {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                }
+                # Marked by the outbound limiter when the request leaves the gateway
+                # (``dispatch_watch.report_sent``); see the usage resolution below.
+                upstream_dispatch = DispatchRecord()
+                stream_failed = False
+                # Declined to the cloud before any frame (_Spill).
+                spilled = False
+                sent_frames = False
+                stream_status_code: int = 200
+                stream_error_message: str | None = None
+                stream_error_operator: str | None = None
+                stream_exception: BaseException | None = None
+                stream_cancelled = False
+                # Whether the upstream's own output count reached the stream: the
+                # terminal message_delta's usage, which a cut-off stream lacks.
+                usage_reported = False
+                # Whether the upstream has said that its message is complete.
+                message_ended = False
+                # Whether this stream's success has already been reported to the
+                # health registry. Recorded once, on the first content delta.
+                health_success_recorded = False
+                ttft_ms: int | None = None
+                ttft_buffer = b""
+                response_acc: dict | None = None
+                sse_parser = _MessagesSSEParser()
+                # The client is sent whole events, so that a heartbeat, or the error
+                # that ends the stream, always stands between two of them.
+                whole_events = WholeEvents()
+                last_sent = time.monotonic()
+                # An auto request's stream names the auto model, not the one serving it.
+                renamer = (
+                    AnthropicStreamModelRenamer(auto_selection.requested)
+                    if auto_selection is not None
+                    else None
                 )
-                if dispatcher is None and messages_stream is not None:
-                    upstream = messages_stream.wrap_upstream(upstream)
-                # Consume the upstream via a queue + background reader so idle
-                # gaps can be filled with keepalive heartbeats without cancelling
-                # the upstream read (see _KEEPALIVE_INTERVAL / _MAX_STREAM_IDLE).
-                # The queue is bounded, so a client that stops reading stops the
-                # reads from the upstream too instead of the gateway buffering
-                # the rest of the generation. Teardown cannot wedge on it:
-                # ``pump_stream``, cancelled by the ``finally`` below, puts
-                # nothing more on its way out -- not even the sentinel, which a
-                # full queue nobody drains would never take -- and closes the
-                # upstream, connection included, wherever it was waiting.
-                chunk_queue = StreamQueue()
+                gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
+                try:
+                    if (
+                        owns_endpoint_lifecycle
+                        and security_gate is not None
+                        and services.dispatch is None
+                    ):
+                        security_gate.check_attempt(
+                            model_id=gate_model_id,
+                            endpoint_id=dispatch_endpoint_id,
+                            adapter=adapter,
+                            messages=prefill_messages,
+                            params={
+                                "tools": prefill_tools,
+                                "_estimated_input_tokens": prefill_tokens,
+                            },
+                            caller_role=caller_role_for_gate,
+                            model_role_exempt=model_role_exempt,
+                        )
+                    if (
+                        isinstance(dispatch_target, _RoutedMessagesDispatcher)
+                        and getattr(dispatch_target.stream_messages, "__func__", None)
+                        is _RoutedMessagesDispatcher.stream_messages
+                    ):
+                        upstream = dispatch_target.stream_messages(
+                            body,
+                            request_id=request_id,
+                            usage_sink=request_usage,
+                            extra_headers=forwarded_headers,
+                            _prepared_events=True,
+                        )
+                    elif (
+                        isinstance(dispatch_target, BaseAdapter)
+                        and getattr(dispatch_target.stream_messages, "__func__", None)
+                        is BaseAdapter.stream_messages
+                    ):
+                        target_adapter = dispatch_target
 
-                def _account_events(events: list[tuple[str, str]]) -> bool:
-                    """Apply parsed SSE ``events`` to this request's state.
+                        def _open_direct_openai() -> tuple[
+                            AsyncGenerator[Any, None], list[dict[str, Any]], dict[str, Any]
+                        ]:
+                            oai_messages, oai_params = target_adapter._anthropic_to_openai(body)
+                            oai_params["stream"] = True
+                            return (
+                                target_adapter.stream_chat_completion(oai_messages, **oai_params),
+                                oai_messages,
+                                oai_params,
+                            )
 
-                    Shared by the per-chunk path and the end-of-body drain so
-                    both account an event identically. Does not touch the wire --
-                    the caller owns that.
+                        upstream = stream_messages_from_chat(
+                            None,
+                            body,
+                            None,
+                            None,
+                            request_usage,
+                            prepared_events=True,
+                            open_upstream=_open_direct_openai,
+                        )
+                    else:
+                        upstream = dispatch_target.stream_messages(
+                            body,
+                            request_id=request_id,
+                            usage_sink=request_usage,
+                            extra_headers=forwarded_headers,
+                        )
+                    if dispatcher is None and messages_stream is not None:
+                        upstream = messages_stream.wrap_upstream(upstream)
+                    # Consume the upstream via a queue + background reader so idle
+                    # gaps can be filled with keepalive heartbeats without cancelling
+                    # the upstream read (see _KEEPALIVE_INTERVAL / _MAX_STREAM_IDLE).
+                    # The queue is bounded, so a client that stops reading stops the
+                    # reads from the upstream too instead of the gateway buffering
+                    # the rest of the generation. Teardown cannot wedge on it:
+                    # ``pump_stream``, cancelled by the ``finally`` below, puts
+                    # nothing more on its way out -- not even the sentinel, which a
+                    # full queue nobody drains would never take -- and closes the
+                    # upstream, connection included, wherever it was waiting.
+                    chunk_queue = StreamQueue()
 
-                    Returns whether at least one event was extracted and every
-                    event was well-formed JSON, which tells the drain apart from
-                    a truncation: a complete event that merely lost its
-                    delimiter parses, and an upstream that stopped mid-event
-                    does not. A malformed event is skipped before
-                    ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
-                    a truncation accounts nothing either way; the return exists
-                    so the wire and the accounting cannot disagree about what
-                    was delivered.
-                    """
-                    nonlocal response_acc, health_success_recorded, usage_reported
-                    nonlocal message_ended
-                    nonlocal stream_failed, stream_exception, stream_status_code
-                    nonlocal stream_error_message, stream_error_operator
-                    well_formed = bool(events)
-                    for event_type, data in events:
-                        # Parsed once, here, for all three uses: the
-                        # well-formedness verdict, the accumulator and the
-                        # content check. A malformed event is none of them --
-                        # each skipped it on its own before.
-                        try:
-                            payload = json.loads(data)
-                        except (json.JSONDecodeError, ValueError, RecursionError):
-                            well_formed = False
-                            # Not JSON, but an end: some compatible servers send it.
-                            message_ended = message_ended or "[DONE]" in data.split("\n")
-                            continue
+                    def _account_parsed_event(event_type: str, payload: Any) -> None:
+                        """Apply one parsed Anthropic SSE event to this request's state."""
+                        nonlocal response_acc, health_success_recorded, usage_reported
+                        nonlocal message_ended
+                        nonlocal stream_failed, stream_exception, stream_status_code
+                        nonlocal stream_error_message, stream_error_operator
                         message_ended = message_ended or _is_message_end(event_type, payload)
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
                         if (
@@ -4465,153 +4498,114 @@ async def _execute_messages_bound(
                                 detail=stream_error_operator,
                                 exc=exc,
                             )
-                    return well_formed
 
-                # The adapter runs in the reader's copy of this context.
-                stream_ctx_entries: dict[str, Any] = {
-                    req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch,
-                    **admission_terms,
-                }
-                if (
-                    owns_endpoint_lifecycle
-                    and security_gate is not None
-                    and services.dispatch is None
-                ):
-                    stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = lambda a, k=None: (
-                        None
-                        if (sent_frames or health_success_recorded)
-                        else security_gate.check_attempt(
-                            model_id=gate_model_id,
-                            endpoint_id=dispatch_endpoint_id,
-                            adapter=a,
-                            # The size, not the prompt: a connection opened under
-                            # this context keeps it for life.
-                            params={"_estimated_input_tokens": prefill_tokens},
-                            caller_role=caller_role_for_gate,
-                            model_role_exempt=model_role_exempt,
-                            selected_api_key=k,
-                        )
-                    )
-                with req_ctx.push(**stream_ctx_entries):
-                    reader_task = asyncio.create_task(
-                        pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
-                    )
-                idle_seconds = 0.0
-                saw_upstream_frame = False
-                keepalive_timer = ReusableTimeout()
-                try:
-                    while True:
-                        if not chunk_queue.empty():
-                            item = chunk_queue.get_nowait()
-                        else:
+                    def _account_events(events: list[tuple[str, str]]) -> bool:
+                        """Apply parsed SSE ``events`` to this request's state.
+
+                        Shared by the per-chunk path and the end-of-body drain so
+                        both account an event identically. Does not touch the wire --
+                        the caller owns that.
+
+                        Returns whether at least one event was extracted and every
+                        event was well-formed JSON, which tells the drain apart from
+                        a truncation: a complete event that merely lost its
+                        delimiter parses, and an upstream that stopped mid-event
+                        does not. A malformed event is skipped before
+                        ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
+                        a truncation accounts nothing either way; the return exists
+                        so the wire and the accounting cannot disagree about what
+                        was delivered.
+                        """
+                        nonlocal message_ended
+                        well_formed = bool(events)
+                        for event_type, data in events:
+                            # Parsed once, here, for all three uses: the
+                            # well-formedness verdict, the accumulator and the
+                            # content check. A malformed event is none of them --
+                            # each skipped it on its own before.
                             try:
-                                with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
-                                    item = await chunk_queue.get()
-                            except TimeoutError:
-                                idle_seconds += _KEEPALIVE_INTERVAL
-                                # Prefill before the first frame, decode after it.
-                                idle_ceiling = (
-                                    _MAX_STREAM_IDLE
-                                    if saw_upstream_frame
-                                    else _MAX_FIRST_FRAME_IDLE
-                                )
-                                if idle_seconds >= idle_ceiling:
-                                    stream_failed = True
-                                    stream_status_code = 504
-                                    stream_error_message = (
-                                        f"Upstream sent no data for {idle_ceiling}s"
-                                    )
-                                    stream_error_operator = stream_error_message
-                                    logger.warning(
-                                        f"[{request_id}] Stream idle timeout after "
-                                        f"{idle_ceiling}s "
-                                        f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
-                                        "; aborting"
-                                    )
-                                    # An upstream that went silent for the whole
-                                    # ceiling is a genuine fault, even though it
-                                    # arrives as a timer rather than an exception.
-                                    # No ``exc``: there is no HTTP status, so the
-                                    # registry's client-error exemption is moot.
-                                    _record_dispatch_failure(
-                                        dispatch_endpoint_id,
-                                        reason="messages_stream_idle",
-                                        detail=stream_error_operator,
-                                    )
-                                    yield _error_frame("api_error", stream_error_message)
-                                    break
-                                # Heartbeat so a slow stream isn't dropped by the client.
-                                yield b": keepalive\n\n"
-                                last_sent = time.monotonic()
+                                payload = decode_sse_json(data)
+                            except (json.JSONDecodeError, ValueError, RecursionError):
+                                well_formed = False
+                                # Not JSON, but an end: some compatible servers send it.
+                                message_ended = message_ended or "[DONE]" in data.split("\n")
                                 continue
-                        idle_seconds = 0.0
-                        # Anything off the queue -- a frame, the sentinel, an
-                        # upstream exception -- proves the upstream got past
-                        # prefill, so the tighter mid-stream ceiling applies from
-                        # here on.
-                        saw_upstream_frame = True
-                        if item is _STREAM_SENTINEL:
-                            # Clean end of body. ``_MessagesSSEParser`` only
-                            # emits an event once it sees the blank line SSE
-                            # delimits events with, so an upstream that closed
-                            # straight after its last event left it pending in
-                            # ``sse_parser``. Flush and account it: that event
-                            # is normally message_delta / message_stop, carrying
-                            # the output-token total and stop_reason, and when
-                            # it holds the only content-bearing delta, dropping
-                            # it also costs this endpoint the success credit
-                            # that dilutes its recorded failures.
-                            #
-                            # Scoped to the sentinel on purpose. The idle-timeout
-                            # break above and the ``raise item`` below leave a
-                            # genuinely partial event unparsed and unsent, which
-                            # is right -- there the stream really did stop early.
-                            #
-                            # When the residue was a whole event, send it with
-                            # the delimiter that it lacks. Per the SSE spec a
-                            # consumer discards a pending event once it reaches
-                            # end of file, so these two bytes are the difference
-                            # between the client dispatching that event and
-                            # dropping it -- and without them this surface would
-                            # credit the endpoint and log response content that
-                            # a compliant client never observed. The delimiter
-                            # carries no content, so completing the frame cannot
-                            # alter what the upstream said. A truncated residue
-                            # gets neither the credit nor the delimiter, so it
-                            # is never dressed up as a complete answer: after
-                            # the message has ended it goes out as it came,
-                            # before that not at all.
-                            complete = _account_events(sse_parser.flush())
-                            ended = message_ended or stream_failed or reader_task.cancelled()
-                            if complete or ended:
-                                residue = whole_events.flush() + (b"\n\n" if complete else b"")
-                                if renamer is not None:
-                                    residue = renamer.feed(residue)
-                                if residue:
-                                    yield residue
-                            if not ended:
-                                # A clean close is no proof that the message is
-                                # complete: a failure, as in the adapters that
-                                # translate their upstream's stream. A
-                                # cancellation from inside the upstream ends
-                                # here too (``pump_stream``), and is none.
-                                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
-                            break
-                        if isinstance(item, Exception):
-                            if (
-                                admission_spill is not None
-                                and isinstance(item, EngineDeclined)
-                                and not sent_frames
-                            ):
-                                admission_spill.offload = item.decision
-                                spilled = True
-                                break
-                            raise item
-                        chunk = item
-                        if isinstance(chunk, str):
-                            chunk = chunk.encode("utf-8")
+                            _account_parsed_event(event_type, payload)
+                        return well_formed
+
+                    # The adapter runs in the reader's copy of this context.
+                    stream_ctx_entries: dict[str, Any] = {
+                        req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch,
+                        **admission_terms,
+                    }
+                    if (
+                        owns_endpoint_lifecycle
+                        and security_gate is not None
+                        and services.dispatch is None
+                    ):
+                        stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = lambda a, k=None: (
+                            None
+                            if (sent_frames or health_success_recorded)
+                            else security_gate.check_attempt(
+                                model_id=gate_model_id,
+                                endpoint_id=dispatch_endpoint_id,
+                                adapter=a,
+                                # The size, not the prompt: a connection opened under
+                                # this context keeps it for life.
+                                params={"_estimated_input_tokens": prefill_tokens},
+                                caller_role=caller_role_for_gate,
+                                model_role_exempt=model_role_exempt,
+                                selected_api_key=k,
+                            )
+                        )
+                    with req_ctx.push(**stream_ctx_entries):
+                        reader_task = asyncio.create_task(
+                            pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
+                        )
+
+                    def _consume_wire_item(raw_item: Any) -> bytes:
+                        """Account one dequeued Messages stream item and return ready wire bytes."""
+                        nonlocal ttft_ms, ttft_buffer, health_success_recorded
+                        if type(raw_item) is PreparedSSEEvent:
+                            event_type = raw_item.event_type
+                            payload = raw_item.payload
+                            if ttft_ms is None and event_type == "content_block_delta":
+                                attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, start)
+                                ttft_ms = int(max(0.0, time.time() - attempt_start) * 1000)
+                                ttft_buffer = b""
+                            if payload is None:
+                                delta_text = raw_item.delta_text
+                                if response_acc is not None:
+                                    content = response_acc["content"]
+                                    idx = raw_item.delta_index
+                                    if 0 <= idx < len(content) and isinstance(content[idx], dict):
+                                        field = (
+                                            "text"
+                                            if raw_item.delta_kind == "text_delta"
+                                            else "thinking"
+                                        )
+                                        _append_fragment(content[idx], field, delta_text)
+                                if not health_success_recorded and delta_text:
+                                    health_success_recorded = True
+                                    if owns_endpoint_lifecycle:
+                                        health_registry.record_success(
+                                            dispatch_endpoint_id, caller_id=req_ctx.caller()
+                                        )
+                                        prefill_load.release(prefill_lease, prefill_confirmed=True)
+                            else:
+                                _account_parsed_event(event_type, payload)
+                            out_bytes = raw_item.wire_bytes
+                            if whole_events._held:
+                                out_bytes = whole_events.feed(out_bytes)
+                            if renamer is not None:
+                                out_bytes = renamer.feed(out_bytes)
+                            return out_bytes
+
+                        chunk_bytes = (
+                            raw_item.encode("utf-8") if isinstance(raw_item, str) else raw_item
+                        )
                         if ttft_ms is None:
-                            ttft_buffer += chunk
+                            ttft_buffer += chunk_bytes
                             nl = ttft_buffer.rfind(b"\n")
                             if nl >= 0:
                                 head = ttft_buffer[: nl + 1]
@@ -4622,339 +4616,494 @@ async def _execute_messages_bound(
                                     ttft_buffer = b""
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
-                        _account_events(sse_parser.feed(chunk))
-                        chunk = whole_events.feed(chunk)
+                        _account_events(sse_parser.feed(chunk_bytes))
+                        chunk_bytes = whole_events.feed(chunk_bytes)
                         if renamer is not None:
-                            chunk = renamer.feed(chunk)
-                        if chunk:
-                            sent_frames = True
-                            yield chunk
-                            last_sent = time.monotonic()
-                        elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
-                            # A long event is still arriving, and each read of
-                            # it has started the heartbeat's timer again.
-                            yield b": keepalive\n\n"
-                            last_sent = time.monotonic()
-                        if stream_failed:
-                            # The error event ends the message. Reading on could
-                            # only fail a second time, as a dropped connection
-                            # or an idle timeout with an error event of its own.
-                            break
-                finally:
-                    keepalive_timer.close()
-                    reader_task.cancel()
-                    await await_cancelled_reader(
-                        reader_task,
-                        messages_stream if messages_stream is not None else upstream,
-                    )
-            except aiohttp.ClientResponseError as exc:
-                stream_failed = True
-                stream_exception = exc
-                # On a 200 SSE stream the error event's `error.type` is the only
-                # signal the client gets to classify the failure, so map the
-                # upstream status to the right Anthropic type (429 ->
-                # rate_limit_error, 503 -> overloaded_error) instead of a flat
-                # api_error. Upstream 401/403 are remapped to api_error so the
-                # client doesn't treat the operator's key failure as its own.
-                client_status, err_type = _map_upstream_status(exc.status)
-                # Log the client-facing status; the true upstream status stays
-                # in stream_error_operator.
-                stream_status_code = client_status
-                scrub_exc = exc if client_status == exc.status else None
-                stream_error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
-                stream_error_operator = operator_safe_error(exc)
-                _log_upstream_status_error(request_id, "Streaming dispatch", exc)
-                # ``exc=`` so the registry can apply its client-error exemption:
-                # a 400 from a malformed request is one caller's mistake and
-                # must not open the circuit for everyone.
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                yield _error_frame(err_type, stream_error_message)
-            except KeyPoolExhausted as exc:
-                # A route with no key at all is unavailable until it holds one
-                # again, not rate-limited: 503 overloaded_error, as for an open
-                # circuit.
-                no_key = isinstance(exc, KeyPoolEmpty)
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 503 if no_key else 429
-                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
-                stream_error_operator = operator_safe_error(exc)
-                logger.warning(
-                    f"[{request_id}] Streaming dispatch failed: "
-                    + ("no API key configured" if no_key else "key pool exhausted")
-                )
-                # The registry filters this pre-dispatch refusal out of the
-                # breaker and emits key_pool_exhausted_skip_breaker (or
-                # key_pool_empty_skip_breaker); nothing was sent upstream.
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                yield _error_frame(_ERROR_TYPE_BY_STATUS[stream_status_code], stream_error_message)
-            except UpstreamSaturated as exc:
-                declined = isinstance(exc, EngineDeclined)
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 503 if declined else 429
-                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
-                stream_error_operator = operator_safe_error(exc)
-                logger.warning(
-                    f"[{request_id}] Streaming dispatch failed: "
-                    + ("its engine declined it" if declined else "upstream concurrency saturated")
-                )
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                yield _error_frame(
-                    "overloaded_error" if declined else "rate_limit_error", stream_error_message
-                )
-            except UnsupportedInputModalityError as exc:
-                # RouteWise found no enabled route that takes the request's
-                # media. Nothing was sent, so no endpoint is charged with it,
-                # and it is the request's to change: never a retryable 503.
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 400
-                stream_error_message = unsupported_modality_refusal(
-                    asked_model, exc.modalities, request_id
-                ).message
-                stream_error_operator = operator_safe_error(exc)
-                logger.warning(
-                    f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
-                )
-                yield _error_frame("invalid_request_error", stream_error_message)
-            except (AllCircuitsOpenError, TargetUnavailableError) as exc:
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 503
-                refusal = _dispatch_unavailable()
-                stream_error_message = refusal.message
-                # A strict Nimbus parent is still waiting for this cloud
-                # stream's first frame. Only that parent can defer HTTP status.
-                if carry is not None and resolved is not None and not sent_frames:
-                    assert messages_stream is not None
-                    messages_stream.admission_error = refusal
-                stream_error_operator = operator_safe_error(exc)
-                logger.warning(
-                    f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
-                )
-                yield _error_frame("overloaded_error", stream_error_message)
-            except Exception as exc:
-                # Deliberately not BaseException: a client disconnect arrives as
-                # CancelledError and must pass straight through. The client gave
-                # up, the upstream did not fail, and counting it would let a
-                # flaky network open the circuit for every other caller.
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 502
-                stream_error_message = scrub_error_for_user(exc, request_id, 502)
-                stream_error_operator = operator_safe_error(exc)
-                logger.exception(f"[{request_id}] Streaming dispatch failed")
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                # The line end is for a body that is no event stream: it was
-                # passed on as it came and may stop inside a line.
-                yield b"\n" + _error_frame("api_error", stream_error_message)
-            except (asyncio.CancelledError, GeneratorExit):
-                if stream_failed:
-                    # Failed before the client left: it keeps that status.
-                    raise
-                stream_cancelled = True
-                # The client went away (its task is cancelled, or this
-                # generator closed), or the gateway's own deadline cancelled
-                # the response. Neither is the upstream's failure, so the stream
-                # is not marked failed and is billed as before; but its row is
-                # not a 200 either. 499 or 504, as the chat surface logs them.
-                timed_out = False
-                if ctx.timeout_probe is not None:
-                    with contextlib.suppress(Exception):
-                        timed_out = bool(ctx.timeout_probe())
-                stream_status_code = 504 if timed_out else 499
-                raise
-            finally:
-                if owns_endpoint_lifecycle:
-                    prefill_load.release(prefill_lease)
-                    health_registry.end_dispatch(dispatch_claim)
-                latency_ms = int((time.time() - start) * 1000)
-                if not spilled:
-                    final_acc = _finalize_response_acc(response_acc)
-                    raw_routing = request_usage.get(ROUTING_SINK_KEY)
-                    (
-                        served_provider,
-                        served_pricing,
-                        routed_metadata,
-                        upstream_cost_usd,
-                        routing_info,
-                    ) = _resolve_messages_log_routing(
-                        base_metadata=metadata,
-                        raw_routing=raw_routing,
-                        fallback_adapter=adapter,
-                        router_exec=effective_router_exec,
-                        canonical=canonical,
-                        request_id=request_id,
-                        router_dispatched=dispatcher is not None,
-                    )
-                    # A stream cut off before the upstream reported its usage
-                    # bills the counts an adapter read so far, at least the
-                    # output it relayed, or else an estimate, which counts the
-                    # text a processor withheld; after reasoning the stream did
-                    # not show, at least what the upstream can have generated
-                    # (_hidden_reasoning_floor).
-                    output_floor = NO_FLOOR
-                    reported_usage = reported_prompt = None
-                    if stream_cancelled and not stream_failed and upstream_dispatch.sent:
-                        reported_usage = upstream_dispatch.reported_usage
-                        if reported_usage and "completion_tokens" not in reported_usage:
-                            # A Claude stream that has counted only its prompt yet.
-                            reported_usage, reported_prompt = None, reported_usage
-                    if (
-                        stream_cancelled
-                        and upstream_dispatch.sent
-                        and not (stream_failed or usage_reported or reported_usage)
-                    ):
-                        try:
-                            output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
-                        except Exception:
-                            # Billed without the floor rather than not at all.
-                            logger.warning(
-                                f"[{request_id}] hidden-reasoning floor failed, billed without it",
-                                exc_info=True,
-                            )
+                            chunk_bytes = renamer.feed(chunk_bytes)
+                        return chunk_bytes
+
+                    idle_seconds = 0.0
+                    saw_upstream_frame = False
+                    keepalive_timer = ReusableTimeout()
+                    deferred_item: Any = _NO_DEFERRED_MSG
                     try:
-                        if stream_failed:
-                            # Not billed, so its row gets no usage, which its
-                            # cost is computed from: an adapter whose upstream
-                            # closed the body has reported what it read.
-                            resolved_usage, usage_estimated = {}, False
-                        elif not upstream_dispatch.sent:
-                            resolved_usage, usage_estimated = request_usage, False
-                        else:
-                            withheld_text = upstream_dispatch.withheld_output
-                            billed_usage, relayed_estimate_billed = _with_reported_usage(
-                                request_usage,
-                                reported_usage,
-                                final_acc,
-                                withheld_text=withheld_text,
-                            )
-                            resolved_usage, usage_estimated = _resolve_stream_usage(
-                                billed_usage,
-                                final_acc,
-                                request_payload_for_log,
-                                output_floor=output_floor.tokens,
-                                withheld_text=withheld_text,
-                                reported_prompt=reported_prompt,
-                            )
-                            usage_estimated = usage_estimated or relayed_estimate_billed
-                    except Exception:
-                        logger.debug(
-                            f"[{request_id}] stream usage resolution failed", exc_info=True
-                        )
-                        resolved_usage, usage_estimated = request_usage, False
-                    is_empty_completion = (
-                        not stream_failed and not _accumulated_output_text(final_acc).strip()
-                    )
-                    if log_store:
-                        log_metadata = (
-                            {**routed_metadata, "usage_estimated": True}
-                            if usage_estimated
-                            else routed_metadata
-                        )
-                        if (
-                            usage_estimated
-                            and output_floor.tokens
-                            and resolved_usage.get("output_tokens") == output_floor.tokens
-                        ):
-                            # The floor is what the output was billed at.
-                            log_metadata = {
-                                **log_metadata,
-                                "usage_output_floor": output_floor.tokens,
-                                "usage_output_floor_bound": output_floor.bound,
-                            }
-                        if is_empty_completion:
-                            log_metadata = {**log_metadata, "empty_completion": True}
-                        _schedule_log_store_task(
-                            request_id=request_id,
-                            model_id=canonical,
-                            served_model_id=served_model_id,
-                            provider=served_provider,
-                            usage=resolved_usage,
-                            latency_ms=latency_ms,
-                            status_code=stream_status_code,
-                            pricing=served_pricing,
-                            metadata=log_metadata,
-                            params=params_for_log,
-                            prompt=messages_for_log,
-                            response=final_acc,
-                            request_payload=request_payload_for_log,
-                            ttft_ms=ttft_ms,
-                            upstream_cost_usd=None if stream_failed else upstream_cost_usd,
-                            error=stream_error_message if stream_failed else None,
-                            operator_error=stream_error_operator if stream_failed else None,
-                            op_store=op_store,
-                            user_id=user_ctx.get("user_id"),
-                            completions_logger=completions_logger,
-                            charge=not stream_failed,
-                        )
-                    if (
-                        observation_router is not None
-                        and not stream_cancelled
-                        and not is_synthetic_probe
-                        and ctx.shadow is None
-                        and not isinstance(
-                            stream_exception,
-                            (
-                                AllCircuitsOpenError,
-                                TargetUnavailableError,
-                                UnsupportedInputModalityError,
-                            ),
-                        )
-                    ):
-                        _record_messages_routewise_observation(
-                            completions_logger=completions_logger,
-                            routewise_router=observation_router,
-                            canonical=canonical,
-                            routing=routing_info if routing_info is not None else raw_routing,
-                            request_id=request_id,
-                            ttft_ms=ttft_ms,
-                            total_latency_ms=(time.time() - start) * 1000,
-                            usage_source=None if stream_failed else resolved_usage,
-                            success=not stream_failed and not is_empty_completion,
-                            exc=stream_exception if stream_failed else None,
-                        )
-                drop_tracebacks([stream_exception])
-            if spilled and admission_spill is not None:
-                # Nothing but keepalives has reached the client: the cloud's
-                # answer is this stream's. The parent stream lease stays live
-                # until _gen()'s outer finally, so _serve_on_cloud forks a
-                # child execution cleanly from it.
-                assert messages_stream is not None
-                outcome = await _serve_on_cloud(admission_spill, fork_source=messages_stream)
-                if isinstance(outcome, MessagesStream):
-                    try:
-                        async for frame in outcome.frames:
-                            if outcome.admission_error is not None:
-                                messages_stream.admission_error = outcome.admission_error
-                            yield frame
+                        while True:
+                            if deferred_item is not _NO_DEFERRED_MSG:
+                                item = deferred_item
+                                deferred_item = _NO_DEFERRED_MSG
+                            elif not chunk_queue.empty():
+                                item = chunk_queue.get_nowait()
+                            else:
+                                try:
+                                    with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
+                                        item = await chunk_queue.get()
+                                except TimeoutError:
+                                    idle_seconds += _KEEPALIVE_INTERVAL
+                                    # Prefill before the first frame, decode after it.
+                                    idle_ceiling = (
+                                        _MAX_STREAM_IDLE
+                                        if saw_upstream_frame
+                                        else _MAX_FIRST_FRAME_IDLE
+                                    )
+                                    if idle_seconds >= idle_ceiling:
+                                        stream_failed = True
+                                        stream_status_code = 504
+                                        stream_error_message = (
+                                            f"Upstream sent no data for {idle_ceiling}s"
+                                        )
+                                        stream_error_operator = stream_error_message
+                                        logger.warning(
+                                            f"[{request_id}] Stream idle timeout after "
+                                            f"{idle_ceiling}s "
+                                            f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
+                                            "; aborting"
+                                        )
+                                        # An upstream that went silent for the whole
+                                        # ceiling is a genuine fault, even though it
+                                        # arrives as a timer rather than an exception.
+                                        # No ``exc``: there is no HTTP status, so the
+                                        # registry's client-error exemption is moot.
+                                        _record_dispatch_failure(
+                                            dispatch_endpoint_id,
+                                            reason="messages_stream_idle",
+                                            detail=stream_error_operator,
+                                        )
+                                        yield _error_frame("api_error", stream_error_message)
+                                        break
+                                    # Heartbeat so a slow stream isn't dropped by the client.
+                                    yield b": keepalive\n\n"
+                                    last_sent = time.monotonic()
+                                    continue
+                            idle_seconds = 0.0
+                            # Anything off the queue -- a frame, the sentinel, an
+                            # upstream exception -- proves the upstream got past
+                            # prefill, so the tighter mid-stream ceiling applies from
+                            # here on.
+                            saw_upstream_frame = True
+                            if item is _STREAM_SENTINEL:
+                                # Clean end of body. ``_MessagesSSEParser`` only
+                                # emits an event once it sees the blank line SSE
+                                # delimits events with, so an upstream that closed
+                                # straight after its last event left it pending in
+                                # ``sse_parser``. Flush and account it: that event
+                                # is normally message_delta / message_stop, carrying
+                                # the output-token total and stop_reason, and when
+                                # it holds the only content-bearing delta, dropping
+                                # it also costs this endpoint the success credit
+                                # that dilutes its recorded failures.
+                                #
+                                # Scoped to the sentinel on purpose. The idle-timeout
+                                # break above and the ``raise item`` below leave a
+                                # genuinely partial event unparsed and unsent, which
+                                # is right -- there the stream really did stop early.
+                                #
+                                # When the residue was a whole event, send it with
+                                # the delimiter that it lacks. Per the SSE spec a
+                                # consumer discards a pending event once it reaches
+                                # end of file, so these two bytes are the difference
+                                # between the client dispatching that event and
+                                # dropping it -- and without them this surface would
+                                # credit the endpoint and log response content that
+                                # a compliant client never observed. The delimiter
+                                # carries no content, so completing the frame cannot
+                                # alter what the upstream said. A truncated residue
+                                # gets neither the credit nor the delimiter, so it
+                                # is never dressed up as a complete answer: after
+                                # the message has ended it goes out as it came,
+                                # before that not at all.
+                                complete = _account_events(sse_parser.flush())
+                                ended = message_ended or stream_failed or reader_task.cancelled()
+                                if complete or ended:
+                                    residue = whole_events.flush() + (b"\n\n" if complete else b"")
+                                    if renamer is not None:
+                                        residue = renamer.feed(residue)
+                                    if residue:
+                                        yield residue
+                                if not ended:
+                                    # A clean close is no proof that the message is
+                                    # complete: a failure, as in the adapters that
+                                    # translate their upstream's stream. A
+                                    # cancellation from inside the upstream ends
+                                    # here too (``pump_stream``), and is none.
+                                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+                                break
+                            if isinstance(item, Exception):
+                                if (
+                                    admission_spill is not None
+                                    and isinstance(item, EngineDeclined)
+                                    and not sent_frames
+                                ):
+                                    admission_spill.offload = item.decision
+                                    spilled = True
+                                    break
+                                raise item
+                            chunk = _consume_wire_item(item)
+                            if chunk:
+                                if not sent_frames or stream_failed or chunk_queue.empty():
+                                    sent_frames = True
+                                    yield chunk
+                                    last_sent = time.monotonic()
+                                else:
+                                    batch = [chunk]
+                                    batch_bytes = len(chunk)
+                                    while (
+                                        len(batch) < _MAX_MSG_SSE_BATCH_FRAMES
+                                        and batch_bytes < _MAX_MSG_SSE_BATCH_BYTES
+                                        and not stream_failed
+                                        and not chunk_queue.empty()
+                                    ):
+                                        next_item = chunk_queue.get_nowait()
+                                        if next_item is _STREAM_SENTINEL or isinstance(
+                                            next_item, Exception
+                                        ):
+                                            deferred_item = next_item
+                                            break
+                                        next_chunk = _consume_wire_item(next_item)
+                                        if next_chunk:
+                                            batch.append(next_chunk)
+                                            batch_bytes += len(next_chunk)
+                                    yield b"".join(batch)
+                                    last_sent = time.monotonic()
+                            elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                                # A long event is still arriving, and each read of
+                                # it has started the heartbeat's timer again.
+                                yield b": keepalive\n\n"
+                                last_sent = time.monotonic()
+                            if stream_failed:
+                                # The error event ends the message. Reading on could
+                                # only fail a second time, as a dropped connection
+                                # or an idle timeout with an error event of its own.
+                                break
                     finally:
-                        await outcome.aclose()
-                elif isinstance(outcome, MessagesError):
-                    if resolved is not None:
-                        messages_stream.admission_error = outcome
-                    yield _error_frame(outcome.error_type, outcome.message)
+                        keepalive_timer.close()
+                        reader_task.cancel()
+                        await await_cancelled_reader(
+                            reader_task,
+                            messages_stream if messages_stream is not None else upstream,
+                        )
+                except aiohttp.ClientResponseError as exc:
+                    stream_failed = True
+                    stream_exception = exc
+                    # On a 200 SSE stream the error event's `error.type` is the only
+                    # signal the client gets to classify the failure, so map the
+                    # upstream status to the right Anthropic type (429 ->
+                    # rate_limit_error, 503 -> overloaded_error) instead of a flat
+                    # api_error. Upstream 401/403 are remapped to api_error so the
+                    # client doesn't treat the operator's key failure as its own.
+                    client_status, err_type = _map_upstream_status(exc.status)
+                    # Log the client-facing status; the true upstream status stays
+                    # in stream_error_operator.
+                    stream_status_code = client_status
+                    scrub_exc = exc if client_status == exc.status else None
+                    stream_error_message = scrub_error_for_user(
+                        scrub_exc, request_id, client_status
+                    )
+                    stream_error_operator = operator_safe_error(exc)
+                    _log_upstream_status_error(request_id, "Streaming dispatch", exc)
+                    # ``exc=`` so the registry can apply its client-error exemption:
+                    # a 400 from a malformed request is one caller's mistake and
+                    # must not open the circuit for everyone.
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    yield _error_frame(err_type, stream_error_message)
+                except KeyPoolExhausted as exc:
+                    # A route with no key at all is unavailable until it holds one
+                    # again, not rate-limited: 503 overloaded_error, as for an open
+                    # circuit.
+                    no_key = isinstance(exc, KeyPoolEmpty)
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 503 if no_key else 429
+                    stream_error_message = scrub_error_for_user(
+                        None, request_id, stream_status_code
+                    )
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.warning(
+                        f"[{request_id}] Streaming dispatch failed: "
+                        + ("no API key configured" if no_key else "key pool exhausted")
+                    )
+                    # The registry filters this pre-dispatch refusal out of the
+                    # breaker and emits key_pool_exhausted_skip_breaker (or
+                    # key_pool_empty_skip_breaker); nothing was sent upstream.
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    yield _error_frame(
+                        _ERROR_TYPE_BY_STATUS[stream_status_code], stream_error_message
+                    )
+                except UpstreamSaturated as exc:
+                    declined = isinstance(exc, EngineDeclined)
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 503 if declined else 429
+                    stream_error_message = scrub_error_for_user(
+                        None, request_id, stream_status_code
+                    )
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.warning(
+                        f"[{request_id}] Streaming dispatch failed: "
+                        + (
+                            "its engine declined it"
+                            if declined
+                            else "upstream concurrency saturated"
+                        )
+                    )
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    yield _error_frame(
+                        "overloaded_error" if declined else "rate_limit_error", stream_error_message
+                    )
+                except UnsupportedInputModalityError as exc:
+                    # RouteWise found no enabled route that takes the request's
+                    # media. Nothing was sent, so no endpoint is charged with it,
+                    # and it is the request's to change: never a retryable 503.
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 400
+                    stream_error_message = unsupported_modality_refusal(
+                        asked_model, exc.modalities, request_id
+                    ).message
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.warning(
+                        f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
+                    )
+                    yield _error_frame("invalid_request_error", stream_error_message)
+                except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 503
+                    refusal = _dispatch_unavailable()
+                    stream_error_message = refusal.message
+                    # A strict Nimbus parent is still waiting for this cloud
+                    # stream's first frame. Only that parent can defer HTTP status.
+                    if carry is not None and resolved is not None and not sent_frames:
+                        assert messages_stream is not None
+                        messages_stream.admission_error = refusal
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.warning(
+                        f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
+                    )
+                    yield _error_frame("overloaded_error", stream_error_message)
+                except Exception as exc:
+                    # Deliberately not BaseException: a client disconnect arrives as
+                    # CancelledError and must pass straight through. The client gave
+                    # up, the upstream did not fail, and counting it would let a
+                    # flaky network open the circuit for every other caller.
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 502
+                    stream_error_message = scrub_error_for_user(exc, request_id, 502)
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.exception(f"[{request_id}] Streaming dispatch failed")
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    # The line end is for a body that is no event stream: it was
+                    # passed on as it came and may stop inside a line.
+                    yield b"\n" + _error_frame("api_error", stream_error_message)
+                except (asyncio.CancelledError, GeneratorExit):
+                    if stream_failed:
+                        # Failed before the client left: it keeps that status.
+                        raise
+                    stream_cancelled = True
+                    # The client went away (its task is cancelled, or this
+                    # generator closed), or the gateway's own deadline cancelled
+                    # the response. Neither is the upstream's failure, so the stream
+                    # is not marked failed and is billed as before; but its row is
+                    # not a 200 either. 499 or 504, as the chat surface logs them.
+                    timed_out = False
+                    if ctx.timeout_probe is not None:
+                        with contextlib.suppress(Exception):
+                            timed_out = bool(ctx.timeout_probe())
+                    stream_status_code = 504 if timed_out else 499
+                    raise
+                finally:
+                    if owns_endpoint_lifecycle:
+                        prefill_load.release(prefill_lease)
+                        health_registry.end_dispatch(dispatch_claim)
+                    latency_ms = int((time.time() - start) * 1000)
+                    if not spilled:
+                        final_acc = _finalize_response_acc(response_acc)
+                        raw_routing = request_usage.get(ROUTING_SINK_KEY)
+                        (
+                            served_provider,
+                            served_pricing,
+                            routed_metadata,
+                            upstream_cost_usd,
+                            routing_info,
+                        ) = _resolve_messages_log_routing(
+                            base_metadata=metadata,
+                            raw_routing=raw_routing,
+                            fallback_adapter=adapter,
+                            router_exec=effective_router_exec,
+                            canonical=canonical,
+                            request_id=request_id,
+                            router_dispatched=dispatcher is not None,
+                        )
+                        # A stream cut off before the upstream reported its usage
+                        # bills the counts an adapter read so far, at least the
+                        # output it relayed, or else an estimate, which counts the
+                        # text a processor withheld; after reasoning the stream did
+                        # not show, at least what the upstream can have generated
+                        # (_hidden_reasoning_floor).
+                        output_floor = NO_FLOOR
+                        reported_usage = reported_prompt = None
+                        if stream_cancelled and not stream_failed and upstream_dispatch.sent:
+                            reported_usage = upstream_dispatch.reported_usage
+                            if reported_usage and "completion_tokens" not in reported_usage:
+                                # A Claude stream that has counted only its prompt yet.
+                                reported_usage, reported_prompt = None, reported_usage
+                        if (
+                            stream_cancelled
+                            and upstream_dispatch.sent
+                            and not (stream_failed or usage_reported or reported_usage)
+                        ):
+                            try:
+                                output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
+                            except Exception:
+                                # Billed without the floor rather than not at all.
+                                logger.warning(
+                                    f"[{request_id}] hidden-reasoning floor failed, billed without it",
+                                    exc_info=True,
+                                )
+                        try:
+                            if stream_failed:
+                                # Not billed, so its row gets no usage, which its
+                                # cost is computed from: an adapter whose upstream
+                                # closed the body has reported what it read.
+                                resolved_usage, usage_estimated = {}, False
+                            elif not upstream_dispatch.sent:
+                                resolved_usage, usage_estimated = request_usage, False
+                            else:
+                                withheld_text = upstream_dispatch.withheld_output
+                                billed_usage, relayed_estimate_billed = _with_reported_usage(
+                                    request_usage,
+                                    reported_usage,
+                                    final_acc,
+                                    withheld_text=withheld_text,
+                                )
+                                resolved_usage, usage_estimated = _resolve_stream_usage(
+                                    billed_usage,
+                                    final_acc,
+                                    request_payload_for_log,
+                                    output_floor=output_floor.tokens,
+                                    withheld_text=withheld_text,
+                                    reported_prompt=reported_prompt,
+                                )
+                                usage_estimated = usage_estimated or relayed_estimate_billed
+                        except Exception:
+                            logger.debug(
+                                f"[{request_id}] stream usage resolution failed", exc_info=True
+                            )
+                            resolved_usage, usage_estimated = request_usage, False
+                        is_empty_completion = (
+                            not stream_failed and not _accumulated_output_text(final_acc).strip()
+                        )
+                        if log_store:
+                            log_metadata = (
+                                {**routed_metadata, "usage_estimated": True}
+                                if usage_estimated
+                                else routed_metadata
+                            )
+                            if (
+                                usage_estimated
+                                and output_floor.tokens
+                                and resolved_usage.get("output_tokens") == output_floor.tokens
+                            ):
+                                # The floor is what the output was billed at.
+                                log_metadata = {
+                                    **log_metadata,
+                                    "usage_output_floor": output_floor.tokens,
+                                    "usage_output_floor_bound": output_floor.bound,
+                                }
+                            if is_empty_completion:
+                                log_metadata = {**log_metadata, "empty_completion": True}
+                            _schedule_log_store_task(
+                                request_id=request_id,
+                                model_id=canonical,
+                                served_model_id=served_model_id,
+                                provider=served_provider,
+                                usage=resolved_usage,
+                                latency_ms=latency_ms,
+                                status_code=stream_status_code,
+                                pricing=served_pricing,
+                                metadata=log_metadata,
+                                params=params_for_log,
+                                prompt=messages_for_log,
+                                response=final_acc,
+                                request_payload=request_payload_for_log,
+                                ttft_ms=ttft_ms,
+                                upstream_cost_usd=None if stream_failed else upstream_cost_usd,
+                                error=stream_error_message if stream_failed else None,
+                                operator_error=stream_error_operator if stream_failed else None,
+                                op_store=op_store,
+                                user_id=user_ctx.get("user_id"),
+                                completions_logger=completions_logger,
+                                charge=not stream_failed,
+                            )
+                        if (
+                            observation_router is not None
+                            and not stream_cancelled
+                            and not is_synthetic_probe
+                            and ctx.shadow is None
+                            and not isinstance(
+                                stream_exception,
+                                (
+                                    AllCircuitsOpenError,
+                                    TargetUnavailableError,
+                                    UnsupportedInputModalityError,
+                                ),
+                            )
+                        ):
+                            _record_messages_routewise_observation(
+                                completions_logger=completions_logger,
+                                routewise_router=observation_router,
+                                canonical=canonical,
+                                routing=routing_info if routing_info is not None else raw_routing,
+                                request_id=request_id,
+                                ttft_ms=ttft_ms,
+                                total_latency_ms=(time.time() - start) * 1000,
+                                usage_source=None if stream_failed else resolved_usage,
+                                success=not stream_failed and not is_empty_completion,
+                                exc=stream_exception if stream_failed else None,
+                            )
+                    drop_tracebacks([stream_exception])
+                if spilled and admission_spill is not None:
+                    # Nothing but keepalives has reached the client: the cloud's
+                    # answer is this stream's. The parent stream lease stays live
+                    # until _gen()'s outer finally, so _serve_on_cloud forks a
+                    # child execution cleanly from it.
+                    assert messages_stream is not None
+                    outcome = await _serve_on_cloud(admission_spill, fork_source=messages_stream)
+                    if isinstance(outcome, MessagesStream):
+                        try:
+                            async for frame in outcome.frames:
+                                if outcome.admission_error is not None:
+                                    messages_stream.admission_error = outcome.admission_error
+                                yield frame
+                        finally:
+                            await outcome.aclose()
+                    elif isinstance(outcome, MessagesError):
+                        if resolved is not None:
+                            messages_stream.admission_error = outcome
+                        yield _error_frame(outcome.error_type, outcome.message)
+            finally:
+                if messages_stream is not None:
+                    messages_stream.release_stream_lease()
 
         def _release_unstarted_stream() -> None:
             if owns_endpoint_lifecycle:

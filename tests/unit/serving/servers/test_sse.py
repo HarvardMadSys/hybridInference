@@ -220,3 +220,16 @@ def test_sse_parser_feed_data_enforces_max_frame_chars():
     parser = SSEParser(max_frame_chars=16)
     with pytest.raises(SSEFrameTooLarge):
         parser.feed_data(b"data: " + b"x" * 32)
+
+
+@pytest.mark.unit
+def test_whole_events_fast_path_preserves_split_transitions():
+    """Whole-frame fast path returns exact bytes and transitions cleanly to split reads."""
+    relay = WholeEvents()
+    ev1 = b'event: content_block_delta\ndata: {"delta":{"text":"a"}}\n\n'
+    ev2 = b'event: content_block_delta\ndata: {"delta":{"text":"b"}}\n\n'
+    assert relay.feed(ev1) is ev1
+    assert relay.feed(ev2[:12]) == b""
+    assert relay.feed(ev2[12:]) == ev2
+    assert relay.feed(ev1) is ev1
+    assert relay.flush() == b""

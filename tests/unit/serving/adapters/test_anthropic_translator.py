@@ -1828,3 +1828,45 @@ def test_stream_stop_sequence_hit(finish_reason, stop_sequences, expected):
     [delta] = [data["delta"] for name, data in _events(raw) if name == "message_delta"]
 
     assert (delta["stop_reason"], delta["stop_sequence"]) == expected
+
+
+@pytest.mark.unit
+def test_prepared_events_wire_parity_with_raw_bytes():
+    """``prepared_events=True`` emits ``PreparedSSEEvent`` with identical wire bytes and metadata."""
+    from serving.stream import PreparedSSEEvent
+
+    t_raw = OpenAIToAnthropicStreamTranslator(model="m", input_tokens_estimate=10)
+    t_prep = OpenAIToAnthropicStreamTranslator(
+        model="m", input_tokens_estimate=10, prepared_events=True
+    )
+    t_prep._message_id = t_raw._message_id
+
+    chunks = [
+        _openai_chunk({"reasoning_content": "plan1"}),
+        _openai_chunk({"reasoning_content": "plan2"}),
+        _openai_chunk({"content": "hello "}),
+        _openai_chunk({"content": "world"}),
+        {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+        },
+    ]
+
+    raw_frames: list[bytes] = []
+    prep_frames: list[PreparedSSEEvent] = []
+    for ch in chunks:
+        raw_frames.extend(t_raw.feed(ch))
+        prep_frames.extend(t_prep.feed(ch))
+    raw_frames.extend(t_raw.finalize())
+    prep_frames.extend(t_prep.finalize())
+
+    assert all(isinstance(ev, PreparedSSEEvent) for ev in prep_frames)
+    assert [ev.wire_bytes for ev in prep_frames] == raw_frames
+    # Steady-state text/thinking deltas carry direct delta fields without dict payload allocs.
+    fast_deltas = [ev for ev in prep_frames if ev.event_type == "content_block_delta"]
+    assert [(ev.delta_kind, ev.delta_text) for ev in fast_deltas] == [
+        ("thinking_delta", "plan1"),
+        ("thinking_delta", "plan2"),
+        ("text_delta", "hello "),
+        ("text_delta", "world"),
+    ]

@@ -64,7 +64,9 @@ from serving.stream import (
     StreamChunk,
     StreamQueue,
     StreamText,
+    encode_sse_json_bytes,
     format_sse_frame,
+    format_sse_frame_bytes,
     make_role_chunk,
     new_completion_id,
     pump_stream,
@@ -100,6 +102,9 @@ logger = get_logger(__name__)
 # drop the connection during long upstream pauses (e.g., reasoning).
 _KEEPALIVE_INTERVAL = 15
 _SENTINEL: Any = object()
+_NO_DEFERRED: Any = object()
+_MAX_SSE_BATCH_FRAMES = 16
+_MAX_SSE_BATCH_BYTES = 16384
 
 
 def _is_empty_completion(response_for_db: dict[str, Any]) -> bool:
@@ -452,6 +457,10 @@ class StreamSession:
         # How the caller answers a failure routing refused before sending
         # anything (see ``refusal``); crosses to it the same way.
         self._refusal: RoutingRefusal | None = None
+        # Opted in by ``ChatStream.wire_frames`` after ``prime()`` when no
+        # ``frame_shape`` transform is active: encodes directly to UTF-8 bytes
+        # and drains ready queued chunks non-blockingly under backpressure.
+        self._wire_bytes_batching = False
 
     # -- public surface ------------------------------------------------------
 
@@ -520,6 +529,10 @@ class StreamSession:
         if isinstance(attempts, list) and attempts:
             route["failed_attempts"] = attempts
         return route
+
+    def enable_wire_bytes_batching(self) -> None:
+        """Enable UTF-8 byte serialization and non-blocking queue drain batching after commit."""
+        self._wire_bytes_batching = True
 
     @property
     def yielded_first_chunk(self) -> bool:
@@ -620,9 +633,191 @@ class StreamSession:
             response_model = self._response_model
             ttft = self._ttft
             text_buf = self._text
+            sse_id_prefix = (
+                b'data: {"id": '
+                + encode_sse_json_bytes(completion_id)
+                + b', "object": "chat.completion.chunk", "created": '
+            )
+            cached_model_str: str | None = None
+            cached_model_mid = b""
+            cached_created_val: int | None = None
+            cached_created_bytes = b""
+
+            def _encode_wire_frame(out_obj: Any) -> bytes:
+                """Serialize one post-commit stream item to UTF-8 SSE bytes using cached header fragments."""
+                nonlocal \
+                    cached_model_str, \
+                    cached_model_mid, \
+                    cached_created_val, \
+                    cached_created_bytes
+                if (
+                    type(out_obj) is dict
+                    and len(out_obj) == 5
+                    and out_obj.get("object") == "chat.completion.chunk"
+                    and out_obj.get("id") == completion_id
+                ):
+                    choices = out_obj.get("choices")
+                    created_val = out_obj.get("created")
+                    model_val = out_obj.get("model")
+                    if (
+                        type(choices) is list
+                        and len(choices) == 1
+                        and type(created_val) is int
+                        and type(model_val) is str
+                    ):
+                        choice0 = choices[0]
+                        if (
+                            type(choice0) is dict
+                            and len(choice0) == 3
+                            and choice0.get("index") == 0
+                            and type(choice0.get("index")) is int
+                            and "finish_reason" in choice0
+                            and choice0["finish_reason"] is None
+                        ):
+                            delta = choice0.get("delta")
+                            if (
+                                type(delta) is dict
+                                and len(delta) == 1
+                                and "content" in delta
+                                and type(delta["content"]) is str
+                            ):
+                                if model_val != cached_model_str:
+                                    cached_model_str = model_val
+                                    cached_model_mid = (
+                                        b', "model": '
+                                        + encode_sse_json_bytes(model_val)
+                                        + b', "choices": [{"index": 0, "delta": {"content": '
+                                    )
+                                if created_val != cached_created_val:
+                                    cached_created_val = created_val
+                                    cached_created_bytes = str(created_val).encode("ascii")
+                                return (
+                                    sse_id_prefix
+                                    + cached_created_bytes
+                                    + cached_model_mid
+                                    + encode_sse_json_bytes(delta["content"])
+                                    + b'}, "finish_reason": null}]}\n\n'
+                                )
+                return format_sse_frame_bytes(out_obj)
+
+            def _prepare_dict_chunk(chunk: dict[str, Any]) -> dict[str, Any] | None:
+                """Process one structured dict chunk; return client-visible dict or None if suppressed."""
+                if (
+                    is_passthrough
+                    and "_routing" not in chunk
+                    and MATCHED_STOP_KEY not in chunk
+                    and "usage" not in chunk
+                ):
+                    if ttft._ttft_ms is None:
+                        self._record_ttft_from_delta(chunk)
+                    choices = chunk.get("choices")
+                    if choices:
+                        choice0 = choices[0]
+                        delta = choice0.get("delta")
+                        if delta and len(delta) == 1 and "content" in delta:
+                            content_piece = delta["content"]
+                            if content_piece:
+                                if not isinstance(content_piece, str):
+                                    ttft.maybe_record(True)
+                                    raise TypeError(
+                                        f"stream content delta is "
+                                        f"{type(content_piece).__name__}, not str"
+                                    )
+                                text_buf.append(content_piece)
+                            fr = choice0.get("finish_reason")
+                            if fr:
+                                self._finish_reason_for_db = fr
+                        else:
+                            self._accumulate_state_from_chunk(chunk)
+                    if chunk.get("object") == "chat.completion.chunk":
+                        chunk["id"] = completion_id
+                    if response_model is not None:
+                        chunk.pop("provider", None)
+                        if "model" in chunk:
+                            chunk["model"] = response_model
+                    if debug_enabled:
+                        logger.debug(
+                            f"Yielding sanitized chunk {self._chunk_count} "
+                            f"to client: {repr(chunk)[:150]}"
+                        )
+                    return chunk
+
+                result = sanitize_chunk(chunk, serializer_mode)
+
+                if result.usage_data:
+                    self._usage_data = result.usage_data
+                    if debug_enabled:
+                        logger.debug(
+                            f"Extracted usage from chunk {self._chunk_count}: {self._usage_data}"
+                        )
+                if result.routing_info:
+                    opens_new_attempt = bool(
+                        result.routing_info.get("fallback")
+                        and (
+                            "provider" in result.routing_info
+                            or "endpoint_id" in result.routing_info
+                        )
+                    )
+                    incoming_ep = result.routing_info.get("endpoint_id")
+                    prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+                    merged_adapter_routing = (
+                        dict(result.routing_info)
+                        if opens_new_attempt
+                        else {**(self._adapter_routing or {}), **result.routing_info}
+                    )
+                    if (
+                        not opens_new_attempt
+                        and incoming_ep is not None
+                        and prev_ep is not None
+                        and incoming_ep != prev_ep
+                        and "pricing" not in result.routing_info
+                    ):
+                        merged_adapter_routing.pop("pricing", None)
+                    self._adapter_routing = merged_adapter_routing
+                    self._upstream_named = True
+                    self._routing = merge_adapter_routing(self._routing, result.routing_info)
+                    if opens_new_attempt:
+                        ttft.restart(time.time())
+                    if debug_enabled:
+                        logger.debug(
+                            f"Extracted routing from chunk "
+                            f"{self._chunk_count}: {result.routing_info}"
+                        )
+
+                if ttft._ttft_ms is None:
+                    self._record_ttft_from_delta(chunk)
+                self._accumulate_state_from_chunk(chunk)
+
+                if not result.should_forward:
+                    return None
+
+                out_json = result.chunk_json or chunk
+                if out_json.get("object") == "chat.completion.chunk":
+                    out_json["id"] = completion_id
+                if response_model is not None:
+                    out_json.pop("provider", None)
+                    if "model" in out_json:
+                        out_json["model"] = response_model
+                if isinstance(out_json.get("usage"), dict):
+                    out_json["usage"] = with_billing(
+                        sanitize_usage(out_json["usage"], complete=True),
+                        cost=self._quoted_charge(),
+                        check=self._spend_before_this_charge(),
+                    )
+                if debug_enabled:
+                    logger.debug(
+                        f"Yielding sanitized chunk {self._chunk_count} "
+                        f"to client: {repr(out_json)[:150]}"
+                    )
+                return out_json
+
+            deferred_item: Any = _NO_DEFERRED
             try:
                 while True:
-                    if not chunk_queue.empty():
+                    if deferred_item is not _NO_DEFERRED:
+                        item = deferred_item
+                        deferred_item = _NO_DEFERRED
+                    elif not chunk_queue.empty():
                         item = chunk_queue.get_nowait()
                     else:
                         try:
@@ -639,7 +834,11 @@ class StreamSession:
                                         f"Emitting SSE keepalive (no chunk in "
                                         f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
                                     )
-                                yield ": keepalive\n\n"
+                                yield (
+                                    b": keepalive\n\n"
+                                    if self._wire_bytes_batching
+                                    else ": keepalive\n\n"
+                                )
                             last_client_yield = time.monotonic()
                             continue
                     if item is _SENTINEL:
@@ -659,104 +858,10 @@ class StreamSession:
 
                     # Structured JSON chunks: sanitize, accumulate state, forward.
                     if isinstance(chunk, dict):
-                        # Fast path for steady-state passthrough content/delta chunks with
-                        # no internal metadata or usage block: skip SanitizeResult allocation.
-                        if (
-                            is_passthrough
-                            and "_routing" not in chunk
-                            and MATCHED_STOP_KEY not in chunk
-                            and "usage" not in chunk
-                        ):
-                            if ttft._ttft_ms is None:
-                                self._record_ttft_from_delta(chunk)
-                            choices = chunk.get("choices")
-                            if choices:
-                                choice0 = choices[0]
-                                delta = choice0.get("delta")
-                                if delta and len(delta) == 1 and "content" in delta:
-                                    content_piece = delta["content"]
-                                    if content_piece:
-                                        if not isinstance(content_piece, str):
-                                            ttft.maybe_record(True)
-                                            raise TypeError(
-                                                f"stream content delta is "
-                                                f"{type(content_piece).__name__}, not str"
-                                            )
-                                        text_buf.append(content_piece)
-                                    fr = choice0.get("finish_reason")
-                                    if fr:
-                                        self._finish_reason_for_db = fr
-                                else:
-                                    self._accumulate_state_from_chunk(chunk)
-                            if chunk.get("object") == "chat.completion.chunk":
-                                chunk["id"] = completion_id
-                            if response_model is not None:
-                                chunk.pop("provider", None)
-                                if "model" in chunk:
-                                    chunk["model"] = response_model
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Yielding sanitized chunk {self._chunk_count} "
-                                    f"to client: {repr(chunk)[:150]}"
-                                )
-                            if not self._yielded_first_chunk:
-                                yield _commit()
-                            yield chunk
-                            last_client_yield = time.monotonic()
-                            continue
-
-                        result = sanitize_chunk(chunk, serializer_mode)
-
-                        if result.usage_data:
-                            self._usage_data = result.usage_data
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Extracted usage from chunk "
-                                    f"{self._chunk_count}: {self._usage_data}"
-                                )
-                        if result.routing_info:
-                            opens_new_attempt = bool(
-                                result.routing_info.get("fallback")
-                                and (
-                                    "provider" in result.routing_info
-                                    or "endpoint_id" in result.routing_info
-                                )
-                            )
-                            incoming_ep = result.routing_info.get("endpoint_id")
-                            prev_ep = (self._adapter_routing or {}).get("endpoint_id")
-                            merged_adapter_routing = (
-                                dict(result.routing_info)
-                                if opens_new_attempt
-                                else {**(self._adapter_routing or {}), **result.routing_info}
-                            )
-                            if (
-                                not opens_new_attempt
-                                and incoming_ep is not None
-                                and prev_ep is not None
-                                and incoming_ep != prev_ep
-                                and "pricing" not in result.routing_info
-                            ):
-                                merged_adapter_routing.pop("pricing", None)
-                            self._adapter_routing = merged_adapter_routing
-                            self._upstream_named = True
-                            self._routing = merge_adapter_routing(
-                                self._routing, result.routing_info
-                            )
-                            if opens_new_attempt:
-                                ttft.restart(time.time())
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Extracted routing from chunk "
-                                    f"{self._chunk_count}: {result.routing_info}"
-                                )
-
-                        if ttft._ttft_ms is None:
-                            self._record_ttft_from_delta(chunk)
-                        self._accumulate_state_from_chunk(chunk)
-
-                        # Strict mode / synthetic routing-only chunks are not
-                        # forwarded; emit keepalive when client idle long enough.
-                        if not result.should_forward:
+                        out_item: Any = _prepare_dict_chunk(chunk)
+                        if out_item is None:
+                            # Strict mode / synthetic routing-only chunks are not
+                            # forwarded; emit keepalive when client idle long enough.
                             now = time.monotonic()
                             if now - last_client_yield >= _KEEPALIVE_INTERVAL:
                                 if not self._yielded_first_chunk:
@@ -768,42 +873,87 @@ class StreamSession:
                                             f"reasoning chunk {self._chunk_count} "
                                             f"for model={self._model}"
                                         )
-                                    yield ": keepalive\n\n"
+                                    yield (
+                                        b": keepalive\n\n"
+                                        if self._wire_bytes_batching
+                                        else ": keepalive\n\n"
+                                    )
                                 last_client_yield = now
                             continue
-
-                        out_json = result.chunk_json or chunk
-                        if out_json.get("object") == "chat.completion.chunk":
-                            out_json["id"] = completion_id
-                        if response_model is not None:
-                            out_json.pop("provider", None)
-                            if "model" in out_json:
-                                out_json["model"] = response_model
-                        if isinstance(out_json.get("usage"), dict):
-                            out_json["usage"] = with_billing(
-                                sanitize_usage(out_json["usage"], complete=True),
-                                cost=self._quoted_charge(),
-                                check=self._spend_before_this_charge(),
-                            )
+                        is_dict_out = True
+                    else:
+                        # Non-JSON or [DONE] chunks pass through verbatim.
                         if debug_enabled:
                             logger.debug(
-                                f"Yielding sanitized chunk {self._chunk_count} "
-                                f"to client: {repr(out_json)[:150]}"
+                                f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
                             )
-                        if not self._yielded_first_chunk:
-                            yield _commit()
-                        yield out_json
+                        out_item = chunk
+                        is_dict_out = False
+
+                    if not self._yielded_first_chunk:
+                        yield _commit()
+                        # Keep the first post-commit item unbatched for immediate TTFT.
+                        yield out_item
+                        if is_dict_out:
+                            last_client_yield = time.monotonic()
+                        continue
+
+                    if not self._wire_bytes_batching:
+                        yield out_item
+                        if is_dict_out:
+                            last_client_yield = time.monotonic()
+                        continue
+
+                    first_wire = _encode_wire_frame(out_item)
+                    if chunk_queue.empty():
+                        yield first_wire
                         last_client_yield = time.monotonic()
                         continue
 
-                    # Non-JSON or [DONE] chunks pass through verbatim.
-                    if debug_enabled:
-                        logger.debug(
-                            f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
-                        )
-                    if not self._yielded_first_chunk:
-                        yield _commit()
-                    yield chunk
+                    # Non-blocking drain batching when queue depth > 1: amortizes
+                    # async-gen / Starlette / uvicorn send calls under load without
+                    # adding timer delay and without crossing sentinel/error boundaries.
+                    batch = [first_wire]
+                    batch_bytes = len(first_wire)
+                    while (
+                        len(batch) < _MAX_SSE_BATCH_FRAMES
+                        and batch_bytes < _MAX_SSE_BATCH_BYTES
+                        and not chunk_queue.empty()
+                    ):
+                        next_item = chunk_queue.get_nowait()
+                        if next_item is _SENTINEL or isinstance(next_item, Exception):
+                            deferred_item = next_item
+                            break
+                        self._chunk_count += 1
+                        if not self._upstream_named:
+                            self._adopt_provider_from_ctx()
+                        if debug_enabled and (
+                            self._chunk_count <= 10 or self._chunk_count % 10 == 0
+                        ):
+                            logger.debug(
+                                f"Chunk {self._chunk_count} received from adapter: "
+                                f"{repr(next_item)[:200]}"
+                            )
+                        try:
+                            if isinstance(next_item, dict):
+                                next_out = _prepare_dict_chunk(next_item)
+                                if next_out is None:
+                                    continue
+                                frame_bytes = _encode_wire_frame(next_out)
+                            else:
+                                if debug_enabled:
+                                    logger.debug(
+                                        f"Yielding chunk {self._chunk_count} "
+                                        f"to client: {repr(next_item)[:150]}"
+                                    )
+                                frame_bytes = format_sse_frame_bytes(next_item)
+                        except Exception as batch_exc:
+                            deferred_item = batch_exc
+                            break
+                        batch.append(frame_bytes)
+                        batch_bytes += len(frame_bytes)
+                    yield b"".join(batch)
+                    last_client_yield = time.monotonic()
             finally:
                 keepalive_timer.close()
                 reader_task.cancel()

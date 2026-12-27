@@ -75,6 +75,36 @@ class StreamText:
         return self._buffer.tell() > 0
 
 
+class PreparedSSEEvent:
+    """An already-framed SSE event carrying parsed metadata for in-process accounting.
+
+    Used between the in-process OpenAI-to-Anthropic stream translator and the
+    ``/v1/messages`` router so the router updates its accumulator, TTFT, health,
+    and prefill state directly without re-running ``SSEParser`` and ``json.loads``
+    on bytes it just serialized.
+    """
+
+    __slots__ = ("delta_index", "delta_kind", "delta_text", "event_type", "payload", "wire_bytes")
+
+    def __init__(
+        self,
+        event_type: str,
+        payload: dict[str, Any] | None,
+        wire_bytes: bytes,
+        *,
+        delta_index: int = -1,
+        delta_kind: str = "",
+        delta_text: str = "",
+    ) -> None:
+        """Store the SSE event type, parsed payload (or delta fields), and wire bytes."""
+        self.event_type = event_type
+        self.payload = payload
+        self.wire_bytes = wire_bytes
+        self.delta_index = delta_index
+        self.delta_kind = delta_kind
+        self.delta_text = delta_text
+
+
 #: How far a stream's reader may run ahead of the response it feeds, in chunks
 #: and in bytes of them. A client that stops reading then stops the reads from
 #: the upstream as well, through TCP, instead of making the gateway buffer the
@@ -122,7 +152,13 @@ class StreamQueue(asyncio.Queue):
         if measured < len(self._queue):
             for idx in range(measured, len(self._queue)):
                 item = self._queue[idx]
-                if isinstance(item, _RAW_BYTES_TYPES) or (isinstance(item, str) and item.isascii()):
+                if type(item) is PreparedSSEEvent:
+                    size = len(item.wire_bytes)
+                    self._sizes.append((size, True))
+                    self._bytes += size
+                elif isinstance(item, _RAW_BYTES_TYPES) or (
+                    isinstance(item, str) and item.isascii()
+                ):
                     size = len(item)
                     self._sizes.append((size, True))
                     self._bytes += size
@@ -179,7 +215,54 @@ def _stream_chunk_upper_bound(item: object) -> int:
     Never invokes ``json.dumps`` or UTF-8 encoding, so lone surrogates and
     integers beyond ``sys.get_int_max_str_digits()`` cannot raise.
     """
+    item_type = type(item)
+    if item_type is PreparedSSEEvent:
+        return len(item.wire_bytes)  # type: ignore[attr-defined]
+    if item_type is bytes:
+        return len(item)  # type: ignore[arg-type]
     if isinstance(item, dict):
+        # O(1) fast path for standard 5-key single-choice plain-text OpenAI delta chunks.
+        if len(item) == 5:
+            choices = item.get("choices")
+            id_val = item.get("id")
+            obj_val = item.get("object")
+            created_val = item.get("created")
+            model_val = item.get("model")
+            if (
+                type(choices) is list
+                and len(choices) == 1
+                and type(id_val) is str
+                and type(obj_val) is str
+                and type(model_val) is str
+                and type(created_val) is int
+            ):
+                choice0 = choices[0]
+                if type(choice0) is dict and len(choice0) == 3:
+                    idx_val = choice0.get("index")
+                    delta = choice0.get("delta")
+                    if (
+                        type(idx_val) is int
+                        and type(delta) is dict
+                        and len(delta) == 1
+                        and "content" in delta
+                        and "finish_reason" in choice0
+                    ):
+                        content = delta["content"]
+                        fr = choice0["finish_reason"]
+                        if type(content) is str and (fr is None or type(fr) is str):
+                            # Fixed 125-byte key/syntax skeleton + 8-byte SSE wrapper + margin.
+                            total = (
+                                140
+                                + ((6 if id_val.isascii() else 12) * len(id_val))
+                                + ((6 if obj_val.isascii() else 12) * len(obj_val))
+                                + ((6 if model_val.isascii() else 12) * len(model_val))
+                                + ((6 if content.isascii() else 12) * len(content))
+                                + (created_val.bit_length() >> 1)
+                                + (idx_val.bit_length() >> 1)
+                            )
+                            if fr is not None:
+                                total += (6 if fr.isascii() else 12) * len(fr) + 2
+                            return total
         # 8 bytes for the "data: " prefix and "\n\n" SSE terminator.
         total = 8
         stack: list[object] = [item]
@@ -216,6 +299,8 @@ def stream_chunk_size(item: object) -> int:
     ASCII JSON escapes, CJK/Emoji, mixed Unicode, lone surrogates, and long
     integers via Python's standard library JSON encoder.
     """
+    if type(item) is PreparedSSEEvent:
+        return len(item.wire_bytes)  # type: ignore[attr-defined]
     if isinstance(item, dict):
         try:
             return len(json.dumps(item)) + 8
@@ -254,18 +339,91 @@ def format_sse_frame(chunk: Any) -> Any:
     return chunk
 
 
-def format_sse_frame_bytes(chunk: Any) -> bytes:
-    """Serialize a structured stream chunk dict directly to compact UTF-8 SSE bytes.
+def encode_sse_json_bytes(obj: Any) -> bytes:
+    """Serialize *obj* to UTF-8 JSON bytes via ``msgspec``, falling back to stdlib ``json.dumps``."""
+    try:
+        return _SSE_JSON_ENCODER.encode(obj)
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return json.dumps(obj).encode("utf-8", "surrogatepass")
 
-    Uses ``msgspec.json.Encoder`` to avoid intermediate ``str`` formatting and
-    UTF-8 re-encoding at the ASGI wire boundary, falling back to stdlib
-    ``json.dumps`` for lone UTF-16 surrogates or non-builtin objects.
+
+def format_sse_frame_bytes(chunk: Any) -> bytes:
+    """Serialize a structured stream chunk dict directly to UTF-8 SSE bytes.
+
+    Fast-paths standard single-choice plain-text/reasoning OpenAI delta dicts via
+    ``msgspec`` string encoding with exact stdlib JSON spacing, falling back to
+    ``json.dumps`` for lifecycle/usage/tool/custom shapes so wire bytes remain
+    exact across all protocol surfaces.
     """
     if isinstance(chunk, dict):
-        try:
-            return b"data: " + _SSE_JSON_ENCODER.encode(chunk) + b"\n\n"
-        except (TypeError, ValueError, UnicodeEncodeError):
-            return f"data: {json.dumps(chunk)}\n\n".encode("utf-8", "surrogatepass")
+        if len(chunk) == 5:
+            choices = chunk.get("choices")
+            id_val = chunk.get("id")
+            obj_val = chunk.get("object")
+            created_val = chunk.get("created")
+            model_val = chunk.get("model")
+            if (
+                type(choices) is list
+                and len(choices) == 1
+                and type(id_val) is str
+                and type(obj_val) is str
+                and type(model_val) is str
+                and type(created_val) is int
+            ):
+                choice0 = choices[0]
+                if (
+                    type(choice0) is dict
+                    and len(choice0) == 3
+                    and choice0.get("index") == 0
+                    and type(choice0.get("index")) is int
+                    and "finish_reason" in choice0
+                ):
+                    delta = choice0.get("delta")
+                    fr = choice0["finish_reason"]
+                    if type(delta) is dict and len(delta) == 1 and (fr is None or type(fr) is str):
+                        if "content" in delta and type(delta["content"]) is str:
+                            tail = (
+                                b'}, "finish_reason": null}]}\n\n'
+                                if fr is None
+                                else b'}, "finish_reason": '
+                                + encode_sse_json_bytes(fr)
+                                + b"}]}\n\n"
+                            )
+                            return (
+                                b'data: {"id": '
+                                + encode_sse_json_bytes(id_val)
+                                + b', "object": '
+                                + encode_sse_json_bytes(obj_val)
+                                + b', "created": '
+                                + str(created_val).encode("ascii")
+                                + b', "model": '
+                                + encode_sse_json_bytes(model_val)
+                                + b', "choices": [{"index": 0, "delta": {"content": '
+                                + encode_sse_json_bytes(delta["content"])
+                                + tail
+                            )
+                        if "reasoning_content" in delta and type(delta["reasoning_content"]) is str:
+                            tail = (
+                                b'}, "finish_reason": null}]}\n\n'
+                                if fr is None
+                                else b'}, "finish_reason": '
+                                + encode_sse_json_bytes(fr)
+                                + b"}]}\n\n"
+                            )
+                            return (
+                                b'data: {"id": '
+                                + encode_sse_json_bytes(id_val)
+                                + b', "object": '
+                                + encode_sse_json_bytes(obj_val)
+                                + b', "created": '
+                                + str(created_val).encode("ascii")
+                                + b', "model": '
+                                + encode_sse_json_bytes(model_val)
+                                + b', "choices": [{"index": 0, "delta": {"reasoning_content": '
+                                + encode_sse_json_bytes(delta["reasoning_content"])
+                                + tail
+                            )
+        return f"data: {json.dumps(chunk)}\n\n".encode("utf-8", "surrogatepass")
     if isinstance(chunk, bytes):
         return chunk
     if isinstance(chunk, bytearray):

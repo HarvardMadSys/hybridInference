@@ -1168,3 +1168,76 @@ async def test_messages_routewise_lowers_xhigh_only_where_every_route_takes_high
     assert "from-other" in resp.text
     [params] = dispatched
     assert params.get("reasoning_effort") == sent
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["fixed", "routewise"])
+async def test_routed_messages_stream_uses_prepared_events_without_second_json_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    strategy: str,
+) -> None:
+    """OpenAI-backed /v1/messages streams bypass router-side SSE re-parsing on both fixed and routewise."""
+    adapter, _ = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:only",
+        pin="only-sub",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="Only",
+        upstream_cost=0.0001,
+        reply_text="prepared-fast-path-ok",
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(adapter, 1.0)])
+    cfg: dict[str, Any] = (
+        {"router": "routewise", "router_params": {"budget_alpha": 0.0}}
+        if strategy == "routewise"
+        else {"router": "fixed"}
+    )
+    registry = ModelRouterRegistry(
+        {MODEL: cfg},
+        shared_fixed_router=table,
+    )
+    log_store = AsyncMock()
+    router_decodes = 0
+    real_decode = anthropic_messages.decode_sse_json
+
+    def counting_router_decode(*args: Any, **kwargs: Any) -> Any:
+        nonlocal router_decodes
+        router_decodes += 1
+        return real_decode(*args, **kwargs)
+
+    monkeypatch.setattr(anthropic_messages, "decode_sse_json", counting_router_decode)
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 200, resp.text
+    assert "event: message_start" in resp.text
+    assert "prepared-fast-path-ok" in resp.text
+    assert "event: message_stop" in resp.text
+    # Zero second JSON decodes inside anthropic_messages router!
+    assert router_decodes == 0
+    # Accounting stayed intact in the logged response row.
+    assert log_store.log_request.await_count >= 1
+    logged = log_store.log_request.await_args.kwargs
+    assert logged["status_code"] == 200
+    assert logged["ttft_ms"] is not None
+    assert any(
+        b.get("type") == "text" and "prepared-fast-path-ok" in b.get("text", "")
+        for b in (logged["response"] or {}).get("content", [])
+    )

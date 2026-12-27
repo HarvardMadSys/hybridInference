@@ -129,6 +129,7 @@ from serving.stream import (
     StreamChunk,
     StreamQueue,
     format_sse_frame,
+    format_sse_frame_bytes,
     pump_stream,
 )
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -925,6 +926,42 @@ class ChatStream:
         """The first structured item already read, then the rest unserialized; closed when done."""
         return self._frames(serialize=False)
 
+    def wire_frames(self) -> AsyncIterator[bytes]:
+        """UTF-8 SSE bytes for the HTTP response, with non-blocking batching when unshaped."""
+        return self._wire_frames()
+
+    async def _wire_frames(self) -> AsyncIterator[bytes]:
+        if self._tail is None:
+            raise RuntimeError("ChatStream must be primed or adopted before reading frames")
+        self._frames_started = True
+        stream_lease = getattr(self, "_stream_lease", None)
+        bind_task = getattr(stream_lease, "bind_current_task", None)
+        if callable(bind_task):
+            bind_task()
+        shape = self.frame_shape
+        try:
+            if shape is None:
+                if self._head is not None:
+                    yield format_sse_frame_bytes(self._head)
+                self.session.enable_wire_bytes_batching()
+                async for data in self._tail:
+                    yield data if type(data) is bytes else format_sse_frame_bytes(data)
+            else:
+                if self._head is not None:
+                    head = shape(self._head)
+                    if head is not None:
+                        yield format_sse_frame_bytes(head)
+                async for data in self._tail:
+                    data = shape(data)
+                    if data is None:
+                        continue
+                    yield format_sse_frame_bytes(data)
+        finally:
+            try:
+                await _close_stream_quietly(self._tail)
+            finally:
+                self._release_stream_lease()
+
     async def _frames(self, *, serialize: bool = True) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
@@ -1112,7 +1149,7 @@ async def _render_chat_stream(
     if stream.provider_header:
         response_headers["X-Provider"] = stream.provider_header
     return ClosingStreamingResponse(
-        stream.frames(),
+        stream.wire_frames(),
         media_type="text/event-stream",
         headers=response_headers,
     )

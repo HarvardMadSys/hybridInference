@@ -1037,3 +1037,110 @@ async def test_a_stream_that_failed_still_logs_a_failure_with_its_traceback(
     assert failed.levelno == logging.ERROR
     assert failed.exc_info is not None
     assert failed.error_type == type(exc).__name__
+
+
+@pytest.mark.asyncio
+async def test_wire_bytes_batching_coalesces_ready_chunks_and_stops_before_error():
+    """Drain batching coalesces bursty queued frames while delivering all valid chunks before errors."""
+    session = _make_session()
+
+    async def burst_then_fail():
+        for i in range(10):
+            yield {
+                "id": "up-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4",
+                "choices": [{"index": 0, "delta": {"content": f"t{i}"}, "finish_reason": None}],
+            }
+        raise RuntimeError("upstream burst failure")
+
+    gen = session.stream(burst_then_fail())
+    first = await gen.__anext__()
+    assert isinstance(first, dict)
+    assert first["choices"][0]["delta"] == {"role": "assistant"}
+
+    # Enable wire bytes batching right after prime(), matching ChatStream.wire_frames().
+    session.enable_wire_bytes_batching()
+    # Let the background reader fill the queue so multiple chunks + the exception wait together.
+    await asyncio.sleep(0.02)
+
+    raw_items: list[Any] = []
+    async for item in gen:
+        raw_items.append(item)
+
+    # First post-commit item is unbatched dict; steady-state items are coalesced bytes;
+    # error frame is delivered AFTER all 10 valid chunks.
+    assert any(isinstance(item, bytes) and item.count(b"\n\n") >= 2 for item in raw_items)
+    wire = b"".join(
+        item
+        if isinstance(item, bytes)
+        else (f"data: {json.dumps(item)}\n\n".encode() if isinstance(item, dict) else item.encode())
+        for item in raw_items
+    ).decode("utf-8")
+    tokens = []
+    saw_error = False
+    for frame in wire.split("\n\n"):
+        if not frame.startswith("data: "):
+            continue
+        payload = json.loads(frame[6:])
+        if "error" in payload:
+            saw_error = True
+        elif payload.get("choices"):
+            c = payload["choices"][0].get("delta", {}).get("content")
+            if c:
+                assert not saw_error, "valid token arrived after error frame"
+                tokens.append(c)
+    assert tokens == [f"t{i}" for i in range(10)]
+    assert saw_error
+
+
+@pytest.mark.asyncio
+async def test_wire_bytes_batching_flushes_prior_frames_before_mid_batch_type_error():
+    """A malformed non-str content delta inside a burst must not drop earlier valid frames."""
+    session = _make_session()
+
+    async def burst_with_bad_delta():
+        for i in range(4):
+            yield {
+                "id": "up-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4",
+                "choices": [{"index": 0, "delta": {"content": f"ok{i}"}, "finish_reason": None}],
+            }
+        yield {
+            "id": "up-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-4",
+            "choices": [{"index": 0, "delta": {"content": 12345}, "finish_reason": None}],
+        }
+
+    gen = session.stream(burst_with_bad_delta())
+    _role = await gen.__anext__()
+    session.enable_wire_bytes_batching()
+    await asyncio.sleep(0.02)
+
+    raw_items = [item async for item in gen]
+    wire = b"".join(
+        item
+        if isinstance(item, bytes)
+        else (f"data: {json.dumps(item)}\n\n".encode() if isinstance(item, dict) else item.encode())
+        for item in raw_items
+    ).decode("utf-8")
+    tokens = []
+    saw_error = False
+    for frame in wire.split("\n\n"):
+        if not frame.startswith("data: "):
+            continue
+        payload = json.loads(frame[6:])
+        if "error" in payload:
+            saw_error = True
+        elif payload.get("choices"):
+            c = payload["choices"][0].get("delta", {}).get("content")
+            if c:
+                assert not saw_error
+                tokens.append(c)
+    assert tokens == ["ok0", "ok1", "ok2", "ok3"]
+    assert saw_error

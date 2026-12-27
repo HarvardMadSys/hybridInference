@@ -683,3 +683,84 @@ async def test_literal_done_in_content_survives_buffered_responses_and_messages(
                 if ev.get("type") == "content_block_delta":
                     deltas.append(ev["delta"].get("text", ""))
     assert "".join(deltas) == expected_text
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_chat_stream_wire_frames_and_prepared_messages_single_decode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ChatStream.wire_frames`` and ``_RoutedMessagesDispatcher(_prepared_events=True)`` stay single-decode."""
+    from serving.stream import PreparedSSEEvent
+
+    n_content = 12
+    upstream_frames = _upstream_sse_frames(n_content, include_reasoning=True)
+
+    counts = {"loads": 0}
+    real_loads = json.loads
+    real_sse_decode = openai_compat.decode_sse_json
+
+    def counting_loads(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_loads(*args, **kwargs)
+
+    def counting_sse_decode(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_sse_decode(*args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(openai_compat, "decode_sse_json", counting_sse_decode)
+
+    # 1. ChatStream.wire_frames() produces compact UTF-8 SSE bytes with single upstream decode.
+    chat_adapter = _make_openai_adapter(upstream_frames)
+    chat_router = await _build_router("fixed", chat_adapter)
+    chat_session = _make_session(chat_router)
+    chat_stream = ChatStream(
+        session=chat_session,
+        adapter_chunks=chat_router.stream_chat_completion(
+            MODEL, MESSAGES, request_id="req-wire-chat"
+        ),
+        buffered=False,
+        request_id="req-wire-chat",
+        model=MODEL,
+        request_headers={},
+        provider_header=None,
+    )
+    await chat_stream.prime()
+    wire_chunks = [c async for c in chat_stream.wire_frames()]
+    assert all(isinstance(c, bytes) for c in wire_chunks)
+    assert counts["loads"] == 1 + 1 + n_content + 1
+    chat_wire = b"".join(wire_chunks).decode("utf-8")
+    assert "data: [DONE]\n\n" in chat_wire
+    assert f'"content": "tok{n_content - 1}"' in chat_wire
+
+    # 2. _RoutedMessagesDispatcher(_prepared_events=True) emits PreparedSSEEvent with single decode.
+    counts["loads"] = 0
+    msg_adapter = _make_openai_adapter(upstream_frames)
+    msg_router = await _build_router("routewise", msg_adapter)
+    dispatcher = anthropic_messages._RoutedMessagesDispatcher(
+        router=msg_router,
+        canonical=MODEL,
+        representative_adapter=msg_adapter,
+        modalities=frozenset({"text"}),
+    )
+    usage_sink: dict[str, Any] = {}
+    events = [
+        ev
+        async for ev in dispatcher.stream_messages(
+            {
+                "model": MODEL,
+                "max_tokens": 64,
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            request_id="req-msg-prep",
+            usage_sink=usage_sink,
+            _prepared_events=True,
+        )
+    ]
+    assert counts["loads"] == 1 + 1 + n_content + 1
+    assert all(isinstance(ev, PreparedSSEEvent) for ev in events)
+    assert any(ev.event_type == "message_stop" for ev in events)
+    assert usage_sink["output_tokens"] == n_content
+    assert usage_sink["_routing"]["provider"] == "local-vllm"

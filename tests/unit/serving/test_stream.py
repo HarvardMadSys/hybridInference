@@ -6,6 +6,7 @@ import json
 import pytest
 
 from serving.stream import (
+    PreparedSSEEvent,
     ReusableTimeout,
     StreamQueue,
     StreamText,
@@ -411,3 +412,42 @@ def test_format_sse_frame_bytes_compact_utf8_and_surrogate_fallback():
     assert json.loads(surrogate_wire[6:]) == surrogate_chunk
     assert format_sse_frame_bytes("data: [DONE]\n\n") == b"data: [DONE]\n\n"
     assert format_sse_frame_bytes(b": keepalive\n\n") == b": keepalive\n\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "finish_reason"),
+    [
+        ("hello world", None),
+        ('\x00\x01"\\\n\t', None),
+        ("你好世界", "stop"),
+        ("\U0001f680\U0001f525" * 16, None),
+    ],
+)
+def test_stream_chunk_upper_bound_fast_path_never_underestimates(content, finish_reason):
+    chunk = make_stream_chunk(
+        model="deepseek-r1-中文",
+        content=content,
+        completion_id="chatcmpl-1234567890",
+        finish_reason=finish_reason,
+    )
+    assert _stream_chunk_upper_bound(chunk) >= stream_chunk_size(chunk)
+
+
+@pytest.mark.asyncio
+async def test_stream_queue_accounts_prepared_sse_event_exact_wire_bytes():
+    wire = b'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n'
+    ev = PreparedSSEEvent(
+        "content_block_delta",
+        None,
+        wire,
+        delta_index=0,
+        delta_kind="text_delta",
+        delta_text="hi",
+    )
+    assert stream_chunk_size(ev) == len(wire)
+    assert _stream_chunk_upper_bound(ev) == len(wire)
+    queue = StreamQueue(max_bytes=len(wire))
+    await queue.put(ev)
+    assert queue.full()
+    assert await queue.get() is ev
+    assert not queue.full()

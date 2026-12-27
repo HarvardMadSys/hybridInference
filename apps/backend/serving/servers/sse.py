@@ -449,6 +449,9 @@ class WholeEvents:
     def feed(self, chunk: bytes) -> bytes:
         """Return what has come up to the last blank line, and hold the rest."""
         held = self._held
+        if not held and not self._sent and type(chunk) is bytes and chunk.endswith(b"\n\n"):
+            self._limit = MAX_FRAME_CHARS
+            return chunk
         # A blank line is two line ends in a row, which two reads may share.
         start = max(0, len(held) - 2)
         held += chunk

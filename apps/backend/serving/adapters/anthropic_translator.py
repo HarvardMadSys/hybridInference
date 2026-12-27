@@ -22,6 +22,7 @@ import aiohttp
 from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
+from serving.stream import PreparedSSEEvent, encode_sse_json_bytes
 from serving.utils.token_utils import (
     extract_cache_tokens,
     extract_reasoning_tokens,
@@ -32,7 +33,7 @@ from serving.utils.tokens import estimate_prompt_tokens_bounded
 from serving.utils.tool_json import loads_tool_json
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Callable, Iterator
 
     from serving.stream import StreamChunk
 
@@ -1131,8 +1132,15 @@ class OpenAIToAnthropicStreamTranslator:
     :func:`openai_response_to_anthropic`.
     """
 
+    _NOT_FAST = object()
+
     def __init__(
-        self, *, model: str, input_tokens_estimate: int = 0, stop_sequences: Any = None
+        self,
+        *,
+        model: str,
+        input_tokens_estimate: int = 0,
+        stop_sequences: Any = None,
+        prepared_events: bool = False,
     ) -> None:
         self.model = model
         self._stop_sequences = stop_sequences
@@ -1141,8 +1149,11 @@ class OpenAIToAnthropicStreamTranslator:
         self._started = False
         self._closed = False
         self._aborted = False
+        self._emit_prepared = prepared_events
         self._current_thinking_index: int | None = None
         self._current_text_index: int | None = None
+        self._text_delta_prefix = b""
+        self._thinking_delta_prefix = b""
         # One FIFO of deferred wire events in arrival order: tool-start markers
         # and typed text/reasoning fragments share this queue so a later event
         # cannot overtake an earlier pending call or the content around it.
@@ -1169,6 +1180,7 @@ class OpenAIToAnthropicStreamTranslator:
         # never mistaken for a reported count.
         self._upstream_usage: dict[str, Any] | None = None
         self._upstream_routing: dict[str, Any] | None = None
+        self._routing_version = 0
         self._attempt_started_at: float | None = None
 
     @property
@@ -1197,13 +1209,82 @@ class OpenAIToAnthropicStreamTranslator:
             return None
         return openai_usage_record(self._upstream_usage)
 
-    def feed(self, chunk: StreamChunk) -> Iterator[bytes]:
+    def _try_feed_fast(self, chunk: StreamChunk) -> Any:
+        """Fast path for steady-state plain-text/thinking deltas with an open visible block.
+
+        Bypasses sync-generator delegation, ``_pending_events`` deque ops, and
+        intermediate dict allocation when the translator already emitted
+        ``message_start`` + ``content_block_start`` and no tool/metadata is present.
+        Returns ``_NOT_FAST`` whenever the general state machine must run.
+        """
+        if (
+            self._closed
+            or self._aborted
+            or not self._started
+            or self._open_tool is not None
+            or self._pending_events
+            or type(chunk) is not dict
+            or "_routing" in chunk
+            or "usage" in chunk
+            or MATCHED_STOP_KEY in chunk
+        ):
+            return self._NOT_FAST
+        choices = chunk.get("choices")
+        if not choices:
+            return self._NOT_FAST
+        choice0 = choices[0]
+        delta = choice0.get("delta")
+        if type(delta) is not dict or len(delta) != 1:
+            return self._NOT_FAST
+        if self._current_text_index is not None and "content" in delta:
+            text = delta["content"]
+            if type(text) is str and text:
+                fr = choice0.get("finish_reason")
+                if fr:
+                    self._finish_reason = fr
+                wire = self._text_delta_prefix + encode_sse_json_bytes(text) + b"}}\n\n"
+                if self._emit_prepared:
+                    return PreparedSSEEvent(
+                        "content_block_delta",
+                        None,
+                        wire,
+                        delta_index=self._current_text_index,
+                        delta_kind="text_delta",
+                        delta_text=text,
+                    )
+                return wire
+        elif self._current_thinking_index is not None:
+            reasoning = (
+                delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+            )
+            if type(reasoning) is str and reasoning:
+                fr = choice0.get("finish_reason")
+                if fr:
+                    self._finish_reason = fr
+                wire = self._thinking_delta_prefix + encode_sse_json_bytes(reasoning) + b"}}\n\n"
+                if self._emit_prepared:
+                    return PreparedSSEEvent(
+                        "content_block_delta",
+                        None,
+                        wire,
+                        delta_index=self._current_thinking_index,
+                        delta_kind="thinking_delta",
+                        delta_text=reasoning,
+                    )
+                return wire
+        return self._NOT_FAST
+
+    def feed(self, chunk: StreamChunk) -> Iterator[Any]:
         """Consume one OpenAI stream chunk and yield zero or more Anthropic SSE frames.
 
         A finalized or aborted translator is terminal: further input is dropped
         rather than emitted after the terminal/error boundary.
         """
         if self._closed or self._aborted:
+            return
+        fast = self._try_feed_fast(chunk)
+        if fast is not self._NOT_FAST:
+            yield fast
             return
         if isinstance(chunk, dict):
             yield from self._handle_chunk(chunk)
@@ -1284,6 +1365,7 @@ class OpenAIToAnthropicStreamTranslator:
             self._upstream_routing, opened_new_attempt = merge_stream_routing_chunk(
                 self._upstream_routing, raw_routing
             )
+            self._routing_version += 1
             if opened_new_attempt:
                 self._attempt_started_at = time.time()
 
@@ -1374,7 +1456,7 @@ class OpenAIToAnthropicStreamTranslator:
             # watchdog from mistaking that for silence.
             yield _ACTIVITY_FRAME
 
-    def _emit_thinking(self, text: str) -> Iterator[bytes]:
+    def _emit_thinking(self, text: str) -> Iterator[Any]:
         if self._current_thinking_index is None:
             # Anthropic SSE allows one open block at a time. Reasoning usually
             # precedes visible output, but with interleaved thinking it can
@@ -1383,6 +1465,11 @@ class OpenAIToAnthropicStreamTranslator:
             yield from self._close_text()
             self._current_thinking_index = self._next_index
             self._next_index += 1
+            self._thinking_delta_prefix = (
+                b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": '
+                + str(self._current_thinking_index).encode("ascii")
+                + b', "delta": {"type": "thinking_delta", "thinking": '
+            )
             yield self._sse(
                 "content_block_start",
                 {
@@ -1391,14 +1478,18 @@ class OpenAIToAnthropicStreamTranslator:
                     "content_block": {"type": "thinking", "thinking": "", "signature": ""},
                 },
             )
-        yield self._sse(
-            "content_block_delta",
-            {
-                "type": "content_block_delta",
-                "index": self._current_thinking_index,
-                "delta": {"type": "thinking_delta", "thinking": text},
-            },
-        )
+        wire = self._thinking_delta_prefix + encode_sse_json_bytes(text) + b"}}\n\n"
+        if self._emit_prepared:
+            yield PreparedSSEEvent(
+                "content_block_delta",
+                None,
+                wire,
+                delta_index=self._current_thinking_index,
+                delta_kind="thinking_delta",
+                delta_text=text,
+            )
+        else:
+            yield wire
 
     def _close_thinking(self) -> Iterator[bytes]:
         if self._current_thinking_index is not None:
@@ -1408,13 +1499,18 @@ class OpenAIToAnthropicStreamTranslator:
             )
             self._current_thinking_index = None
 
-    def _emit_text(self, text: str) -> Iterator[bytes]:
+    def _emit_text(self, text: str) -> Iterator[Any]:
         if self._current_text_index is None:
             # A thinking block precedes visible text; close it first. Anthropic
             # SSE requires exactly one open content block at a time.
             yield from self._close_thinking()
             self._current_text_index = self._next_index
             self._next_index += 1
+            self._text_delta_prefix = (
+                b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": '
+                + str(self._current_text_index).encode("ascii")
+                + b', "delta": {"type": "text_delta", "text": '
+            )
             yield self._sse(
                 "content_block_start",
                 {
@@ -1423,14 +1519,18 @@ class OpenAIToAnthropicStreamTranslator:
                     "content_block": {"type": "text", "text": ""},
                 },
             )
-        yield self._sse(
-            "content_block_delta",
-            {
-                "type": "content_block_delta",
-                "index": self._current_text_index,
-                "delta": {"type": "text_delta", "text": text},
-            },
-        )
+        wire = self._text_delta_prefix + encode_sse_json_bytes(text) + b"}}\n\n"
+        if self._emit_prepared:
+            yield PreparedSSEEvent(
+                "content_block_delta",
+                None,
+                wire,
+                delta_index=self._current_text_index,
+                delta_kind="text_delta",
+                delta_text=text,
+            )
+        else:
+            yield wire
 
     def _close_text(self) -> Iterator[bytes]:
         if self._current_text_index is not None:
@@ -1665,8 +1765,11 @@ class OpenAIToAnthropicStreamTranslator:
         if not call["opened"] and partial:
             yield _ACTIVITY_FRAME
 
-    def _sse(self, event: str, payload: dict[str, Any]) -> bytes:
-        return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+    def _sse(self, event: str, payload: dict[str, Any]) -> Any:
+        wire = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+        if self._emit_prepared:
+            return PreparedSSEEvent(event, payload, wire)
+        return wire
 
 
 # ---------------------------------------------------------------------------
@@ -1735,12 +1838,19 @@ def messages_from_chat(
 
 
 async def stream_messages_from_chat(
-    upstream: AsyncGenerator[StreamChunk, None],
+    upstream: AsyncGenerator[StreamChunk, None] | None,
     body: dict[str, Any],
-    oai_messages: list[dict[str, Any]],
-    oai_params: dict[str, Any],
+    oai_messages: list[dict[str, Any]] | None,
+    oai_params: dict[str, Any] | None,
     usage_sink: dict[str, Any] | None,
-) -> AsyncGenerator[bytes, None]:
+    *,
+    prepared_events: bool = False,
+    open_upstream: Callable[
+        [],
+        tuple[AsyncGenerator[StreamChunk, None], list[dict[str, Any]], dict[str, Any]],
+    ]
+    | None = None,
+) -> AsyncGenerator[Any, None]:
     """Yield the Anthropic SSE frames answering *body* from the chat stream *upstream*.
 
     ``usage_sink`` receives the Anthropic counts and, when the upstream reported
@@ -1748,6 +1858,9 @@ async def stream_messages_from_chat(
     also receives, under ``INPUT_SEED_SINK_KEY``, the estimate message_start is
     seeded with. *upstream* is owned here: it is closed on every exit.
     """
+    if open_upstream is not None:
+        upstream, oai_messages, oai_params = open_upstream()
+    assert upstream is not None and oai_messages is not None and oai_params is not None
     sink = usage_sink if usage_sink is not None else {}
     # Seed message_start.usage.input_tokens with an estimate: OpenAI streams
     # report prompt tokens only in the final chunk, but Anthropic clients
@@ -1775,7 +1888,12 @@ async def stream_messages_from_chat(
         model=body.get("model", ""),
         input_tokens_estimate=input_estimate,
         stop_sequences=body.get("stop_sequences"),
+        prepared_events=prepared_events,
     )
+    not_fast = translator._NOT_FAST
+    try_feed_fast = translator._try_feed_fast
+    last_routing_version = 0
+    last_attempt_start: float | None = None
     # ``async for`` alone does not close the owned upstream generator when
     # this generator is closed early (client disconnect / consumer aclose).
     # ``aclosing`` makes the inner ``finally`` run on every exit -- normal
@@ -1784,13 +1902,32 @@ async def stream_messages_from_chat(
     async with aclosing(upstream) as chunks:
         try:
             async for chunk in chunks:
-                frames = list(translator.feed(chunk))
-                if translator.routing is not None:
-                    sink[ROUTING_SINK_KEY] = translator.routing
-                if translator.attempt_started_at is not None:
-                    sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
-                for frame in frames:
+                fast = try_feed_fast(chunk)
+                if fast is not not_fast:
+                    yield fast
+                    continue
+                synced = False
+                for frame in translator.feed(chunk):
+                    if not synced:
+                        synced = True
+                        if translator._routing_version != last_routing_version:
+                            last_routing_version = translator._routing_version
+                            if translator._upstream_routing is not None:
+                                sink[ROUTING_SINK_KEY] = dict(translator._upstream_routing)
+                        if translator._attempt_started_at != last_attempt_start:
+                            last_attempt_start = translator._attempt_started_at
+                            if last_attempt_start is not None:
+                                sink[ATTEMPT_START_SINK_KEY] = last_attempt_start
                     yield frame
+                if not synced:
+                    if translator._routing_version != last_routing_version:
+                        last_routing_version = translator._routing_version
+                        if translator._upstream_routing is not None:
+                            sink[ROUTING_SINK_KEY] = dict(translator._upstream_routing)
+                    if translator._attempt_started_at != last_attempt_start:
+                        last_attempt_start = translator._attempt_started_at
+                        if last_attempt_start is not None:
+                            sink[ATTEMPT_START_SINK_KEY] = last_attempt_start
         except BaseException as exc:
             # A router's error names the route it failed on.
             routing = translator.routing
