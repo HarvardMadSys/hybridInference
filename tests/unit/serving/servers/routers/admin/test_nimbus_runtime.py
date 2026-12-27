@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
@@ -15,6 +16,7 @@ from serving.servers.routers.admin import provider_routes as routes
 from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.nimbus import nimbus_backup_setting
+from tests.fixtures.provider_stats import app as admin_app
 
 
 @pytest.fixture
@@ -96,6 +98,34 @@ async def _apply(worker, model, strategy="fixed"):
         {"key": nimbus_routes.SETTING_KEY, "value": json.dumps({"chat": model})},
     ]
     await routes.refresh_nimbus_model(worker, store, "chat")
+
+
+@pytest.mark.parametrize("catalog_nimbus", [False, True])
+async def test_instances_without_stored_entry_uses_catalog_defaults(worker, catalog_nimbus):
+    ttft = {"fixed_ms": 120.0, "per_input_token_ms": 0.02}
+    if catalog_nimbus:
+        worker.model_router_registry._configs["chat"] = {
+            "router": "nimbus",
+            "router_params": {"cloud_ttft": ttft, "cloud_max_input_tokens": 8192, "routewise": {}},
+        }
+    worker.operational_store.list_settings.return_value = [
+        {"key": "model_router_strategy:chat", "value": "fixed"}
+    ]
+    await worker.routing_reconciler.reconcile_model("chat", op_store=worker.operational_store)
+    assert _live_bundle(worker).strategy == "fixed"
+    assert _live_bundle(worker).nimbus_params is None
+    app = admin_app()
+    app.state.services = worker
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/admin/nimbus/instances", params={"model_id": "chat"})
+    assert response.status_code == 200
+    assert response.json()["model"] == {
+        "active": False,
+        "cloud_ttft": ttft if catalog_nimbus else None,
+        "cloud_max_input_tokens": 8192 if catalog_nimbus else None,
+        "remote_strategy": "routewise" if catalog_nimbus else "fixed",
+        "engines": [],
+    }
 
 
 @pytest.mark.parametrize("remote", ["fixed", "routewise"])
