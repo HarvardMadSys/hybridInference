@@ -8,6 +8,17 @@ afterEach(() => {
 });
 
 describe('jsonOrThrow', () => {
+  it('says a refusal in the words of its message, as for a spent quota', async () => {
+    const response = new Response(
+      JSON.stringify({
+        detail: { error: 'Daily cost quota exceeded', message: 'You have used $1 of $1 today.' },
+      }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
+    );
+
+    await expect(jsonOrThrow(response)).rejects.toThrow('You have used $1 of $1 today.');
+  });
+
   it('carries where to sign in instead, when a refused password sign-in names it', async () => {
     const refusal = (body: unknown) =>
       jsonOrThrow(

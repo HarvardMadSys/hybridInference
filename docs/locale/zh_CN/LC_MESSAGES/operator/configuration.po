@@ -950,8 +950,10 @@ msgstr ""
 #: ../operator/configuration.md:318
 msgid ""
 "A Playground request's `api_logs` row has `\"playground\": true` in its "
-"metadata and no API key."
-msgstr "Playground 请求在 `api_logs` 中的行，其元数据带有 `\"playground\": true`，并且没有 API key。"
+"metadata and no API key. `log_rejected_requests` doesn't cover the "
+"Playground: a request refused for its quota or concurrency limit leaves "
+"no row."
+msgstr "Playground 请求在 `api_logs` 中的行，其元数据带有 `\"playground\": true`，并且没有 API key。`log_rejected_requests` 不涵盖 Playground：因额度或并发上限被拒绝的请求不会留下记录。"
 
 #: ../operator/configuration.md:299
 msgid "Settings stored in the database"

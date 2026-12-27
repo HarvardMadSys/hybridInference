@@ -149,6 +149,37 @@ async def test_a_free_account_learns_nothing_of_a_models_routes() -> None:
     assert pinned.status_code == 403
 
 
+async def test_a_free_accounts_trusted_headers_are_ignored() -> None:
+    """A route pin is an administrator's, and the probe marker an internal user's."""
+    deployment = _Deployment()
+    log_store = RecordingLogStore()
+    logger = CompletionsLogger(log_store=log_store)
+    async with _client(
+        deployment,
+        _user("free"),
+        runtime_settings=_settings("free"),
+        log_store=log_store,
+        completions_logger=logger,
+    ) as client:
+        response = await client.post(
+            "/internal/playground/chat",
+            json={"model": "open-model", **PATHS["/internal/playground/chat"]},
+            headers={"X-Route-Pin": "staging", "X-Probe": "synthetic"},
+        )
+    await logger.stop()
+
+    assert response.status_code == 200
+    assert (len(deployment.lan.roles), deployment.staging.roles) == (1, [])
+    (row,) = log_store.rows
+    assert "synthetic_probe" not in row["metadata"]
+
+
+async def test_a_stored_value_of_another_type_reads_as_the_default() -> None:
+    row = {"key": SETTING, "value": "free", "value_type": "int"}
+    settings = RuntimeSettings(AsyncMock(get_setting=AsyncMock(return_value=row)))
+    assert await settings.get_choice(SETTING) == "internal"
+
+
 async def test_the_mcp_proxy_stays_with_internal_users() -> None:
     app = FastAPI()
     app.include_router(playground_mcp.router)

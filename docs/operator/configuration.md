@@ -316,7 +316,8 @@ from its own address, for internal users only. To stop one account, suspend it
 or set its daily quota to 0; revoking its API keys doesn't close the Playground.
 
 A Playground request's `api_logs` row has `"playground": true` in its metadata
-and no API key.
+and no API key. `log_rejected_requests` doesn't cover the Playground: a request
+refused for its quota or concurrency limit leaves no row.
 
 ## Settings stored in the database
 

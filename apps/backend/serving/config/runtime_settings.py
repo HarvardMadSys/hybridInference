@@ -425,7 +425,10 @@ class RuntimeSettings:
     async def get_choice(self, key: str) -> str:
         """Return the setting value, or its default when the stored one is no choice of it."""
         entry = RUNTIME_SETTINGS_REGISTRY[key]
-        val = await self._get(key)
+        try:
+            val = await self._get(key)
+        except ValueError:  # A row stored under another type, which only a hand edit makes.
+            return entry["default"]
         return val if val in entry["choices"] else entry["default"]
 
     async def _get(self, key: str) -> Any:
