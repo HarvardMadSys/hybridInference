@@ -554,8 +554,8 @@ refused attempts:
 - Settings: any change that
   [needs confirming](configuration.md#confirming-a-security-relevant-change),
   such as to a secret, the model catalog, a provider's address, sign-in or
-  sign-up policy, client-address trust or alert routing; and changes to the
-  signup allowlist.
+  sign-up policy, client-address trust or alert routing; changes to the signup
+  allowlist; and making a [join code](join-codes.md).
 - An administrator's own sign-in: authenticator, recovery-code, single sign-on,
   email or mobile changes.
 - Any change that needs confirming, when the confirmation is refused: a wrong

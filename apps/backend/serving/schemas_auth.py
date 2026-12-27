@@ -276,6 +276,8 @@ class SignupRequest(BaseModel):
     accepted_tos: bool
     research_consent: bool = False
     turnstile_token: str | None = None
+    #: A code an administrator made for a group: the account needs no approval.
+    join_code: str | None = Field(default=None, max_length=64)
 
 
 class SignupResponse(BaseModel):

@@ -81,12 +81,21 @@ function askedNext(searchParams: Pick<URLSearchParams, 'get'> | null): string {
   return internalPathOr('', searchParams?.get('next'));
 }
 
+/**
+ * The join code a class's link carries, or ''. After the `#`, which a browser
+ * sends to no server, so the code stays out of access logs.
+ */
+function linkedJoinCode(): string {
+  return new URLSearchParams(window.location.hash.slice(1)).get('code')?.slice(0, 64) ?? '';
+}
+
 /** The account form's field for each sign-up request field the gateway may refuse. */
 const REFUSABLE_FIELDS: Partial<Record<string, keyof SignupFormData>> = {
   email: 'email',
   user_name: 'userName',
   password: 'password',
   use_case: 'useCase',
+  join_code: 'joinCode',
 };
 
 function SignupContent() {
@@ -121,6 +130,7 @@ function SignupContent() {
     register,
     handleSubmit,
     watch,
+    setValue,
     setError: setFieldError,
     formState: { errors },
   } = useForm<SignupFormData>({
@@ -143,6 +153,17 @@ function SignupContent() {
       accountFormRef.current?.querySelector<HTMLElement>('[data-auth="control"]')?.focus();
     }
   }, [step]);
+
+  useEffect(() => {
+    const fillIn = () => {
+      const code = linkedJoinCode();
+      if (code) setValue('joinCode', code);
+    };
+    fillIn();
+    // The link opened in a tab already on this page changes only the fragment.
+    window.addEventListener('hashchange', fillIn);
+    return () => window.removeEventListener('hashchange', fillIn);
+  }, [setValue]);
 
   // The verification link opens in a tab that knows nothing of this one, so
   // the destination is also kept for the page it opens.
@@ -180,6 +201,7 @@ function SignupContent() {
         accepted_tos: true,
         research_consent: researchConsent,
         turnstileToken: turnstileTokenRef.current ?? undefined,
+        join_code: data.joinCode || undefined,
       });
       finishSignup(result);
     } catch (err) {
@@ -282,6 +304,14 @@ function SignupContent() {
     >
       <SignupSteps current="form" onBack={() => setStep('consent')} />
       {features.phoneAuth && <AuthMethodSelector value={method} onChange={setMethod} />}
+      {features.phoneAuth && method === 'phone' && watch('joinCode') && (
+        <AuthNotice>
+          {t(
+            'auth.signup.join_code_email_only',
+            'Your join code works only when you sign up by email.',
+          )}
+        </AuthNotice>
+      )}
       {features.phoneAuth && method === 'phone' ? (
         <PhoneAuthForm
           purpose="signup"
@@ -382,6 +412,27 @@ function SignupContent() {
               autoComplete="new-password"
               disabled={!hydrated}
               {...register('confirmPassword')}
+            />
+          </AuthField>
+
+          <AuthField
+            id="joinCode"
+            label={t('auth.signup.join_code_label', 'Join code (optional)')}
+            hint={t(
+              'auth.signup.join_code_hint',
+              'If a class or workshop gave you one, your account needs no approval.',
+            )}
+            error={errors.joinCode?.message}
+          >
+            <input
+              id="joinCode"
+              className={errors.joinCode?.message ? skin.inputError : skin.input}
+              data-auth="control"
+              type="text"
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              {...register('joinCode')}
             />
           </AuthField>
 

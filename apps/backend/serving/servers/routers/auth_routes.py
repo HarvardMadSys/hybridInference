@@ -33,6 +33,7 @@ from serving.auth.browser_sessions import (
     session_cookie_repeated,
     session_live,
 )
+from serving.auth.join_codes import hash_join_code, join_code_takes_email
 from serving.auth.mail_links import hash_link_token, new_link_token
 from serving.auth.request_origin import require_console_origin
 from serving.auth.signup_policy import (
@@ -45,6 +46,7 @@ from serving.config.settings import is_admin_email
 from serving.exceptions import (
     WRONG_CREDENTIALS_DETAIL,
     AccountSuspendedError,
+    JoinCodeUnavailableError,
     SelfDeleteRefused,
     SsoSignInRequiredError,
 )
@@ -109,8 +111,13 @@ from serving.utils.login_rate_limit import (
     refusal_worth_recording,
 )
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
-from serving.utils.request_ip import get_client_ip_info
-from serving.utils.signup_rate_limit import check_and_record_signup
+from serving.utils.request_ip import ClientIpInfo, get_client_ip_info
+from serving.utils.signup_rate_limit import (
+    check_and_record_join_code_signup,
+    check_and_record_signup,
+    join_code_guesses_exhausted,
+    record_join_code_guess,
+)
 from serving.utils.turnstile import verify_turnstile_token
 
 # Every request here that changes anything must come from the console, the
@@ -127,6 +134,12 @@ _VERIFICATION_LINK_LIFETIME = timedelta(hours=24)
 
 #: The answer to a sign-up with an address that is taken, or listed in ``ADMIN_EMAILS``.
 _SIGNUP_CONFLICT = "Registration failed. Please try again."
+
+#: The answer to a sign-up with a join code no account can be made with, whatever the reason.
+_JOIN_CODE_REFUSED = (
+    "This join code does not work: it may be mistyped, expired or used up. Check it with "
+    "whoever gave it to you, or sign up without one."
+)
 
 #: The unique constraint on ``users.email``, created by the migrations.
 _USERS_EMAIL_KEY = "users_email_key"
@@ -266,6 +279,34 @@ async def start_user_session(
     return await login_response(op_store, user_row, access_token=access_token, role=user_role)
 
 
+async def _live_join_code(
+    op_store: Any, client: ClientIpInfo, raw: str | None
+) -> dict[str, Any] | None:
+    """The live join code a sign-up gave, or None when it gave none.
+
+    Only a code no row has counts as a guess. A class whose code ran out is
+    often behind one address, and must not be kept from the next code.
+
+    Raises:
+        HTTPException: 400 for a code no account can be made with now, 429
+            once the client has sent too many unknown ones.
+    """
+    if raw is None or not raw.strip():
+        return None
+    if await join_code_guesses_exhausted(client):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many wrong join codes. Please try again later.",
+            headers={"Retry-After": "3600"},
+        )
+    join_code = await op_store.get_join_code(hash_join_code(raw)) if op_store else None
+    if join_code is None:
+        await record_join_code_guess(client)
+    if join_code is None or join_code["status"] != "live":
+        raise HTTPException(status_code=400, detail=_JOIN_CODE_REFUSED)
+    return join_code
+
+
 @router.post("/signup", response_model=SignupResponse, status_code=201)
 async def signup(
     request: Request,
@@ -286,8 +327,15 @@ async def signup(
     is made another way (``docs/operator/deployment.md``), never with a
     password whoever reached this endpoint first chose.
 
+    A join code (``serving.auth.join_codes``) makes the account active whatever
+    its domain and gives it the code's user tag. It changes nothing else: the
+    address is still verified as the deployment asks, disposable domains are
+    still refused, and the role is the one every sign-up gets. A code that does
+    not work refuses the sign-up rather than sending it to approval.
+
     Per-IP signup rate limits are configurable via
-    settings.signup_rate_limit_per_hour and signup_rate_limit_per_day.
+    settings.signup_rate_limit_per_hour and signup_rate_limit_per_day; a
+    sign-up with a join code counts against the code instead.
 
     Refused with 503 until first-run setup has created the administrator:
     the first account must not go to whoever reaches this endpoint first.
@@ -304,7 +352,13 @@ async def signup(
     # Count only admitted attempts; refusals do not grow or extend a bucket.
     client_ip_info = get_client_ip_info(request)
     client_ip = client_ip_info.client_ip if client_ip_info.resolved else "unknown"
-    allowed, reason = await check_and_record_signup(client_ip_info)
+    join_code = await _live_join_code(op_store, client_ip_info, body.join_code)
+    if join_code is not None:
+        allowed, reason = await check_and_record_join_code_signup(
+            client_ip_info, join_code["id"], join_code["max_uses"]
+        )
+    else:
+        allowed, reason = await check_and_record_signup(client_ip_info)
     if not allowed:
         if reason == "unresolved":
             raise HTTPException(
@@ -346,6 +400,12 @@ async def signup(
     if is_email_domain_blocked(body.email):
         raise HTTPException(status_code=400, detail="This email domain is not allowed")
 
+    if join_code is not None and not join_code_takes_email(join_code["email_domain"], body.email):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This join code only takes addresses at {join_code['email_domain']}.",
+        )
+
     # Validate password strength
     is_valid, error_msg = password_utils.validate_password_strength(body.password)
     if not is_valid:
@@ -370,9 +430,14 @@ async def signup(
     # allowlist (replaces the legacy SIGNUP_REQUIRE_APPROVAL env var).
     # Empty allowlist = all signups auto-approve. Otherwise, only emails
     # whose domain is on the allowlist (exact or wildcard suffix) auto-
-    # approve; everyone else lands in pending_approval.
+    # approve; everyone else lands in pending_approval. An administrator
+    # approved whoever holds a join code when they made it.
     require_verification = await email_verification_required()
-    if await allowlist_is_empty(op_store) or await is_domain_allowed(body.email, op_store):
+    if (
+        join_code is not None
+        or await allowlist_is_empty(op_store)
+        or await is_domain_allowed(body.email, op_store)
+    ):
         initial_status = "active"
     else:
         initial_status = "pending_approval"
@@ -398,7 +463,11 @@ async def signup(
             status=initial_status,
             signup_reason=(body.use_case or "").strip() or None,
             signup_consent=signup_consent,
+            **({"join_code_id": join_code["id"]} if join_code is not None else {}),
         )
+    except JoinCodeUnavailableError as exc:
+        # Revoked, expired or used up by another sign-up after the lookup above.
+        raise HTTPException(status_code=400, detail=_JOIN_CODE_REFUSED) from exc
     except asyncpg.UniqueViolationError as exc:
         # Another sign-up took the address after the lookup above.
         if exc.constraint_name == _USERS_EMAIL_KEY:
@@ -441,6 +510,11 @@ async def signup(
             "requires_approval": require_approval,
             "use_case": body.use_case or None,
             "signup_consent": signup_consent,
+            **(
+                {"join_code": join_code["id"], "tag": join_code["tag"]}
+                if join_code is not None
+                else {}
+            ),
         },
     )
 
