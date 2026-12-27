@@ -665,6 +665,8 @@ def reconcile_trial(
     require_drain_evidence: bool = True,
     require_upstream_evidence: bool = True,
     require_probe_evidence: bool = True,
+    verify_db_counters: bool = True,
+    _expected_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Audit per-request delivery, upstream attempts, logs, charges, counters, and resource release.
 
@@ -917,12 +919,12 @@ def reconcile_trial(
 
         result = req["result"]
         status = req["status"]
-        if result != "dropped":
+        if result not in ("dropped", "late_cutoff"):
             routed_requests += 1
 
-        if result == "dropped":
+        if result in ("dropped", "late_cutoff"):
             if has_upstream or matches or observed_charges:
-                issues["dropped_request_activity"] += 1
+                issues[f"{result}_request_activity"] += 1
             continue
 
         if worker_attr is not None:
@@ -1390,27 +1392,35 @@ def reconcile_trial(
             if idle_workers:
                 worker_coverage["all_expected_active"] = None
 
+    if _expected_out is not None:
+        _expected_out["collapsed_counts"] = dict(expected_counts)
+        _expected_out["collapsed_amounts"] = dict(expected_amounts)
+        _expected_out["bucket_counts"] = dict(expected_bucket_counts)
+        _expected_out["bucket_amounts"] = dict(expected_bucket_amounts)
+        _expected_out["all_charges_have_day"] = all_charges_have_day
+
     # Compare account / key / project counter deltas.
     collapsed_deltas, neg_buckets = _counter_summary_by_kind(
         before_map, after_map, bucketed=bucketed
     )
-    if neg_buckets > 0:
-        issues["negative_counter_delta"] += neg_buckets
+    if verify_db_counters:
+        if neg_buckets > 0:
+            issues["negative_counter_delta"] += neg_buckets
 
-    if bucketed and all_charges_have_day and not issues["missing"]:
-        for bkey in before_map.keys() | after_map.keys() | expected_bucket_counts.keys():
-            n1, c1 = after_map.get(bkey, (0, 0))
-            n0, c0 = before_map.get(bkey, (0, 0))
-            if (n1 - n0, c1 - c0) != (
-                expected_bucket_counts[bkey],
-                expected_bucket_amounts[bkey],
-            ):
-                issues[bkey[0] + "_counter"] += 1
-    else:
-        for key in collapsed_deltas.keys() | expected_counts.keys():
-            dn, dc = collapsed_deltas.get(key, (0, 0))
-            if (dn, dc) != (expected_counts[key], expected_amounts[key]):
-                issues[key[0] + "_counter"] += 1
+        if bucketed and all_charges_have_day and not issues["missing"]:
+            for bkey in before_map.keys() | after_map.keys() | expected_bucket_counts.keys():
+                n1, c1 = after_map.get(bkey, (0, 0))
+                n0, c0 = before_map.get(bkey, (0, 0))
+                if (n1 - n0, c1 - c0) != (
+                    expected_bucket_counts[bkey],
+                    expected_bucket_amounts[bkey],
+                ):
+                    issues[bkey[0] + "_counter"] += 1
+        else:
+            for key in collapsed_deltas.keys() | expected_counts.keys():
+                dn, dc = collapsed_deltas.get(key, (0, 0))
+                if (dn, dc) != (expected_counts[key], expected_amounts[key]):
+                    issues[key[0] + "_counter"] += 1
 
     expected_micro_usd_total = sum(v for k, v in expected_amounts.items() if k[0] == "user")
     charged_micro_usd_total = sum(c for k, (_, c) in collapsed_deltas.items() if k[0] == "user")
@@ -1528,7 +1538,10 @@ def reconcile_trial(
         )
 
     expected_micro_usd = sum(expected_amounts.values()) // 4
-    charged_micro_usd = _delta_sum("user")
+    charged_micro_usd: int | None = _delta_sum("user") if verify_db_counters else None
+    key_delta_val: int | None = _delta_sum("key") if verify_db_counters else None
+    scope_daily_val: int | None = _delta_sum("scope", "d:") if verify_db_counters else None
+    scope_monthly_val: int | None = _delta_sum("scope", "m:") if verify_db_counters else None
 
     if issues:
         accounted: bool | None = False
@@ -1548,7 +1561,8 @@ def reconcile_trial(
         "phase_counts": dict(phase_counts),
         "upstream_attempts": upstream_attempts,
         "upstream_unique_requests": len(
-            {r["bench_id"] for r in norm_requests if r["result"] != "dropped"} & upstream_keys
+            {r["bench_id"] for r in norm_requests if r["result"] not in ("dropped", "late_cutoff")}
+            & upstream_keys
         )
         if upstream is not None
         else 0,
@@ -1559,9 +1573,9 @@ def reconcile_trial(
         "expected_micro_usd": expected_micro_usd,
         "logged_micro_usd": logged_micro_usd,
         "charged_micro_usd": charged_micro_usd,
-        "key_delta_micro_usd": _delta_sum("key"),
-        "scope_daily_delta_micro_usd": _delta_sum("scope", "d:"),
-        "scope_monthly_delta_micro_usd": _delta_sum("scope", "m:"),
+        "key_delta_micro_usd": key_delta_val,
+        "scope_daily_delta_micro_usd": scope_daily_val,
+        "scope_monthly_delta_micro_usd": scope_monthly_val,
         "reservations_after": reservations_after,
         "mock_active_after": mock_active_after,
         "upstream_http_acquired_after": upstream_http_acquired,
@@ -1569,4 +1583,779 @@ def reconcile_trial(
         "client_end_to_commit_ack_ms": distribution_ms(commit_lags_us),
         "per_worker_evidence": per_worker_evidence if worker_attr is not None else None,
         "worker_coverage": worker_coverage,
+    }
+
+
+def _slice_probe_samples(
+    samples: Mapping[str, Any] | None,
+    *,
+    allowed_cids: set[str],
+    allowed_rids: set[str],
+) -> dict[str, Any] | None:
+    """Slice merged probe samples to one traffic class while preserving worker attribution."""
+    if samples is None:
+        return None
+    writes_in = samples.get("writes")
+    charges_in = samples.get("charges")
+    id_map_in = samples.get("request_id_map")
+    busy_in = samples.get("busy")
+    cancelled_in = samples.get("cancelled")
+    wa_in = samples.get("worker_attribution")
+
+    writes_out = (
+        {str(k): v for k, v in writes_in.items() if str(k) in allowed_rids}
+        if isinstance(writes_in, Mapping)
+        else None
+    )
+    charges_out = (
+        {str(k): v for k, v in charges_in.items() if str(k) in allowed_cids}
+        if isinstance(charges_in, Mapping)
+        else None
+    )
+    id_map_out = (
+        {str(k): v for k, v in id_map_in.items() if str(k) in allowed_cids}
+        if isinstance(id_map_in, Mapping)
+        else None
+    )
+    busy_out = (
+        [str(b) for b in busy_in if str(b) in allowed_cids] if isinstance(busy_in, list) else []
+    )
+    cancelled_out = (
+        {str(k): v for k, v in cancelled_in.items() if str(k) in allowed_cids}
+        if isinstance(cancelled_in, Mapping)
+        else {}
+    )
+
+    wa_out: dict[str, Any] | None = None
+    if isinstance(wa_in, Mapping):
+        wa_out = {
+            "write_worker_by_rid": {
+                str(k): v
+                for k, v in (wa_in.get("write_worker_by_rid") or {}).items()
+                if str(k) in allowed_rids
+            },
+            "map_workers_by_cid": {
+                str(k): v
+                for k, v in (wa_in.get("map_workers_by_cid") or {}).items()
+                if str(k) in allowed_cids
+            },
+            "charge_workers_by_cid": {
+                str(k): v
+                for k, v in (wa_in.get("charge_workers_by_cid") or {}).items()
+                if str(k) in allowed_cids
+            },
+            "busy_workers_by_cid": {
+                str(k): v
+                for k, v in (wa_in.get("busy_workers_by_cid") or {}).items()
+                if str(k) in allowed_cids
+            },
+            "cancel_workers_by_cid": {
+                str(k): v
+                for k, v in (wa_in.get("cancel_workers_by_cid") or {}).items()
+                if str(k) in allowed_cids
+            },
+            "duplicate_worker_writes": [
+                str(r)
+                for r in (wa_in.get("duplicate_worker_writes") or ())
+                if str(r) in allowed_rids
+            ],
+            "duplicate_worker_cancels": [
+                str(c)
+                for c in (wa_in.get("duplicate_worker_cancels") or ())
+                if str(c) in allowed_cids
+            ],
+            "expected_worker_ids": list(wa_in.get("expected_worker_ids") or ()),
+        }
+
+    out: dict[str, Any] = {
+        "detail_enabled": samples.get("detail_enabled", True),
+        "skip_log": samples.get("skip_log", False),
+        "unattributed_charges": 0,
+        "busy": busy_out,
+        "cancelled": cancelled_out,
+        "per_worker": samples.get("per_worker") or {},
+    }
+    if writes_out is not None:
+        out["writes"] = writes_out
+    if charges_out is not None:
+        out["charges"] = charges_out
+    if id_map_out is not None:
+        out["request_id_map"] = id_map_out
+    if wa_out is not None:
+        out["worker_attribution"] = wa_out
+    return out
+
+
+def _filter_counters_for_owners(
+    counters_map: Mapping[tuple[str, ...], tuple[int, int]],
+    owners_subset: Sequence[tuple[str, int, str]],
+) -> dict[tuple[str, ...], tuple[int, int]]:
+    users = {u for u, _k, _p in owners_subset}
+    keys = {str(k) for _u, k, _p in owners_subset}
+    projs = {p for _u, _k, p in owners_subset}
+    out: dict[tuple[str, ...], tuple[int, int]] = {}
+    for k, v in counters_map.items():
+        kind, entity = k[0], k[1]
+        if (
+            (kind == "user" and entity in users)
+            or (kind == "key" and entity in keys)
+            or (
+                kind == "scope"
+                and (entity in projs or any(entity in (f"{p}d:", f"{p}m:") for p in projs))
+            )
+        ):
+            out[k] = v
+    return out
+
+
+def _audit_mixed_response_plans(
+    events: Sequence[Mapping[str, Any]] | None,
+    *,
+    expected_plan: str,
+    expected_stream: bool,
+    expected_ttft_ms: float | None = None,
+) -> tuple[Counter[str], dict[str, Any]]:
+    """Verify upstream attempt response_plan tag, stream mode, and actual TTFT separation."""
+    plan_issues: Counter[str] = Counter()
+    plan_counts: Counter[str] = Counter()
+    first_us_vals: list[int] = []
+    if events is None:
+        return plan_issues, {
+            "events": 0,
+            "plan_counts": {},
+            "upstream_ttft_ms": distribution_ms([]),
+        }
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        plan = str(ev.get("response_plan") or "")
+        plan_counts[plan or "<none>"] += 1
+        if plan != expected_plan:
+            plan_issues["response_plan_mismatch"] += 1
+        if isinstance(ev.get("stream"), bool) and ev["stream"] != expected_stream:
+            plan_issues["response_stream_mode_mismatch"] += 1
+        target_ttft = ev.get("target_ttft_ms")
+        if (
+            expected_ttft_ms is not None
+            and isinstance(target_ttft, (int, float))
+            and not isinstance(target_ttft, bool)
+            and abs(float(target_ttft) - float(expected_ttft_ms)) > 0.5
+        ):
+            plan_issues["response_plan_ttft_mismatch"] += 1
+        fc = _int_or_none(ev.get("first_content_us"))
+        if fc is not None and fc >= 0:
+            first_us_vals.append(fc)
+    return plan_issues, {
+        "events": len(events),
+        "plan_counts": dict(plan_counts),
+        "upstream_ttft_ms": distribution_ms(first_us_vals),
+    }
+
+
+def reconcile_mixed_trial(
+    *,
+    long_requests: Sequence[Mapping[str, Any]] | None,
+    short_requests: Sequence[Mapping[str, Any]] | None,
+    logs: Sequence[Mapping[str, Any]] | None,
+    samples: Mapping[str, Any] | None,
+    owners: Sequence[tuple[str, int, str]] | None,
+    before_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
+    after_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
+    long_contract: UsageContract,
+    short_contract: UsageContract,
+    long_prefix: str,
+    short_prefixes: Sequence[str],
+    request_probe: str | None = "detail",
+    upstream: Sequence[Mapping[str, Any]] | None = None,
+    drain_state: Mapping[str, Any] | None = None,
+    long_target_ttft_ms: float | None = None,
+    short_target_ttft_ms: float | None = None,
+    require_drain_evidence: bool = True,
+    require_upstream_evidence: bool = True,
+    require_probe_evidence: bool = True,
+    require_response_plans: bool = True,
+) -> dict[str, Any]:
+    """Reconcile long streams, short requests, and their combined DB/drain state independently."""
+    combined_issues: Counter[str] = Counter()
+    combined_missing: list[str] = []
+
+    norm_long = [_normalize_request_row(r) for r in (long_requests or ())]
+    norm_short = [_normalize_request_row(r) for r in (short_requests or ())]
+    long_ids = {r["bench_id"] for r in norm_long if r["bench_id"]}
+    short_ids = {r["bench_id"] for r in norm_short if r["bench_id"]}
+    overlap_ids = long_ids & short_ids
+    if overlap_ids:
+        combined_issues["cross_class_bench_id_collision"] += len(overlap_ids)
+
+    def _is_long_id(cid: str) -> bool:
+        return cid.startswith(long_prefix) or cid in long_ids
+
+    def _is_short_id(cid: str) -> bool:
+        return any(cid.startswith(p) for p in short_prefixes) or cid in short_ids
+
+    # Global server request_id uniqueness check BEFORE slicing into long vs short (Finding #9).
+    raw_logs = list(logs or ()) if logs is not None else None
+    long_logs: list[Mapping[str, Any]] | None = [] if raw_logs is not None else None
+    short_logs: list[Mapping[str, Any]] | None = [] if raw_logs is not None else None
+    orphan_logs = 0
+    long_rids: set[str] = set()
+    short_rids: set[str] = set()
+    seen_global_server_rids: set[str] = set()
+    if raw_logs is not None:
+        assert long_logs is not None and short_logs is not None
+        for row in raw_logs:
+            cid = str(row.get("client") or "")
+            rid = str(row.get("request_id") or "")
+            if require_probe_evidence and rid:
+                if rid in seen_global_server_rids:
+                    combined_issues["duplicate_server_request_id"] += 1
+                else:
+                    seen_global_server_rids.add(rid)
+            in_l, in_s = _is_long_id(cid), _is_short_id(cid)
+            if in_l and not in_s:
+                long_logs.append(row)
+                if rid:
+                    long_rids.add(rid)
+            elif in_s and not in_l:
+                short_logs.append(row)
+                if rid:
+                    short_rids.add(rid)
+            else:
+                orphan_logs += 1
+        if orphan_logs > 0:
+            combined_issues["unassigned_log_row"] += orphan_logs
+
+    long_upstream: list[Mapping[str, Any]] | None = [] if upstream is not None else None
+    short_upstream: list[Mapping[str, Any]] | None = [] if upstream is not None else None
+    orphan_upstream = 0
+    if upstream is not None:
+        assert long_upstream is not None and short_upstream is not None
+        for ev in upstream:
+            if not isinstance(ev, Mapping):
+                combined_issues["invalid_upstream_attempt"] += 1
+                continue
+            cid = str(ev.get("bench_id") or "")
+            in_l, in_s = _is_long_id(cid), _is_short_id(cid)
+            if in_l and not in_s:
+                long_upstream.append(ev)
+            elif in_s and not in_l:
+                short_upstream.append(ev)
+            else:
+                orphan_upstream += 1
+        if orphan_upstream > 0:
+            combined_issues["unassigned_upstream_attempt"] += orphan_upstream
+
+    # Check orphan probe writes/charges/request_id_map entries across the full merged samples.
+    sample_map = dict(samples or {}) if samples is not None else None
+    if sample_map is not None:
+        unattr = _int_or_none(sample_map.get("unattributed_charges")) or 0
+        if unattr > 0:
+            combined_issues["unattributed_charge"] += unattr
+        id_map_raw = sample_map.get("request_id_map")
+        if isinstance(id_map_raw, Mapping):
+            for cid, rids in id_map_raw.items():
+                cid_s = str(cid)
+                if isinstance(rids, list):
+                    if _is_long_id(cid_s):
+                        long_rids.update(str(r) for r in rids)
+                    elif _is_short_id(cid_s):
+                        short_rids.update(str(r) for r in rids)
+                    elif rids:
+                        combined_issues["unassigned_request_id_map"] += len(rids)
+        cross_rids = long_rids & short_rids
+        if cross_rids:
+            combined_issues["cross_class_server_request_id_collision"] += len(cross_rids)
+        writes_raw = sample_map.get("writes")
+        if isinstance(writes_raw, Mapping) and require_probe_evidence and request_probe == "detail":
+            known_rids = long_rids | short_rids
+            for rid in writes_raw:
+                if str(rid) not in known_rids:
+                    combined_issues["unexpected_probe_write"] += 1
+        charges_raw = sample_map.get("charges")
+        if isinstance(charges_raw, Mapping) and request_probe not in ("light", None):
+            for cid, chs in charges_raw.items():
+                cid_s = str(cid)
+                if not (_is_long_id(cid_s) or _is_short_id(cid_s)):
+                    cnt = len(chs) if isinstance(chs, (list, tuple)) else 1
+                    if cnt > 0:
+                        combined_issues["unexpected_probe_charge"] += cnt
+
+    long_samples = _slice_probe_samples(
+        sample_map,
+        allowed_cids={
+            *long_ids,
+            *(
+                str(c)
+                for c in (
+                    *(sample_map.get("charges") or {}),
+                    *(sample_map.get("request_id_map") or {}),
+                    *(sample_map.get("cancelled") or {}),
+                )
+                if _is_long_id(str(c))
+            ),
+        }
+        if sample_map is not None
+        else set(),
+        allowed_rids=long_rids,
+    )
+    short_samples = _slice_probe_samples(
+        sample_map,
+        allowed_cids={
+            *short_ids,
+            *(
+                str(c)
+                for c in (
+                    *(sample_map.get("charges") or {}),
+                    *(sample_map.get("request_id_map") or {}),
+                    *(sample_map.get("cancelled") or {}),
+                )
+                if _is_short_id(str(c))
+            ),
+        }
+        if sample_map is not None
+        else set(),
+        allowed_rids=short_rids,
+    )
+
+    # Determine whether long & short account/project entities are strictly disjoint.
+    owner_list = list(owners or ())
+    long_owner_idxs = {r["account"] for r in norm_long if 0 <= r["account"] < len(owner_list)}
+    short_owner_idxs = {r["account"] for r in norm_short if 0 <= r["account"] < len(owner_list)}
+    long_owners_used = [owner_list[i] for i in sorted(long_owner_idxs)]
+    short_owners_used = [owner_list[i] for i in sorted(short_owner_idxs)]
+    long_entities = (
+        {u for u, _, _ in long_owners_used}
+        | {str(k) for _, k, _ in long_owners_used}
+        | {p for _, _, p in long_owners_used}
+    )
+    short_entities = (
+        {u for u, _, _ in short_owners_used}
+        | {str(k) for _, k, _ in short_owners_used}
+        | {p for _, _, p in short_owners_used}
+    )
+    counters_disjoint = (
+        before_counters is not None
+        and after_counters is not None
+        and not (long_entities & short_entities)
+    )
+
+    long_exp_out: dict[str, Any] = {}
+    short_exp_out: dict[str, Any] = {}
+
+    long_audit = reconcile_trial(
+        requests=long_requests,
+        logs=long_logs,
+        samples=long_samples,
+        owners=owners,
+        before_counters=_filter_counters_for_owners(before_counters, long_owners_used)
+        if counters_disjoint and before_counters is not None
+        else before_counters,
+        after_counters=_filter_counters_for_owners(after_counters, long_owners_used)
+        if counters_disjoint and after_counters is not None
+        else after_counters,
+        contract=long_contract,
+        request_probe=request_probe,
+        upstream=long_upstream,
+        drain_state=None,
+        require_drain_evidence=False,
+        require_upstream_evidence=require_upstream_evidence and bool(norm_long),
+        require_probe_evidence=require_probe_evidence,
+        verify_db_counters=counters_disjoint,
+        _expected_out=long_exp_out,
+    )
+    short_audit = reconcile_trial(
+        requests=short_requests,
+        logs=short_logs,
+        samples=short_samples,
+        owners=owners,
+        before_counters=_filter_counters_for_owners(before_counters, short_owners_used)
+        if counters_disjoint and before_counters is not None
+        else before_counters,
+        after_counters=_filter_counters_for_owners(after_counters, short_owners_used)
+        if counters_disjoint and after_counters is not None
+        else after_counters,
+        contract=short_contract,
+        request_probe=request_probe,
+        upstream=short_upstream,
+        drain_state=None,
+        require_drain_evidence=False,
+        require_upstream_evidence=require_upstream_evidence and bool(norm_short),
+        require_probe_evidence=require_probe_evidence,
+        verify_db_counters=counters_disjoint,
+        _expected_out=short_exp_out,
+    )
+
+    # Response plan isolation audit on each class's upstream attempt events.
+    long_plan_issues, long_plan_stats = _audit_mixed_response_plans(
+        long_upstream,
+        expected_plan="long",
+        expected_stream=True,
+        expected_ttft_ms=long_target_ttft_ms,
+    )
+    short_plan_issues, short_plan_stats = _audit_mixed_response_plans(
+        short_upstream,
+        expected_plan="short",
+        expected_stream=short_contract.frames > 0,
+        expected_ttft_ms=short_target_ttft_ms,
+    )
+    if require_response_plans:
+        for k, v in long_plan_issues.items():
+            long_audit["issues"][k] = int(long_audit["issues"].get(k, 0)) + v
+        for k, v in short_plan_issues.items():
+            short_audit["issues"][k] = int(short_audit["issues"].get(k, 0)) + v
+        # When both sides are active with clearly distinct configured TTFTs (>= 50ms apart),
+        # detect actual upstream latency cross-contamination from measured medians!
+        if (
+            long_target_ttft_ms is not None
+            and short_target_ttft_ms is not None
+            and abs(long_target_ttft_ms - short_target_ttft_ms) >= 50.0
+            and long_plan_stats["upstream_ttft_ms"]["p50"] is not None
+            and short_plan_stats["upstream_ttft_ms"]["p50"] is not None
+        ):
+            l_p50 = float(long_plan_stats["upstream_ttft_ms"]["p50"])
+            s_p50 = float(short_plan_stats["upstream_ttft_ms"]["p50"])
+            midpoint = (long_target_ttft_ms + short_target_ttft_ms) / 2.0
+            if long_target_ttft_ms > short_target_ttft_ms:
+                if l_p50 < midpoint:
+                    long_audit["issues"]["ttft_plan_cross_contamination"] = 1
+                if s_p50 > midpoint:
+                    short_audit["issues"]["ttft_plan_cross_contamination"] = 1
+            else:
+                if l_p50 > midpoint:
+                    long_audit["issues"]["ttft_plan_cross_contamination"] = 1
+                if s_p50 < midpoint:
+                    short_audit["issues"]["ttft_plan_cross_contamination"] = 1
+
+    if long_audit["issues"]:
+        long_audit["accounted"] = False
+    if short_audit["issues"]:
+        short_audit["accounted"] = False
+    long_audit["active_side"] = bool(norm_long)
+    short_audit["active_side"] = bool(norm_short)
+    long_audit["response_plan"] = long_plan_stats
+    short_audit["response_plan"] = short_plan_stats
+
+    # Combined exact DB counter delta verification across ALL accounts/keys/projects.
+    before_map = dict(before_counters or {})
+    after_map = dict(after_counters or {})
+    if before_counters is None or after_counters is None:
+        combined_missing.append("missing_account_counters")
+    else:
+        bucketed = _is_bucketed_counters(before_map, after_map)
+        collapsed_deltas, neg_buckets = _counter_summary_by_kind(
+            before_map, after_map, bucketed=bucketed
+        )
+        if neg_buckets > 0:
+            combined_issues["negative_counter_delta"] += neg_buckets
+
+        comb_counts: Counter[tuple[str, str]] = Counter(long_exp_out.get("collapsed_counts") or {})
+        comb_counts.update(short_exp_out.get("collapsed_counts") or {})
+        comb_amounts: Counter[tuple[str, str]] = Counter(
+            long_exp_out.get("collapsed_amounts") or {}
+        )
+        comb_amounts.update(short_exp_out.get("collapsed_amounts") or {})
+
+        comb_b_counts: Counter[tuple[str, str, str]] = Counter(
+            long_exp_out.get("bucket_counts") or {}
+        )
+        comb_b_counts.update(short_exp_out.get("bucket_counts") or {})
+        comb_b_amounts: Counter[tuple[str, str, str]] = Counter(
+            long_exp_out.get("bucket_amounts") or {}
+        )
+        comb_b_amounts.update(short_exp_out.get("bucket_amounts") or {})
+
+        all_have_day = bool(long_exp_out.get("all_charges_have_day", True)) and bool(
+            short_exp_out.get("all_charges_have_day", True)
+        )
+        if (
+            bucketed
+            and all_have_day
+            and not long_audit["issues"].get("missing")
+            and not short_audit["issues"].get("missing")
+        ):
+            for bkey in before_map.keys() | after_map.keys() | comb_b_counts.keys():
+                n1, c1 = after_map.get(bkey, (0, 0))
+                n0, c0 = before_map.get(bkey, (0, 0))
+                if (n1 - n0, c1 - c0) != (comb_b_counts[bkey], comb_b_amounts[bkey]):
+                    combined_issues[bkey[0] + "_counter"] += 1
+        else:
+            for ckey in collapsed_deltas.keys() | comb_counts.keys():
+                dn, dc = collapsed_deltas.get(ckey, (0, 0))
+                if (dn, dc) != (comb_counts[ckey], comb_amounts[ckey]):
+                    combined_issues[ckey[0] + "_counter"] += 1
+
+        def _comb_delta_sum(kind: str, suffix: str | None = None) -> int:
+            return sum(
+                dc
+                for (k, entity), (_, dc) in collapsed_deltas.items()
+                if k == kind and (suffix is None or entity.endswith(suffix))
+            )
+
+        charged_micro_usd = _comb_delta_sum("user")
+        key_delta_micro_usd = _comb_delta_sum("key")
+        scope_daily_delta = _comb_delta_sum("scope", "d:")
+        scope_monthly_delta = _comb_delta_sum("scope", "m:")
+    if before_counters is None or after_counters is None:
+        charged_micro_usd = 0
+        key_delta_micro_usd = 0
+        scope_daily_delta = 0
+        scope_monthly_delta = 0
+
+    expected_micro_usd = int(long_audit["expected_micro_usd"]) + int(
+        short_audit["expected_micro_usd"]
+    )
+    logged_micro_usd = sum(int(log.get("amount") or 0) for log in (raw_logs or ()))
+    total_upstream_attempts = int(long_audit["upstream_attempts"]) + int(
+        short_audit["upstream_attempts"]
+    )
+
+    # Full post-drain resource & queue/ledger verification (reusing exact strict contract).
+    reservations_after: int | None = None
+    mock_active_after: int | None = None
+    upstream_http_acquired: int | None = None
+    request_pool_in_use: int | None = None
+    if require_drain_evidence:
+        if drain_state is None:
+            combined_missing.append("missing_drain_state")
+        else:
+            for field_name, missing_tag in (
+                ("reservations_after", "missing_reservations_count"),
+                ("progress_reserved", "missing_progress_reserved"),
+                ("mock_active_streams", "missing_mock_active_streams"),
+                ("upstream_http_acquired", "missing_upstream_http_acquired"),
+                ("request_pool_in_use", "missing_request_pool_in_use"),
+            ):
+                if _int_or_none(drain_state.get(field_name)) is None:
+                    combined_missing.append(missing_tag)
+            if not isinstance(drain_state.get("ledgers"), list):
+                combined_missing.append("missing_ledger_handoff_state")
+            if request_probe != "no-log":
+                if _bool_or_none(drain_state.get("logs_finished")) is None:
+                    combined_missing.append("missing_logs_finished_state")
+                lq = drain_state.get("log_queue")
+                if not isinstance(lq, Mapping):
+                    combined_missing.append("missing_log_queue_state")
+                else:
+                    for fname in _REQUIRED_LOG_QUEUE_FIELDS:
+                        if _int_or_none(lq.get(fname)) is None:
+                            combined_missing.append(f"missing_log_queue_{fname}")
+
+    if drain_state is not None:
+        reservations_after = _int_or_none(drain_state.get("reservations_after"))
+        if reservations_after is not None and reservations_after != 0:
+            combined_issues["unsettled_reservations"] += reservations_after
+        prog_res = _int_or_none(drain_state.get("progress_reserved"))
+        if prog_res is not None and prog_res != 0:
+            combined_issues["unsettled_in_memory_reservations"] += prog_res
+        mock_active_after = _int_or_none(drain_state.get("mock_active_streams"))
+        if mock_active_after is not None and mock_active_after != 0:
+            combined_issues["leaked_upstream_streams"] += mock_active_after
+        mock_total_reqs = _int_or_none(drain_state.get("mock_total_requests"))
+        if require_upstream_evidence and upstream is not None:
+            if mock_total_reqs is None:
+                combined_missing.append("missing_mock_total_requests")
+            elif mock_total_reqs != total_upstream_attempts:
+                combined_issues["mock_request_count_mismatch"] += abs(
+                    mock_total_reqs - total_upstream_attempts
+                )
+        upstream_http_acquired = _int_or_none(drain_state.get("upstream_http_acquired"))
+        if upstream_http_acquired is not None and upstream_http_acquired != 0:
+            combined_issues["leaked_upstream_http_connections"] += upstream_http_acquired
+        request_pool_in_use = _int_or_none(drain_state.get("request_pool_in_use"))
+        if request_pool_in_use is not None and request_pool_in_use != 0:
+            combined_issues["leaked_db_pool_connections"] += request_pool_in_use
+        for drop_k in ("mock_dropped_timings", "mock_dropped_events"):
+            dv = _int_or_none(drain_state.get(drop_k))
+            if dv is not None and dv > 0:
+                combined_issues["mock_dropped_events"] += dv
+        if drain_state.get("backend_drain_timed_out"):
+            combined_issues["drain_timeout"] += 1
+        if drain_state.get("logs_finished") is False and request_probe != "no-log":
+            combined_issues["unflushed_logs"] += 1
+        # Merge per-worker evidence first so missing_active_ledger knows which workers billed!
+        active_billing_workers: set[str] = set()
+        for pwe_src in (
+            long_audit.get("per_worker_evidence"),
+            short_audit.get("per_worker_evidence"),
+        ):
+            if isinstance(pwe_src, Mapping):
+                for wid, ev in pwe_src.items():
+                    if isinstance(ev, Mapping) and int(ev.get("charges") or 0) > 0:
+                        active_billing_workers.add(str(wid))
+        wa_map = (
+            sample_map.get("worker_attribution")
+            if isinstance(sample_map, Mapping)
+            and isinstance(sample_map.get("worker_attribution"), Mapping)
+            else {}
+        )
+        for wlist in (wa_map.get("charge_workers_by_cid") or {}).values():
+            for w_name in wlist or ():
+                active_billing_workers.add(str(w_name))
+        charges_present = bool(
+            isinstance(sample_map, Mapping)
+            and isinstance(sample_map.get("charges"), Mapping)
+            and any(bool(v) for v in sample_map["charges"].values())
+        )
+        ledgers_by_w = drain_state.get("ledgers_by_worker")
+        if isinstance(ledgers_by_w, Mapping) and ledgers_by_w:
+            for wid, w_ledgers in ledgers_by_w.items():
+                if not isinstance(w_ledgers, list):
+                    combined_missing.append(f"missing_worker_ledger_state:{wid}")
+                    continue
+                if not w_ledgers and wid in active_billing_workers:
+                    combined_issues["missing_active_ledger"] += 1
+                for ledger in w_ledgers:
+                    if not (
+                        isinstance(ledger, Mapping)
+                        and ledger.get("confirmed") is True
+                        and ledger.get("finished") is True
+                    ):
+                        combined_issues["unconfirmed_ledger"] += 1
+            if (
+                not any(bool(wl) for wl in ledgers_by_w.values() if isinstance(wl, list))
+                and not active_billing_workers
+                and (expected_micro_usd > 0 or charged_micro_usd > 0 or charges_present)
+            ):
+                combined_issues["missing_active_ledger"] += 1
+        elif isinstance(drain_state.get("ledgers"), list):
+            if not drain_state["ledgers"] and (
+                expected_micro_usd > 0 or charged_micro_usd > 0 or charges_present
+            ):
+                combined_issues["missing_active_ledger"] += 1
+            for ledger in drain_state["ledgers"]:
+                if not (
+                    isinstance(ledger, Mapping)
+                    and ledger.get("confirmed") is True
+                    and ledger.get("finished") is True
+                ):
+                    combined_issues["unconfirmed_ledger"] += 1
+        lq = drain_state.get("log_queue")
+        if isinstance(lq, Mapping) and request_probe != "no-log":
+            win_drop = _int_or_none(lq.get("dropped_window"))
+            post_drop = _int_or_none(lq.get("post_drain_dropped_window"))
+            if (win_drop is not None and win_drop > 0) or (post_drop is not None and post_drop > 0):
+                combined_issues["log_queue_dropped"] += max(win_drop or 0, post_drop or 0)
+            win_fail = _int_or_none(lq.get("failed_window"))
+            post_fail = _int_or_none(lq.get("post_drain_failed_window"))
+            if (win_fail is not None and win_fail > 0) or (post_fail is not None and post_fail > 0):
+                combined_issues["log_queue_failed"] += max(win_fail or 0, post_fail or 0)
+            qsize = _int_or_none(lq.get("qsize"))
+            if qsize is not None and qsize > 0:
+                combined_issues["unflushed_logs"] += qsize
+
+    # Merge per-worker evidence across long and short while preserving None under light/no-log probe (Finding #10).
+    combined_pwe: dict[str, dict[str, Any]] | None = None
+    combined_wcov: dict[str, Any] | None = None
+    l_pwe = long_audit.get("per_worker_evidence")
+    s_pwe = short_audit.get("per_worker_evidence")
+    if isinstance(l_pwe, Mapping) or isinstance(s_pwe, Mapping):
+        combined_pwe = {}
+        all_wids = sorted({*(l_pwe or {}), *(s_pwe or {})})
+        for wid in all_wids:
+            le = (l_pwe or {}).get(wid) or {}
+            se = (s_pwe or {}).get(wid) or {}
+            l_handled = le.get("handled_requests")
+            s_handled = se.get("handled_requests")
+            if (
+                request_probe in ("light", None)
+                or ("handled_requests" in le and l_handled is None)
+                or ("handled_requests" in se and s_handled is None)
+            ):
+                handled_val: int | None = None
+            else:
+                handled_val = int(l_handled or 0) + int(s_handled or 0)
+            combined_pwe[wid] = {
+                "worker_id": wid,
+                "pid": le.get("pid") or se.get("pid"),
+                "planned_requests": int(le.get("planned_requests") or 0)
+                + int(se.get("planned_requests") or 0),
+                "handled_requests": handled_val,
+                "mapped_requests": int(le.get("mapped_requests") or 0)
+                + int(se.get("mapped_requests") or 0),
+                "writes": int(le.get("writes") or 0) + int(se.get("writes") or 0),
+                "charges": int(le.get("charges") or 0) + int(se.get("charges") or 0),
+                "cancellations": int(le.get("cancellations") or 0)
+                + int(se.get("cancellations") or 0),
+                "busy": int(le.get("busy") or 0) + int(se.get("busy") or 0),
+                "mismatches": int(le.get("mismatches") or 0) + int(se.get("mismatches") or 0),
+            }
+        exp_wids = list(
+            ((sample_map or {}).get("worker_attribution") or {}).get("expected_worker_ids")
+            or all_wids
+        )
+        active_ws = sorted(
+            wid
+            for wid, ev in combined_pwe.items()
+            if (
+                int(ev["handled_requests"] or 0)
+                + ev["mapped_requests"]
+                + ev["writes"]
+                + ev["charges"]
+                + ev["cancellations"]
+                + ev["busy"]
+            )
+            > 0
+        )
+        idle_ws = [wid for wid in exp_wids if wid not in active_ws]
+        combined_wcov = {
+            "expected_workers": exp_wids,
+            "active_workers": active_ws,
+            "idle_workers": [] if request_probe in ("light", None) else idle_ws,
+            "unknown_workers": idle_ws if request_probe in ("light", None) else [],
+            "all_expected_active": (
+                None
+                if request_probe in ("light", None) and idle_ws
+                else (bool(exp_wids) and all(wid in active_ws for wid in exp_wids))
+            ),
+        }
+
+    # Fold class issues and missing evidence into overall status.
+    merged_issues: dict[str, int] = dict(combined_issues)
+    for k, v in (long_audit.get("issues") or {}).items():
+        merged_issues[f"long:{k}"] = int(merged_issues.get(f"long:{k}", 0)) + int(v)
+    for k, v in (short_audit.get("issues") or {}).items():
+        merged_issues[f"short:{k}"] = int(merged_issues.get(f"short:{k}", 0)) + int(v)
+
+    merged_missing = list(
+        dict.fromkeys(
+            [
+                *combined_missing,
+                *(f"long:{m}" for m in (long_audit.get("missing_evidence") or ())),
+                *(f"short:{m}" for m in (short_audit.get("missing_evidence") or ())),
+            ]
+        )
+    )
+
+    if merged_issues or long_audit["accounted"] is False or short_audit["accounted"] is False:
+        overall_accounted: bool | None = False
+    elif merged_missing or long_audit["accounted"] is None or short_audit["accounted"] is None:
+        overall_accounted = None
+    else:
+        overall_accounted = True
+
+    return {
+        "accounted": overall_accounted,
+        "counters_disjoint": counters_disjoint,
+        "missing_evidence": merged_missing,
+        "issues": merged_issues,
+        "rows": len(raw_logs or ()),
+        "expected_logs": int(long_audit["expected_logs"]) + int(short_audit["expected_logs"]),
+        "client_requests": int(long_audit["client_requests"]) + int(short_audit["client_requests"]),
+        "client_ok": int(long_audit["client_ok"]) + int(short_audit["client_ok"]),
+        "upstream_attempts": total_upstream_attempts,
+        "expected_micro_usd": expected_micro_usd,
+        "logged_micro_usd": logged_micro_usd,
+        "charged_micro_usd": charged_micro_usd,
+        "key_delta_micro_usd": key_delta_micro_usd,
+        "scope_daily_delta_micro_usd": scope_daily_delta,
+        "scope_monthly_delta_micro_usd": scope_monthly_delta,
+        "reservations_after": reservations_after,
+        "mock_active_after": mock_active_after,
+        "upstream_http_acquired_after": upstream_http_acquired,
+        "request_pool_in_use_after": request_pool_in_use,
+        "per_worker_evidence": combined_pwe,
+        "worker_coverage": combined_wcov,
+        "long": long_audit,
+        "short": short_audit,
+        "combined_issues": dict(combined_issues),
     }

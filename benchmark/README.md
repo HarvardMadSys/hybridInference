@@ -28,6 +28,10 @@ make bench ARGS="--suite smoke --output $out"
 out=$(mktemp -d)/throughput-smoke
 make bench ARGS="--suite throughput-smoke --output $out"
 
+# Two-worker mixed (long streams + short open-loop) smoke with same-config single-side controls
+out=$(mktemp -d)/mixed-smoke
+make bench ARGS="--suite mixed-smoke --output $out"
+
 # Compare two versioned report directories (rejects mismatched configs by default)
 uv run python -m benchmark.compare "$out_base" "$out_candidate"
 ```
@@ -160,6 +164,69 @@ uv run python -m benchmark.common.contention --workers 2 --accounting shared --o
   `enforcement_scope="process_local"` rather than claimed as global caps.
   Mid-stream disconnect checks verify that the same account can re-acquire a
   slot on the exact same worker PID after cancellation.
+
+### Mixed workload (`--scenario mixed` / `--suite mixed-smoke`)
+
+Run long-running closed-loop SSE streams and open-loop short requests under a
+single Go coordinator (`gateway_bench_engine mixed`), one monotonic clock
+`[T0, T1)`, independent HTTP connection pools, independent account slices, and
+independent Mock response plans (`[plan:long][ttft_ms:...]` vs
+`[plan:short][ttft_ms:...]`):
+
+```sh
+# Dry-run plan for mixed-smoke (W=2 ports, shared accounting, auto single-side controls)
+make bench ARGS="--suite mixed-smoke --plan-only"
+
+# Bidirectional sweep with automatic same-config (C,0) and (0,R) single-side controls
+# (default long stream is 400 frames x 25 ms + 200 ms ~= 10.2 s, so ramp + duration > 10.2 s)
+out=$(mktemp -d)/mixed-sweep
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --streams 4,8 --rates 0,10,25 --sweep-direction bidirectional --long-ttft-ms 200 --short-ttft-ms 10 --ramp-sec 6 --duration-sec 15 --accounting shared --db private-tmpfs --output $out"
+
+# Smooth vs synchronized burst completion comparison (same total workload parameters)
+out=$(mktemp -d)/mixed-burst
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --mixed-mode burst-compare --streams 8 --rates 20 --ramp-sec 6 --duration-sec 15 --output $out"
+
+# Segmented recovery (low -> overload -> recovery reported per stage without diluting peaks)
+out=$(mktemp -d)/mixed-recovery
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --mixed-mode recovery --streams 4 --ramp-sec 6 --short-stages low:10:6,overload:60:6,recovery:10:6 --output $out"
+```
+
+- **Independent scheduling & response plans**: Long streams and short requests
+  carry disjoint `bench_id` prefixes (`<prefix>-L-...` vs `<prefix>-S-...`),
+  independent connection pools, and explicit per-request Mock plan tags so long
+  TTFT (e.g., 200 ms) and short latency (e.g., 10 ms) coexist on the same Mock
+  and gateway model without cross-contamination. Direct mixed calibration
+  automatically uses a window long enough for replacement long streams to start
+  inside `[T0, T1)` so paired TTFT is actually measured without relaxing gates.
+- **Single coordinator & post-drain catch-up**: Only the coordinator resets Mock
+  once before ramp and reads `/__mock__/events?after=<cursor>` incrementally.
+  After cluster drain, the orchestrator catches up late-arriving Mock events
+  (deduplicating by `seq`) and propagates `dropped_events` high-water marks.
+  Any drain timeout invalidates the trial and stops subsequent trials rather
+  than reusing an undrained cluster.
+- **Account contention modes**: Choose `--account-contention disjoint` (default,
+  distinct users/projects/keys; incompatible with `--single-project`),
+  `same-project` (distinct API keys sharing one project and its owner `user_id`
+  under the current single-owner project schema; requires `--accounts >= 2`),
+  or `same-account` (single shared user/project/key). Seeded DB owners are
+  verified at runtime and recorded in `manifest.json`. Policy rejections
+  (`401`/`429`), resource errors (`503`/5xx/timeouts), and client drops are
+  evaluated separately.
+- **Silence, T1 cutoff & missed-dispatch guards**: Active stream silence is
+  sampled live and intersected with `[T0, T1)` so stalled streams cannot
+  disappear from ITL; short open-loop scheduling stops dispatching at `T1`
+  (flagging `late_cutoff` / `late_writes`), checks `scheduled == expected_scheduled`
+  and `schedule_miss_count == 0`, and rebases `rss` and `probe` timelines onto
+  Go's exact `T0 = 0.0s` anchor.
+- **Reconciliation & Section 6.2 capacity table**: `reconcile_mixed_trial`
+  audits long streams, short requests, and combined DB counter deltas + resource
+  release independently and together (marking non-disjoint per-class charged
+  totals as `null` while reporting the exact combined total). `summary.md`
+  renders the Section 6.2 capacity table with valid same-config, same-repeat
+  degradation deltas (`(mixed - base) / base`, abs-diff only when `base == 0`),
+  per-repeat smooth-vs-burst workload comparability, and sustained per-stage
+  recovery breakdowns. Every active side requires an explicit applicable budget
+  before `target_pass=true`; unbudgeted runs emit `target_pass=null`.
 
 ## Streaming capacity (legacy entrypoint)
 
