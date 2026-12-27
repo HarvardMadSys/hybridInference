@@ -19,8 +19,8 @@
 Expand only: earlier releases name the columns they insert and read, and never
 read these.
 
-Revision ID: 0048_broadcast_retries
-Revises: 0047_phone_attempt_purpose
+Revision ID: 0049_broadcast_retries
+Revises: 0048_join_codes
 Create Date: 2026-12-27
 """
 
@@ -28,8 +28,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0048_broadcast_retries"
-down_revision = "0047_phone_attempt_purpose"
+revision = "0049_broadcast_retries"
+down_revision = "0048_join_codes"
 branch_labels = None
 depends_on = None
 compatibility = "expand"

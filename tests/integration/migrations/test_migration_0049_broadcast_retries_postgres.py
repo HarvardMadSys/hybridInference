@@ -1,4 +1,4 @@
-"""``0048_broadcast_retries``: failures recorded so far, and the release before it."""
+"""``0049_broadcast_retries``: failures recorded so far, and the release before it."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from tests.fixtures import migrations as mig
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
-REVISION = "0048_broadcast_retries"
-PREVIOUS = "0047_phone_attempt_purpose"
+REVISION = "0049_broadcast_retries"
+PREVIOUS = "0048_join_codes"
 
 FAILURES = {
     "bounced": "Cloudflare accepted the message, but the recipient address bounced permanently.",
