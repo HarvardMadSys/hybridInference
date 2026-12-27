@@ -540,10 +540,22 @@ async def test_messages_native_schema_passes_through_without_reasking(
 
 
 @pytest.mark.parametrize(
-    ("limit", "forwards", "expected"), [(4000, True, 1), (8000, True, 2), (4000, False, 2)]
+    ("limit", "forwards", "expected", "lower_limit"),
+    [
+        (4000, True, 1, False),
+        (8000, True, 2, False),
+        (4000, False, 2, False),
+        pytest.param(8000, True, 2, True, id="limit-drops-before-second-retry"),
+    ],
 )
 async def test_messages_rechecks_offload_limit_for_the_enlarged_retry(
-    monkeypatch, anthropic_test_client, anthropic_compat_router, limit, forwards, expected
+    monkeypatch,
+    anthropic_test_client,
+    anthropic_compat_router,
+    limit,
+    forwards,
+    expected,
+    lower_limit,
 ):
     from routing.backends import LeafBackend
     from routing.endpoints import route_id_for_adapter
@@ -554,9 +566,13 @@ async def test_messages_rechecks_offload_limit_for_the_enlarged_retry(
     adapter = router.routes["glm-4.7"].adapters[0][0]
     adapter.config.supports_structured_output = forwards
     router.offload_policy_resolver = MagicMock()
-    router.offload_policy_resolver.get_offload_policy.return_value = OffloadPolicy(
-        route_id=route_id_for_adapter(adapter), wait_seconds=1, max_input_tokens=limit
-    )
+
+    def set_limit(value):
+        router.offload_policy_resolver.get_offload_policy.return_value = OffloadPolicy(
+            route_id=route_id_for_adapter(adapter), wait_seconds=1, max_input_tokens=value
+        )
+
+    set_limit(limit)
     schema = {**_MESSAGES_SCHEMA, "description": "abc " * 3000}
     config = {"format": {"type": "json_schema", "schema": schema}}
     calls = []
@@ -569,7 +585,9 @@ async def test_messages_rechecks_offload_limit_for_the_enlarged_retry(
 
     async def post(url, payload, **kwargs):
         calls.append(payload)
-        content = "wrong" if len(calls) == 1 else '{"answer":42}'
+        if lower_limit and len(calls) == 2:
+            set_limit(4000)
+        content = "wrong" if len(calls) == 1 or lower_limit else '{"answer":42}'
         return {
             "choices": [
                 {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
@@ -585,7 +603,9 @@ async def test_messages_rechecks_offload_limit_for_the_enlarged_retry(
     assert response.status_code == 200, response.text
     assert len(calls) == expected
     assert len(via_leaf) == expected
-    assert response.json()["content"][0]["text"] == ("wrong" if expected == 1 else '{"answer":42}')
+    assert response.json()["content"][0]["text"] == (
+        "wrong" if expected == 1 or lower_limit else '{"answer":42}'
+    )
     charge.assert_called_once()
     assert charge.call_args.args[2]["prompt_tokens"] == 10 * expected
 
@@ -642,8 +662,13 @@ async def test_cancelled_messages_retry_bills_completed_generation_and_only_sent
         assert billed["prompt_tokens"] == 10
 
 
-async def test_routed_messages_reask_preserves_options_and_final_route(anthropic_compat_router):
+@pytest.mark.parametrize("leased", [False, True])
+async def test_routed_messages_reask_preserves_options_and_final_route(
+    anthropic_compat_router, leased
+):
+    from serving.routing_runtime.checkout import _BoundLeaseScope
     from serving.servers.routers.anthropic_messages import _RoutedMessagesDispatcher
+    from serving.utils import context as req_ctx
 
     def reply(text, provider):
         return {
@@ -654,19 +679,28 @@ async def test_routed_messages_reask_preserves_options_and_final_route(anthropic
             "_routing": {"provider": provider},
         }
 
+    original_lease = req_ctx.get_bundle_lease()
+    lease = object() if leased else original_lease
+    replies = iter([reply("wrong", "one"), reply('{"answer":42}', "two")])
+
+    async def send(*args, **kwargs):
+        assert req_ctx.get_bundle_lease() is lease
+        assert kwargs["routing_options"].bundle_lease is lease
+        return next(replies)
+
     router = MagicMock()
-    router.chat_completion = AsyncMock(
-        side_effect=[reply("wrong", "one"), reply('{"answer":42}', "two")]
-    )
+    router.chat_completion = AsyncMock(side_effect=send)
     dispatcher = _RoutedMessagesDispatcher(
         router=router,
         canonical="glm-4.7",
         representative_adapter=anthropic_compat_router.routes["glm-4.7"].adapters[0][0],
         modalities=frozenset(),
         endpoint_scope=frozenset({"one", "two"}),
+        lease_scope=_BoundLeaseScope(lease) if leased else None,
     )
     sink = {}
     response = await dispatcher.messages(_messages(), request_id="test", usage_sink=sink)
+    assert req_ctx.get_bundle_lease() is original_lease
     first, retry = router.chat_completion.await_args_list
     assert first.kwargs == retry.kwargs
     assert retry.kwargs["routing_options"].endpoint_scope == {"one", "two"}
