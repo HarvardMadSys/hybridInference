@@ -220,7 +220,7 @@ def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
                 experiment=ExperimentSpec(scenario="mixed"),
                 deployment=DeploymentSpec(workers=1),
             ),
-            "not supported yet",
+            "requires TrafficSpec.mixed",
         ),
         (
             RunSpec(
