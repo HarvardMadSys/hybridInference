@@ -16,6 +16,7 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("scenario", ("scenario",)),
     ("git.commit", ("git", "commit")),
     ("protocol", ("run_spec", "traffic", "protocol")),
+    ("input_profile", ("run_spec", "traffic", "input_profile")),
     ("router", ("run_spec", "routing", "router")),
     ("workers", ("run_spec", "deployment", "workers")),
     ("topology", ("run_spec", "deployment", "topology")),
@@ -45,6 +46,7 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("frames", ("run_spec", "traffic", "frames")),
     ("ttft_ms", ("run_spec", "traffic", "ttft_ms")),
     ("frame_interval_ms", ("run_spec", "traffic", "frame_interval_ms")),
+    ("mixed", ("run_spec", "traffic", "mixed")),
     ("cpu_shared", ("cpu_allocation", "shared")),
     ("cpu_active_roles", ("cpu_allocation", "active_roles")),
     ("os_system", ("environment", "os_system")),
@@ -129,7 +131,11 @@ def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[st
     grouped: dict[str, list[dict[str, Any]]] = {}
     for trial in trials:
         key_obj = trial.get("key") or {}
-        if "concurrency" in key_obj:
+        if "streams" in key_obj and "target_rps" in key_obj:
+            pat = key_obj.get("long_pattern", "smooth")
+            role = key_obj.get("role", "mixed")
+            label = f"C={key_obj['streams']},R={key_obj['target_rps']},{pat},{role}"
+        elif "concurrency" in key_obj:
             label = f"C={key_obj['concurrency']}"
         elif "target_rps" in key_obj:
             label = f"RPS={key_obj['target_rps']}"
@@ -173,6 +179,16 @@ def compare_runs(
                 "candidate": False,
             }
         )
+    for side, mf in (("base", base_manifest), ("candidate", cand_manifest)):
+        rt = mf.get("runtime") if isinstance(mf.get("runtime"), dict) else {}
+        if rt.get("abort_reason") or rt.get("aborted_remaining_trials"):
+            mismatches.append(
+                {
+                    "field": f"{side}.runtime.abort_reason",
+                    "base": (base_manifest.get("runtime") or {}).get("abort_reason"),
+                    "candidate": (cand_manifest.get("runtime") or {}).get("abort_reason"),
+                }
+            )
 
     if mismatches:
         return {
@@ -186,6 +202,20 @@ def compare_runs(
     scenario = base_manifest["scenario"]
     base_groups = _group_trials_by_key(base_trials_doc["trials"])
     cand_groups = _group_trials_by_key(cand_trials_doc["trials"])
+    if scenario == "mixed" and sorted(base_groups) != sorted(cand_groups):
+        return {
+            "schema_version": 1,
+            "compatible": False,
+            "allow_diff": sorted(allow_diff),
+            "mismatches": [
+                {
+                    "field": "workload_keys",
+                    "base": sorted(base_groups),
+                    "candidate": sorted(cand_groups),
+                }
+            ],
+            "pairs": [],
+        }
     common_keys = [k for k in base_groups if k in cand_groups]
     if not common_keys:
         return {
@@ -252,6 +282,67 @@ def compare_runs(
                 direction="lower_is_better",
                 unit="ms",
             )
+        elif scenario == "mixed":
+            if any((t.get("streaming") or {}).get("active") for t in bt):
+                metrics["long_delivered_frames_per_sec"] = _diff_metric(
+                    [float(t["streaming"]["delivered_frames_per_sec"]) for t in bt],
+                    [float(t["streaming"]["delivered_frames_per_sec"]) for t in ct],
+                    direction="higher_is_better",
+                    unit="fps",
+                )
+                metrics["long_added_ttft_p99_ms"] = _diff_metric(
+                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in bt],
+                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in ct],
+                    direction="lower_is_better",
+                    unit="ms",
+                )
+                metrics["long_itl_p99_ms"] = _diff_metric(
+                    [float(t["streaming"]["itl_ms"]["p99"]) for t in bt],
+                    [float(t["streaming"]["itl_ms"]["p99"]) for t in ct],
+                    direction="lower_is_better",
+                    unit="ms",
+                )
+                metrics["long_max_silence_ms"] = _diff_metric(
+                    [
+                        float(t["streaming"]["max_silence_ms"])
+                        for t in bt
+                        if t["streaming"].get("max_silence_ms") is not None
+                    ],
+                    [
+                        float(t["streaming"]["max_silence_ms"])
+                        for t in ct
+                        if t["streaming"].get("max_silence_ms") is not None
+                    ],
+                    direction="lower_is_better",
+                    unit="ms",
+                )
+            if any((t.get("short") or {}).get("active") for t in bt):
+                metrics["short_complete_rps"] = _diff_metric(
+                    [float(t["short"]["complete_rps"]) for t in bt],
+                    [float(t["short"]["complete_rps"]) for t in ct],
+                    direction="higher_is_better",
+                    unit="rps",
+                )
+                metrics["short_goodput"] = _diff_metric(
+                    [float(t["short"]["goodput"]) for t in bt],
+                    [float(t["short"]["goodput"]) for t in ct],
+                    direction="higher_is_better",
+                    unit="rps",
+                )
+                metrics["short_e2e_p99_ms"] = _diff_metric(
+                    [
+                        float(t["short"]["e2e_ms"]["p99"])
+                        for t in bt
+                        if (t["short"].get("e2e_ms") or {}).get("p99") is not None
+                    ],
+                    [
+                        float(t["short"]["e2e_ms"]["p99"])
+                        for t in ct
+                        if (t["short"].get("e2e_ms") or {}).get("p99") is not None
+                    ],
+                    direction="lower_is_better",
+                    unit="ms",
+                )
         metrics["cpu_percent"] = _diff_metric(
             [v for t in bt if (v := _trial_cluster_cpu_percent(t)) is not None],
             [v for t in ct if (v := _trial_cluster_cpu_percent(t)) is not None],

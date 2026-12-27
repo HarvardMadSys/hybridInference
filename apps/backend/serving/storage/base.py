@@ -776,6 +776,7 @@ class OperationalStore(ABC):
         login_name: str | None = None,
         is_service_account: bool = False,
         signup_consent: SignupConsent | None = None,
+        join_code_id: str | None = None,
     ) -> None:
         """Insert a new user row.
 
@@ -787,6 +788,11 @@ class OperationalStore(ABC):
         ``signup_consent`` is what the account confirmed at sign-up
         (:data:`SignupConsent`); ``research`` also records its research
         consent, as of the insert.
+        ``join_code_id`` takes one use of that join code and makes the account
+        a member of its tag, both with the insert or neither.
+
+        Raises:
+            JoinCodeUnavailableError: the join code has no use left to take.
         """
 
     @abstractmethod
@@ -1725,6 +1731,55 @@ class OperationalStore(ABC):
 
         None when the tag is gone or its rule is off, as read under the tag's
         lock.
+        """
+
+    # -- join codes ------------------------------------------------------------
+    #
+    # Codes that let a class sign up without approval (``join_codes``) and the
+    # accounts they made. ``create_user`` takes their uses. See
+    # ``serving.auth.join_codes`` and ``serving.storage.join_codes``.
+
+    @abstractmethod
+    async def create_join_code(
+        self,
+        *,
+        code_id: str,
+        code_hash: str,
+        label: str,
+        tag: str,
+        email_domain: str | None,
+        max_uses: int,
+        expires_at: datetime,
+        created_by: str | None,
+    ) -> Row | None:
+        """Store a new code and return it; None when no tag of that name exists."""
+
+    @abstractmethod
+    async def list_join_codes(self) -> list[Row]:
+        """Every code, live ones first, then the newest.
+
+        Each row: ``id, label, tag, email_domain, max_uses, uses, expires_at,
+        created_at, created_by, revoked_at, revoked_by, status``, where
+        ``status`` is ``live``, ``revoked``, ``tag_deleted``, ``expired`` or
+        ``used_up``. The hash is never returned.
+        """
+
+    @abstractmethod
+    async def get_join_code(self, code_hash: str) -> Row | None:
+        """The code of this hash, whatever its ``status``, or None."""
+
+    @abstractmethod
+    async def revoke_join_code(
+        self, code_id: str, *, revoked_by: str | None
+    ) -> tuple[Row, bool] | None:
+        """Stop a code; ``(code, whether this call stopped it)``, or None when there is none."""
+
+    @abstractmethod
+    async def list_join_code_accounts(self, code_id: str) -> list[Row] | None:
+        """The accounts a code made, the latest first; None when there is no such code.
+
+        Each row: ``user_id, redeemed_at, email, user_name, status,
+        email_verified``.
         """
 
     # -- second factor ---------------------------------------------------------

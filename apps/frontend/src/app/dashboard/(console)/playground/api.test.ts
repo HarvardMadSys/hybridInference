@@ -81,7 +81,7 @@ describe('parseStreamEvent', () => {
         choices: [
           { index: 0, delta: { content: 'Hi', reasoning_content: 'hmm' }, finish_reason: 'stop' },
         ],
-        usage: { completion_tokens: 7 },
+        usage: { prompt_tokens: 5, completion_tokens: 7, cost_usd: 0.25 },
         _playground_route: {
           provider: 'zai',
           endpoint_id: 'glm-4.6:zai-api',
@@ -92,6 +92,8 @@ describe('parseStreamEvent', () => {
       content: 'Hi',
       reasoning: 'hmm',
       tokens: 7,
+      promptTokens: 5,
+      cost: { cost_usd: 0.25 },
       finishReason: 'stop',
       routing: {
         provider: 'zai',
@@ -111,9 +113,17 @@ describe('parseStreamEvent', () => {
     expect(
       parseStreamEvent('responses', {
         type: 'response.completed',
-        response: { status: 'completed', usage: { output_tokens: 12 } },
+        response: {
+          status: 'completed',
+          usage: { input_tokens: 5, output_tokens: 12, cost: 2, currency: 'CNY' },
+        },
       }),
-    ).toEqual({ tokens: 12, finishReason: 'completed' });
+    ).toEqual({
+      tokens: 12,
+      promptTokens: 5,
+      cost: { cost: 2, currency: 'CNY' },
+      finishReason: 'completed',
+    });
   });
 
   it('reads Anthropic text and thinking deltas, stop reason and usage', () => {

@@ -1820,6 +1820,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":4}}\n\n',
                     b"data: [DONE]\n\n",
                 ]
@@ -1829,6 +1830,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b"data: [DONE]\n\n",
                 ]
             else:  # wrong_usage
@@ -1837,6 +1839,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":99}}\n\n',
                     b"data: [DONE]\n\n",
                 ]
@@ -3814,6 +3817,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                         b'data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":4}}\n\n',
                         b"data: [DONE]\n\n",
                     ]

@@ -374,6 +374,20 @@ msgid "Named groups of accounts and their members' limits"
 msgstr "命名的账号分组，以及其成员的限制"
 
 #: ../operator/database.md
+msgid "Join codes"
+msgstr "加入码"
+
+#: ../operator/database.md
+msgid "`join_codes`, `join_code_redemptions`"
+msgstr ""
+
+#: ../operator/database.md
+msgid ""
+"Codes, stored as hashes, that let a [class or workshop](join-codes.md) "
+"sign up without approval, and the accounts each made"
+msgstr "以哈希保存的加入码，让[课程或工作坊](join-codes.md)无需审核即可注册，以及用每个加入码注册的账号"
+
+#: ../operator/database.md
 msgid "User portraits"
 msgstr "用户画像"
 

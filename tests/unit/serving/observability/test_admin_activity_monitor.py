@@ -309,6 +309,7 @@ async def test_a_change_of_a_setting_is_dangerous_when_it_needs_confirming() -> 
         ("set_provider_env_key_min_role", "changed which roles a provider key serves"),
         ("signup_domain.add", "added a domain to the signup allowlist"),
         ("signup_domain.remove", "removed a domain from the signup allowlist"),
+        ("join_code.create", "created a sign-up join code"),
     ],
 )
 def test_batch_data_key_roles_and_the_signup_allowlist_are_on_the_card(action, description) -> None:

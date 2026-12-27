@@ -17,21 +17,24 @@ vi.mock('@/components/providers/AuthProvider', () => ({ hasRole: () => true }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ appName: 'FreeInference', exampleApiKeyEnvVar: 'FREEINFERENCE_API_KEY' }),
+  useSiteConfig: () => ({}),
 }));
 
 vi.mock('@/lib/api/client', () => ({
   fetchWithAuth: (...args: unknown[]) => fetchWithAuth(...args),
   // Like the real one: a non-2xx body becomes an Error carrying its message.
-  jsonOrThrow: async (resp: { ok?: boolean; json: () => Promise<unknown> }) => {
+  jsonOrThrow: async (resp: { ok?: boolean; status?: number; json: () => Promise<unknown> }) => {
     if (resp.ok === false) {
       const body = (await resp.json()) as { error?: { message?: string } };
-      throw new Error(body.error?.message ?? 'Request failed');
+      throw new APIError('UNKNOWN_ERROR', body.error?.message ?? 'Request failed', resp.status);
     }
     return resp.json();
   },
 }));
 
 import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
+
+import { APIError } from '@/lib/utils/errors';
 
 import PlaygroundPage from './page';
 
@@ -112,8 +115,8 @@ function frame(body: Record<string, unknown>): string {
   return `data: ${JSON.stringify(body)}\n\n`;
 }
 
-function errorResponse(message: string) {
-  return { ok: false, status: 502, json: async () => ({ error: { message } }) };
+function errorResponse(message: string, status = 502) {
+  return { ok: false, status, json: async () => ({ error: { message } }) };
 }
 
 /** Chat responses served in order; the models request always succeeds. */
@@ -1551,5 +1554,314 @@ describe('PlaygroundPage', () => {
       'true',
     );
     expect(within(dialog).getByRole('tab', { name: 'cURL' })).toHaveFocus();
+  });
+
+  describe('comparing models', () => {
+    const NAMES: Record<string, string> = {
+      a: 'Model A',
+      b: 'Model B',
+      c: 'Model C',
+      d: 'Model D',
+    };
+
+    /** Each model's chat replies, in the order it is asked. */
+    function mockModels(replies: Record<string, unknown[]>): void {
+      fetchWithAuth.mockImplementation(
+        async (_base: string, path: string, init?: { body: string }) => {
+          if (path === '/internal/playground/models') {
+            return {
+              ok: true,
+              json: async () => ({
+                models: Object.entries(NAMES).map(([id, name]) => ({
+                  id,
+                  name,
+                  provider: 'zai',
+                  providers: [],
+                })),
+              }),
+            };
+          }
+          return replies[JSON.parse(init!.body).model].shift();
+        },
+      );
+    }
+
+    function requests(): { model: string; messages: unknown[]; temperature: number }[] {
+      return fetchWithAuth.mock.calls
+        .filter(([, path]) => path === '/internal/playground/chat')
+        .map(([, , init]) => JSON.parse((init as { body: string }).body));
+    }
+
+    function reply(content: string, usage: Record<string, unknown> = {}) {
+      return sseResponse([
+        contentFrame(content),
+        frame({ choices: [{ delta: {}, finish_reason: 'stop' }], usage }),
+        'data: [DONE]\n\n',
+      ]);
+    }
+
+    const column = (name: string) => screen.getByRole('region', { name });
+
+    async function openComparison(): Promise<void> {
+      render(<PlaygroundPage />);
+      await screen.findByRole('button', { name: 'Model: Model A' });
+      fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    }
+
+    it('sends one message to every column, and shows what each answer took', async () => {
+      const a = controlledStream();
+      const b = controlledStream();
+      mockModels({ a: [a.response], b: [b.response] });
+      await openComparison();
+      expect(screen.getByText('Sends 2 requests, each charged on its own')).toBeInTheDocument();
+      await sendPrompt('which is better?');
+
+      expect(requests().map(({ model }) => model)).toEqual(['a', 'b']);
+      expect(requests().map(({ messages }) => messages)).toEqual([
+        [{ role: 'user', content: 'which is better?' }],
+        [{ role: 'user', content: 'which is better?' }],
+      ]);
+
+      // Both stream at once, each into its own column.
+      await act(async () => b.push(contentFrame('from B')));
+      await act(async () => a.push(contentFrame('from A')));
+      expect(await within(column('Column 1: Model A')).findByText('from A')).toBeInTheDocument();
+      expect(within(column('Column 2: Model B')).getByText('from B')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Sending...' })).toBeDisabled();
+
+      const usage = { prompt_tokens: 12, completion_tokens: 30 };
+      await act(async () => {
+        a.push(frame({ choices: [], usage: { ...usage, cost_usd: 0.002 } }));
+        a.end();
+        b.push(frame({ choices: [], usage: { ...usage, cost_usd: 0.003 } }));
+        b.end();
+      });
+      expect(
+        await within(column('Column 1: Model A')).findByText(
+          /ms to first token .*12 tokens in · 30 tokens out · \$0\.0020/,
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/last round \$0\.0050/)).toBeInTheDocument();
+    });
+
+    it('leaves the other columns alone when one fails, and retries only that one', async () => {
+      mockModels({ a: [errorResponse('model down'), reply('back up')], b: [reply('fine')] });
+      await openComparison();
+      await sendPrompt();
+
+      const first = column('Column 1: Model A');
+      const second = column('Column 2: Model B');
+      expect(await within(first).findByText('Error: model down')).toBeInTheDocument();
+      expect(await within(second).findByText('fine')).toBeInTheDocument();
+      expect(within(second).queryByRole('button', { name: 'Retry' })).toBeNull();
+
+      fireEvent.click(await within(first).findByRole('button', { name: 'Retry' }));
+      expect(await within(first).findByText('back up')).toBeInTheDocument();
+      expect(within(first).queryByText('Error: model down')).toBeNull();
+      expect(requests().map(({ model }) => model)).toEqual(['a', 'b', 'a']);
+    });
+
+    it('stops one column, or all of them', async () => {
+      const streams = { a: controlledStream(), b: controlledStream() };
+      mockModels({ a: [streams.a.response], b: [streams.b.response] });
+      await openComparison();
+      await sendPrompt();
+      const signals = fetchWithAuth.mock.calls
+        .filter(([, path]) => path === '/internal/playground/chat')
+        .map(([, , init]) => (init as { signal: AbortSignal }).signal);
+
+      const first = column('Column 1: Model A');
+      await act(async () => streams.a.push(contentFrame('half of A')));
+      await within(first).findByText('half of A');
+      fireEvent.click(within(first).getByRole('button', { name: 'Stop this one' }));
+      expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+      await act(async () => streams.a.failRead());
+      expect(
+        await within(first).findByText('Stopped. The partial reply is kept as context.'),
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Stop all' }));
+      expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+      await act(async () => streams.b.failRead());
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop all' })).toBeNull());
+    });
+
+    it('carries one column on as a chat with only its own history', async () => {
+      mockModels({ a: [reply('from A')], b: [reply('from B'), reply('more from B')] });
+      await openComparison();
+      await sendPrompt('first');
+      await screen.findByText('from A');
+      fireEvent.click(
+        await within(column('Column 2: Model B')).findByRole('button', {
+          name: 'Continue with this one',
+        }),
+      );
+
+      expect(screen.queryByRole('region', { name: /^Column/ })).toBeNull();
+      expect(screen.getByText('from B')).toBeInTheDocument();
+      expect(screen.queryByText('from A')).toBeNull();
+      await sendPrompt('second');
+      await screen.findByText('more from B');
+      expect(requests()).toHaveLength(3);
+      expect(requests()[2]).toMatchObject({
+        model: 'b',
+        messages: [
+          { role: 'user', content: 'first' },
+          { role: 'assistant', content: 'from B' },
+          { role: 'user', content: 'second' },
+        ],
+      });
+
+      // The comparison is still in History, as one entry.
+      openHistory();
+      fireEvent.click(screen.getByRole('button', { name: 'first Comparison · a, b' }));
+      expect(within(column('Column 1: Model A')).getByText('from A')).toBeInTheDocument();
+    });
+
+    it('starts a column refused by the concurrency cap when another one ends', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const a = controlledStream();
+        mockModels({
+          a: [a.response],
+          b: [errorResponse('Too many concurrent requests (limit: 1).', 429), reply('from B')],
+        });
+        await openComparison();
+        await sendPrompt();
+        const second = column('Column 2: Model B');
+        expect(await within(second).findByText(/at its limit of requests at once/)).toBeVisible();
+
+        await act(() => vi.advanceTimersByTimeAsync(3000));
+        expect(requests()).toHaveLength(2);
+
+        await act(async () => a.end());
+        await act(() => vi.advanceTimersByTimeAsync(1000));
+        expect(await within(second).findByText('from B')).toBeInTheDocument();
+        expect(within(second).queryByText(/^Error/)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('starts a waiting column when another one fails before it answers', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let fail: (response: unknown) => void = () => {};
+        const failing = new Promise((resolve) => {
+          fail = resolve;
+        });
+        const refused = errorResponse('Too many concurrent requests (limit: 2).', 429);
+        const b = controlledStream();
+        mockModels({ a: [failing], b: [b.response], c: [refused, reply('from C')] });
+        await openComparison();
+        fireEvent.click(screen.getByRole('button', { name: 'Add model' }));
+        await sendPrompt();
+        const third = column('Column 3: Model C');
+        expect(await within(third).findByText(/at its limit of requests at once/)).toBeVisible();
+
+        // B still runs: only A's failure can have made room.
+        await act(async () => fail(errorResponse('model down')));
+        await act(() => vi.advanceTimersByTimeAsync(2000));
+        expect(await within(third).findByText('from C')).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('fails a column at once when the quota is spent', async () => {
+      mockModels({ a: [reply('from A')], b: [errorResponse('Daily quota exhausted.', 429)] });
+      await openComparison();
+      await sendPrompt();
+      expect(await screen.findByText('Error: Daily quota exhausted.')).toBeInTheDocument();
+      expect(requests()).toHaveLength(2);
+    });
+
+    it('keeps settings per column', async () => {
+      mockModels({ a: [reply('from A')], b: [reply('from B')] });
+      await openComparison();
+      fireEvent.click(
+        within(column('Column 2: Model B')).getByRole('button', { name: 'Settings' }),
+      );
+      expect(screen.getByText('For column 2 only.')).toBeInTheDocument();
+      // Text only: a comparison offers no tools.
+      expect(screen.queryByText('Tools (MCP)')).toBeNull();
+      fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.1' } });
+      await sendPrompt();
+      await screen.findByText('from B');
+      expect(requests().map(({ temperature }) => temperature)).toEqual([0.7, 0.1]);
+    });
+
+    it('adds a model to an answered comparison, up to four, and removes one with Undo', async () => {
+      mockModels({ a: [reply('from A')], b: [reply('from B')], c: [reply('from C')] });
+      await openComparison();
+      expect(screen.queryByRole('button', { name: 'Remove column' })).toBeNull();
+      await sendPrompt('question');
+      await screen.findByText('from A');
+
+      // The new column holds the question, and asks it only when told to.
+      const add = screen.getByRole('button', { name: 'Add model' });
+      await waitFor(() => expect(add).toBeEnabled());
+      fireEvent.click(add);
+      expect(requests()).toHaveLength(2);
+      const third = column('Column 3: Model C');
+      fireEvent.click(within(third).getByRole('button', { name: 'Ask this model' }));
+      expect(await within(third).findByText('from C')).toBeInTheDocument();
+      expect(requests()[2].messages).toEqual([{ role: 'user', content: 'question' }]);
+
+      await waitFor(() => expect(add).toBeEnabled());
+      fireEvent.click(add);
+      expect(column('Column 4: Model D')).toBeInTheDocument();
+      expect(add).toBeDisabled();
+
+      fireEvent.click(
+        within(column('Column 1: Model A')).getByRole('button', { name: 'Remove column' }),
+      );
+      expect(screen.getAllByRole('region', { name: /^Column/ })).toHaveLength(3);
+      // Undo puts it back in its place, and leaves what was typed since.
+      fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      expect(within(column('Column 1: Model A')).getByText('from A')).toBeInTheDocument();
+      expect(column('Column 4: Model D')).toBeInTheDocument();
+      expect(screen.getByLabelText('Message')).toHaveValue('draft');
+    });
+
+    it('shows one column at a time on a narrow window, picked by its tab', async () => {
+      mockModels({});
+      await openComparison();
+      const tabs = screen.getAllByRole('tab');
+      expect(tabs.map((tab) => tab.textContent)).toEqual(['Model A', 'Model B']);
+      expect(column('Column 1: Model A')).toHaveClass('flex');
+      expect(column('Column 2: Model B')).toHaveClass('hidden', 'lg:flex');
+
+      fireEvent.keyDown(tabs[0], { key: 'ArrowRight' });
+      expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
+      expect(tabs[1]).toHaveFocus();
+      expect(column('Column 1: Model A')).toHaveClass('hidden', 'lg:flex');
+      expect(column('Column 2: Model B')).toHaveClass('flex');
+    });
+
+    it('copies the comparison as a table', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('isSecureContext', true);
+      vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+      try {
+        mockModels({
+          a: [reply('from A', { prompt_tokens: 5, completion_tokens: 9, cost_usd: 0.5 })],
+          b: [reply('from B')],
+        });
+        await openComparison();
+        await sendPrompt('q');
+        const copy = screen.getByRole('button', { name: 'Copy as table' });
+        await waitFor(() => expect(copy).toBeEnabled());
+        fireEvent.click(copy);
+        expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+        const lines = writeText.mock.calls[0][0].split('\n');
+        expect(lines[2]).toMatch(/^\| q \| Model A \| from A \| .*\| 5 \| 9 \| \$0\.50 \|$/);
+        expect(lines[3]).toMatch(/^\| q \| Model B \| from B \| .*\| — \|$/);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
   });
 });

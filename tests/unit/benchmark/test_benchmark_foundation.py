@@ -220,7 +220,7 @@ def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
                 experiment=ExperimentSpec(scenario="mixed"),
                 deployment=DeploymentSpec(workers=1),
             ),
-            "not supported yet",
+            "requires TrafficSpec.mixed",
         ),
         (
             RunSpec(
@@ -246,9 +246,9 @@ def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
         (
             RunSpec(
                 experiment=ExperimentSpec(scenario="streaming"),
-                traffic=TrafficSpec(protocol="messages"),
+                traffic=TrafficSpec(protocol="responses"),
             ),
-            "only protocol='chat'",
+            "deferred",
         ),
         (
             RunSpec(

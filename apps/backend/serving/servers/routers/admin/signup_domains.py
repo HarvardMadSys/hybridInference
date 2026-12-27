@@ -43,7 +43,7 @@ _DOMAIN_RE = re.compile(
 )
 
 
-def _normalize_signup_domain(raw: str) -> tuple[str, bool]:
+def normalize_signup_domain(raw: str) -> tuple[str, bool]:
     """Validate and normalize an admin-supplied signup domain entry.
 
     Strips whitespace, lowercases, peels a leading ``*.`` to flag wildcard
@@ -151,7 +151,7 @@ async def add_signup_allowed_domain_endpoint(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
-    domain, is_wildcard = _normalize_signup_domain(payload.domain)
+    domain, is_wildcard = normalize_signup_domain(payload.domain)
     await confirm_administrator(
         request,
         op_store,

@@ -846,6 +846,17 @@ class CachedOperationalStore(OperationalStore):
             await self._forget_tag_holder(user_id)
         return added
 
+    # -- join codes (pass-through) ---------------------------------------------
+    #
+    # Nothing here is cached: a revoked code must stop at once, in every
+    # process. An account a code makes is new, so no entry of it is stale.
+
+    create_join_code = _forward(OperationalStore.create_join_code)
+    list_join_codes = _forward(OperationalStore.list_join_codes)
+    get_join_code = _forward(OperationalStore.get_join_code)
+    revoke_join_code = _forward(OperationalStore.revoke_join_code)
+    list_join_code_accounts = _forward(OperationalStore.list_join_code_accounts)
+
     # -- second factor (pass-through) ------------------------------------------
     #
     # Nothing here is cached. What a session has proved is asked on every

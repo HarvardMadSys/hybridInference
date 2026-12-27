@@ -160,6 +160,7 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     # Whose sign-ups are approved without an administrator.
     "signup_domain.add": "added a domain to the signup allowlist",
     "signup_domain.remove": "removed a domain from the signup allowlist",
+    "join_code.create": "created a sign-up join code",
     "alerts.mute": "muted an alert type",
     "alerts.snooze": "snoozed all alerts",
     "login_events.purge": "purged sign-in records",

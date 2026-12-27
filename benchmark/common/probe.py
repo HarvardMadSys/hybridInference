@@ -24,7 +24,42 @@ from serving.shared_spend.store import SharedSpendStore, quantized_amount
 from serving.storage.pools import DatabaseBusyError
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
-from serving.utils import context
+from serving.utils import context, tokens
+
+
+class _SamplePhaseObserver:
+    """Passively observe ``tokens._SAMPLE_PHASE.random()`` per request without altering RNG."""
+
+    def __init__(self, orig_rng: Any) -> None:
+        self._orig_rng = orig_rng
+        self.scope_phases: dict[tuple[str, Any], list[float]] = defaultdict(list)
+        self.client_phases: dict[str, list[float]] = defaultdict(list)
+
+    def clear(self) -> None:
+        self.scope_phases.clear()
+        self.client_phases.clear()
+
+    def random(self) -> float:
+        phase = float(self._orig_rng.random())
+        ctx = context.get() or {}
+        cid = ctx.get("client_request_id")
+        if cid:
+            req_received = ctx.get(context.REQUEST_RECEIVED)
+            if req_received is not None:
+                self.scope_phases[(str(cid), req_received)].append(phase)
+            else:
+                self.client_phases[str(cid)].append(phase)
+        return phase
+
+    def pop_for_request(self, cid: str, req_received: Any) -> list[float]:
+        if req_received is not None:
+            phases = self.scope_phases.pop((cid, req_received), None)
+            if phases:
+                return phases
+        return self.client_phases.pop(cid, [])
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig_rng, name)
 
 
 def install(
@@ -43,12 +78,17 @@ def install(
     charges: dict[str, list[dict[str, Any]]] = defaultdict(list)
     unattributed_charges = 0
     request_id_map: dict[str, list[str]] = defaultdict(list)
+    scope_log_id: dict[tuple[str, Any], str] = {}
+    scope_charges: dict[tuple[str, Any], list[dict[str, Any]]] = defaultdict(list)
     enqueued: dict[str, int] = {}
     timeline: list[dict[str, Any]] = []
     origin = perf_counter_ns()
 
     busy: set[str | None] = set()
     cancelled: dict[str, dict[str, Any]] = {}
+    orig_sample_rng = getattr(tokens._SAMPLE_PHASE, "_orig_rng", tokens._SAMPLE_PHASE)
+    phase_observer = _SamplePhaseObserver(orig_sample_rng)
+    tokens._SAMPLE_PHASE = phase_observer  # type: ignore[assignment]
     busy_handler = app.exception_handlers[DatabaseBusyError]
 
     async def refused(request: Any, exc: Any) -> Any:
@@ -103,19 +143,28 @@ def install(
             ctx = context.get() or {}
             cid = ctx.get("client_request_id")
             if cid:
+                req_received = ctx.get(context.REQUEST_RECEIVED)
+                scope_key = (cid, req_received) if req_received is not None else None
+                transport_id = ctx.get("request_id") or None
+                linked_log_id = scope_log_id.get(scope_key) if scope_key is not None else None
                 entry: dict[str, Any] = {
                     "user_id": user_id,
                     "api_key_id": api_key_id,
                     "project_id": ctx.get(context.PROJECT_ID) or None,
                     "day": day,
                     "amount": amount_micro,
-                    "request_id": ctx.get("request_id") or None,
+                    "request_id": transport_id,
+                    "transport_request_id": transport_id,
+                    "client_request_id": cid,
+                    "log_request_id": linked_log_id,
                 }
                 if day_ambiguous:
                     entry["day_ambiguous"] = True
                     if day_candidates:
                         entry["day_candidates"] = day_candidates
                 charges[cid].append(entry)
+                if linked_log_id is None and scope_key is not None:
+                    scope_charges[scope_key].append(entry)
             else:
                 unattributed_charges += 1
 
@@ -277,25 +326,57 @@ def install(
         # Keep only evidence of cancellation and ID mapping, even when persistence is disabled.
         # The synthetic stream consists exclusively of numbered ASCII frames.
         metadata = log_data.get("metadata") or {}
+        ctx = context.get() or {}
         uid = (
             metadata.get("client_request_id")
-            or context.get().get("client_request_id")
+            or ctx.get("client_request_id")
             or metadata.get("user_agent")
         )
         if detail and uid and request_id:
             request_id_map[uid].append(request_id)
+            req_received = ctx.get(context.REQUEST_RECEIVED)
+            if req_received is not None:
+                scope_key = (uid, req_received)
+                scope_log_id[scope_key] = request_id
+                for pending_charge in scope_charges.pop(scope_key, ()):
+                    if pending_charge.get("log_request_id") is None:
+                        pending_charge["log_request_id"] = request_id
+        req_received = ctx.get(context.REQUEST_RECEIVED)
+        drawn_phases = phase_observer.pop_for_request(str(uid), req_received) if uid else []
         status = log_data.get("status_code")
         if status in (499, 504):
             response = log_data.get("response") or {}
-            choices = response.get("choices") or [{}]
-            message = choices[0].get("message") or {}
+            chars = 0
+            is_messages_surface = metadata.get("surface") == "anthropic_messages"
+            if isinstance(response, dict):
+                choices = response.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    message = choices[0].get("message") or {}
+                    chars = len(message.get("content") or "")
+                elif isinstance(response.get("content"), list):
+                    is_messages_surface = True
+                    for block in response["content"]:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") == "text":
+                            chars += len(block.get("text") or "")
+                        elif block.get("type") == "thinking":
+                            chars += len(block.get("thinking") or "")
             if uid:
-                cancelled[uid] = {
+                cancel_rec: dict[str, Any] = {
                     "status": status,
                     "estimated": bool(metadata.get("usage_estimated")),
                     "usage": bool(log_data.get("usage")),
-                    "chars": len(message.get("content") or ""),
+                    "chars": chars,
                 }
+                if drawn_phases:
+                    if not is_messages_surface and chars > tokens.INLINE_ESTIMATE_MAX_CHARS:
+                        if len(drawn_phases) >= 2:
+                            cancel_rec["prompt_sample_phase"] = drawn_phases[-2]
+                        cancel_rec["output_sample_phase"] = drawn_phases[-1]
+                    else:
+                        cancel_rec["prompt_sample_phase"] = drawn_phases[-1]
+                cancelled[uid] = cancel_rec
         if not skip_log:
             if detail:
                 enqueued[request_id] = perf_counter_ns()
@@ -313,10 +394,13 @@ def install(
             writes,
             charges,
             request_id_map,
+            scope_log_id,
+            scope_charges,
             enqueued,
             timeline,
             busy,
             cancelled,
+            phase_observer,
         ):
             collection.clear()
         return {

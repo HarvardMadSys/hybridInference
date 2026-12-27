@@ -11,6 +11,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from benchmark.common.protocols import (
+    VALID_INPUT_PROFILES,
+    InputProfileName,
+    validate_input_profile_name,
+    validate_protocol_name,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
@@ -20,6 +27,10 @@ AccountingMode = Literal["local", "shared"]
 DbMode = Literal["shared-local", "private-tmpfs", "private-disk"]
 TopologyMode = Literal["single", "ports", "proxy"]
 RequestProbeMode = Literal["detail", "light", "no-log"]
+MixedMode = Literal["sweep", "burst-compare", "recovery"]
+LongPattern = Literal["smooth", "burst"]
+SweepDirection = Literal["grid", "streams-fixed", "rates-fixed", "bidirectional"]
+AccountContentionMode = Literal["disjoint", "same-project", "same-account"]
 
 CPU_PLAN_VERSION = 1
 _CPU_PLAN_ALLOWED_KEYS = frozenset(
@@ -34,6 +45,10 @@ _VALID_LOOPS = frozenset({"uvloop", "asyncio", "auto"})
 _VALID_HTTPS = frozenset({"httptools", "h11", "auto"})
 _VALID_PROBES = frozenset({"detail", "light", "no-log"})
 _VALID_PREFILL = frozenset({0, 1_000_000, 10_000_000})
+_VALID_MIXED_MODES = frozenset({"sweep", "burst-compare", "recovery"})
+_VALID_LONG_PATTERNS = frozenset({"smooth", "burst"})
+_VALID_SWEEP_DIRECTIONS = frozenset({"grid", "streams-fixed", "rates-fixed", "bidirectional"})
+_VALID_ACCOUNT_CONTENTION = frozenset({"disjoint", "same-project", "same-account"})
 
 
 class ConfigError(ValueError):
@@ -127,8 +142,126 @@ class DeploymentSpec:
 
 
 @dataclass(frozen=True)
+class ShortStageSpec:
+    """One contiguous open-loop short-request stage in segmented/recovery mixed runs."""
+
+    name: str
+    rate: int
+    duration_sec: float
+
+
+@dataclass(frozen=True)
+class MixedSpec:
+    """Independent long-stream and short-request workload settings for ``scenario='mixed'``."""
+
+    mode: MixedMode = "sweep"
+    streams: tuple[int, ...] = (4,)
+    rates: tuple[int, ...] = (0, 10)
+    long_prompt_bytes: int = 256
+    long_input_profile: InputProfileName = "custom"
+    long_frames: int = 400
+    long_ttft_ms: float = 200.0
+    long_frame_interval_ms: float = 25.0
+    long_pattern: LongPattern = "smooth"
+    short_prompt_bytes: int = 1024
+    short_input_profile: InputProfileName = "custom"
+    short_frames: int = 0
+    short_ttft_ms: float = 10.0
+    short_frame_interval_ms: float = 0.0
+    short_in_flight_limit: int = 1024
+    short_slo_ms: int = 250
+    short_warm_sec: float = 0.0
+    include_single_controls: bool = True
+    sweep_direction: SweepDirection = "grid"
+    account_contention: AccountContentionMode = "disjoint"
+    short_stages: tuple[ShortStageSpec, ...] = ()
+    long_itl_p99_budget_ms: float | None = None
+    long_ttft_p99_budget_ms: float | None = None
+    short_e2e_p99_budget_ms: float | None = None
+    short_goodput_ratio_budget: float | None = None
+
+
+def parse_short_stages_spec(raw: str) -> tuple[ShortStageSpec, ...]:
+    """Parse ``name:rate:sec,...`` into validated frozen ``ShortStageSpec`` entries."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ConfigError("--short-stages must specify at least one name:rate:sec entry")
+    stages: list[ShortStageSpec] = []
+    seen: set[str] = set()
+    for part in parts:
+        fields = [f.strip() for f in part.split(":")]
+        if len(fields) != 3:
+            raise ConfigError(f"invalid --short-stages entry {part!r} (expected name:rate:sec)")
+        name, rate_raw, dur_raw = fields
+        if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
+            raise ConfigError(f"invalid stage name {name!r} in --short-stages")
+        if name in seen:
+            raise ConfigError(f"duplicate stage name {name!r} in --short-stages")
+        seen.add(name)
+        try:
+            rate = int(rate_raw)
+            dur = float(dur_raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid numeric stage values in {part!r}") from exc
+        if rate < 0 or rate > 100_000 or not math.isfinite(dur) or dur <= 0 or dur > 3600:
+            raise ConfigError(f"out-of-range stage values in {part!r}")
+        stages.append(ShortStageSpec(name=name, rate=rate, duration_sec=dur))
+    return tuple(stages)
+
+
+def format_short_stages_spec(stages: tuple[ShortStageSpec, ...] | list[ShortStageSpec]) -> str:
+    """Serialize ``ShortStageSpec`` entries to CLI / Go ``name:rate:sec,...`` format."""
+    return ",".join(f"{s.name}:{s.rate}:{s.duration_sec:g}" for s in stages)
+
+
+def build_bidirectional_sweep_grid(
+    sustainable_streams: int,
+    sustainable_rps: int,
+    *,
+    fixed_fractions: tuple[float, ...] = (0.5, 0.8),
+    sweep_fractions: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
+) -> list[dict[str, Any]]:
+    """Freeze baseline-scaled absolute ``(streams, rate)`` pairs for Section 6.2 bidirectional sweep."""
+    if sustainable_streams < 1 or sustainable_rps < 1:
+        raise ConfigError("sustainable_streams and sustainable_rps must be >= 1")
+    grid: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(streams: int, rate: int, direction: str) -> None:
+        key = (streams, rate)
+        if streams == 0 and rate == 0:
+            return
+        if key not in seen:
+            seen.add(key)
+            grid.append(
+                {
+                    "streams": streams,
+                    "rate": rate,
+                    "direction": direction,
+                    "is_single_control": streams == 0 or rate == 0,
+                }
+            )
+
+    # Direction 1: Long-stream affected (fix C at 50%, 80%; sweep short RPS 0%..100%)
+    for f_fix in fixed_fractions:
+        fixed_c = max(1, round(sustainable_streams * f_fix))
+        for f_sw in sweep_fractions:
+            sw_r = 0 if f_sw == 0.0 else max(1, round(sustainable_rps * f_sw))
+            _add(fixed_c, sw_r, "long_affected")
+
+    # Direction 2: Short-request affected (fix RPS at 50%, 80%; sweep long C 0%..100%)
+    for f_fix in fixed_fractions:
+        fixed_r = max(1, round(sustainable_rps * f_fix))
+        for f_sw in sweep_fractions:
+            sw_c = 0 if f_sw == 0.0 else max(1, round(sustainable_streams * f_sw))
+            _add(sw_c, fixed_r, "short_affected")
+
+    return grid
+
+
+@dataclass(frozen=True)
 class TrafficSpec:
-    """Streaming and short-request workload shape."""
+    """Streaming, short-request, and mixed workload shape."""
 
     concurrencies: tuple[int, ...] = (64,)
     rates: tuple[int, ...] = (10, 25)
@@ -143,6 +276,8 @@ class TrafficSpec:
     skip_direct: bool = False
     skip_disconnect: bool = False
     protocol: str = "chat"
+    input_profile: InputProfileName = "custom"
+    mixed: MixedSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +295,8 @@ class DataSpec:
     analytics: bool = False
     cases: bool = False
     contention_checks: bool = False
+    protocol_checks: bool = False
+    compare_full_content: bool = False
     price_per_million: str = "1"
 
 
@@ -464,12 +601,22 @@ def validate_run_spec(
 
     if exp.scenario not in _VALID_SCENARIOS:
         raise ConfigError(f"unsupported scenario {exp.scenario!r}")
-    if exp.scenario == "mixed":
-        raise ConfigError("scenario 'mixed' is not supported yet")
     if exp.check_mode not in _VALID_CHECK_MODES:
         raise ConfigError(f"unsupported check mode {exp.check_mode!r}")
     if exp.repeats < 1:
         raise ConfigError("repeats must be >= 1")
+    for fname, fval in (
+        ("duration_sec", exp.duration_sec),
+        ("ramp_sec", exp.ramp_sec),
+        ("warm_sec", exp.warm_sec),
+        ("drain_timeout_sec", exp.drain_timeout_sec),
+        ("window_tolerance_pct", exp.window_tolerance_pct),
+        ("sample_interval_sec", obs.sample_interval_sec),
+        ("ttft_ms", traf.ttft_ms),
+        ("frame_interval_ms", traf.frame_interval_ms),
+    ):
+        if not isinstance(fval, (int, float)) or isinstance(fval, bool) or not math.isfinite(fval):
+            raise ConfigError(f"{fname} must be a finite number (got {fval!r})")
     if exp.duration_sec <= 0:
         raise ConfigError("duration_sec must be > 0")
     if exp.ramp_sec < 0 or exp.warm_sec < 0 or exp.drain_timeout_sec < 0:
@@ -504,9 +651,19 @@ def validate_run_spec(
         raise ConfigError(
             f"router {rout.router!r} is not supported yet; only router='fixed' is supported"
         )
-    if traf.protocol != "chat":
+    try:
+        validate_protocol_name(traf.protocol)
+        validate_input_profile_name(traf.input_profile)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if data.compare_full_content and not data.protocol_checks:
         raise ConfigError(
-            f"protocol {traf.protocol!r} is not supported yet; only protocol='chat' is supported"
+            "--compare-full-content requires --protocol-checks (or --suite protocol-smoke)"
+        )
+    if data.protocol_checks and traf.skip_direct:
+        raise ConfigError(
+            "--protocol-checks / --suite protocol-smoke requires direct calibration "
+            "and cannot be combined with --skip-direct"
         )
 
     if data.db_mode not in _VALID_DB_MODES:
@@ -616,6 +773,169 @@ def validate_run_spec(
             raise ConfigError(
                 "throughput does not support --skip-disconnect (streaming-only option)"
             )
+    elif exp.scenario == "mixed":
+        mx = traf.mixed
+        if mx is None:
+            raise ConfigError("scenario 'mixed' requires TrafficSpec.mixed configuration")
+        if mx.mode not in _VALID_MIXED_MODES:
+            raise ConfigError(f"unsupported mixed mode {mx.mode!r}")
+        if mx.long_pattern not in _VALID_LONG_PATTERNS:
+            raise ConfigError(f"unsupported long_pattern {mx.long_pattern!r}")
+        if mx.sweep_direction not in _VALID_SWEEP_DIRECTIONS:
+            raise ConfigError(f"unsupported sweep_direction {mx.sweep_direction!r}")
+        if mx.account_contention not in _VALID_ACCOUNT_CONTENTION:
+            raise ConfigError(f"unsupported account_contention {mx.account_contention!r}")
+        if mx.long_input_profile not in VALID_INPUT_PROFILES:
+            raise ConfigError(f"unsupported mixed long_input_profile {mx.long_input_profile!r}")
+        if mx.short_input_profile not in VALID_INPUT_PROFILES:
+            raise ConfigError(f"unsupported mixed short_input_profile {mx.short_input_profile!r}")
+        if not mx.streams or any(c < 0 for c in mx.streams):
+            raise ConfigError("mixed streams must be non-empty non-negative integers")
+        if len(set(mx.streams)) != len(mx.streams):
+            raise ConfigError("duplicate values in mixed streams are not allowed")
+        if not mx.rates or any(r < 0 for r in mx.rates):
+            raise ConfigError("mixed rates must be non-empty non-negative integers")
+        if len(set(mx.rates)) != len(mx.rates):
+            raise ConfigError("duplicate values in mixed rates are not allowed")
+        for fname, fval in (
+            ("long_ttft_ms", mx.long_ttft_ms),
+            ("long_frame_interval_ms", mx.long_frame_interval_ms),
+            ("short_ttft_ms", mx.short_ttft_ms),
+            ("short_frame_interval_ms", mx.short_frame_interval_ms),
+            ("short_warm_sec", mx.short_warm_sec),
+        ):
+            if (
+                not isinstance(fval, (int, float))
+                or isinstance(fval, bool)
+                or not math.isfinite(fval)
+            ):
+                raise ConfigError(f"mixed {fname} must be a finite number (got {fval!r})")
+        for bname, bval in (
+            ("long_itl_p99_budget_ms", mx.long_itl_p99_budget_ms),
+            ("long_ttft_p99_budget_ms", mx.long_ttft_p99_budget_ms),
+            ("short_e2e_p99_budget_ms", mx.short_e2e_p99_budget_ms),
+        ):
+            if bval is not None and (
+                not isinstance(bval, (int, float))
+                or isinstance(bval, bool)
+                or not math.isfinite(bval)
+                or float(bval) <= 0.0
+            ):
+                raise ConfigError(f"mixed {bname} must be a finite number > 0 (got {bval!r})")
+        if mx.short_goodput_ratio_budget is not None:
+            grb = mx.short_goodput_ratio_budget
+            if (
+                not isinstance(grb, (int, float))
+                or isinstance(grb, bool)
+                or not math.isfinite(grb)
+                or not (0.0 < float(grb) <= 1.0)
+            ):
+                raise ConfigError(
+                    f"mixed short_goodput_ratio_budget must be finite in (0, 1] (got {grb!r})"
+                )
+        for stg in mx.short_stages:
+            if (
+                not isinstance(stg.duration_sec, (int, float))
+                or isinstance(stg.duration_sec, bool)
+                or not math.isfinite(stg.duration_sec)
+                or stg.duration_sec <= 0.0
+            ):
+                raise ConfigError(
+                    f"mixed stage {stg.name!r} duration_sec must be finite and > 0 "
+                    f"(got {stg.duration_sec!r})"
+                )
+        if mx.long_frames < 1 or mx.long_ttft_ms < 0 or mx.long_frame_interval_ms < 0:
+            raise ConfigError("mixed long_frames must be >= 1 and latencies >= 0")
+        if mx.long_prompt_bytes < 1:
+            raise ConfigError("mixed long_prompt_bytes must be >= 1")
+        if mx.short_frames < 0 or mx.short_frames > 4:
+            raise ConfigError(f"mixed short_frames must be in 0..4 (got {mx.short_frames})")
+        if mx.short_ttft_ms < 0 or mx.short_frame_interval_ms < 0:
+            raise ConfigError("mixed short latencies must be >= 0")
+        if mx.short_prompt_bytes < 64 or mx.short_prompt_bytes > 1_048_576:
+            raise ConfigError("mixed short_prompt_bytes must be in 64..1048576")
+        if mx.short_in_flight_limit < 1 or mx.short_slo_ms < 1 or mx.short_warm_sec < 0:
+            raise ConfigError("mixed short_in_flight_limit/short_slo_ms must be >= 1 and warm >= 0")
+        if any(r > 100_000 for r in mx.rates):
+            raise ConfigError("mixed rates must be <= 100000 RPS")
+        for r in mx.rates:
+            if round(r * exp.duration_sec) > 2_000_000:
+                raise ConfigError(
+                    f"mixed short planned requests (rate={r} * duration={exp.duration_sec}) "
+                    "exceed Go engine cap of 2,000,000"
+                )
+        if mx.mode == "burst-compare":
+            if not any(c > 0 for c in mx.streams):
+                raise ConfigError("mixed mode 'burst-compare' requires at least one streams > 0")
+        elif mx.mode == "recovery":
+            if not any(c > 0 for c in mx.streams):
+                raise ConfigError("mixed mode 'recovery' requires at least one streams > 0")
+            if len(mx.short_stages) < 3:
+                raise ConfigError(
+                    "mixed mode 'recovery' requires >= 3 short_stages (e.g. low, overload, recovery)"
+                )
+            stage_rates = [s.rate for s in mx.short_stages]
+            peak_rate = max(stage_rates)
+            if peak_rate <= stage_rates[0] or stage_rates[-1] >= peak_rate:
+                raise ConfigError(
+                    "mixed recovery stages must rise to an overload peak above the initial rate "
+                    "and fall back below peak in the final recovery stage"
+                )
+            total_stage_planned = sum(round(s.rate * s.duration_sec) for s in mx.short_stages)
+            if total_stage_planned <= 0 or total_stage_planned > 2_000_000:
+                raise ConfigError("mixed recovery planned short requests must be in 1..2000000")
+        else:
+            if not any(c > 0 or r > 0 for c in mx.streams for r in mx.rates):
+                raise ConfigError("mixed requires at least one non-zero streams or rates workload")
+            if mx.short_stages:
+                total_stage_planned = sum(round(s.rate * s.duration_sec) for s in mx.short_stages)
+                if total_stage_planned > 2_000_000:
+                    raise ConfigError("mixed short_stages exceed Go engine cap of 2,000,000")
+        both_active = any(c > 0 for c in mx.streams) and (
+            any(r > 0 for r in mx.rates) or any(s.rate > 0 for s in mx.short_stages)
+        )
+        if data.single_project and mx.account_contention == "disjoint":
+            raise ConfigError(
+                "conflicting flags: --single-project cannot be combined with "
+                "account_contention='disjoint'"
+            )
+        if (
+            mx.account_contention in ("disjoint", "same-project")
+            and data.accounts < 2
+            and both_active
+        ):
+            raise ConfigError(
+                f"mixed account_contention={mx.account_contention!r} requires accounts >= 2 "
+                "so long and short workloads use distinct keys"
+            )
+        if any(c > 0 for c in mx.streams) and exp.ramp_sec > 0:
+            long_nom_sec = (
+                mx.long_ttft_ms + max(0, mx.long_frames - 1) * mx.long_frame_interval_ms
+            ) / 1000.0
+            eff_win_sec = (
+                sum(s.duration_sec for s in mx.short_stages)
+                if mx.mode == "recovery" or mx.short_stages
+                else exp.duration_sec
+            )
+            if exp.ramp_sec + eff_win_sec <= long_nom_sec:
+                raise ConfigError(
+                    f"mixed ramp_sec ({exp.ramp_sec:g}s) + duration_sec ({eff_win_sec:g}s) "
+                    f"must exceed one long stream cycle ({long_nom_sec:.2f}s) so in-window "
+                    "long streams can start and produce paired TTFT samples"
+                )
+        if data.db_mode == "shared-local":
+            raise ConfigError(
+                "mixed requires an isolated private PostgreSQL database "
+                "(private-tmpfs or private-disk)"
+            )
+        if data.prefill_rows != 0:
+            raise ConfigError("mixed does not support --prefill yet")
+        if data.analytics:
+            raise ConfigError("mixed does not support --analytics yet")
+        if data.cases:
+            raise ConfigError("mixed does not support --cases yet")
+        if traf.skip_disconnect:
+            raise ConfigError("mixed does not support --skip-disconnect (streaming-only option)")
 
     return validate_cpu_plan(
         dep.cpu_plan,
@@ -711,7 +1031,270 @@ def preset_run_spec(
             ),
             observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
         )
-    raise ConfigError(f"unknown benchmark suite {suite!r} (available: smoke, throughput-smoke)")
+    if suite == "mixed-smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="mixed",
+                suite="mixed-smoke",
+                profile="mixed-smoke",
+                check_mode="regression",
+                repeats=1,
+                ramp_sec=1.0,
+                duration_sec=4.0,
+                drain_timeout_sec=15.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=2,
+                topology="ports",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                request_pool=4,
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                rates=(10,),
+                prompt_bytes=256,
+                frames=40,
+                ttft_ms=80.0,
+                frame_interval_ms=25.0,
+                slo_ms=250,
+                in_flight_limit=128,
+                skip_direct=False,
+                skip_disconnect=False,
+                mixed=MixedSpec(
+                    mode="sweep",
+                    streams=(2,),
+                    rates=(10,),
+                    long_prompt_bytes=256,
+                    long_frames=40,
+                    long_ttft_ms=80.0,
+                    long_frame_interval_ms=25.0,
+                    long_pattern="smooth",
+                    short_prompt_bytes=512,
+                    short_frames=0,
+                    short_ttft_ms=10.0,
+                    short_frame_interval_ms=0.0,
+                    short_in_flight_limit=128,
+                    short_slo_ms=250,
+                    include_single_controls=True,
+                    sweep_direction="grid",
+                    account_contention="disjoint",
+                ),
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=24,
+                accounting_mode="shared",
+                price_per_million="1",
+            ),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
+        )
+    if suite == "protocol-smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="streaming",
+                suite="protocol-smoke",
+                profile="protocol-smoke",
+                check_mode="regression",
+                repeats=1,
+                ramp_sec=1.0,
+                duration_sec=6.0,
+                drain_timeout_sec=15.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                prompt_bytes=1024,
+                frames=100,
+                ttft_ms=10.0,
+                frame_interval_ms=20.0,
+                skip_direct=False,
+                skip_disconnect=False,
+                protocol="messages",
+                input_profile="short_en_1k",
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=16,
+                accounting_mode="local",
+                protocol_checks=True,
+                price_per_million="1",
+            ),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
+        )
+    raise ConfigError(
+        f"unknown benchmark suite {suite!r} "
+        "(available: smoke, throughput-smoke, mixed-smoke, protocol-smoke)"
+    )
+
+
+def expand_mixed_combinations(spec: RunSpec) -> list[dict[str, Any]]:
+    """Expand a validated mixed ``RunSpec`` into ordered, deduplicated trial definitions."""
+    exp, traf = spec.experiment, spec.traffic
+    mx = traf.mixed
+    if mx is None:
+        raise ConfigError("expand_mixed_combinations requires TrafficSpec.mixed")
+
+    combos: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+
+    def _add_trial(
+        *,
+        streams: int,
+        rate: int,
+        pattern: LongPattern,
+        role: str,
+        stages: tuple[ShortStageSpec, ...] = (),
+        duration_override_sec: float | None = None,
+    ) -> None:
+        if streams == 0 and rate == 0 and not stages:
+            return
+        stages_key = tuple((s.name, s.rate, s.duration_sec) for s in stages)
+        dur = (
+            duration_override_sec
+            if duration_override_sec is not None
+            else (sum(s.duration_sec for s in stages) if stages else exp.duration_sec)
+        )
+        dedup = (streams, rate, pattern, stages_key, dur)
+        if dedup in seen_keys:
+            return
+        seen_keys.add(dedup)
+        combos.append(
+            {
+                "phase": "gateway_mixed",
+                "role": role,
+                "streams": streams,
+                "rate": rate,
+                "long_pattern": pattern,
+                "account_contention": mx.account_contention,
+                "short_stages": [asdict(s) for s in stages],
+                "is_single_control": (streams == 0) or (rate == 0 and not stages),
+                "ramp_sec": exp.ramp_sec,
+                "duration_sec": dur,
+            }
+        )
+
+    if mx.mode == "recovery":
+        rec_total_dur = sum(s.duration_sec for s in mx.short_stages)
+        for conc in mx.streams:
+            if conc <= 0:
+                continue
+            if mx.include_single_controls:
+                _add_trial(
+                    streams=conc,
+                    rate=0,
+                    pattern=mx.long_pattern,
+                    role="single_long_control",
+                    duration_override_sec=rec_total_dur,
+                )
+                _add_trial(
+                    streams=0,
+                    rate=0,
+                    pattern="smooth",
+                    role="single_short_control",
+                    stages=mx.short_stages,
+                )
+            _add_trial(
+                streams=conc,
+                rate=0,
+                pattern=mx.long_pattern,
+                role="recovery",
+                stages=mx.short_stages,
+            )
+        return combos
+
+    if mx.mode == "burst-compare":
+        pos_streams = [c for c in mx.streams if c > 0]
+        pos_rates = [r for r in mx.rates if r > 0]
+        target_rates = pos_rates or [0]
+        for conc in pos_streams:
+            for rate in target_rates:
+                if mx.include_single_controls and rate > 0:
+                    _add_trial(streams=conc, rate=0, pattern="smooth", role="single_long_control")
+                    _add_trial(streams=conc, rate=0, pattern="burst", role="single_long_control")
+                    _add_trial(streams=0, rate=rate, pattern="smooth", role="single_short_control")
+                _add_trial(streams=conc, rate=rate, pattern="smooth", role="smooth_compare")
+                _add_trial(streams=conc, rate=rate, pattern="burst", role="burst_compare")
+        return combos
+
+    # mode == "sweep"
+    mixed_pairs: list[tuple[int, int, str]] = []
+    if mx.sweep_direction == "bidirectional":
+        # Direction 1: fix each C>0, sweep all R; Direction 2: fix each R>0, sweep all C.
+        for conc in mx.streams:
+            if conc > 0:
+                for rate in mx.rates:
+                    mixed_pairs.append((conc, rate, "long_affected"))
+        for rate in mx.rates:
+            if rate > 0:
+                for conc in mx.streams:
+                    mixed_pairs.append((conc, rate, "short_affected"))
+    elif mx.sweep_direction == "streams-fixed":
+        for conc in mx.streams:
+            for rate in mx.rates:
+                mixed_pairs.append((conc, rate, "long_affected"))
+    elif mx.sweep_direction == "rates-fixed":
+        for rate in mx.rates:
+            for conc in mx.streams:
+                mixed_pairs.append((conc, rate, "short_affected"))
+    else:
+        for conc in mx.streams:
+            for rate in mx.rates:
+                mixed_pairs.append((conc, rate, "grid"))
+
+    if mx.include_single_controls:
+        for conc, rate, _dir in mixed_pairs:
+            if conc > 0 and rate > 0:
+                _add_trial(
+                    streams=conc, rate=0, pattern=mx.long_pattern, role="single_long_control"
+                )
+                _add_trial(
+                    streams=0, rate=rate, pattern=mx.long_pattern, role="single_short_control"
+                )
+
+    for conc, rate, role in mixed_pairs:
+        eff_role = (
+            "single_long_control"
+            if (conc > 0 and rate == 0)
+            else ("single_short_control" if (conc == 0 and rate > 0) else role)
+        )
+        _add_trial(streams=conc, rate=rate, pattern=mx.long_pattern, role=eff_role)
+
+    return combos
+
+
+def mixed_calibration_window(spec: RunSpec) -> tuple[float, float]:
+    """Compute direct-calibration ``(ramp_sec, duration_sec)`` that guarantees in-window samples."""
+    exp, mx = spec.experiment, spec.traffic.mixed
+    if mx is None:
+        return exp.ramp_sec, exp.duration_sec
+    eff_win_sec = (
+        sum(s.duration_sec for s in mx.short_stages)
+        if mx.mode == "recovery" or mx.short_stages
+        else exp.duration_sec
+    )
+    max_c = max(mx.streams) if mx.streams else 0
+    if max_c <= 0:
+        return 0.0, min(eff_win_sec, 3.0)
+    long_nom_sec = (
+        mx.long_ttft_ms + max(0, mx.long_frames - 1) * mx.long_frame_interval_ms
+    ) / 1000.0
+    if exp.ramp_sec <= 0:
+        return 0.0, min(eff_win_sec, max(3.0, round(long_nom_sec + 1.5, 3)))
+    cal_ramp = round(min(exp.ramp_sec, max(1.0, long_nom_sec * 0.5)), 3)
+    min_needed_dur = max(3.0, (long_nom_sec - cal_ramp) + 2.5)
+    cal_dur = round(min(eff_win_sec, min_needed_dur), 3)
+    if cal_ramp + cal_dur <= long_nom_sec:
+        cal_ramp = exp.ramp_sec
+        cal_dur = eff_win_sec
+    return cal_ramp, cal_dur
 
 
 def build_execution_plan(
@@ -759,6 +1342,40 @@ def build_execution_plan(
             + 15.0
         )
         est_fd = max(256, max(traf.concurrencies) * 2 + 256)
+    elif exp.scenario == "mixed":
+        mx = traf.mixed
+        assert mx is not None
+        max_c = max(mx.streams) if mx.streams else 0
+        max_r = max(
+            [*(mx.rates or (0,)), *(s.rate for s in mx.short_stages)],
+            default=0,
+        )
+        if not traf.skip_direct:
+            cal_ramp, cal_dur = mixed_calibration_window(spec)
+            combinations.append(
+                {
+                    "phase": "calibration_direct_mixed",
+                    "streams": max_c,
+                    "rate": max_r,
+                    "long_pattern": mx.long_pattern,
+                    "ramp_sec": cal_ramp,
+                    "duration_sec": cal_dur,
+                }
+            )
+        else:
+            skipped_reasons.append("direct_calibration_skipped_by_flag")
+        expanded = expand_mixed_combinations(spec)
+        for item in expanded:
+            for rep in range(1, exp.repeats + 1):
+                combinations.append({**item, "repeat": rep})
+        est_sec = (
+            sum(
+                float(c.get("duration_sec", 0.0)) + float(c.get("ramp_sec", 0.0))
+                for c in combinations
+            )
+            + 20.0
+        )
+        est_fd = max(256, (max_c + mx.short_in_flight_limit) * 2 + 256)
     else:
         combinations.append(
             {

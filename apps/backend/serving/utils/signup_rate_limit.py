@@ -12,6 +12,13 @@ resolver emits the alertable warning and the limiter uses a coarse global
 process-local budget rather than collapsing all clients onto one per-client
 bucket. Deployments that require trustworthy provenance can set
 ``SIGNUP_REQUIRE_RESOLVED_CLIENT_IP=1`` to fail closed.
+
+A class signs up from one classroom, often behind one address, which the
+per-client limits would stop after a handful of accounts. A sign-up with a
+live join code therefore counts against that code and client instead, in
+proportion to the uses the code was made with
+(:func:`check_and_record_join_code_signup`). Wrong codes have a limit of their
+own (:func:`join_code_guesses_exhausted`).
 """
 
 from __future__ import annotations
@@ -26,6 +33,10 @@ from serving.utils.request_ip import ClientIpInfo, normalize_ip_bucket
 _HOUR_SECONDS = 3600
 _DAY_SECONDS = 86400
 _SWEEP_EVERY = 1024
+
+#: Wrong join codes a client may send in an hour, typing mistakes of a whole
+#: classroom included.
+JOIN_CODE_GUESSES_PER_HOUR = 30
 
 _attempts: dict[str, deque[float]] = {}
 _unresolved_attempts: deque[float] = deque()
@@ -46,6 +57,81 @@ def _sweep_inactive(cutoff: float) -> None:
             del _attempts[ip]
 
 
+def _sweep_now_and_then(day_cutoff: float) -> None:
+    global _sweep_counter
+    _sweep_counter += 1
+    if _sweep_counter >= _SWEEP_EVERY:
+        _sweep_counter = 0
+        _sweep_inactive(day_cutoff)
+
+
+def _admit(key: str, now: float, per_hour: int, per_day: int) -> str | None:
+    """Record an attempt under *key*, or say which window refuses it. Call with the lock held."""
+    day_cutoff = now - _DAY_SECONDS
+    hour_cutoff = now - _HOUR_SECONDS
+    bucket = _attempts.get(key)
+    if bucket is not None:
+        while bucket and bucket[0] < day_cutoff:
+            bucket.popleft()
+        if not bucket:
+            del _attempts[key]
+            bucket = None
+
+    hour_count = sum(1 for t in bucket if t >= hour_cutoff) if bucket else 0
+    day_count = len(bucket) if bucket else 0
+    # Prefer the longer window when both trip so Retry-After reflects the
+    # real wait (telling a 24h-blocked client to retry in 1h is wrong).
+    if day_count >= per_day:
+        return "day"
+    if hour_count >= per_hour:
+        return "hour"
+    if bucket is None:
+        bucket = deque()
+        _attempts[key] = bucket
+    bucket.append(now)
+    return None
+
+
+def _client_key(client: ClientIpInfo) -> str:
+    """The client a join-code bucket is for; every unresolved one shares a bucket."""
+    return normalize_ip_bucket(client.client_ip) if client.resolved else "unresolved"
+
+
+async def check_and_record_join_code_signup(
+    client: ClientIpInfo, code_id: str, max_uses: int
+) -> tuple[bool, str | None]:
+    """:func:`check_and_record_signup` for a sign-up with a live join code.
+
+    Allows twice the code's uses, and ten more, so a full class behind one
+    address gets in and may mistype something; the code's uses bound how many
+    accounts come of it.
+    """
+    if not client.resolved and settings.signup_require_resolved_client_ip:
+        return False, "unresolved"
+    limit = 2 * max_uses + 10
+    now = _now()
+    async with _lock:
+        _sweep_now_and_then(now - _DAY_SECONDS)
+        reason = _admit(f"join-code:{code_id}:{_client_key(client)}", now, limit, limit)
+    return reason is None, reason
+
+
+async def join_code_guesses_exhausted(client: ClientIpInfo) -> bool:
+    """Whether *client* has sent too many wrong join codes to look up another."""
+    cutoff = _now() - _HOUR_SECONDS
+    async with _lock:
+        bucket = _attempts.get(f"join-code-guess:{_client_key(client)}") or ()
+        return sum(1 for t in bucket if t >= cutoff) >= JOIN_CODE_GUESSES_PER_HOUR
+
+
+async def record_join_code_guess(client: ClientIpInfo) -> None:
+    """Count a wrong join code against *client*."""
+    now = _now()
+    async with _lock:
+        _sweep_now_and_then(now - _DAY_SECONDS)
+        _attempts.setdefault(f"join-code-guess:{_client_key(client)}", deque()).append(now)
+
+
 async def check_and_record_signup(
     provenance: str | ClientIpInfo,
 ) -> tuple[bool, str | None]:
@@ -61,8 +147,6 @@ async def check_and_record_signup(
     pretending the proxy is a client identity. A deployment can fail closed
     instead.
     """
-    global _sweep_counter
-
     if isinstance(provenance, str):
         # Phone sign-up passes the resolved address, or "unknown".
         resolved_ip = provenance if provenance != "unknown" else None
@@ -95,39 +179,13 @@ async def check_and_record_signup(
 
     ip_key = f"client:{normalize_ip_bucket(resolved_ip)}"
     now = _now()
-    day_cutoff = now - _DAY_SECONDS
-    hour_cutoff = now - _HOUR_SECONDS
     per_hour = settings.signup_rate_limit_per_hour
     per_day = settings.signup_rate_limit_per_day
 
     async with _lock:
-        _sweep_counter += 1
-        if _sweep_counter >= _SWEEP_EVERY:
-            _sweep_counter = 0
-            _sweep_inactive(day_cutoff)
-
-        bucket = _attempts.get(ip_key)
-        if bucket is not None:
-            while bucket and bucket[0] < day_cutoff:
-                bucket.popleft()
-            if not bucket:
-                del _attempts[ip_key]
-                bucket = None
-
-        hour_count = sum(1 for t in bucket if t >= hour_cutoff) if bucket else 0
-        day_count = len(bucket) if bucket else 0
-        # Prefer the longer window when both trip so Retry-After reflects the
-        # real wait (telling a 24h-blocked client to retry in 1h is wrong).
-        if day_count >= per_day:
-            return False, "day"
-        if hour_count >= per_hour:
-            return False, "hour"
-        if bucket is None:
-            bucket = deque()
-            _attempts[ip_key] = bucket
-        bucket.append(now)
-
-    return True, None
+        _sweep_now_and_then(now - _DAY_SECONDS)
+        reason = _admit(ip_key, now, per_hour, per_day)
+    return reason is None, reason
 
 
 def reset_signup_rate_limit_state() -> None:
