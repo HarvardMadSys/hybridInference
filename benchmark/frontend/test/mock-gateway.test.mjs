@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startMockGateway } from '../common/mock-gateway.mjs';
-import { routing } from '../fixtures/admin-routing.mjs';
+import { routing, routingStress } from '../fixtures/admin-routing.mjs';
 
 const routesPath = '/admin/routing/provider-routes';
 const modelPath = `${routesPath}/${routing.model}`;
@@ -50,4 +50,88 @@ test('unknown requests and invalid writes cannot masquerade as a successful tria
     gateway.requests.map((row) => row.status),
     [404, 400, 200],
   );
+});
+
+test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparison) and async dialog endpoints', async (t) => {
+  const gateway = await startMockGateway({
+    fixture: 'admin-routing-stress',
+    previewDelayMs: 30,
+    openRouterDelayMs: 40,
+  });
+  t.after(gateway.close);
+
+  const routesResp = await fetch(gateway.url + routesPath);
+  assert.equal(routesResp.status, 200);
+  const routesBody = await routesResp.json();
+  assert.equal(routesBody.routes.length, 470);
+  const byModel = new Map();
+  for (const row of routesBody.routes) {
+    byModel.set(row.model_id, (byModel.get(row.model_id) ?? 0) + 1);
+  }
+  assert.equal(byModel.size, 40);
+  assert.equal(byModel.get(routingStress.model), 80);
+  for (const [modelId, count] of byModel) {
+    if (modelId !== routingStress.model) assert.equal(count, 10);
+  }
+  assert.equal(new Set(routesBody.routes.map((r) => r.endpoint_id)).size, 470);
+
+  const keysResp = await fetch(gateway.url + '/admin/provider-keys?provider=openrouter');
+  assert.equal(keysResp.status, 200);
+  const keysBody = await keysResp.json();
+  assert.equal(keysBody.provider, 'openrouter');
+  assert.ok(keysBody.keys.length >= 1);
+
+  const t0 = performance.now();
+  const presetResp = await fetch(gateway.url + '/admin/routing/reasoning-effort-preset', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      provider: 'openrouter',
+      provider_model_id: 'bench/bench-02-test',
+      base_url: 'https://openrouter.ai/api/v1',
+      openrouter_provider: null,
+      model_route_path: `${routingStress.model}/${routingStress.editEndpoint}`,
+    }),
+  });
+  assert.equal(presetResp.status, 200);
+  assert.ok(performance.now() - t0 >= 20);
+  const presetBody = await presetResp.json();
+  assert.match(presetBody.label, /bench\/bench-02-test/);
+  assert.deepEqual(presetBody.reasoning_effort_map, { high: 'high', low: 'low' });
+
+  const badPreset = await fetch(gateway.url + '/admin/routing/reasoning-effort-preset', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ provider: 'openrouter' }),
+  });
+  assert.equal(badPreset.status, 400);
+
+  const t1 = performance.now();
+  const orResp = await fetch(
+    gateway.url + '/admin/routing/openrouter-providers?provider_model_id=bench%2Fbench-02-test',
+  );
+  assert.equal(orResp.status, 200);
+  assert.ok(performance.now() - t1 >= 30);
+  const orBody = await orResp.json();
+  assert.equal(orBody.provider_model_id, 'bench/bench-02-test');
+  assert.ok(orBody.providers.length >= 2);
+
+  const badOr = await fetch(gateway.url + '/admin/routing/openrouter-providers');
+  assert.equal(badOr.status, 400);
+});
+
+test('gateway.reset cancels in-flight delayed requests without polluting the next trial', async (t) => {
+  const gateway = await startMockGateway({
+    fixture: 'admin-routing-stress',
+    openRouterDelayMs: 500,
+  });
+  t.after(gateway.close);
+
+  const inFlight = fetch(
+    gateway.url + '/admin/routing/openrouter-providers?provider_model_id=bench%2Fslow',
+  ).catch(() => null);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  gateway.reset();
+  await inFlight;
+  assert.equal(gateway.requests.length, 0);
 });

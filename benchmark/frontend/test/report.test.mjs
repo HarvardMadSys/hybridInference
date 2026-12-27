@@ -76,3 +76,109 @@ test('bundle-only mode requires no samples and rejects incomplete browser report
   data.samples.length = 0;
   assert.throws(() => summary(data), /Sample count/);
 });
+
+function stressResult({ dialogGe32 = 20, dialogMax = 40, dialogProc = 9.5, cpuThrottle = 4 } = {}) {
+  return {
+    manifest: {
+      version: 1,
+      commit: 'fixture-stress',
+      config: {
+        scenario: 'admin-routing-stress',
+        fixture: { models: 40, routes: 470, targetRoutes: 80, comparisonRoutes: 10 },
+        runs: 2,
+        warmup: 1,
+        cpuThrottle,
+        netProfile: 'loopback',
+        strictSingleModelRefresh: false,
+        machine: { cpu: 'test' },
+        node: '22',
+        browser: 'test',
+        harnessSha256: 'abc',
+        harnessFiles: { 'run.mjs': 'abc' },
+      },
+    },
+    bundles: {
+      routes: { '/dashboard/admin/routing': { sharedBytes: 100, initialBytes: 300, asyncBytes: 0 } },
+    },
+    samples: [0, 1].map(() => ({
+      timings: { initialMs: 120, switchMs: 45, editorColdMs: 55, editorWarmMs: 25 },
+      typing: {
+        weightTyping: {
+          totalKeys: 16,
+          reportedKeys: 16,
+          unreportedLt16: 0,
+          bucket16to24: 0,
+          ge32Count: 16,
+          maxDurationMs: 40,
+          medianProcessingMs: 9.1,
+          rafSamples: 16,
+          rafMedianMs: 22.5,
+          rafMaxMs: 31.2,
+          loafCount: 0,
+          maxLoafMs: 0,
+          totalBlockingMs: 0,
+        },
+        dialogTyping: {
+          totalKeys: 20,
+          reportedKeys: dialogGe32,
+          unreportedLt16: 20 - dialogGe32,
+          bucket16to24: 0,
+          ge32Count: dialogGe32,
+          maxDurationMs: dialogMax,
+          medianProcessingMs: dialogProc,
+          rafSamples: 20,
+          rafMedianMs: dialogGe32 ? 28.0 : 10.5,
+          rafMaxMs: dialogGe32 ? 36.0 : 14.0,
+          loafCount: 0,
+          maxLoafMs: 0,
+          totalBlockingMs: 0,
+        },
+      },
+      requests: [
+        { ...request, phase: 'initial', bytes: 100 },
+        { ...request, phase: 'dialogTyping', path: '/admin/routing/reasoning-effort-preset', method: 'POST', bytes: 40 },
+      ],
+    })),
+  };
+}
+
+test('writes, reads, renders, and compares admin-routing-stress reports cleanly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stress-report-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = stressResult();
+  await writeReport(dir, base);
+  const loaded = await readReport(dir);
+  assert.deepEqual(loaded, base);
+
+  // Candidate eliminates all >=32ms dialog keydowns (null maxDurationMs / medianProcessingMs).
+  const candidate = stressResult({ dialogGe32: 0, dialogMax: null, dialogProc: null });
+  const md = summary(loaded, candidate);
+  assert.match(md, /Admin Routing Stress — Typing & Frame Metrics/);
+  assert.match(md, /weightTyping >=32ms \(%\) \| 100 \| 100 \| 0 \|/);
+  assert.match(md, /dialogTyping >=32ms \(%\) \| 100 \| 0 \| -100 \|/);
+  // Comparing numeric base vs null candidate must render — for Change, never -40.
+  assert.match(md, /dialogTyping keydown max \(ms\) \| 40 \| — \| — \|/);
+  assert.match(md, /dialogTyping input->rAF median \(ms\) \| 28 \| 10\.5 \| -17\.5 \|/);
+});
+
+test('refuses comparison when scenario, cpuThrottle, netProfile, strict flag, or harness digest differs', () => {
+  const base = stressResult();
+  for (const mutate of [
+    (cfg) => {
+      cfg.cpuThrottle = 1;
+    },
+    (cfg) => {
+      cfg.netProfile = 'realistic';
+    },
+    (cfg) => {
+      cfg.strictSingleModelRefresh = true;
+    },
+    (cfg) => {
+      cfg.harnessFiles = { 'run.mjs': 'changed' };
+    },
+  ]) {
+    const other = stressResult();
+    mutate(other.manifest.config);
+    assert.throws(() => summary(base, other), /Different benchmark configurations/);
+  }
+});
