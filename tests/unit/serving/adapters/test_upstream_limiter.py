@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
+from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import (
@@ -632,6 +635,10 @@ _CONCURRENCY_403 = (
     'ongoing requests to finish and try again.","type":"access_terminated_error"}}'
 )
 
+_TERMINATED_403 = (
+    '{"error":{"message":"Your account has been terminated.","type":"access_terminated_error"}}'
+)
+
 
 def _refusal(status: int, body: str | None, message: str = "Forbidden"):
     error = aiohttp.ClientResponseError(
@@ -652,12 +659,16 @@ def _refusal(status: int, body: str | None, message: str = "Forbidden"):
         (_refusal(403, '{"error": {"code": "account_concurrency_limit_exceeded"}}'), 429),
         (_refusal(403, "Maximum number of concurrent requests reached"), 429),
         (_refusal(403, "You are over your limit of 5 concurrent requests"), 429),
-        # The Messages adapter reads the answer itself and puts it in the message.
+        # An answer with no readable body still has its message.
         (_refusal(403, None, message=_CONCURRENCY_403), 429),
         # Every other 403 says nothing about concurrency.
         (_refusal(403, '{"error": {"message": "This API key has been disabled"}}'), 403),
         (_refusal(403, '{"error": {"message": "Blocked by our content policy"}}'), 403),
         (_refusal(403, '{"error": {"message": "Your spending limit was reached"}}'), 403),
+        (_refusal(403, '{"error": {"message": "Rate limit reached: 60 requests/minute"}}'), 403),
+        (_refusal(403, '{"error": {"message": "You may not use this model"}}'), 403),
+        # The type the concurrency refusal above came with, for a closed account.
+        (_refusal(403, _TERMINATED_403), 403),
         (_refusal(403, None), 403),
         # Only a 403 is reinterpreted.
         (_refusal(400, _CONCURRENCY_403), 400),
@@ -666,38 +677,6 @@ def _refusal(status: int, body: str | None, message: str = "Forbidden"):
 )
 def test_a_403_naming_a_concurrency_limit_is_a_429_to_the_limiter(error, expected):
     assert outcome_status(error) == expected
-
-
-@pytest.mark.parametrize("pooled", [False, True])
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_concurrency_403_shrinks_the_limit_and_reaches_the_caller_as_a_403(
-    monkeypatch, installed_limiter, stream, pooled
-):
-    limiter = _limiter()
-    reset_upstream_limiter(limiter)  # room to shrink; the fixture puts it back
-    adapter = _adapter(**({"api_keys": [KEY_A]} if pooled else {}))
-
-    async def refuse(**_kwargs):
-        raise _refusal(403, _CONCURRENCY_403)
-
-    async def refuse_stream(**_kwargs):
-        raise _refusal(403, _CONCURRENCY_403)
-        yield ""
-
-    monkeypatch.setattr(adapter.http, "json_post", refuse)
-    monkeypatch.setattr(adapter.http, "json_post_with_retry", refuse)
-    monkeypatch.setattr(adapter.http, "stream_post", refuse_stream)
-
-    messages = [{"role": "user", "content": "x"}]
-    with pytest.raises(aiohttp.ClientResponseError) as caught:
-        if stream:
-            [chunk async for chunk in adapter.stream_chat_completion(messages)]
-        else:
-            await adapter.chat_completion(messages)
-
-    assert caught.value.status == 403
-    assert _state(limiter)["in_flight"] == 0
-    assert _state(limiter)["limit"] == 1
 
 
 @pytest.mark.parametrize(
@@ -726,6 +705,107 @@ async def test_a_concurrency_403_frame_inside_a_stream_shrinks_the_limit(
     assert caught.value.status == 403
     assert _state(limiter)["in_flight"] == 0
     assert _state(limiter)["limit"] == limit
+
+
+@asynccontextmanager
+async def _provider_answering(answers: dict[str, tuple[int, str]]):
+    """Serve each key's (status, body) over HTTP; yield the base URL and the keys asked with."""
+    asked: list[str] = []
+
+    async def answer(request: web.Request) -> web.Response:
+        key = request.headers.get("x-api-key") or request.headers["Authorization"].split()[-1]
+        asked.append(key)
+        status, body = answers[key]
+        return web.Response(status=status, text=body, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_post("/{path:.*}", answer)
+    async with TestServer(app) as server:
+        yield str(server.make_url("/v1")), asked
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "limit"),
+    [
+        (429, '{"error": {"message": "slow down"}}', 1),
+        (403, _CONCURRENCY_403, 1),
+        (403, _TERMINATED_403, 2),
+        (403, '{"error": {"message": "Invalid API key"}}', 2),
+        (403, '{"error": {"message": "You may not use this model"}}', 2),
+    ],
+    ids=["429", "concurrency-403", "closed-account", "bad-key", "blocked-model"],
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("surface", ["chat", "pooled_chat", "messages"])
+async def test_only_a_403_naming_concurrency_shrinks_the_limit_over_http(
+    monkeypatch, installed_limiter, surface, stream, status, body, limit
+):
+    """The provider's answer as it really arrives; the caller gets it unchanged."""
+    limiter = _limiter()
+    reset_upstream_limiter(limiter)
+    client = AsyncHTTPClient()
+    monkeypatch.setattr(AsyncHTTPClient, "_shared", client)
+    messages = [{"role": "user", "content": "x"}]
+    async with _provider_answering({KEY_A: (status, body)}) as (base_url, _):
+        config = ModelConfig(
+            id="glm-4.7",
+            name="GLM 4.7",
+            provider=PROVIDER,
+            base_url=base_url,
+            api_key=KEY_A,
+            provider_model_id="glm-4.7",
+            processor="default",
+            supported_params=["max_tokens"],
+            deployment_type="provider_api",  # the stub is on loopback, like a proxy
+            **({"api_keys": [KEY_A]} if surface == "pooled_chat" else {}),
+        )
+        request = {"model": "glm-4.7", "max_tokens": 8, "messages": messages}
+        with pytest.raises(aiohttp.ClientResponseError) as caught:
+            if surface == "messages":
+                native = AnthropicAdapter(config)
+                if stream:
+                    [chunk async for chunk in native.stream_messages(request, request_id="r")]
+                else:
+                    await native.messages(request, request_id="r")
+            elif stream:
+                adapter = OpenAICompatAdapter(config)
+                [chunk async for chunk in adapter.stream_chat_completion(messages)]
+            else:
+                await OpenAICompatAdapter(config).chat_completion(messages)
+        await client.close()
+
+    assert caught.value.status == status
+    assert _state(limiter)["in_flight"] == 0
+    assert _state(limiter)["limit"] == limit
+
+
+@pytest.mark.parametrize("refusal", [(429, "{}"), (403, _CONCURRENCY_403)])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_concurrency_403_moves_the_request_to_another_key_as_a_429_does(
+    installed_limiter, stream, refusal
+):
+    limiter = _limiter()
+    reset_upstream_limiter(limiter)
+    done = json.dumps(
+        {"choices": [{"index": 0, "message": {"content": "ok"}, "finish_reason": "stop"}]}
+    )
+    served = _chunk({"content": "ok"}, "stop") + "data: [DONE]\n\n" if stream else done
+    async with _provider_answering({KEY_A: refusal, KEY_B: (200, served)}) as (base_url, asked):
+        adapter = _adapter(api_keys=[KEY_A, KEY_B], deployment_type="provider_api")
+        adapter.config.base_url = base_url
+        messages = [{"role": "user", "content": "x"}]
+        # Two requests, so that one of them starts on the key that refuses.
+        for _ in range(2):
+            if stream:
+                assert [c async for c in adapter.stream_chat_completion(messages)]
+            else:
+                await adapter.chat_completion(messages)
+        await adapter.http.close()
+
+    assert asked.count(KEY_A) >= 1
+    assert asked.count(KEY_B) == 2
+    assert _state(limiter, KEY_A)["limit"] == 2 - asked.count(KEY_A)
+    assert _state(limiter, KEY_B)["limit"] == 2
 
 
 async def test_saturation_does_not_count_against_endpoint_health():

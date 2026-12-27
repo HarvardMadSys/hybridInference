@@ -1314,9 +1314,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         **limit,
                     )
                 except (TimeoutError, aiohttp.ClientError) as e:
-                    slot.release(
-                        status_code=e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                    )
+                    slot.release(status_code=outcome_status(e))
                     raise
                 else:
                     slot.release(status_code=200)
@@ -1444,7 +1442,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         )
                     except (TimeoutError, aiohttp.ClientError) as e:
                         status = e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                        slot.release(status_code=status)
+                        slot.release(status_code=outcome_status(e))
                         slot_released = True
                         outcome = lease_pool.release(lease, status_code=status, tried=tried)
                         lease_released = True
@@ -1585,7 +1583,9 @@ class OpenAICompatAdapter(BaseAdapter):
                 except BaseException as exc:
                     slot.release(
                         status_code=(
-                            exc.status if isinstance(exc, aiohttp.ClientResponseError) else None
+                            outcome_status(exc)
+                            if isinstance(exc, aiohttp.ClientResponseError)
+                            else None
                         )
                     )
                     raise
@@ -1718,7 +1718,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         )
                         return
                     except aiohttp.ClientResponseError as e:
-                        slot.release(status_code=e.status)
+                        slot.release(status_code=outcome_status(e))
                         slot_released = True
                         outcome = lease_pool.release(
                             lease, status_code=e.status, tried=() if grant is not None else tried

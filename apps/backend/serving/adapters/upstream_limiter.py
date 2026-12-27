@@ -1217,7 +1217,7 @@ def outcome_status(exc: BaseException | None) -> int | None:
         return None
     if isinstance(exc, aiohttp.ClientResponseError):
         # ``serving.http`` keeps the upstream's answer in ``error_body``; the
-        # adapters that read the response themselves put it in the message.
+        # message is all there is when the answer had no readable body.
         body = getattr(exc, "error_body", None)
         return refusal_status(exc.status, body if isinstance(body, str) else None, exc.message)
     if isinstance(exc, Exception):
