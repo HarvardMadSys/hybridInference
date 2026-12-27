@@ -10,7 +10,9 @@ from serving.stream import (
     StreamQueue,
     StreamText,
     _stream_chunk_upper_bound,
+    decode_sse_json,
     format_sse_frame,
+    format_sse_frame_bytes,
     make_stream_chunk,
     pump_stream,
     stream_chunk_size,
@@ -384,3 +386,28 @@ async def test_reusable_timeout_task_hop_cancels_active_task_not_creator():
         assert current is not None and current.cancelling() == 0
     finally:
         timer.close()
+
+
+def test_decode_sse_json_fast_path_nan_and_malformed():
+    assert decode_sse_json('{"a": 1, "b": "hi"}') == {"a": 1, "b": "hi"}
+    assert decode_sse_json(b'{"a": 2}') == {"a": 2}
+    # Non-RFC NaN / Infinity falls back to stdlib json.loads.
+    parsed = decode_sse_json('{"v": NaN}')
+    assert parsed["v"] != parsed["v"]
+    with pytest.raises(json.JSONDecodeError):
+        decode_sse_json("{broken")
+
+
+def test_format_sse_frame_bytes_compact_utf8_and_surrogate_fallback():
+    chunk = make_stream_chunk(model="m", content="hello 中文", completion_id="chatcmpl-1")
+    rendered = format_sse_frame_bytes(chunk)
+    assert isinstance(rendered, bytes)
+    assert rendered.startswith(b"data: ") and rendered.endswith(b"\n\n")
+    assert json.loads(rendered[6:]) == chunk
+    # Lone surrogate falls back to stdlib json.dumps cleanly.
+    surrogate_chunk = {"choices": [{"delta": {"content": "\ud800"}}]}
+    surrogate_wire = format_sse_frame_bytes(surrogate_chunk)
+    assert surrogate_wire.startswith(b"data: ") and surrogate_wire.endswith(b"\n\n")
+    assert json.loads(surrogate_wire[6:]) == surrogate_chunk
+    assert format_sse_frame_bytes("data: [DONE]\n\n") == b"data: [DONE]\n\n"
+    assert format_sse_frame_bytes(b": keepalive\n\n") == b": keepalive\n\n"

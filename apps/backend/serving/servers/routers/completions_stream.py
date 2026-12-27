@@ -42,7 +42,12 @@ from serving.adapters.dispatch_watch import (
     hidden_reasoning_rate,
 )
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
-from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
+from serving.protocols.openai_chat_serializer import (
+    MATCHED_STOP_KEY,
+    SerializerMode,
+    resolve_mode,
+    sanitize_chunk,
+)
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.routing_info import (
     RoutingInfo,
@@ -63,7 +68,6 @@ from serving.stream import (
     make_role_chunk,
     new_completion_id,
     pump_stream,
-    stamp_completion_id,
 )
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db, is_caller_error_status
@@ -611,6 +615,11 @@ class StreamSession:
                     pump_stream(adapter_chunks, chunk_queue, end=_SENTINEL)
                 )
             keepalive_timer = ReusableTimeout()
+            is_passthrough = serializer_mode is SerializerMode.REASONING_PASSTHROUGH
+            completion_id = self._completion_id
+            response_model = self._response_model
+            ttft = self._ttft
+            text_buf = self._text
             try:
                 while True:
                     if not chunk_queue.empty():
@@ -640,7 +649,8 @@ class StreamSession:
 
                     chunk = item
                     self._chunk_count += 1
-                    self._adopt_provider_from_ctx()
+                    if not self._upstream_named:
+                        self._adopt_provider_from_ctx()
 
                     if debug_enabled and (self._chunk_count <= 10 or self._chunk_count % 10 == 0):
                         logger.debug(
@@ -649,6 +659,52 @@ class StreamSession:
 
                     # Structured JSON chunks: sanitize, accumulate state, forward.
                     if isinstance(chunk, dict):
+                        # Fast path for steady-state passthrough content/delta chunks with
+                        # no internal metadata or usage block: skip SanitizeResult allocation.
+                        if (
+                            is_passthrough
+                            and "_routing" not in chunk
+                            and MATCHED_STOP_KEY not in chunk
+                            and "usage" not in chunk
+                        ):
+                            if ttft._ttft_ms is None:
+                                self._record_ttft_from_delta(chunk)
+                            choices = chunk.get("choices")
+                            if choices:
+                                choice0 = choices[0]
+                                delta = choice0.get("delta")
+                                if delta and len(delta) == 1 and "content" in delta:
+                                    content_piece = delta["content"]
+                                    if content_piece:
+                                        if not isinstance(content_piece, str):
+                                            ttft.maybe_record(True)
+                                            raise TypeError(
+                                                f"stream content delta is "
+                                                f"{type(content_piece).__name__}, not str"
+                                            )
+                                        text_buf.append(content_piece)
+                                    fr = choice0.get("finish_reason")
+                                    if fr:
+                                        self._finish_reason_for_db = fr
+                                else:
+                                    self._accumulate_state_from_chunk(chunk)
+                            if chunk.get("object") == "chat.completion.chunk":
+                                chunk["id"] = completion_id
+                            if response_model is not None:
+                                chunk.pop("provider", None)
+                                if "model" in chunk:
+                                    chunk["model"] = response_model
+                            if debug_enabled:
+                                logger.debug(
+                                    f"Yielding sanitized chunk {self._chunk_count} "
+                                    f"to client: {repr(chunk)[:150]}"
+                                )
+                            if not self._yielded_first_chunk:
+                                yield _commit()
+                            yield chunk
+                            last_client_yield = time.monotonic()
+                            continue
+
                         result = sanitize_chunk(chunk, serializer_mode)
 
                         if result.usage_data:
@@ -659,12 +715,6 @@ class StreamSession:
                                     f"{self._chunk_count}: {self._usage_data}"
                                 )
                         if result.routing_info:
-                            # A fallback-flagged block that names a new target
-                            # opens a new upstream attempt (see the TTFT restart
-                            # below), so it replaces the last attempt's keys;
-                            # trailing strategy summary chunks (such as RouteWise's
-                            # decision block, which repeats fallback=True without
-                            # provider/endpoint_id) merge onto the current attempt.
                             opens_new_attempt = bool(
                                 result.routing_info.get("fallback")
                                 and (
@@ -693,25 +743,19 @@ class StreamSession:
                                 self._routing, result.routing_info
                             )
                             if opens_new_attempt:
-                                # A fallback-flagged routing chunk marks the
-                                # start of a new upstream attempt: restart the
-                                # TTFT clock so ttft_ms measures this attempt
-                                # instead of including the failed attempts'
-                                # latency. latency_ms keeps total wall time
-                                # from request entry.
-                                self._ttft.restart(time.time())
+                                ttft.restart(time.time())
                             if debug_enabled:
                                 logger.debug(
                                     f"Extracted routing from chunk "
                                     f"{self._chunk_count}: {result.routing_info}"
                                 )
 
-                        self._record_ttft_from_delta(chunk)
+                        if ttft._ttft_ms is None:
+                            self._record_ttft_from_delta(chunk)
                         self._accumulate_state_from_chunk(chunk)
 
-                        # Strict mode: reasoning-only chunks are not
-                        # forwarded; emit keepalive when client idle
-                        # long enough so proxies don't drop the connection.
+                        # Strict mode / synthetic routing-only chunks are not
+                        # forwarded; emit keepalive when client idle long enough.
                         if not result.should_forward:
                             now = time.monotonic()
                             if now - last_client_yield >= _KEEPALIVE_INTERVAL:
@@ -729,20 +773,13 @@ class StreamSession:
                             continue
 
                         out_json = result.chunk_json or chunk
-                        stamp_completion_id(out_json, self._completion_id)
-                        if self._response_model is not None:
-                            # Upstream chunks pass through with their own
-                            # fields; an aggregator names its provider in one.
+                        if out_json.get("object") == "chat.completion.chunk":
+                            out_json["id"] = completion_id
+                        if response_model is not None:
                             out_json.pop("provider", None)
                             if "model" in out_json:
-                                out_json["model"] = self._response_model
+                                out_json["model"] = response_model
                         if isinstance(out_json.get("usage"), dict):
-                            # What the client is told matches what is billed
-                            # (token_utils.usage_count), with the totals a
-                            # client's usage model requires. A new dict: the
-                            # captured usage billing reads keeps "not reported".
-                            # It also states what the stream is charged for
-                            # this usage, and the caller's quota after it.
                             out_json["usage"] = with_billing(
                                 sanitize_usage(out_json["usage"], complete=True),
                                 cost=self._quoted_charge(),
@@ -972,35 +1009,38 @@ class StreamSession:
 
     def _accumulate_state_from_chunk(self, chunk_json: dict[str, Any]) -> None:
         """Accumulate content / reasoning / tool_calls / finish_reason for DB."""
-        choices = chunk_json.get("choices", [])
+        choices = chunk_json.get("choices")
         if not choices:
             return
         choice = choices[0]
-        delta = choice.get("delta", {})
+        delta = choice.get("delta")
+        if delta:
+            content_piece = delta.get("content")
+            if content_piece:
+                # Belt-and-suspenders TTFT: matches the prior inline behavior
+                # which set ttft_ms here too (covered by _record_ttft_from_delta
+                # above, but kept for parity with the legacy code path).
+                self._ttft.maybe_record(True)
+                if not isinstance(content_piece, str):
+                    # What appending it to the answer string raised, here, at the
+                    # chunk that carried it, as before: the stream fails with it.
+                    raise TypeError(
+                        f"stream content delta is {type(content_piece).__name__}, not str"
+                    )
+                self._text.append(content_piece)
 
-        content_piece = delta.get("content")
-        if content_piece:
-            # Belt-and-suspenders TTFT: matches the prior inline behavior
-            # which set ttft_ms here too (covered by _record_ttft_from_delta
-            # above, but kept for parity with the legacy code path).
-            self._ttft.maybe_record(True)
-            if not isinstance(content_piece, str):
-                # What appending it to the answer string raised, here, at the
-                # chunk that carried it, as before: the stream fails with it.
-                raise TypeError(f"stream content delta is {type(content_piece).__name__}, not str")
-            self._text.append(content_piece)
+            if len(delta) > 1 or "content" not in delta:
+                reasoning_piece = delta.get("reasoning_content")
+                if not (isinstance(reasoning_piece, str) and reasoning_piece):
+                    reasoning_piece = delta.get("reasoning")
+                if not (isinstance(reasoning_piece, str) and reasoning_piece):
+                    reasoning_piece = delta.get("thinking")
+                if isinstance(reasoning_piece, str) and reasoning_piece:
+                    self._reasoning.append(reasoning_piece)
 
-        reasoning_piece = delta.get("reasoning_content")
-        if not (isinstance(reasoning_piece, str) and reasoning_piece):
-            reasoning_piece = delta.get("reasoning")
-        if not (isinstance(reasoning_piece, str) and reasoning_piece):
-            reasoning_piece = delta.get("thinking")
-        if isinstance(reasoning_piece, str) and reasoning_piece:
-            self._reasoning.append(reasoning_piece)
-
-        tool_calls_delta = delta.get("tool_calls")
-        if tool_calls_delta:
-            self._tool_calls.add(tool_calls_delta)
+                tool_calls_delta = delta.get("tool_calls")
+                if tool_calls_delta:
+                    self._tool_calls.add(tool_calls_delta)
 
         fr = choice.get("finish_reason")
         if fr:

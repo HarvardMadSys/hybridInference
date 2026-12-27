@@ -16,7 +16,13 @@ import aiohttp
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
-from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
+from serving.http import (
+    MAX_RESPONSE_BODY_BYTES,
+    AsyncHTTPClient,
+    mask_sent_keys,
+    stream_post_validated,
+    tries,
+)
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -31,6 +37,7 @@ from serving.stream import (
     ReusableTimeout,
     StreamChunk,
     StreamText,
+    decode_sse_json,
     done_sentinel,
     new_completion_id,
 )
@@ -1511,6 +1518,7 @@ class OpenAICompatAdapter(BaseAdapter):
         *,
         grant: ClientLease | None = None,
         request_headers: dict[str, str] | None = None,
+        sse_payload_only: bool = False,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1543,6 +1551,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
 
         def open_stream(headers: dict[str, str], selected_key: str | None) -> AsyncIterator[str]:
+            extra_kw: dict[str, Any] = {"sse_payload_only": True} if sse_payload_only else {}
             if grant is not None:
                 req_ctx.validate_upstream_send(self, api_key=selected_key)
                 try:
@@ -1552,7 +1561,12 @@ class OpenAICompatAdapter(BaseAdapter):
                         "Nimbus grant expired before dispatch"
                     ) from exc
                 return self.http.stream_post(
-                    url=url, json=payload, headers=headers, timeout=timeout, single_attempt=True
+                    url=url,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                    single_attempt=True,
+                    **extra_kw,
                 )
             return stream_post_validated(
                 self.http,
@@ -1563,6 +1577,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 before_attempt=lambda key=selected_key: req_ctx.validate_upstream_send(
                     self, api_key=key
                 ),
+                **extra_kw,
             )
 
         for _pool_epoch, refused in tries(4):
@@ -2012,10 +2027,14 @@ class OpenAICompatAdapter(BaseAdapter):
         # Parse response
         return self._parse_completion_response(processed_response)
 
-    async def stream_chat_completion(
+    def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
     ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion.
+
+        Returns the underlying async generator directly (plain ``def``) to avoid
+        an outer per-frame async-generator trampoline while staying lazy until
+        the first ``__anext__`` pull.
 
         Args:
             messages: Chat messages in OpenAI format
@@ -2024,85 +2043,7 @@ class OpenAICompatAdapter(BaseAdapter):
         Yields:
             Structured chunk dicts and the terminal ``[DONE]`` sentinel
         """
-        text = params.get(TEXT_COMPLETION_PARAM)
-        if text is not None:
-            async with aclosing(self._stream_text_completion(text, messages, params)) as stream:
-                async for chunk in stream:
-                    yield chunk
-            return
-
-        # Before anything else this request would fetch or send, and once: the
-        # route's map as it is now, whatever an admin edit does meanwhile.
-        effort = self._resolve_effort(params)
-        validated = filter_sampling_params(self._usage_profile, self.validate_params(params))
-
-        # Clean messages to remove None fields (some APIs reject them)
-        cleaned_messages = self._prepare_messages(messages)
-        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
-
-        payload = {
-            **self.config.extra_body,
-            "messages": await self._inline_remote_media(cleaned_messages),
-            "model": self._get_model_identifier(),
-            "stream": True,
-            **validated,
-        }
-        # Add optional features
-        if params.get("tools") and self.config.supports_tools:
-            payload["tools"] = self._normalize_tools(params["tools"])
-            tool_choice = params.get("tool_choice")
-            if tool_choice is not None:
-                payload["tool_choice"] = tool_choice
-
-        self._apply_supported_passthrough_params(payload, params, effort=effort)
-        # Whether the upstream reasons for this request: a reasoning control
-        # the body sends, the route's extra_body included, or a route that
-        # reasons unless told not to (hides_reasoning). Then an answer with no
-        # reasoning text before it was reasoned out of sight (format_and_yield).
-        resolved = params.get("_resolved_reasoning")
-        reasoning_asked = (
-            resolved.level != "none"
-            if isinstance(resolved, ResolvedReasoning)
-            else asks_for_reasoning(
-                payload, by_default=getattr(self.config, "hides_reasoning", False) is True
-            )
-        )
-
-        self._apply_response_format(payload, params, stream=True)
-        if getattr(self.config, "include_usage_in_stream", False):
-            existing_options = payload.get("stream_options") or {}
-            payload["stream_options"] = {**existing_options, "include_usage": True}
-        self._apply_upstream_priority(payload)
-        payload = self._augment_payload(payload, stream=True)
-        self._apply_default_output_limit(payload)
-        url = self._build_url()
-        stream_timeout = self._build_stream_timeout()
-        admission = (
-            engine_lease(
-                self.config.admission_lease_socket,
-                payload,
-                url,
-                timeout=stream_timeout.sock_read if stream_timeout else None,
-            )
-            if self.config.admission == "nimbus"
-            else nullcontext()
-        )
-        async with (
-            admission as grant,
-            aclosing(
-                self._stream_prepared(
-                    url,
-                    payload,
-                    cleaned_messages,
-                    reasoning_asked,
-                    grant,
-                    stream_timeout,
-                    request_headers=self._request_headers(messages),
-                )
-            ) as stream,
-        ):
-            async for chunk in stream:
-                yield chunk
+        return self._stream_prepared_request(messages, params)
 
     # -- Text completions (``/v1/completions``, serving.protocols.text_completions) --
 
@@ -2177,259 +2118,349 @@ class OpenAICompatAdapter(BaseAdapter):
         response = await self._post_with_pool(self._build_completions_url(), payload)
         return self._parse_completion_response(response)
 
-    async def _stream_text_completion(
-        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
+    async def _stream_prepared_request(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncGenerator[StreamChunk, None]:
-        """Stream a text completion as chat chunks, through the chat stream's own reader."""
-        payload = self._text_completion_payload(text, params, stream=True)
-        async with aclosing(
-            self._stream_prepared(
-                self._build_completions_url(),
-                payload,
-                self._prepare_messages(messages),
-                False,
-                None,
-                self._build_stream_timeout(),
-                text_completion=True,
+        """Prepare and stream a chat or text completion in a single async generator."""
+        text = params.get(TEXT_COMPLETION_PARAM)
+        text_completion = text is not None
+        if text_completion:
+            payload = self._text_completion_payload(text, params, stream=True)
+            url = self._build_completions_url()
+            cleaned_messages = self._prepare_messages(messages)
+            reasoning_asked = False
+            stream_timeout = self._build_stream_timeout()
+            request_headers: dict[str, str] | None = None
+            admission: Any = nullcontext()
+        else:
+            # Before anything else this request would fetch or send, and once: the
+            # route's map as it is now, whatever an admin edit does meanwhile.
+            effort = self._resolve_effort(params)
+            validated = filter_sampling_params(self._usage_profile, self.validate_params(params))
+
+            # Clean messages to remove None fields (some APIs reject them)
+            cleaned_messages = self._prepare_messages(messages)
+            self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
+
+            payload = {
+                **self.config.extra_body,
+                "messages": await self._inline_remote_media(cleaned_messages),
+                "model": self._get_model_identifier(),
+                "stream": True,
+                **validated,
+            }
+            # Add optional features
+            if params.get("tools") and self.config.supports_tools:
+                payload["tools"] = self._normalize_tools(params["tools"])
+                tool_choice = params.get("tool_choice")
+                if tool_choice is not None:
+                    payload["tool_choice"] = tool_choice
+
+            self._apply_supported_passthrough_params(payload, params, effort=effort)
+            resolved = params.get("_resolved_reasoning")
+            reasoning_asked = (
+                resolved.level != "none"
+                if isinstance(resolved, ResolvedReasoning)
+                else asks_for_reasoning(
+                    payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+                )
             )
-        ) as stream:
-            async for chunk in stream:
-                yield chunk
 
-    async def _stream_prepared(
-        self,
-        url: str,
-        payload: dict[str, Any],
-        cleaned_messages: list[dict[str, Any]],
-        reasoning_asked: bool,
-        grant: ClientLease | None,
-        stream_timeout: aiohttp.ClientTimeout | None,
-        *,
-        text_completion: bool = False,
-        request_headers: dict[str, str] | None = None,
-    ) -> AsyncGenerator[StreamChunk, None]:
-        """Read an upstream stream into chat chunks.
+            self._apply_response_format(payload, params, stream=True)
+            if getattr(self.config, "include_usage_in_stream", False):
+                existing_options = payload.get("stream_options") or {}
+                payload["stream_options"] = {**existing_options, "include_usage": True}
+            self._apply_upstream_priority(payload)
+            payload = self._augment_payload(payload, stream=True)
+            self._apply_default_output_limit(payload)
+            url = self._build_url()
+            stream_timeout = self._build_stream_timeout()
+            request_headers = self._request_headers(messages)
+            admission = (
+                engine_lease(
+                    self.config.admission_lease_socket,
+                    payload,
+                    url,
+                    timeout=stream_timeout.sock_read if stream_timeout else None,
+                )
+                if self.config.admission == "nimbus"
+                else nullcontext()
+            )
 
-        With ``text_completion`` the upstream is an engine's completions
-        stream: each frame is read as the chat chunk it corresponds to
-        (``chat_chunk_from_engine``), and no processor rewrites the text, which
-        is the model's raw output.
-        """
-        counted = 0
-        # What reasoning out of sight may cost: the output limit as sent, read
-        # from the payload that goes upstream, never from the client's body.
-        output_cap = dispatched_output_cap(
-            payload,
-            *_OUTPUT_LIMIT_FIELDS,
-            route_limit=self.config.max_output_length,
-        )
+        async with admission as grant:
+            counted = 0
+            # What reasoning out of sight may cost: the output limit as sent, read
+            # from the payload that goes upstream, never from the client's body.
+            output_cap = dispatched_output_cap(
+                payload,
+                *_OUTPUT_LIMIT_FIELDS,
+                route_limit=self.config.max_output_length,
+            )
 
-        # NOTE: headers are built per-attempt inside _open_stream_with_pool
+            # Fresh processor per request — avoids shared mutable state across concurrent streams
+            processor = (
+                DefaultProcessor()
+                if text_completion
+                else get_processor(self._processor_model_id, override=self._processor_override)
+            )
+            is_default_processor = type(processor) is DefaultProcessor
+            can_reuse_chunk = (
+                is_default_processor
+                and type(self).format_stream_chunk is BaseAdapter.format_stream_chunk
+            )
+            model_id = self.config.id
 
-        # Fresh processor per request — avoids shared mutable state across concurrent streams
-        processor = (
-            DefaultProcessor()
-            if text_completion
-            else get_processor(self._processor_model_id, override=self._processor_override)
-        )
+            content_text = StreamText()
+            tool_text = StreamText()
+            finish_reason = "stop"
+            upstream_usage: dict[str, Any] | None = None
+            upstream_provider_name: str | None = None
+            prompt_tokens_override: int | None = None
+            saw_tool_calls = False
+            saw_done = False
+            saw_terminal_finish_reason = False
+            matched_stop: str | None = None
+            # One id for every chunk this stream builds, not a uuid4 per frame.
+            completion_id = new_completion_id()
+            saw_reasoning = False
+            hidden_reported = False
 
-        # The output so far, for the usage estimate when the upstream reports
-        # none: content and reasoning, the text the processor withheld (a
-        # stripped <think> block), and tool-call names and arguments. Kept as
-        # ``StreamText``, read once at the end -- appending to a string the
-        # closure below rebinds copies all of it on every token, quadratic in
-        # the answer.
-        content_text = StreamText()
-        tool_text = StreamText()
-        finish_reason = "stop"
-        upstream_usage: dict[str, Any] | None = None
-        upstream_provider_name: str | None = None
-        prompt_tokens_override: int | None = None
-        saw_tool_calls = False
-        saw_done = False
-        saw_terminal_finish_reason = False
-        matched_stop: str | None = None
-        # One id for every chunk this stream builds, not a uuid4 per frame.
-        completion_id = new_completion_id()
-        # Whether reasoning text came before the answer, and whether the answer
-        # was reported as reasoned out of sight (dispatch_watch).
-        saw_reasoning = False
-        hidden_reported = False
+            def _normalize_plain_text_chunk(
+                chunk: dict[str, Any],
+                choices: list[Any],
+                choice0: dict[str, Any],
+                delta: dict[str, Any],
+                content: str,
+            ) -> dict[str, Any]:
+                if not can_reuse_chunk:
+                    return self.format_stream_chunk(
+                        content=content,
+                        model=model_id,
+                        completion_id=completion_id,
+                    )
+                if len(delta) != 1 or "content" not in delta:
+                    delta.clear()
+                    delta["content"] = content
+                if (
+                    len(choice0) != 3
+                    or "index" not in choice0
+                    or choice0["index"] != 0
+                    or type(choice0["index"]) is not int
+                    or "finish_reason" not in choice0
+                    or choice0["finish_reason"] is not None
+                    or "delta" not in choice0
+                ):
+                    choice0.clear()
+                    choice0["index"] = 0
+                    choice0["delta"] = delta
+                    choice0["finish_reason"] = None
+                if len(choices) != 1:
+                    choices = [choice0]
+                now_ts = int(time.time())
+                if (
+                    len(chunk) == 5
+                    and "id" in chunk
+                    and "object" in chunk
+                    and "created" in chunk
+                    and "model" in chunk
+                    and "choices" in chunk
+                ):
+                    chunk["id"] = completion_id
+                    chunk["object"] = "chat.completion.chunk"
+                    chunk["created"] = now_ts
+                    chunk["model"] = model_id
+                    chunk["choices"] = choices
+                else:
+                    chunk.clear()
+                    chunk["id"] = completion_id
+                    chunk["object"] = "chat.completion.chunk"
+                    chunk["created"] = now_ts
+                    chunk["model"] = model_id
+                    chunk["choices"] = choices
+                return chunk
 
-        # Helper to yield formatted chunks from processed data
-        def format_and_yield(processed_chunk: dict[str, Any]) -> dict[str, Any] | None:
-            nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
-            nonlocal saw_reasoning, hidden_reported
+            def format_and_yield(processed_chunk: dict[str, Any]) -> dict[str, Any] | None:
+                nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
+                nonlocal saw_reasoning, hidden_reported
 
-            choices = processed_chunk.get("choices") or []
+                usage = processed_chunk.get("usage")
+                if usage:
+                    upstream_usage = usage
+                    pt = usage.get("prompt_tokens")
+                    if isinstance(pt, int):
+                        prompt_tokens_override = pt
 
-            # Capture usage if present
-            if processed_chunk.get("usage"):
-                upstream_usage = processed_chunk["usage"]
-                pt = upstream_usage.get("prompt_tokens")
-                if isinstance(pt, int):
-                    prompt_tokens_override = pt
+                choices = processed_chunk.get("choices")
+                if not choices:
+                    return None
 
-            if not choices:
+                choice0 = choices[0]
+                fr = choice0.get("finish_reason")
+                if fr:
+                    finish_reason = fr
+
+                delta = choice0.get("delta")
+                if not delta:
+                    if choice0.get("logprobs") is not None:
+                        return self._format_passthrough_chunk(processed_chunk)
+                    return None
+
+                content = delta.get("content")
+                # Fast path for the common single-key plain-text content delta.
+                if (
+                    len(delta) == 1
+                    and isinstance(content, str)
+                    and content
+                    and choice0.get("logprobs") is None
+                ):
+                    content_text.append(content)
+                    if reasoning_asked and not saw_reasoning and not hidden_reported:
+                        hidden_reported = True
+                        report_hidden_reasoning(output_cap)
+                    return _normalize_plain_text_chunk(
+                        processed_chunk, choices, choice0, delta, content
+                    )
+
+                if isinstance(content, str) and content:
+                    content_text.append(content)
+
+                rc = delta.get("reasoning_content")
+                r = delta.get("reasoning") if not rc else None
+                th = delta.get("thinking") if not rc and not r else None
+                reasoning = rc or r or th
+                if isinstance(reasoning, str) and reasoning:
+                    content_text.append(reasoning)
+
+                has_reasoning = bool(reasoning)
+                tool_calls_delta = delta.get("tool_calls")
+                has_tool_calls = isinstance(tool_calls_delta, list) and bool(tool_calls_delta)
+
+                if has_reasoning:
+                    saw_reasoning = True
+                elif (
+                    reasoning_asked
+                    and not saw_reasoning
+                    and not hidden_reported
+                    and (has_tool_calls or (isinstance(content, str) and bool(content)))
+                ):
+                    hidden_reported = True
+                    report_hidden_reasoning(output_cap)
+
+                if has_reasoning or has_tool_calls:
+                    if has_tool_calls:
+                        saw_tool_calls = True
+                        for entry in tool_calls_delta:
+                            fn = entry.get("function") if isinstance(entry, dict) else None
+                            if not isinstance(fn, dict):
+                                continue
+                            name = fn.get("name") or ""
+                            args = fn.get("arguments") or ""
+                            if isinstance(name, str):
+                                tool_text.append(name)
+                            if isinstance(args, str):
+                                tool_text.append(args)
+                    return self._format_passthrough_chunk(processed_chunk)
+
+                if choice0.get("logprobs") is not None:
+                    return self._format_passthrough_chunk(processed_chunk)
+
+                if isinstance(content, str) and content:
+                    return _normalize_plain_text_chunk(
+                        processed_chunk, choices, choice0, delta, content
+                    )
+
                 return None
 
-            delta = choices[0].get("delta", {})
-
-            # Capture finish_reason FIRST (before any early returns)
-            fr = choices[0].get("finish_reason")
-            if fr:
-                finish_reason = fr
-
-            # Accumulate visible content and reasoning independently for the fallback
-            content = delta.get("content")
-            if isinstance(content, str) and content:
-                content_text.append(content)
-
-            reasoning = (
-                delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
-            )
-            if isinstance(reasoning, str) and reasoning:
-                content_text.append(reasoning)
-
-            has_reasoning = (
-                bool(delta.get("reasoning_content"))
-                or bool(delta.get("reasoning"))
-                or bool(delta.get("thinking"))
-            )
-            has_tool_calls = isinstance(delta.get("tool_calls"), list) and bool(
-                delta.get("tool_calls")
+            primed: str | None = None
+            stream_iter: AsyncIterator[str] | None = None
+            active_lease = None
+            active_slot: UpstreamSlot | None = None
+            raw_sse = (
+                getattr(getattr(self.http, "stream_post", None), "__func__", None)
+                is AsyncHTTPClient.stream_post
+                and getattr(self._open_stream_with_pool, "__func__", None)
+                is OpenAICompatAdapter._open_stream_with_pool
             )
 
-            if has_reasoning:
-                saw_reasoning = True
-            elif (
-                reasoning_asked
-                and not saw_reasoning
-                and not hidden_reported
-                and (has_tool_calls or (isinstance(content, str) and bool(content)))
+            async for it, lease, first, slot in self._open_stream_with_pool(
+                url,
+                payload,
+                timeout=stream_timeout,
+                **({"grant": grant} if grant is not None else {}),
+                **({"request_headers": request_headers} if request_headers else {}),
+                **({"sse_payload_only": True} if raw_sse else {}),
             ):
-                # The upstream was asked to reason and answers with no reasoning
-                # text before it: its reasoning tokens come only with the usage
-                # at the end of the stream, which a cut-off stream never gets.
-                hidden_reported = True
-                report_hidden_reasoning(output_cap)
+                stream_iter = it
+                active_lease = lease
+                active_slot = slot
+                primed = first
+                break  # helper yields exactly once
 
-            if has_reasoning or has_tool_calls:
-                if has_tool_calls:
-                    saw_tool_calls = True
-                    # Accumulate tool-call text so the fallback usage estimate
-                    # can count tool tokens when the provider omits a usage
-                    # chunk. Skip malformed entries (non-dict entry or
-                    # `function` value) rather than crashing the stream.
-                    for entry in delta.get("tool_calls") or []:
-                        fn = entry.get("function") if isinstance(entry, dict) else None
-                        if not isinstance(fn, dict):
-                            continue
-                        name = fn.get("name") or ""
-                        args = fn.get("arguments") or ""
-                        if isinstance(name, str):
-                            tool_text.append(name)
-                        if isinstance(args, str):
-                            tool_text.append(args)
-                return self._format_passthrough_chunk(processed_chunk)
+            def without_key(text_val: str) -> str:
+                """*text_val*, an error of this stream's, without the key the request carried."""
+                key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
+                return mask_sent_keys(text_val, self._build_headers(key))
 
-            if choices[0].get("logprobs") is not None:
-                # Rebuilding the chunk from its text would drop them, and a token
-                # that completes no character has logprobs but no text.
-                return self._format_passthrough_chunk(processed_chunk)
+            idle_timeout = get_stream_idle_timeout_seconds()
+            stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
-            if isinstance(content, str) and content:
-                return self.format_stream_chunk(
-                    content=content,
-                    model=self.config.id,
-                    completion_id=completion_id,
-                )
-
-            return None
-
-        # Open the stream via the key-pool-aware helper. The helper rotates
-        # keys on opening errors BEFORE the first chunk is yielded; once we
-        # receive the primed first chunk, the lease is committed for the
-        # lifetime of the stream. A mid-stream error has nowhere to rotate to
-        # -- the upstream has already begun answering -- so it releases with an
-        # error status and no ``tried`` set, taking the pool's mute path and
-        # putting the key in cooldown so the next request starts elsewhere.
-        primed: str | None = None
-        stream_iter: AsyncIterator[str] | None = None
-        active_lease = None
-        active_slot: UpstreamSlot | None = None
-
-        async for it, lease, first, slot in self._open_stream_with_pool(
-            url,
-            payload,
-            timeout=stream_timeout,
-            **({"grant": grant} if grant is not None else {}),
-            **({"request_headers": request_headers} if request_headers else {}),
-        ):
-            stream_iter = it
-            active_lease = lease
-            active_slot = slot
-            primed = first
-            break  # helper yields exactly once
-
-        def without_key(text: str) -> str:
-            """*text*, an error of this stream's, without the key the request carried."""
-            key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
-            return mask_sent_keys(text, self._build_headers(key))
-
-        idle_timeout = get_stream_idle_timeout_seconds()
-        stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
-
-        async def _drain() -> AsyncIterator[str]:
-            if primed is not None:
-                yield primed
-            if stream_iter is not None:
-                # Guarded from here on, not from the first frame: ``primed`` is
-                # already in hand, so prefill is behind us and what remains is
-                # decode, where silence means a stalled backend rather than a
-                # long prompt.
-                async for c in _iter_with_idle_timeout(
-                    stream_iter,
-                    idle_timeout,
-                    endpoint_id=stream_endpoint_id,
-                    frames_already_seen=1,  # ``primed``
-                ):
-                    yield c
-
-        # Stream response. Only failures reading from the upstream iterator mute
-        # the leased key: an idle timeout or a mid-stream I/O error
-        # (aiohttp.ClientError — disconnect, ClientPayloadError) is key-specific
-        # or transient. Chunk-processing errors (json / processor / format) are
-        # request/model/processor-scoped and propagate WITHOUT muting, and
-        # cancellations (CancelledError, GeneratorExit) are BaseExceptions that
-        # never mute either.
-        stream_error = False
-        stream_error_status: int | None = None
-        stream_refusal = ""
-        # The stream was abandoned before it finished: the client went away, or
-        # the router cancelled the attempt -- an engine that never started
-        # answering is cancelled by the router's first-token wait. Released
-        # neutrally, as ``upstream_limiter.outcome_status`` releases every
-        # cancellation: an unfinished generation is evidence neither of headroom
-        # (a 200 counts toward the AIMD probe) nor of a working key (a 200 resets
-        # its failure streak).
-        abandoned = False
-        # Whether the upstream has sent any output yet (``_frame_has_output``).
-        saw_output = False
-        try:
-            async for chunk in _drain():
-                if not chunk.strip():
-                    continue
-
-                if chunk.startswith("data: "):
-                    data_str = chunk[6:]
-
-                    if data_str.strip() == "[DONE]":
-                        saw_done = True
+            stream_error = False
+            stream_error_status: int | None = None
+            stream_refusal = ""
+            abandoned = False
+            saw_output = False
+            idle_timer = (
+                ReusableTimeout() if idle_timeout is not None and stream_iter is not None else None
+            )
+            next_upstream = stream_iter.__anext__ if stream_iter is not None else None
+            frames_seen = 1  # ``primed``
+            try:
+                use_primed = primed is not None
+                while True:
+                    if use_primed:
+                        chunk = primed  # type: ignore[assignment]
+                        use_primed = False
+                    elif next_upstream is None:
                         break
+                    elif idle_timer is not None and idle_timeout is not None:
+                        try:
+                            with idle_timer.arm(idle_timeout):
+                                chunk = await next_upstream()
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError as exc:
+                            raise UpstreamStreamIdleError(
+                                idle_timeout,
+                                endpoint_id=stream_endpoint_id,
+                                frames=frames_seen,
+                            ) from exc
+                        frames_seen += 1
+                    else:
+                        try:
+                            chunk = await next_upstream()
+                        except StopAsyncIteration:
+                            break
+                        frames_seen += 1
+
+                    if raw_sse:
+                        if chunk == "[DONE]":
+                            saw_done = True
+                            break
+                        data_str = chunk
+                    else:
+                        if not chunk.strip():
+                            continue
+                        if not chunk.startswith("data: "):
+                            continue
+                        data_str = chunk[6:]
+                        if data_str == "[DONE]" or (
+                            (not data_str or data_str[0] != "{") and data_str.strip() == "[DONE]"
+                        ):
+                            saw_done = True
+                            break
 
                     try:
-                        data = json.loads(data_str)
+                        data = decode_sse_json(data_str)
                         if text_completion:
                             data = chat_chunk_from_engine(data)
 
@@ -2437,59 +2468,56 @@ class OpenAICompatAdapter(BaseAdapter):
                             raw_provider = data.get("provider")
                             if isinstance(raw_provider, str) and raw_provider.strip():
                                 upstream_provider_name = raw_provider.strip()
+                            raw_choices = data.get("choices")
+                        else:
+                            raw_choices = None
 
-                        raw_choices = data.get("choices") if isinstance(data, dict) else None
+                        errored = False
+                        has_finish = False
+                        aborted_choice = False
+                        if isinstance(raw_choices, list) and raw_choices:
+                            if len(raw_choices) == 1:
+                                c0 = raw_choices[0]
+                                if isinstance(c0, dict):
+                                    fr0 = c0.get("finish_reason")
+                                    if fr0:
+                                        has_finish = True
+                                        if fr0 == "error":
+                                            errored = True
+                                        elif fr0 == _ABORTED_FINISH_REASON:
+                                            errored = True
+                                            aborted_choice = True
+                            else:
+                                for c in raw_choices:
+                                    if isinstance(c, dict):
+                                        fr_c = c.get("finish_reason")
+                                        if fr_c:
+                                            has_finish = True
+                                            if fr_c == "error":
+                                                errored = True
+                                            elif fr_c == _ABORTED_FINISH_REASON:
+                                                errored = True
+                                                aborted_choice = True
 
-                        # An error frame ends the stream: the upstream is
-                        # telling us why it stopped, so surface *that* rather
-                        # than letting the loop fall out and report the missing
-                        # terminator. Guarded on empty choices because a normal
-                        # content chunk may legitimately carry a null `error`.
-                        # OpenRouter's mid-stream error keeps its choices and
-                        # marks them ``finish_reason: "error"``: a failure, never
-                        # a finish, with or without the error object beside it.
-                        errored = isinstance(raw_choices, list) and any(
-                            isinstance(choice, dict)
-                            and choice.get("finish_reason") in ("error", _ABORTED_FINISH_REASON)
-                            for choice in raw_choices
-                        )
                         if isinstance(data, dict) and (
                             (data.get("error") and not raw_choices) or errored
                         ):
                             error = data.get("error") or (
-                                _ABORTED_ERROR
-                                if any(
-                                    isinstance(choice, dict)
-                                    and choice.get("finish_reason") == _ABORTED_FINISH_REASON
-                                    for choice in raw_choices or ()
-                                )
-                                else None
+                                _ABORTED_ERROR if aborted_choice else None
                             )
                             raise UpstreamStreamError(
                                 without_key(_stream_error_message(error)),
                                 _stream_error_status(error),
                                 refusal_text(error),
                             )
-                        if isinstance(raw_choices, list) and any(
-                            isinstance(choice, dict) and bool(choice.get("finish_reason"))
-                            for choice in raw_choices
-                        ):
+                        if has_finish:
                             saw_terminal_finish_reason = True
-                            # Read off the engine's own frame: a processor may
-                            # rebuild the choice without it.
                             matched_stop = _matched_stop(raw_choices[0]) or matched_stop
 
-                        # The engine has started answering, even if the processor
-                        # below holds this output back: a router waiting on a
-                        # first token must hear it now, not when the processor
-                        # lets something through (``dispatch_watch``), and the
-                        # engine's next held request can go.
                         has_output = (grant is not None or not saw_output) and _frame_has_output(
                             raw_choices
                         )
                         if grant is not None:
-                            # SGLang reports cumulative counts, including merged
-                            # tokens. Measure before processors buffer or hide output.
                             usage = data.pop("usage", None)
                             total = None
                             if isinstance(usage, dict) and usage:
@@ -2499,7 +2527,6 @@ class OpenAICompatAdapter(BaseAdapter):
                                     prompt_tokens_override = pt
                                 total = lease_token_count(usage.get("completion_tokens"))
                             if has_output and total is None and upstream_usage:
-                                # Earlier usage no longer covers the whole reply.
                                 upstream_usage.pop("completion_tokens", None)
                                 upstream_usage.pop("total_tokens", None)
                             produced = (
@@ -2508,169 +2535,137 @@ class OpenAICompatAdapter(BaseAdapter):
                             try:
                                 counted = grant.observe(produced)
                             except OSError as exc:
-                                abandoned = True  # Losing the grant says nothing about the key.
+                                abandoned = True
                                 raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
                         if not saw_output and has_output:
                             saw_output = True
                             report_first_token(active_slot)
 
-                        # Process output format (returns a list of chunks)
-                        processed_chunks = processor.process_stream_chunk(data)
-                        # Generated and billed upstream, but never relayed: told
-                        # before this frame's output goes on, so a stream cut
-                        # off after it is billed for it too.
-                        withheld = processor.take_withheld()
-                        if withheld:
-                            content_text.append(withheld)
-                            report_withheld_output(withheld)
-
-                        for p_chunk in processed_chunks:
-                            formatted = format_and_yield(p_chunk)
+                        if is_default_processor:
+                            formatted = format_and_yield(data)
                             if formatted:
                                 yield formatted
+                        else:
+                            processed_chunks = processor.process_stream_chunk(data)
+                            withheld = processor.take_withheld()
+                            if withheld:
+                                content_text.append(withheld)
+                                report_withheld_output(withheld)
+
+                            for p_chunk in processed_chunks:
+                                formatted = format_and_yield(p_chunk)
+                                if formatted:
+                                    yield formatted
 
                     except (json.JSONDecodeError, RecursionError):
                         data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
-            if not saw_done and not saw_terminal_finish_reason:
-                # A clean TCP/HTTP EOF is not proof that generation completed.
-                # Surfacing it as an upstream error keeps partial content
-                # observable without fabricating a normal final chunk + [DONE].
-                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
-            if grant is not None:
-                complete_lease(grant, counted, upstream_usage, prompt_tokens_override)
-        except UpstreamStreamIdleError as exc:
-            # The mid-stream idle detector fired. Mute the key and propagate --
-            # the router charges the endpoint a ``stream_exception``, which is
-            # the whole point: a wedged replica has to stop being selected.
-            stream_error = True
-            logger.warning(
-                "upstream_stream_idle",
-                extra={
-                    "event": "upstream_stream_idle",
-                    "model": self.config.id,
-                    "provider": self.config.provider,
-                    "endpoint_id": stream_endpoint_id,
-                    "idle_seconds": exc.idle_seconds,
-                    "frames": exc.frames,
-                },
-            )
-            raise
-        except TimeoutError as exc:
-            # A socket-level read timeout, i.e. the optional first-byte budget.
-            # It used to be swallowed here and the stream capped with a normal
-            # flush + [DONE], which handed the caller a truncated answer dressed
-            # as a complete one and told the router nothing. Re-raised as the
-            # same distinct fault so both timers land in one place.
-            stream_error = True
-            sock_read = getattr(stream_timeout, "sock_read", None) if stream_timeout else None
-            raise UpstreamStreamIdleError(
-                float(sock_read) if sock_read else 0.0,
-                endpoint_id=stream_endpoint_id,
-            ) from exc
-        except aiohttp.ClientError as exc:
-            # Mid-stream upstream I/O failure (disconnect, ClientPayloadError):
-            # mute the key, then propagate to the client as before.
-            stream_error = True
-            # An error *frame* names a status, and a 4xx one is the caller's
-            # request being refused -- the key is healthy and muting it would
-            # sideline a working credential over someone else's bad request.
-            # Hand the pool the real status and let its own policy decide;
-            # everything statusless keeps the historical 0 ("non-HTTP failure").
-            # ``UpstreamStreamError`` subclasses ``aiohttp.ClientError``, which
-            # is how an error frame reaches this handler at all.
-            if isinstance(exc, UpstreamStreamError):
-                stream_error_status = exc.status
-                stream_refusal = exc.refusal
-            raise
-        except (asyncio.CancelledError, GeneratorExit):
-            abandoned = True
-            raise
-        finally:
-            # The outbound slot was held for the whole generation, not just the
-            # response open, so it comes back here — on every exit path this
-            # ``finally`` covers, client disconnect and mid-stream error
-            # included. Released with the same outcome as the lease, and
-            # unconditionally on the pool: a pool-less adapter still holds one.
-            slot_status: int | None
-            release_status: int | None
-            if abandoned:
-                slot_status = release_status = None
-            elif stream_error:
-                # An error frame's own status, so a 429 one shrinks the AIMD
-                # limit as a 429 response would; 0 for everything statusless.
-                release_status = stream_error_status if stream_error_status else 0
-                slot_status = refusal_status(release_status, stream_refusal)
+                if not saw_done and not saw_terminal_finish_reason:
+                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+                if grant is not None:
+                    complete_lease(grant, counted, upstream_usage, prompt_tokens_override)
+            except UpstreamStreamIdleError as exc:
+                stream_error = True
+                logger.warning(
+                    "upstream_stream_idle",
+                    extra={
+                        "event": "upstream_stream_idle",
+                        "model": self.config.id,
+                        "provider": self.config.provider,
+                        "endpoint_id": stream_endpoint_id,
+                        "idle_seconds": exc.idle_seconds,
+                        "frames": exc.frames,
+                    },
+                )
+                raise
+            except TimeoutError as exc:
+                stream_error = True
+                sock_read = getattr(stream_timeout, "sock_read", None) if stream_timeout else None
+                raise UpstreamStreamIdleError(
+                    float(sock_read) if sock_read else 0.0,
+                    endpoint_id=stream_endpoint_id,
+                ) from exc
+            except aiohttp.ClientError as exc:
+                stream_error = True
+                if isinstance(exc, UpstreamStreamError):
+                    stream_error_status = exc.status
+                    stream_refusal = exc.refusal
+                raise
+            except (asyncio.CancelledError, GeneratorExit):
+                abandoned = True
+                raise
+            finally:
+                if idle_timer is not None:
+                    idle_timer.close()
+                slot_status: int | None
+                release_status: int | None
+                if abandoned:
+                    slot_status = release_status = None
+                elif stream_error:
+                    release_status = stream_error_status if stream_error_status else 0
+                    slot_status = refusal_status(release_status, stream_refusal)
+                else:
+                    slot_status = release_status = 200
+                if active_slot is not None:
+                    active_slot.release(status_code=slot_status)
+                if isinstance(active_lease, _OwnedKeyLease):
+                    active_lease.pool.release(active_lease.lease, status_code=release_status)
+                    logger.debug(
+                        "key_pool_active_affinities",
+                        extra={
+                            "event": "key_pool_active_affinities",
+                            "provider": self.config.provider,
+                            "count": active_lease.pool.affinity_count(),
+                        },
+                    )
+                elif active_lease is not None and self._key_pool is not None:
+                    self._key_pool.release(active_lease, status_code=release_status)
+                    logger.debug(
+                        "key_pool_active_affinities",
+                        extra={
+                            "event": "key_pool_active_affinities",
+                            "provider": self.config.provider,
+                            "count": self._key_pool.affinity_count(),
+                        },
+                    )
+
+                if grant is not None and stream_iter is not None:
+                    await stream_iter.aclose()
+
+            if not is_default_processor:
+                final_chunks = processor.flush()
+                withheld = processor.take_withheld()
+                if withheld:
+                    content_text.append(withheld)
+                    report_withheld_output(withheld)
+                for p_chunk in final_chunks:
+                    formatted = format_and_yield(p_chunk)
+                    if formatted:
+                        yield formatted
+
+            if saw_tool_calls and finish_reason in (None, "", "stop"):
+                finish_reason = "tool_calls"
+            if upstream_usage:
+                usage_info = self._usage_normalizer(upstream_usage)
+                final_usage = usage_info.to_dict()
             else:
-                slot_status = release_status = 200
-            if active_slot is not None:
-                active_slot.release(status_code=slot_status)
-            if isinstance(active_lease, _OwnedKeyLease):
-                active_lease.pool.release(active_lease.lease, status_code=release_status)
-                logger.debug(
-                    "key_pool_active_affinities",
-                    extra={
-                        "event": "key_pool_active_affinities",
-                        "provider": self.config.provider,
-                        "count": active_lease.pool.affinity_count(),
-                    },
+                usage_info = None
+                final_usage = self._build_fallback_usage(
+                    messages=cleaned_messages,
+                    total_content=content_text.text,
+                    prompt_tokens_override=prompt_tokens_override,
+                    tool_text=tool_text.text,
                 )
-            elif active_lease is not None and self._key_pool is not None:
-                self._key_pool.release(active_lease, status_code=release_status)
-                logger.debug(
-                    "key_pool_active_affinities",
-                    extra={
-                        "event": "key_pool_active_affinities",
-                        "provider": self.config.provider,
-                        "count": self._key_pool.affinity_count(),
-                    },
-                )
-
-            if grant is not None and stream_iter is not None:
-                # Also close when the primed frame failed or the downstream
-                # consumer stopped pulling before the next read.
-                await stream_iter.aclose()
-
-        # Flush processor buffer at end of stream
-        # This is crucial for buffered tool calls (e.g. GLM XML, Qwen XML)
-        final_chunks = processor.flush()
-        withheld = processor.take_withheld()
-        if withheld:
-            content_text.append(withheld)
-            report_withheld_output(withheld)
-        for p_chunk in final_chunks:
-            formatted = format_and_yield(p_chunk)
-            if formatted:
-                yield formatted
-
-        # Final usage and done sentinel. Some providers stream tool calls but
-        # report finish_reason="stop"; normalize those to "tool_calls". Do NOT
-        # override a "length" finish -- a tool call truncated at max_tokens must
-        # stay "length" so the client sees max_tokens (truncated/unparseable
-        # arguments) rather than a spuriously complete tool_use.
-        if saw_tool_calls and finish_reason in (None, "", "stop"):
-            finish_reason = "tool_calls"
-        if upstream_usage:
-            usage_info = self._usage_normalizer(upstream_usage)
-            final_usage = usage_info.to_dict()
-        else:
-            usage_info = None
-            final_usage = self._build_fallback_usage(
-                messages=cleaned_messages,
-                total_content=content_text.text,
-                prompt_tokens_override=prompt_tokens_override,
-                tool_text=tool_text.text,
+            final_chunk = self._build_final_chunk(
+                usage=final_usage,
+                finish_reason=finish_reason,
+                usage_info=usage_info,
+                upstream_provider=upstream_provider_name,
+                matched_stop=matched_stop,
             )
-        final_chunk = self._build_final_chunk(
-            usage=final_usage,
-            finish_reason=finish_reason,
-            usage_info=usage_info,
-            upstream_provider=upstream_provider_name,
-            matched_stop=matched_stop,
-        )
-        yield final_chunk
-        yield done_sentinel()
+            yield final_chunk
+            yield done_sentinel()
 
     def _build_embeddings_url(self) -> str:
         """Build full endpoint URL for embeddings."""

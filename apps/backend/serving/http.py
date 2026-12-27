@@ -12,7 +12,7 @@ import codecs
 import json as jsonlib
 import logging
 import re
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,7 +30,7 @@ from serving.exceptions import (
     is_upstream_timeout_body,
 )
 from serving.servers.middleware.request_log import loggable_url
-from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
+from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEParser
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
@@ -798,6 +798,7 @@ class AsyncHTTPClient:
         mode: str = "sse",
         single_attempt: bool = False,
         before_attempt: Callable[[], None] | None = None,
+        sse_payload_only: bool = False,
     ) -> AsyncIterator[str]:
         """Stream a POST request line-by-line.
 
@@ -898,169 +899,121 @@ class AsyncHTTPClient:
 
         assert resp is not None and cm is not None
 
-        # Phase 2: stream body. Manual __aexit__ because __aenter__ ran inside
-        # the retry loop above. Surface any in-flight exception to __aexit__
-        # so aiohttp can abort the connection rather than release it back to
-        # the pool. No local may keep that exception: its traceback holds this
-        # frame, and the two would keep the request body until a full garbage
-        # collection, for as long as a router still held the error of a refused
-        # attempt while another one streamed.
+        # Phase 2: stream body inline (no nested async generator trampolines).
+        # Manual __aexit__ because __aenter__ ran inside the retry loop above.
+        # Surface any in-flight exception to __aexit__ so aiohttp can abort the
+        # connection rather than release it back to the pool. No local may keep
+        # that exception: its traceback holds this frame, and the two would keep
+        # the request body until a full garbage collection.
         try:
-            async for chunk in self._iterate_response_body(resp, mode, url, headers):
-                yield chunk
+            if resp.status >= 400:
+                error_body = ""
+                with suppress(Exception):
+                    error_body = await read_error_text(resp)
+
+                raise upstream_status_error(resp, error_body)
+
+            detected_mode = mode
+            if mode == "auto":
+                content_type = str(resp.headers.get("Content-Type", "")).lower()
+                if "text/event-stream" in content_type:
+                    detected_mode = "sse"
+                elif (
+                    "application/x-ndjson" in content_type
+                    or "ndjson" in content_type
+                    or "application/json" in content_type
+                ):
+                    detected_mode = "ndjson"
+                else:
+                    detected_mode = "sse"
+
+            if detected_mode == "sse":
+                debugging = logger.isEnabledFor(logging.DEBUG)
+                key_mask = SentKeyMask(headers) if debugging else None
+                if debugging:
+                    content_type = str(resp.headers.get("Content-Type", "")).lower()
+                    logger.debug(
+                        f"Connected to {loggable_url(url)}, status={resp.status}, "
+                        f"type={content_type or 'unknown'}"
+                    )
+                    logger.debug(f"Response headers: {dict(resp.headers)}")
+
+                parser = SSEParser(max_frame_chars=MAX_FRAME_CHARS)
+                chunk_count = 0
+                message_count = 0
+                saw_done = False
+
+                async for raw in resp.content.iter_chunked(4096):
+                    chunk_count += 1
+                    if debugging and key_mask is not None:
+                        shown_bytes = key_mask.feed(raw)
+                        if chunk_count <= 5 or chunk_count % 10 == 0:
+                            logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
+                            preview = shown_bytes[:200].decode("utf-8", errors="replace")
+                            logger.debug(f"Chunk {chunk_count} preview: {preview}")
+
+                    try:
+                        payloads = parser.feed_data(raw)
+                    except SSEFrameTooLarge as exc:
+                        raise UpstreamPayloadTooLarge(str(exc)) from exc
+                    if debugging and payloads and chunk_count <= 5:
+                        logger.debug(
+                            f"Chunk {chunk_count} parser produced {len(payloads)} messages"
+                        )
+
+                    for data in payloads:
+                        message_count += 1
+                        if debugging:
+                            shown = mask_sent_keys(data, headers)
+                            if message_count <= 10 or message_count % 10 == 0:
+                                logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
+                        if data == "[DONE]" or (data[0] != "{" and data.strip() == "[DONE]"):
+                            if debugging:
+                                logger.debug(
+                                    f"Received [DONE], total chunks: {chunk_count}, "
+                                    f"total messages: {message_count}"
+                                )
+                            saw_done = True
+                            yield "[DONE]" if sse_payload_only else "data: [DONE]"
+                            break
+                        if debugging and message_count <= 5:
+                            logger.debug(f"Yielding message {message_count}: data: {shown[:200]}")
+                        yield data if sse_payload_only else f"data: {data}"
+                    if saw_done:
+                        break
+
+                if not saw_done:
+                    # Clean EOF flush: emit an unterminated trailing frame held in the parser.
+                    for data in parser.flush_data():
+                        if debugging:
+                            logger.debug("Emitting SSE frame held back at end of body")
+                        message_count += 1
+                        if data == "[DONE]" or (data[0] != "{" and data.strip() == "[DONE]"):
+                            saw_done = True
+                            yield "[DONE]" if sse_payload_only else "data: [DONE]"
+                            break
+                        yield data if sse_payload_only else f"data: {data}"
+
+                if not saw_done:
+                    logger.info(f"Stream complete: chunks={chunk_count}, messages={message_count}")
+            else:
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                lines = _LineSplitter()
+                async for raw in resp.content.iter_chunked(4096):
+                    text = decoder.decode(raw, final=False)
+                    if text:
+                        for line in lines.feed(text):
+                            line = line.strip()
+                            if line:
+                                yield line
+                tail = lines.flush().strip()
+                if tail:
+                    yield tail
         except BaseException as exc:
             await cm.__aexit__(type(exc), exc, exc.__traceback__)
             raise
         else:
             await cm.__aexit__(None, None, None)
-
-    async def _iterate_response_body(
-        self, resp: Any, mode: str, url: str, headers: dict[str, str] | None
-    ) -> AsyncIterator[str]:
-        """Yield SSE / NDJSON lines from an already-connected response.
-
-        No retry: any failure here means the upstream has begun responding,
-        so resending the request would risk duplicate generation side effects
-        and double billing.
-        """
-        # Check status and read error body if present before raising
-        if resp.status >= 400:
-            error_body = ""
-            with suppress(Exception):
-                error_body = await read_error_text(resp)
-
-            raise upstream_status_error(resp, error_body)
-
-        # Detect content type for streaming mode if requested
-        content_type = str(resp.headers.get("Content-Type", "")).lower()
-        detected_mode = mode
-        if mode == "auto":
-            if "text/event-stream" in content_type:
-                detected_mode = "sse"
-            elif (
-                "application/x-ndjson" in content_type
-                or "ndjson" in content_type
-                or "application/json" in content_type
-            ):
-                # Many upstreams return a single JSON object for stream endpoints.
-                # Treat it as NDJSON and flush the tail at end.
-                detected_mode = "ndjson"
-            else:
-                # Default to SSE when unsure
-                detected_mode = "sse"
-
-        if detected_mode == "sse":
-            logger.debug(
-                f"Connected to {loggable_url(url)}, status={resp.status}, "
-                f"type={content_type or 'unknown'}"
-            )
-            logger.debug(f"Response headers: {dict(resp.headers)}")
-
-            # The debug lines show how the stream begins, without the key of the
-            # request (*headers*), which an error in it may repeat.
-            debugging = logger.isEnabledFor(logging.DEBUG)
-            key_mask = SentKeyMask(headers)
-
-            parser = SSEParser(max_frame_chars=MAX_FRAME_CHARS)
-            chunk_count = 0
-            message_count = 0
-
-            async def _frames() -> AsyncIterator[SSEMessage]:
-                """Yield parsed frames, including the one the body end held back.
-
-                The flush sits *after* the read loop, so it runs only on a clean
-                end of body: an aborted read (ClientPayloadError, a reset) raises
-                out of ``iter_chunked`` and never reaches it, which keeps a real
-                truncation a truncation rather than capping it with a frame that
-                was never fully received.
-                """
-                nonlocal chunk_count
-                async for raw in resp.content.iter_chunked(4096):
-                    chunk_count += 1
-                    shown = key_mask.feed(raw) if debugging else b""
-                    if chunk_count <= 5 or chunk_count % 10 == 0:
-                        logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
-                        # Show first few bytes to debug encoding issues
-                        preview = shown[:200].decode("utf-8", errors="replace")
-                        logger.debug(f"Chunk {chunk_count} preview: {preview}")
-
-                    try:
-                        messages = parser.feed(raw)
-                    except SSEFrameTooLarge as exc:
-                        raise UpstreamPayloadTooLarge(str(exc)) from exc
-                    if messages and chunk_count <= 5:
-                        logger.debug(
-                            f"Chunk {chunk_count} parser produced {len(messages)} messages"
-                        )
-
-                    for msg in messages:
-                        yield msg
-
-                # Not every upstream terminates its last frame with the blank
-                # line SSE asks for -- some close the body right after
-                # ``data: [DONE]`` or the final ``finish_reason`` chunk. Emitting
-                # it here is what keeps that terminal signal: without the flush
-                # the frame dies in the parser's buffer, and the adapter reports
-                # a complete generation as an incomplete stream (which then
-                # counts against the endpoint's availability). The NDJSON branch
-                # below has always flushed its tail for the same reason.
-                for msg in parser.flush():
-                    logger.debug("Emitting SSE frame held back at end of body")
-                    yield msg
-
-            # ``aclosing`` so the inner generator is finalized the moment this
-            # one is -- on the [DONE] return, and on the client disconnect that
-            # closes this generator mid-stream. Without it the read loop would
-            # sit unfinalized until the event loop's async-generator hooks got
-            # to it, holding the response body open past the point the caller
-            # gave up on it.
-            async with aclosing(_frames()) as frames:
-                async for msg in frames:
-                    if not msg.data:
-                        logger.debug("Empty message data, skipping")
-                        continue
-
-                    message_count += 1
-                    shown = mask_sent_keys(msg.data, headers) if debugging else ""
-                    if message_count <= 10 or message_count % 10 == 0:
-                        logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
-
-                    # Preserve legacy adapter expectations (no trailing newlines)
-                    if msg.data.strip() == "[DONE]":
-                        logger.debug(
-                            f"Received [DONE], total chunks: {chunk_count}, total messages: {message_count}"
-                        )
-                        yield "data: [DONE]"
-                        return
-
-                    if message_count <= 5:
-                        logger.debug(f"Yielding message {message_count}: data: {shown[:200]}")
-                    yield f"data: {msg.data}"
-
-            logger.info(f"Stream complete: chunks={chunk_count}, messages={message_count}")
-        else:
-            # Incremental UTF-8 decode + line buffering
-            # ``errors="replace"`` for the same reason as the SSE parser: the
-            # strict decoder raises for a whole 4 KiB read, and the handler that
-            # caught it dropped every line in that read. The comment it carried
-            # ("wait for next chunk to complete sequence") described something
-            # the incremental decoder already does on its own -- ``final=False``
-            # buffers a multibyte sequence split across chunks rather than
-            # raising -- so the except branch only ever fired on genuinely
-            # invalid bytes, and paid for one bad byte with the whole read.
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            lines = _LineSplitter()
-            async for raw in resp.content.iter_chunked(4096):
-                text = decoder.decode(raw, final=False)
-                if text:
-                    for line in lines.feed(text):
-                        line = line.strip()
-                        if line:
-                            yield line
-            # Flush tail
-            tail = lines.flush().strip()
-            if tail:
-                yield tail
 
     async def request(
         self,

@@ -92,17 +92,8 @@ class SSEParser:
         self._discard_ended_with_nl = False
         self._oversized_frames_dropped = 0
 
-    def feed(self, chunk: bytes) -> list[SSEMessage]:
-        """Feed raw bytes and yield complete SSE messages when available.
-
-        Raises:
-            SSEFrameTooLarge: In ``raise`` mode (the default), the frame being
-                received passed ``max_frame_chars`` without its closing blank
-                line. In ``discard`` mode the partial frame is dropped and
-                parsing resumes after the next blank line.
-        """
+    def _normalize_chunk(self, chunk: bytes) -> str:
         decoded = self._decoder.decode(chunk, final=False)
-
         # Providers use CRLF; normalise to LF so frame boundaries are stable.
         # A CRLF delimiter can straddle two chunks (chunk ends '\r', next starts
         # '\n'); hold back a trailing CR so the split pair rejoins and the frame
@@ -119,7 +110,18 @@ class SSEParser:
                 data = data[:-1]
             if "\r" in data:
                 data = data.replace("\r\n", "\n").replace("\r", "\n")
+        return data
 
+    def feed(self, chunk: bytes) -> list[SSEMessage]:
+        """Feed raw bytes and yield complete SSE messages when available.
+
+        Raises:
+            SSEFrameTooLarge: In ``raise`` mode (the default), the frame being
+                received passed ``max_frame_chars`` without its closing blank
+                line. In ``discard`` mode the partial frame is dropped and
+                parsing resumes after the next blank line.
+        """
+        data = self._normalize_chunk(chunk)
         messages: list[SSEMessage] = []
         if not data:
             return messages
@@ -158,6 +160,65 @@ class SSEParser:
         if pos < len(data):
             return self._append_pending(data[pos:], messages)
         return messages
+
+    def feed_data(self, chunk: bytes) -> list[str]:
+        """Feed raw bytes and return non-empty ``data`` payloads without allocating ``SSEMessage``."""
+        data = self._normalize_chunk(chunk)
+        payloads: list[str] = []
+        if not data:
+            return payloads
+
+        pos = 0
+        if self._discarding:
+            if self._discard_ended_with_nl and data[0] == "\n":
+                self._discarding = False
+                self._discard_ended_with_nl = False
+                pos = 1
+            else:
+                end = data.find("\n\n")
+                if end < 0:
+                    self._discard_ended_with_nl = data[-1] == "\n"
+                    return payloads
+                self._discarding = False
+                self._discard_ended_with_nl = False
+                pos = end + 2
+
+        if self._pending:
+            if data[0] == "\n" and self._pending[-1][-1] == "\n":
+                self._add_data_frame(self._take_pending()[:-1], payloads)
+                pos = 1
+            else:
+                end = data.find("\n\n", pos)
+                if end < 0:
+                    self._append_pending_data(data, payloads)
+                    return payloads
+                self._add_data_frame(self._take_pending() + data[pos:end], payloads)
+                pos = end + 2
+
+        while (end := data.find("\n\n", pos)) >= 0:
+            self._add_data_frame(data[pos:end], payloads)
+            pos = end + 2
+        if pos < len(data):
+            self._append_pending_data(data[pos:], payloads)
+        return payloads
+
+    def flush_data(self) -> list[str]:
+        """Flush an unterminated trailing frame at clean EOF, returning non-empty ``data``."""
+        if self._discarding:
+            self._discarding = False
+            self._discard_ended_with_nl = False
+            self._pending_cr = ""
+            self._decoder.reset()
+            return []
+        residue = self._take_pending() if self._pending else ""
+        if self._pending_cr:
+            residue += "\n"
+        self._pending_cr = ""
+        self._decoder.reset()
+        if not residue or residue.isspace():
+            return []
+        payload = self._extract_normalized_data(residue)
+        return [payload] if payload else []
 
     @property
     def unfinished(self) -> str:
@@ -245,9 +306,68 @@ class SSEParser:
         self._pending_chars = 0
         return text
 
+    def _append_pending_data(self, rest: str, payloads: list[str]) -> None:
+        self._pending_chars += len(rest)
+        if self._pending_chars > self._max_frame_chars:
+            if self._on_frame_too_large == "discard":
+                self._oversized_frames_dropped += 1
+                self._pending.clear()
+                self._pending_chars = 0
+                self._discarding = True
+                self._discard_ended_with_nl = rest[-1] == "\n"
+                return
+            self._pending.append(rest)
+            raise SSEFrameTooLarge(
+                f"upstream SSE frame exceeded {self._max_frame_chars} characters without ending",
+                messages=[SSEMessage(data=p) for p in payloads],
+            )
+        self._pending.append(rest)
+
     def _add_frame(self, frame: str, messages: list[SSEMessage]) -> None:
         if frame and not frame.isspace():
             messages.append(self._parse_normalized_frame(frame))
+
+    def _add_data_frame(self, frame: str, payloads: list[str]) -> None:
+        if frame:
+            payload = self._extract_normalized_data(frame)
+            if payload:
+                payloads.append(payload)
+
+    @staticmethod
+    def _extract_normalized_data(frame: str) -> str:
+        """Extract the ``data`` payload of an LF-normalized frame without allocating ``SSEMessage``."""
+        nl = frame.find("\n")
+        if nl < 0:
+            if frame.startswith("data:"):
+                if len(frame) > 6 and frame[5] == " " and frame[6] == "{":
+                    return frame[6:]
+                return frame[5:].lstrip()
+            return ""
+        if (
+            frame.startswith("event:")
+            and frame.startswith("data:", nl + 1)
+            and frame.find("\n", nl + 1) < 0
+        ):
+            start = nl + 6
+            if len(frame) > start + 1 and frame[start] == " " and frame[start + 1] == "{":
+                return frame[start + 1 :]
+            return frame[start:].lstrip()
+        data_first: str | None = None
+        data_lines: list[str] | None = None
+        for line in frame.split("\n"):
+            if not line or line[0] == ":":
+                continue
+            if line.startswith("data:"):
+                value = line[5:].lstrip()
+                if data_first is None:
+                    data_first = value
+                elif data_lines is None:
+                    data_lines = [data_first, value]
+                else:
+                    data_lines.append(value)
+        if data_lines is not None:
+            return "\n".join(data_lines)
+        return data_first if data_first is not None else ""
 
     @staticmethod
     def _parse_normalized_frame(frame: str) -> SSEMessage:
@@ -255,6 +375,8 @@ class SSEParser:
         nl = frame.find("\n")
         if nl < 0:
             if frame.startswith("data:"):
+                if len(frame) > 6 and frame[5] == " " and frame[6] == "{":
+                    return SSEMessage(data=frame[6:])
                 return SSEMessage(data=frame[5:].lstrip())
             if frame.startswith("event:"):
                 return SSEMessage(data="", event=frame[6:].lstrip())

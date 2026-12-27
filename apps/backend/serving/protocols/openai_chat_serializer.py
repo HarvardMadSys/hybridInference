@@ -28,7 +28,7 @@ class SerializerMode(str, Enum):  # noqa: UP042 -- StrEnum changes str()/format(
     REASONING_PASSTHROUGH = "reasoning_passthrough"
 
 
-@dataclass
+@dataclass(slots=True)
 class SanitizeResult:
     """Result of sanitizing a chat completion chunk."""
 
@@ -38,7 +38,7 @@ class SanitizeResult:
     routing_info: dict | None
 
 
-@dataclass
+@dataclass(slots=True)
 class SanitizeResponseResult:
     """Result of sanitizing a non-streaming chat completion response."""
 

@@ -31,6 +31,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from routing.strategies import build_router
 from routing.streaming import has_non_empty_content
+from serving.adapters import openai_compat
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import EngineDeclined
@@ -258,9 +259,15 @@ async def test_chat_completions_sse_parses_and_serializes_once_per_frame(
     real_loads = json.loads
     real_dumps = json.dumps
 
+    real_sse_decode = openai_compat.decode_sse_json
+
     def counting_loads(*args: Any, **kwargs: Any) -> Any:
         counts["loads"] += 1
         return real_loads(*args, **kwargs)
+
+    def counting_sse_decode(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_sse_decode(*args, **kwargs)
 
     def counting_dumps(*args: Any, **kwargs: Any) -> str:
         caller = inspect.currentframe()
@@ -270,6 +277,7 @@ async def test_chat_completions_sse_parses_and_serializes_once_per_frame(
         return real_dumps(*args, **kwargs)
 
     monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(openai_compat, "decode_sse_json", counting_sse_decode)
     monkeypatch.setattr(json, "dumps", counting_dumps)
 
     await chat_stream.prime()
@@ -316,9 +324,15 @@ async def test_buffered_stream_does_zero_per_frame_json_dumps(
     real_loads = json.loads
     real_dumps = json.dumps
 
+    real_sse_decode = openai_compat.decode_sse_json
+
     def counting_loads(*args: Any, **kwargs: Any) -> Any:
         counts["loads"] += 1
         return real_loads(*args, **kwargs)
+
+    def counting_sse_decode(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_sse_decode(*args, **kwargs)
 
     def counting_dumps(*args: Any, **kwargs: Any) -> str:
         caller = inspect.currentframe()
@@ -328,6 +342,7 @@ async def test_buffered_stream_does_zero_per_frame_json_dumps(
         return real_dumps(*args, **kwargs)
 
     monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(openai_compat, "decode_sse_json", counting_sse_decode)
     monkeypatch.setattr(json, "dumps", counting_dumps)
 
     body_parts = [
@@ -373,15 +388,22 @@ async def test_responses_stream_eliminates_intermediate_chat_json_roundtrip(
     real_loads = json.loads
     real_format_sse_frame = completions.format_sse_frame
 
+    real_sse_decode = openai_compat.decode_sse_json
+
     def counting_loads(*args: Any, **kwargs: Any) -> Any:
         counts["loads"] += 1
         return real_loads(*args, **kwargs)
+
+    def counting_sse_decode(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_sse_decode(*args, **kwargs)
 
     def counting_format_sse_frame(*args: Any, **kwargs: Any) -> str:
         counts["chat_format_calls"] += 1
         return real_format_sse_frame(*args, **kwargs)
 
     monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(openai_compat, "decode_sse_json", counting_sse_decode)
     monkeypatch.setattr(completions, "format_sse_frame", counting_format_sse_frame)
 
     await chat_stream.prime()
@@ -428,11 +450,18 @@ async def test_messages_on_openai_backend_parses_upstream_once(
     counts = {"loads": 0}
     real_loads = json.loads
 
+    real_sse_decode = openai_compat.decode_sse_json
+
     def counting_loads(*args: Any, **kwargs: Any) -> Any:
         counts["loads"] += 1
         return real_loads(*args, **kwargs)
 
+    def counting_sse_decode(*args: Any, **kwargs: Any) -> Any:
+        counts["loads"] += 1
+        return real_sse_decode(*args, **kwargs)
+
     monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(openai_compat, "decode_sse_json", counting_sse_decode)
 
     usage_sink: dict[str, Any] = {}
     out = b"".join(

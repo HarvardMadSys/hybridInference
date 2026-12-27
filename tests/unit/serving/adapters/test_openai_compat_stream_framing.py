@@ -239,3 +239,86 @@ async def test_a_429_error_frame_releases_the_outbound_slot_as_a_429(monkeypatch
             pass
 
     assert released[0] == 429
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_plain_text_chunk_reuse_preserves_exact_make_stream_chunk_allowlist(monkeypatch):
+    """Extra upstream keys and role/empty-reasoning fields are stripped on plain-text reuse."""
+    noisy_frame = {
+        "id": "up-1",
+        "object": "chat.completion.chunk",
+        "created": 111,
+        "model": "upstream-name",
+        "provider": "upstream-vendor",
+        "system_fingerprint": "fp_123",
+        "service_tier": "default",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "content": "hello",
+                    "reasoning_content": "",
+                    "extra_delta_key": "drop-me",
+                },
+                "finish_reason": None,
+                "extra_choice_key": "drop-me",
+            }
+        ],
+    }
+    _serve(
+        monkeypatch,
+        [
+            f"data: {json.dumps(noisy_frame)}\n\n".encode(),
+            _frame({"content": " world"}),
+            b"data: [DONE]\n\n",
+        ],
+    )
+    chunks = await _stream(_adapter())
+    content_chunks = [
+        c
+        for c in chunks
+        if isinstance(c, dict) and c.get("choices") and c["choices"][0]["delta"].get("content")
+    ]
+    assert len(content_chunks) == 2
+    for c, expected_text in zip(content_chunks, ("hello", " world"), strict=True):
+        assert set(c.keys()) == {"id", "object", "created", "model", "choices"}
+        assert c["model"] == "glm-5.2"
+        assert len(c["choices"]) == 1
+        assert set(c["choices"][0].keys()) == {"index", "delta", "finish_reason"}
+        assert c["choices"][0]["delta"] == {"content": expected_text}
+        assert c["choices"][0]["finish_reason"] is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_plain_text_chunk_reuse_strips_unknown_choice_keys_without_finish_reason(monkeypatch):
+    """In-place chunk normalization must not leak unknown choice keys when finish_reason is absent."""
+    adapter = _adapter()
+    payload = {
+        "id": "up-1",
+        "object": "chat.completion.chunk",
+        "created": 123,
+        "model": "upstream-model",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": "hello"},
+                "extra_vendor_field": "must-not-leak",
+            }
+        ],
+    }
+
+    async def fake_stream_post(*_args, **_kwargs):
+        yield f"data: {json.dumps(payload)}"
+        yield "data: [DONE]"
+
+    monkeypatch.setattr(adapter.http, "stream_post", fake_stream_post)
+    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])]
+    content_chunks = [c for c in chunks if isinstance(c, dict)]
+    assert len(content_chunks) >= 1
+    choice0 = content_chunks[0]["choices"][0]
+    assert set(choice0.keys()) == {"index", "delta", "finish_reason"}
+    assert choice0["finish_reason"] is None
+    assert choice0["delta"] == {"content": "hello"}

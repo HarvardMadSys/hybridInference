@@ -20,6 +20,8 @@ from collections import deque
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 
@@ -226,11 +228,51 @@ def stream_chunk_size(item: object) -> int:
     return 0
 
 
+_SSE_JSON_ENCODER = msgspec.json.Encoder()
+
+
+def decode_sse_json(raw: str | bytes) -> Any:
+    """Decode an upstream SSE JSON payload with ``msgspec``, keeping ``json.loads`` error semantics.
+
+    Falls back to stdlib ``json.loads`` only when non-RFC ``NaN``/``Infinity`` tokens
+    appear; raises ``json.JSONDecodeError`` on malformed input so callers keep
+    identical exception handling.
+    """
+    try:
+        return msgspec.json.decode(raw)
+    except msgspec.DecodeError as err:
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw
+        if "NaN" in text or "Infinity" in text:
+            return json.loads(text)
+        raise json.JSONDecodeError(str(err), text, 0) from err
+
+
 def format_sse_frame(chunk: Any) -> Any:
     """Serialize a structured stream chunk dict to an SSE data line; pass other items through."""
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n"
     return chunk
+
+
+def format_sse_frame_bytes(chunk: Any) -> bytes:
+    """Serialize a structured stream chunk dict directly to compact UTF-8 SSE bytes.
+
+    Uses ``msgspec.json.Encoder`` to avoid intermediate ``str`` formatting and
+    UTF-8 re-encoding at the ASGI wire boundary, falling back to stdlib
+    ``json.dumps`` for lone UTF-16 surrogates or non-builtin objects.
+    """
+    if isinstance(chunk, dict):
+        try:
+            return b"data: " + _SSE_JSON_ENCODER.encode(chunk) + b"\n\n"
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return f"data: {json.dumps(chunk)}\n\n".encode("utf-8", "surrogatepass")
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, bytearray):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8", "surrogatepass")
+    return bytes(chunk)
 
 
 class ReusableTimeout:

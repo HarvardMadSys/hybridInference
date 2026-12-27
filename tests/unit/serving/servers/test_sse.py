@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from serving.servers.sse import SSEParser, WholeEvents
+from serving.servers.sse import SSEFrameTooLarge, SSEParser, WholeEvents
 
 
 @pytest.mark.unit
@@ -184,3 +184,39 @@ def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
         assert relay.feed(b"\n") == b""
         assert relay.feed(b"\ndata: 2") == b"data: 1\n\n"
         assert relay.flush() == b"data: 2"
+
+
+@pytest.mark.unit
+def test_sse_parser_feed_data_matches_feed_across_chunk_boundaries():
+    """``feed_data``/``flush_data`` must extract identical non-empty payloads to ``feed``/``flush``."""
+    raw = (
+        b": keepalive comment\n\n"
+        b'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n'
+        b'event: message\r\ndata: {"id":"2"}\r\n\r\n'
+        b"data: line1\ndata: line2\n\n"
+        b"event: ping\n\n"
+        b"data:   spaced  \n\n"
+        b"data: [DONE]\n\n"
+        b'data: {"tail":true}'
+    )
+
+    for step in (1, 3, 7, 19, len(raw)):
+        p_full = SSEParser()
+        p_data = SSEParser()
+        full_payloads: list[str] = []
+        fast_payloads: list[str] = []
+        for idx in range(0, len(raw), step):
+            piece = raw[idx : idx + step]
+            full_payloads.extend(msg.data for msg in p_full.feed(piece) if msg.data)
+            fast_payloads.extend(p_data.feed_data(piece))
+        full_payloads.extend(msg.data for msg in p_full.flush() if msg.data)
+        fast_payloads.extend(p_data.flush_data())
+        assert fast_payloads == full_payloads
+
+
+@pytest.mark.unit
+def test_sse_parser_feed_data_enforces_max_frame_chars():
+    """Oversized frames must raise ``SSEFrameTooLarge`` identically in ``feed_data``."""
+    parser = SSEParser(max_frame_chars=16)
+    with pytest.raises(SSEFrameTooLarge):
+        parser.feed_data(b"data: " + b"x" * 32)
