@@ -451,3 +451,116 @@ async def test_stream_queue_accounts_prepared_sse_event_exact_wire_bytes():
     assert queue.full()
     assert await queue.get() is ev
     assert not queue.full()
+
+
+@pytest.mark.asyncio
+async def test_await_in_context_preserves_single_context_across_yields():
+    """``await_in_context`` runs every ``__anext__`` and ``aclose`` step in one ``Context``."""
+    import contextvars
+
+    from serving.stream import await_in_context
+
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_sse6_var", default="unset")
+    seen: list[str] = []
+
+    async def gen():
+        tok = var.set("inside-gen")
+        try:
+            seen.append(var.get())
+            yield "one"
+            await asyncio.sleep(0)
+            seen.append(var.get())
+            yield "two"
+        finally:
+            var.reset(tok)
+            seen.append(f"finally:{var.get()}")
+
+    tok_outer = var.set("stream-ctx")
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        var.reset(tok_outer)
+
+    assert var.get() == "unset"
+    it = aiter(gen())
+    assert await await_in_context(it.__anext__(), ctx) == "one"
+    assert await await_in_context(it.__anext__(), ctx) == "two"
+    with pytest.raises(StopAsyncIteration):
+        await await_in_context(it.__anext__(), ctx)
+    assert var.get() == "unset"
+    assert seen == ["inside-gen", "inside-gen", "finally:stream-ctx"]
+
+
+@pytest.mark.asyncio
+async def test_await_in_context_propagates_cancellation_and_close_in_same_context():
+    """Cancelling an ``await_in_context`` wait unwinds the inner generator in ``ctx``."""
+    import contextvars
+
+    from serving.stream import await_in_context
+
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_sse6_cancel", default="unset")
+    unwound: list[str] = []
+    started = asyncio.Event()
+
+    async def blocking_gen():
+        tok = var.set("inner")
+        try:
+            started.set()
+            await asyncio.Future()
+            yield "never"
+        finally:
+            var.reset(tok)
+            unwound.append(var.get())
+
+    tok = var.set("stream-ctx")
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        var.reset(tok)
+
+    it = aiter(blocking_gen())
+
+    async def _pull():
+        return await await_in_context(it.__anext__(), ctx)
+
+    task = asyncio.create_task(_pull())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert unwound == ["stream-ctx"]
+
+
+@pytest.mark.asyncio
+async def test_start_in_context_sync_and_async_paths():
+    """``start_in_context`` returns synchronously with zero tasks when ready, else a task in ``ctx``."""
+    import contextvars
+
+    from serving.stream import start_in_context
+
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_sse6_start", default="unset")
+    gate = asyncio.Event()
+
+    async def immediate():
+        return var.get()
+
+    async def suspended():
+        first = var.get()
+        await gate.wait()
+        return f"{first}:{var.get()}"
+
+    tok = var.set("captured")
+    try:
+        ctx = contextvars.copy_context()
+    finally:
+        var.reset(tok)
+
+    done, value = start_in_context(immediate(), ctx)
+    assert done is True
+    assert value == "captured"
+
+    done2, task = start_in_context(suspended(), ctx)
+    assert done2 is False
+    assert isinstance(task, asyncio.Task)
+    gate.set()
+    assert await task == "captured:captured"

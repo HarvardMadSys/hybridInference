@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from serving.stream import STREAM_KEEPALIVE_TICK
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -47,6 +49,8 @@ def is_client_visible(chunk: Any) -> bool:
     in that direction only forgoes a fallback; being wrong the other way would
     splice two answers into one stream.
     """
+    if chunk is STREAM_KEEPALIVE_TICK:
+        return False
     if not isinstance(chunk, dict) or "_routing" not in chunk:
         return True
     return bool(chunk.get("choices")) or chunk.get("usage") is not None

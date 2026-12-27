@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import gc
 import json
 import time
@@ -53,7 +54,7 @@ from routing.routers import (
 from routing.telemetry import http_status_of, is_uncharged_failure
 from serving import spend_ledger
 from serving.accounting import get_accounting_policy
-from serving.adapters import dispatch_watch
+from serving.adapters import attempt_context, dispatch_watch
 from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
@@ -71,7 +72,9 @@ from serving.adapters.anthropic_translator import (
 from serving.adapters.base import BaseAdapter
 from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
+    _ATTEMPT,
     NO_FLOOR,
+    Attempt,
     DispatchRecord,
     OutputFloor,
     hidden_reasoning_rate,
@@ -169,7 +172,11 @@ from serving.servers.routers.routing_refusal import (
 )
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser, WholeEvents
-from serving.servers.streaming_response import await_cancelled_reader, close_body
+from serving.servers.streaming_response import (
+    await_cancelled_reader,
+    close_body,
+    close_source_in_context,
+)
 from serving.servers.surface_http import (
     ClientDisconnectedError,
     await_while_connected,
@@ -178,10 +185,14 @@ from serving.servers.surface_http import (
 )
 from serving.storage.utils import json_safe
 from serving.stream import (
+    _INBAND_KEEPALIVE,
+    STREAM_KEEPALIVE_TICK,
+    InBandKeepaliveState,
     PreparedSSEEvent,
     ReusableTimeout,
     StreamQueue,
     StreamText,
+    await_in_context,
     decode_sse_json,
     pump_stream,
 )
@@ -4440,7 +4451,6 @@ async def _execute_messages_bound(
                     # nothing more on its way out -- not even the sentinel, which a
                     # full queue nobody drains would never take -- and closes the
                     # upstream, connection included, wherever it was waiting.
-                    chunk_queue = StreamQueue()
 
                     def _account_parsed_event(event_type: str, payload: Any) -> None:
                         """Apply one parsed Anthropic SSE event to this request's state."""
@@ -4558,10 +4568,6 @@ async def _execute_messages_bound(
                                 selected_api_key=k,
                             )
                         )
-                    with req_ctx.push(**stream_ctx_entries):
-                        reader_task = asyncio.create_task(
-                            pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
-                        )
 
                     def _consume_wire_item(raw_item: Any) -> bytes:
                         """Account one dequeued Messages stream item and return ready wire bytes."""
@@ -4622,165 +4628,290 @@ async def _execute_messages_bound(
                             chunk_bytes = renamer.feed(chunk_bytes)
                         return chunk_bytes
 
+                    def _handle_idle_tick() -> tuple[bytes, bool]:
+                        """Advance idle watchdog by one keepalive tick; return ``(wire, timed_out)``."""
+                        nonlocal idle_seconds, stream_failed, stream_status_code
+                        nonlocal stream_error_message, stream_error_operator
+                        idle_seconds += _KEEPALIVE_INTERVAL
+                        idle_ceiling = (
+                            _MAX_STREAM_IDLE if saw_upstream_frame else _MAX_FIRST_FRAME_IDLE
+                        )
+                        if idle_seconds >= idle_ceiling:
+                            stream_failed = True
+                            stream_status_code = 504
+                            stream_error_message = f"Upstream sent no data for {idle_ceiling}s"
+                            stream_error_operator = stream_error_message
+                            logger.warning(
+                                f"[{request_id}] Stream idle timeout after "
+                                f"{idle_ceiling}s "
+                                f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
+                                "; aborting"
+                            )
+                            _record_dispatch_failure(
+                                dispatch_endpoint_id,
+                                reason="messages_stream_idle",
+                                detail=stream_error_operator,
+                            )
+                            return _error_frame("api_error", stream_error_message), True
+                        return b": keepalive\n\n", False
+
+                    def _finish_eof(*, reader_cancelled: bool) -> tuple[bytes, bool]:
+                        """Flush trailing SSE/whole-events residue on clean EOF; return ``(residue, ended)``."""
+                        complete = _account_events(sse_parser.flush())
+                        ended = message_ended or stream_failed or reader_cancelled
+                        residue = b""
+                        if complete or ended:
+                            residue = whole_events.flush() + (b"\n\n" if complete else b"")
+                            if renamer is not None:
+                                residue = renamer.feed(residue)
+                        return residue, ended
+
                     idle_seconds = 0.0
                     saw_upstream_frame = False
-                    keepalive_timer = ReusableTimeout()
-                    deferred_item: Any = _NO_DEFERRED_MSG
+                    keepalive_state = InBandKeepaliveState(_KEEPALIVE_INTERVAL)
+                    attempt_key = Attempt("messages_stream")
+                    upstream_iter = aiter(upstream)
+                    next_upstream = upstream_iter.__anext__
+                    source_lease = (
+                        getattr(upstream, "bundle_lease", None)
+                        if getattr(type(upstream), "_has_bundle_lease", False) is True
+                        else None
+                    )
+                    req_ctx_var = req_ctx._ctx
+                    lease_var = attempt_context._bundle_lease
+                    base_ctx = req_ctx_var.get()
+                    stream_ctx_dict = (
+                        {**base_ctx, **stream_ctx_entries}
+                        if base_ctx is not None
+                        else dict(stream_ctx_entries)
+                    )
+                    tok_ctx = req_ctx_var.set(stream_ctx_dict)
+                    tok_att = _ATTEMPT.set(attempt_key)
+                    tok_ka = _INBAND_KEEPALIVE.set(keepalive_state)
+                    tok_lease = lease_var.set(source_lease) if source_lease is not None else None
                     try:
-                        while True:
-                            if deferred_item is not _NO_DEFERRED_MSG:
-                                item = deferred_item
-                                deferred_item = _NO_DEFERRED_MSG
-                            elif not chunk_queue.empty():
-                                item = chunk_queue.get_nowait()
-                            else:
-                                try:
-                                    with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
-                                        item = await chunk_queue.get()
-                                except TimeoutError:
-                                    idle_seconds += _KEEPALIVE_INTERVAL
-                                    # Prefill before the first frame, decode after it.
-                                    idle_ceiling = (
-                                        _MAX_STREAM_IDLE
-                                        if saw_upstream_frame
-                                        else _MAX_FIRST_FRAME_IDLE
-                                    )
-                                    if idle_seconds >= idle_ceiling:
-                                        stream_failed = True
-                                        stream_status_code = 504
-                                        stream_error_message = (
-                                            f"Upstream sent no data for {idle_ceiling}s"
-                                        )
-                                        stream_error_operator = stream_error_message
-                                        logger.warning(
-                                            f"[{request_id}] Stream idle timeout after "
-                                            f"{idle_ceiling}s "
-                                            f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
-                                            "; aborting"
-                                        )
-                                        # An upstream that went silent for the whole
-                                        # ceiling is a genuine fault, even though it
-                                        # arrives as a timer rather than an exception.
-                                        # No ``exc``: there is no HTTP status, so the
-                                        # registry's client-error exemption is moot.
-                                        _record_dispatch_failure(
-                                            dispatch_endpoint_id,
-                                            reason="messages_stream_idle",
-                                            detail=stream_error_operator,
-                                        )
-                                        yield _error_frame("api_error", stream_error_message)
-                                        break
-                                    # Heartbeat so a slow stream isn't dropped by the client.
-                                    yield b": keepalive\n\n"
-                                    last_sent = time.monotonic()
-                                    continue
+                        stream_context = contextvars.copy_context()
+                    finally:
+                        if tok_lease is not None:
+                            lease_var.reset(tok_lease)
+                        _INBAND_KEEPALIVE.reset(tok_ka)
+                        _ATTEMPT.reset(tok_att)
+                        req_ctx_var.reset(tok_ctx)
+                    pending_next: asyncio.Task[Any] | None = None
+                    reader_task: asyncio.Task[Any] | None = None
+                    keepalive_timer: ReusableTimeout | None = None
+                    upstream_exhausted = False
+                    try:
+                        # --- Phase A: pre-first-frame pull with non-cancelling keepalive ---
+                        while not sent_frames and not stream_failed:
+                            if pending_next is None:
+                                pending_next = asyncio.create_task(
+                                    next_upstream(), context=stream_context
+                                )
+                            done, _ = await asyncio.wait(
+                                {pending_next}, timeout=_KEEPALIVE_INTERVAL
+                            )
+                            if not done:
+                                wire, timed_out = _handle_idle_tick()
+                                yield wire
+                                if timed_out:
+                                    break
+                                last_sent = time.monotonic()
+                                continue
+
+                            finished_task = pending_next
+                            pending_next = None
                             idle_seconds = 0.0
-                            # Anything off the queue -- a frame, the sentinel, an
-                            # upstream exception -- proves the upstream got past
-                            # prefill, so the tighter mid-stream ceiling applies from
-                            # here on.
                             saw_upstream_frame = True
-                            if item is _STREAM_SENTINEL:
-                                # Clean end of body. ``_MessagesSSEParser`` only
-                                # emits an event once it sees the blank line SSE
-                                # delimits events with, so an upstream that closed
-                                # straight after its last event left it pending in
-                                # ``sse_parser``. Flush and account it: that event
-                                # is normally message_delta / message_stop, carrying
-                                # the output-token total and stop_reason, and when
-                                # it holds the only content-bearing delta, dropping
-                                # it also costs this endpoint the success credit
-                                # that dilutes its recorded failures.
-                                #
-                                # Scoped to the sentinel on purpose. The idle-timeout
-                                # break above and the ``raise item`` below leave a
-                                # genuinely partial event unparsed and unsent, which
-                                # is right -- there the stream really did stop early.
-                                #
-                                # When the residue was a whole event, send it with
-                                # the delimiter that it lacks. Per the SSE spec a
-                                # consumer discards a pending event once it reaches
-                                # end of file, so these two bytes are the difference
-                                # between the client dispatching that event and
-                                # dropping it -- and without them this surface would
-                                # credit the endpoint and log response content that
-                                # a compliant client never observed. The delimiter
-                                # carries no content, so completing the frame cannot
-                                # alter what the upstream said. A truncated residue
-                                # gets neither the credit nor the delimiter, so it
-                                # is never dressed up as a complete answer: after
-                                # the message has ended it goes out as it came,
-                                # before that not at all.
-                                complete = _account_events(sse_parser.flush())
-                                ended = message_ended or stream_failed or reader_task.cancelled()
-                                if complete or ended:
-                                    residue = whole_events.flush() + (b"\n\n" if complete else b"")
-                                    if renamer is not None:
-                                        residue = renamer.feed(residue)
+                            if finished_task.cancelled():
+                                cur_task = asyncio.current_task()
+                                if cur_task is None or cur_task.cancelling() == 0:
+                                    upstream_exhausted = True
+                                    residue, ended = _finish_eof(reader_cancelled=True)
                                     if residue:
                                         yield residue
-                                if not ended:
-                                    # A clean close is no proof that the message is
-                                    # complete: a failure, as in the adapters that
-                                    # translate their upstream's stream. A
-                                    # cancellation from inside the upstream ends
-                                    # here too (``pump_stream``), and is none.
-                                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
-                                break
-                            if isinstance(item, Exception):
-                                if (
-                                    admission_spill is not None
-                                    and isinstance(item, EngineDeclined)
-                                    and not sent_frames
-                                ):
-                                    admission_spill.offload = item.decision
-                                    spilled = True
+                                    if not ended:
+                                        raise aiohttp.ClientError(
+                                            _INCOMPLETE_STREAM_ERROR
+                                        ) from None
                                     break
-                                raise item
+                                raise asyncio.CancelledError
+                            try:
+                                item = finished_task.result()
+                            except StopAsyncIteration:
+                                upstream_exhausted = True
+                                residue, ended = _finish_eof(reader_cancelled=False)
+                                if residue:
+                                    yield residue
+                                if not ended:
+                                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR) from None
+                                break
+                            except EngineDeclined as declined:
+                                if admission_spill is not None and not sent_frames:
+                                    admission_spill.offload = declined.decision
+                                    spilled = True
+                                    upstream_exhausted = True
+                                    break
+                                raise
+
                             chunk = _consume_wire_item(item)
                             if chunk:
-                                if not sent_frames or stream_failed or chunk_queue.empty():
-                                    sent_frames = True
-                                    yield chunk
-                                    last_sent = time.monotonic()
-                                else:
-                                    batch = [chunk]
-                                    batch_bytes = len(chunk)
-                                    while (
-                                        len(batch) < _MAX_MSG_SSE_BATCH_FRAMES
-                                        and batch_bytes < _MAX_MSG_SSE_BATCH_BYTES
-                                        and not stream_failed
-                                        and not chunk_queue.empty()
-                                    ):
-                                        next_item = chunk_queue.get_nowait()
-                                        if next_item is _STREAM_SENTINEL or isinstance(
-                                            next_item, Exception
-                                        ):
-                                            deferred_item = next_item
-                                            break
-                                        next_chunk = _consume_wire_item(next_item)
-                                        if next_chunk:
-                                            batch.append(next_chunk)
-                                            batch_bytes += len(next_chunk)
-                                    yield b"".join(batch)
-                                    last_sent = time.monotonic()
+                                sent_frames = True
+                                yield chunk
+                                last_sent = time.monotonic()
                             elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
-                                # A long event is still arriving, and each read of
-                                # it has started the heartbeat's timer again.
                                 yield b": keepalive\n\n"
                                 last_sent = time.monotonic()
-                            if stream_failed:
-                                # The error event ends the message. Reading on could
-                                # only fail a second time, as a dropped connection
-                                # or an idle timeout with an error event of its own.
-                                break
+
+                        # --- Phase B (Fast Path): single-task direct pull with in-band keepalive ---
+                        if (
+                            not upstream_exhausted
+                            and not stream_failed
+                            and not spilled
+                            and keepalive_state.active_readers > 0
+                        ):
+                            keepalive_state.armed = True
+                            while True:
+                                try:
+                                    item = await await_in_context(next_upstream(), stream_context)
+                                except StopAsyncIteration:
+                                    upstream_exhausted = True
+                                    residue, ended = _finish_eof(reader_cancelled=False)
+                                    if residue:
+                                        yield residue
+                                    if not ended:
+                                        raise aiohttp.ClientError(
+                                            _INCOMPLETE_STREAM_ERROR
+                                        ) from None
+                                    break
+                                except asyncio.CancelledError:
+                                    cur_task = asyncio.current_task()
+                                    if cur_task is None or cur_task.cancelling() == 0:
+                                        upstream_exhausted = True
+                                        residue, _ended = _finish_eof(reader_cancelled=True)
+                                        if residue:
+                                            yield residue
+                                        break
+                                    raise
+
+                                if item is STREAM_KEEPALIVE_TICK:
+                                    wire, timed_out = _handle_idle_tick()
+                                    yield wire
+                                    if timed_out:
+                                        break
+                                    last_sent = time.monotonic()
+                                    continue
+
+                                idle_seconds = 0.0
+                                saw_upstream_frame = True
+                                chunk = _consume_wire_item(item)
+                                if chunk:
+                                    yield chunk
+                                    last_sent = time.monotonic()
+                                elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                                    yield b": keepalive\n\n"
+                                    last_sent = time.monotonic()
+                                if stream_failed:
+                                    break
+
+                        # --- Phase B (Fallback): pump_stream + StreamQueue ---
+                        elif not upstream_exhausted and not stream_failed and not spilled:
+                            chunk_queue = StreamQueue()
+                            reader_task = asyncio.create_task(
+                                pump_stream(upstream_iter, chunk_queue, end=_STREAM_SENTINEL),
+                                context=stream_context,
+                            )
+                            keepalive_timer = ReusableTimeout()
+                            deferred_item: Any = _NO_DEFERRED_MSG
+                            while True:
+                                if deferred_item is not _NO_DEFERRED_MSG:
+                                    item = deferred_item
+                                    deferred_item = _NO_DEFERRED_MSG
+                                elif not chunk_queue.empty():
+                                    item = chunk_queue.get_nowait()
+                                else:
+                                    try:
+                                        with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
+                                            item = await chunk_queue.get()
+                                    except TimeoutError:
+                                        wire, timed_out = _handle_idle_tick()
+                                        yield wire
+                                        if timed_out:
+                                            break
+                                        last_sent = time.monotonic()
+                                        continue
+                                idle_seconds = 0.0
+                                saw_upstream_frame = True
+                                if item is _STREAM_SENTINEL:
+                                    upstream_exhausted = True
+                                    residue, ended = _finish_eof(
+                                        reader_cancelled=reader_task.cancelled()
+                                    )
+                                    if residue:
+                                        yield residue
+                                    if not ended:
+                                        raise aiohttp.ClientError(
+                                            _INCOMPLETE_STREAM_ERROR
+                                        ) from None
+                                    break
+                                if isinstance(item, Exception):
+                                    if (
+                                        admission_spill is not None
+                                        and isinstance(item, EngineDeclined)
+                                        and not sent_frames
+                                    ):
+                                        admission_spill.offload = item.decision
+                                        spilled = True
+                                        break
+                                    raise item
+                                chunk = _consume_wire_item(item)
+                                if chunk:
+                                    if stream_failed or chunk_queue.empty():
+                                        yield chunk
+                                        last_sent = time.monotonic()
+                                    else:
+                                        batch = [chunk]
+                                        batch_bytes = len(chunk)
+                                        while (
+                                            len(batch) < _MAX_MSG_SSE_BATCH_FRAMES
+                                            and batch_bytes < _MAX_MSG_SSE_BATCH_BYTES
+                                            and not stream_failed
+                                            and not chunk_queue.empty()
+                                        ):
+                                            next_item = chunk_queue.get_nowait()
+                                            if next_item is _STREAM_SENTINEL or isinstance(
+                                                next_item, Exception
+                                            ):
+                                                deferred_item = next_item
+                                                break
+                                            next_chunk = _consume_wire_item(next_item)
+                                            if next_chunk:
+                                                batch.append(next_chunk)
+                                                batch_bytes += len(next_chunk)
+                                        yield b"".join(batch)
+                                        last_sent = time.monotonic()
+                                elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                                    yield b": keepalive\n\n"
+                                    last_sent = time.monotonic()
+                                if stream_failed:
+                                    break
                     finally:
-                        keepalive_timer.close()
-                        reader_task.cancel()
-                        await await_cancelled_reader(
-                            reader_task,
-                            messages_stream if messages_stream is not None else upstream,
-                        )
+                        if keepalive_timer is not None:
+                            keepalive_timer.close()
+                        close_source = messages_stream if messages_stream is not None else upstream
+                        if pending_next is not None:
+                            pending_next.cancel()
+                            await await_cancelled_reader(pending_next, close_source)
+                        if reader_task is not None:
+                            reader_task.cancel()
+                            await await_cancelled_reader(reader_task, close_source)
+                        else:
+                            await close_source_in_context(
+                                upstream_iter,
+                                stream_context,
+                                shutdown_owner=close_source,
+                                exhausted=upstream_exhausted,
+                            )
                 except aiohttp.ClientResponseError as exc:
                     stream_failed = True
                     stream_exception = exc

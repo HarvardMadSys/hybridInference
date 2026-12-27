@@ -233,3 +233,46 @@ def test_whole_events_fast_path_preserves_split_transitions():
     assert relay.feed(ev2[12:]) == ev2
     assert relay.feed(ev1) is ev1
     assert relay.flush() == b""
+
+
+@pytest.mark.unit
+def test_sse_parser_feed_data_single_frame_fast_path_parity():
+    """Single-frame bytes fast path matches ``feed()`` across ASCII, UTF-8, invalid UTF-8, CRLF, and splits."""
+    chunks = [
+        b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+        'data: {"choices":[{"delta":{"content":"你好🚀"}}]}\n\n'.encode(),
+        # Invalid UTF-8 inside single frame must fall back cleanly to U+FFFD replacement.
+        b'data: {"bad":"\xff\xfe"}\n\n',
+        # CRLF single frame falls back to normalizer.
+        b'data: {"crlf":true}\r\n\r\n',
+        # Split multibyte UTF-8 across two chunks exercises _decoder_dirty set & reset.
+        b'data: {"split":"\xe4',
+        b'\xb8\xad"}\n\n',
+        # Clean ASCII single frame immediately after dirty decoder resets must fast-path cleanly.
+        b'data: {"after":"clean"}\n\n',
+        # Multi-frame single chunk falls back cleanly.
+        b'data: {"m":1}\n\ndata: {"m":2}\n\n',
+    ]
+    p_full = SSEParser()
+    p_fast = SSEParser()
+    for chunk in chunks:
+        full_out = [m.data for m in p_full.feed(chunk) if m.data]
+        fast_out = p_fast.feed_data(chunk)
+        assert fast_out == full_out
+    assert p_fast.flush_data() == [m.data for m in p_full.flush() if m.data]
+
+
+@pytest.mark.unit
+def test_sse_parser_feed_data_fast_path_matches_feed_on_multibyte_and_unterminated():
+    """Multibyte single frame and unterminated oversized frame match ``feed()`` identically."""
+    # 'data: {"c":"中中中"}' has 17 chars, 23 UTF-8 bytes.
+    raw = 'data: {"c":"中中中"}\n\n'.encode()
+    for limit in (16, 17, 25):
+        p_full = SSEParser(max_frame_chars=limit)
+        p_fast = SSEParser(max_frame_chars=limit)
+        assert p_fast.feed_data(raw) == [m.data for m in p_full.feed(raw) if m.data]
+
+    unterminated = 'data: {"c":"中中中"}'.encode()  # 17 chars, no blank line
+    p_small = SSEParser(max_frame_chars=16)
+    with pytest.raises(SSEFrameTooLarge):
+        p_small.feed_data(unterminated)

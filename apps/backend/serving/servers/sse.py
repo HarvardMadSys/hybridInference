@@ -48,6 +48,7 @@ class SSEParser:
 
     __slots__ = (
         "_decoder",
+        "_decoder_dirty",
         "_discard_ended_with_nl",
         "_discarding",
         "_max_frame_chars",
@@ -78,6 +79,7 @@ class SSEParser:
         # replacement applies only to genuinely invalid bytes, and costs one
         # U+FFFD inside a field instead of every frame in the chunk.
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._decoder_dirty = False
         # The frame still waiting for its blank line, kept as the pieces it
         # arrived in and joined once, when it ends. Appending each read to one
         # string instead copied the whole frame per read, and searching all of
@@ -94,6 +96,8 @@ class SSEParser:
 
     def _normalize_chunk(self, chunk: bytes) -> str:
         decoded = self._decoder.decode(chunk, final=False)
+        if not chunk.isascii() or self._decoder_dirty:
+            self._decoder_dirty = bool(self._decoder.getstate()[0])
         # Providers use CRLF; normalise to LF so frame boundaries are stable.
         # A CRLF delimiter can straddle two chunks (chunk ends '\r', next starts
         # '\n'); hold back a trailing CR so the split pair rejoins and the frame
@@ -163,6 +167,25 @@ class SSEParser:
 
     def feed_data(self, chunk: bytes) -> list[str]:
         """Feed raw bytes and return non-empty ``data`` payloads without allocating ``SSEMessage``."""
+        if not chunk:
+            return []
+        if (
+            not self._pending
+            and not self._pending_cr
+            and not self._discarding
+            and not self._decoder_dirty
+            and chunk.startswith(b"data: {")
+            and chunk.endswith(b"\n\n")
+            and len(chunk) - 2 <= self._max_frame_chars
+            and chunk.find(b"\n", 7, len(chunk) - 2) < 0
+            and b"\r" not in chunk
+        ):
+            if chunk.isascii():
+                return [chunk[6:-2].decode("ascii")]
+            try:
+                return [chunk[6:-2].decode("utf-8")]
+            except UnicodeDecodeError:
+                pass
         data = self._normalize_chunk(chunk)
         payloads: list[str] = []
         if not data:
@@ -209,12 +232,14 @@ class SSEParser:
             self._discard_ended_with_nl = False
             self._pending_cr = ""
             self._decoder.reset()
+            self._decoder_dirty = False
             return []
         residue = self._take_pending() if self._pending else ""
         if self._pending_cr:
             residue += "\n"
         self._pending_cr = ""
         self._decoder.reset()
+        self._decoder_dirty = False
         if not residue or residue.isspace():
             return []
         payload = self._extract_normalized_data(residue)
@@ -269,6 +294,7 @@ class SSEParser:
             self._discard_ended_with_nl = False
             self._pending_cr = ""
             self._decoder.reset()
+            self._decoder_dirty = False
             return []
         residue = self._take_pending() if self._pending else ""
         if self._pending_cr:
@@ -276,6 +302,7 @@ class SSEParser:
             residue += "\n"
         self._pending_cr = ""
         self._decoder.reset()
+        self._decoder_dirty = False
         if not residue or residue.isspace():
             return []
         message = self._parse_normalized_frame(residue)

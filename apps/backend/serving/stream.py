@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import nullcontext
+from contextvars import Context, ContextVar
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -73,6 +74,128 @@ class StreamText:
     def __bool__(self) -> bool:
         """Whether any text has been added."""
         return self._buffer.tell() > 0
+
+
+#: In-band keepalive sentinel yielded by ``AsyncHTTPClient.stream_post`` when an
+#: ``aiohttp.StreamReader`` read hits the keepalive interval without closing the
+#: upstream socket, enabling single-task Phase-B streaming without ``pump_stream``.
+STREAM_KEEPALIVE_TICK: Any = object()
+
+
+class InBandKeepaliveState:
+    """Mutable per-stream handshake between streaming routers and ``AsyncHTTPClient``."""
+
+    __slots__ = ("active_readers", "armed", "interval")
+
+    def __init__(self, interval: float) -> None:
+        """Initialize with *interval* seconds; ``armed`` flips True post-commit."""
+        self.interval = interval
+        self.armed = False
+        self.active_readers = 0
+
+
+_INBAND_KEEPALIVE: ContextVar[InBandKeepaliveState | None] = ContextVar(
+    "_inband_keepalive", default=None
+)
+
+
+class _AwaitInContext:
+    """Await an awaitable with every step executed inside one ``Context`` in the current task.
+
+    Upstream streaming async generators (such as ``FixedRouter.stream_chat_completion``)
+    hold ``ContextVar`` scopes across ``yield`` boundaries, so every ``__anext__()``
+    and ``aclose()`` step must execute in the exact same ``contextvars.Context`` object
+    that started the generator. Running steps through ``ctx.run`` keeps all steps on
+    one ``Context`` without spawning a background reader task or ``StreamQueue``.
+    """
+
+    __slots__ = ("_awaitable", "_ctx")
+
+    def __init__(self, awaitable: Any, ctx: Context) -> None:
+        self._awaitable = awaitable
+        self._ctx = ctx
+
+    def __await__(self) -> Any:
+        it = self._awaitable.__await__()
+        send = it.send
+        throw = it.throw
+        run = self._ctx.run
+        try:
+            yielded = run(send, None)
+        except StopIteration as stop:
+            return stop.value
+        while True:
+            try:
+                sent = yield yielded
+            except GeneratorExit:
+                run(it.close)
+                raise
+            except BaseException as exc:
+                try:
+                    yielded = run(throw, exc)
+                except StopIteration as stop:
+                    return stop.value
+            else:
+                try:
+                    yielded = run(send, sent)
+                except StopIteration as stop:
+                    return stop.value
+
+
+def await_in_context(awaitable: Any, ctx: Context) -> Any:
+    """Return an awaitable that drives *awaitable* inside *ctx* on the current task."""
+    return _AwaitInContext(awaitable, ctx)
+
+
+class _ResumeIterAwaitable:
+    """Awaitable that resumes an already-stepped coroutine iterator from its first yielded Future."""
+
+    __slots__ = ("_first", "_it")
+
+    def __init__(self, it: Any, first: Any) -> None:
+        self._it = it
+        self._first = first
+
+    def __await__(self) -> Any:
+        it = self._it
+        send = it.send
+        throw = it.throw
+        yielded = self._first
+        while True:
+            try:
+                sent = yield yielded
+            except GeneratorExit:
+                it.close()
+                raise
+            except BaseException as exc:
+                try:
+                    yielded = throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+            else:
+                try:
+                    yielded = send(sent)
+                except StopIteration as stop:
+                    return stop.value
+
+
+async def _drive_resumed(it: Any, first: Any) -> Any:
+    return await _ResumeIterAwaitable(it, first)
+
+
+def start_in_context(awaitable: Any, ctx: Context) -> tuple[bool, Any]:
+    """Step *awaitable* once synchronously inside *ctx*.
+
+    Returns ``(True, result)`` when *awaitable* completed without suspending
+    (zero task allocation, zero extra event-loop ticks), or ``(False, task)``
+    with a task running the remainder inside *ctx* when it suspended on I/O.
+    """
+    it = awaitable.__await__()
+    try:
+        first = ctx.run(it.send, None)
+    except StopIteration as stop:
+        return True, stop.value
+    return False, asyncio.create_task(_drive_resumed(it, first), context=ctx)
 
 
 class PreparedSSEEvent:
@@ -452,6 +575,7 @@ class ReusableTimeout:
         "_handle_when",
         "_loop",
         "_task",
+        "last_start",
     )
 
     def __init__(self) -> None:
@@ -463,6 +587,7 @@ class ReusableTimeout:
         self._deadline: float | None = None
         self._cancelling = 0
         self._expired = False
+        self.last_start = 0.0
 
     def arm(self, delay: float) -> ReusableTimeout:
         """Arm the deadline for *delay* seconds from now and return *self*."""
@@ -471,6 +596,7 @@ class ReusableTimeout:
         if task is None:
             raise RuntimeError("ReusableTimeout must be used inside an asyncio Task")
         now = loop.time()
+        self.last_start = now
         deadline = now + delay
         self._task = task
         self._deadline = deadline

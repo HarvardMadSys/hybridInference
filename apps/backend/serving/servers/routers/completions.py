@@ -789,6 +789,70 @@ class ChatResponse:
     provider_header: str | None
 
 
+class _ChatWireFramesIterator:
+    """Direct pass-through async iterator for unshaped ``ChatStream.wire_frames()``.
+
+    Eliminates an outer async-generator hop on every steady-state SSE frame by
+    delegating ``__anext__()`` directly to ``self._tail.__anext__()`` once the
+    primed role chunk and first post-commit chunk have been emitted.
+    """
+
+    __slots__ = ("_closed", "_phase", "_stream", "_tail", "_tail_anext")
+
+    def __init__(self, stream: ChatStream) -> None:
+        self._stream = stream
+        self._tail: AsyncIterator[Any] | None = None
+        self._tail_anext: Any = None
+        self._phase = 0
+        self._closed = False
+
+    def __aiter__(self) -> _ChatWireFramesIterator:
+        return self
+
+    def __anext__(self) -> Any:
+        if self._phase == 1:
+            return self._tail_anext()
+        return self._anext_head()
+
+    async def _anext_head(self) -> bytes:
+        stream = self._stream
+        if stream._tail is None:
+            raise RuntimeError("ChatStream must be primed or adopted before reading frames")
+        stream._frames_started = True
+        stream_lease = getattr(stream, "_stream_lease", None)
+        bind_task = getattr(stream_lease, "bind_current_task", None)
+        if callable(bind_task):
+            bind_task()
+        self._tail = stream._tail
+        self._tail_anext = self._tail.__anext__
+        stream.session.set_on_finish(stream._release_stream_lease)
+        stream.session.enable_wire_bytes_batching()
+        self._phase = 1
+        if stream._head is not None:
+            return format_sse_frame_bytes(stream._head)
+        try:
+            data = await self._tail_anext()
+        except StopAsyncIteration:
+            self._stream._release_stream_lease()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+        return data if type(data) is bytes else format_sse_frame_bytes(data)
+
+    async def aclose(self) -> None:
+        """Close the underlying stream session and release its bundle lease."""
+        if self._closed:
+            return
+        self._closed = True
+        tail = self._tail if self._tail is not None else self._stream._tail
+        try:
+            if tail is not None:
+                await _close_stream_quietly(tail)
+        finally:
+            self._stream._release_stream_lease()
+
+
 class ChatStream:
     """A streaming request past every check, its upstream not yet read.
 
@@ -927,10 +991,12 @@ class ChatStream:
         return self._frames(serialize=False)
 
     def wire_frames(self) -> AsyncIterator[bytes]:
-        """UTF-8 SSE bytes for the HTTP response, with non-blocking batching when unshaped."""
-        return self._wire_frames()
+        """UTF-8 SSE bytes for the HTTP response, bypassing an outer async-gen hop when unshaped."""
+        if self.frame_shape is None:
+            return _ChatWireFramesIterator(self)
+        return self._shaped_wire_frames()
 
-    async def _wire_frames(self) -> AsyncIterator[bytes]:
+    async def _shaped_wire_frames(self) -> AsyncIterator[bytes]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
@@ -939,23 +1005,17 @@ class ChatStream:
         if callable(bind_task):
             bind_task()
         shape = self.frame_shape
+        assert shape is not None
         try:
-            if shape is None:
-                if self._head is not None:
-                    yield format_sse_frame_bytes(self._head)
-                self.session.enable_wire_bytes_batching()
-                async for data in self._tail:
-                    yield data if type(data) is bytes else format_sse_frame_bytes(data)
-            else:
-                if self._head is not None:
-                    head = shape(self._head)
-                    if head is not None:
-                        yield format_sse_frame_bytes(head)
-                async for data in self._tail:
-                    data = shape(data)
-                    if data is None:
-                        continue
-                    yield format_sse_frame_bytes(data)
+            if self._head is not None:
+                head = shape(self._head)
+                if head is not None:
+                    yield format_sse_frame_bytes(head)
+            async for data in self._tail:
+                data = shape(data)
+                if data is None:
+                    continue
+                yield format_sse_frame_bytes(data)
         finally:
             try:
                 await _close_stream_quietly(self._tail)

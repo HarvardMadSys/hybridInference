@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 
-from serving.stream import stream_chunk_size
+from serving.stream import STREAM_KEEPALIVE_TICK, stream_chunk_size
 
 #: Most a router holds of one stream before that stream's first content.
 #:
@@ -45,6 +45,8 @@ def has_non_empty_content(chunk: Any) -> bool:
     delta.thinking is a non-empty string **or** delta.tool_calls is a non-empty
     list.
     """
+    if chunk is STREAM_KEEPALIVE_TICK:
+        return False
     if isinstance(chunk, dict):
         try:
             choices = chunk.get("choices") or []

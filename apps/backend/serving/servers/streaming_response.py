@@ -35,9 +35,12 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from starlette.responses import StreamingResponse
 
+from serving.stream import await_in_context
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from contextvars import Context
+
     from starlette.types import Message, Receive, Scope, Send
 
 logger = get_logger(__name__)
@@ -158,6 +161,22 @@ class ClosingStreamingResponse(StreamingResponse):
         self.send_timeout = send_timeout
         self.min_send_rate = min_send_rate
         self.send_rate_grace = send_rate_grace
+
+    async def stream_response(self, send: Send) -> None:
+        """Stream body chunks without per-frame ``bytes | memoryview`` union allocations."""
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": self.raw_headers,
+            }
+        )
+        charset = self.charset
+        async for chunk in self.body_iterator:
+            if type(chunk) is not bytes and not isinstance(chunk, (bytes, memoryview)):
+                chunk = chunk.encode(charset)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Send the response, then close the body, whether it finished or not."""
@@ -370,6 +389,116 @@ async def await_cancelled_reader(reader_task: asyncio.Task[Any], source: Any = N
         _ABANDONED_CLOSES += 1
         logger.error(
             "Closing a streaming reader task took over %.0fs; left unfinished",
+            CLOSE_TIMEOUT_SECONDS,
+            extra={"event": "stream_reader_close_timeout"},
+        )
+
+    if caught_cancel is not None:
+        raise caught_cancel
+
+
+async def close_source_in_context(
+    source: Any,
+    ctx: Context,
+    *,
+    shutdown_owner: Any = None,
+    exhausted: bool = False,
+) -> None:
+    """Close *source* inside *ctx*, preserving Stage-3 shutdown and cancel shielding.
+
+    Mirrors :func:`await_cancelled_reader`'s guarantees for direct single-task
+    Phase-B teardown: shields overlapping direct ``Task.cancel()`` until
+    ``aclose()`` completes, :data:`CLOSE_TIMEOUT_SECONDS` expires (counting
+    :data:`_ABANDONED_CLOSES`), or ``shutdown_force_close_event`` fires, then
+    re-propagates any caught direct cancellation.
+    """
+    aclose = getattr(source, "aclose", None)
+    if aclose is None:
+        return
+
+    if exhausted:
+        await await_in_context(close_body(source, quiet=True), ctx)
+        return
+
+    owner = shutdown_owner if shutdown_owner is not None else source
+    force_ev: asyncio.Event | None = None
+    force_ev_fn = getattr(owner, "shutdown_force_close_event", None)
+    if callable(force_ev_fn):
+        candidate = force_ev_fn()
+        if isinstance(candidate, asyncio.Event):
+            force_ev = candidate
+
+    if force_ev is not None and force_ev.is_set():
+        return
+
+    enter_fn = getattr(owner, "enter_reader_close", None)
+    exit_fn = getattr(owner, "exit_reader_close", None)
+    if callable(enter_fn):
+        enter_fn()
+
+    async def _run_aclose() -> None:
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await aclose()
+
+    close_task = asyncio.create_task(_run_aclose(), context=ctx)
+    deadline = time.monotonic() + CLOSE_TIMEOUT_SECONDS
+    caught_cancel: asyncio.CancelledError | None = None
+    timed_out = False
+    force_waiter: asyncio.Task[Any] | None = None
+    try:
+        if force_ev is not None:
+            force_waiter = asyncio.create_task(force_ev.wait())
+        while not close_task.done():
+            if force_ev is not None and force_ev.is_set():
+                close_task.cancel()
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                break
+            try:
+                with anyio.move_on_after(remaining, shield=True) as scope:
+                    if force_waiter is None:
+                        done, _ = await asyncio.wait({close_task})
+                        if close_task in done:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await close_task
+                    else:
+                        done, _ = await asyncio.wait(
+                            {close_task, force_waiter},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if close_task in done:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await close_task
+                        elif force_ev is not None and force_ev.is_set():
+                            close_task.cancel()
+                            break
+                if scope.cancel_called and not close_task.done():
+                    timed_out = True
+                    break
+            except asyncio.CancelledError as exc:
+                if force_ev is not None and force_ev.is_set():
+                    close_task.cancel()
+                    break
+                if caught_cancel is None:
+                    caught_cancel = exc
+                continue
+    finally:
+        if force_waiter is not None and not force_waiter.done():
+            force_waiter.cancel()
+            while not force_waiter.done():
+                with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
+                    await force_waiter
+        if callable(exit_fn):
+            exit_fn()
+
+    if timed_out and not close_task.done():
+        close_task.cancel()
+        global _ABANDONED_CLOSES
+        _ABANDONED_CLOSES += 1
+        logger.error(
+            "Closing a streaming source took over %.0fs; left unfinished",
             CLOSE_TIMEOUT_SECONDS,
             extra={"event": "stream_reader_close_timeout"},
         )

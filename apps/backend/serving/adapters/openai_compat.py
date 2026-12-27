@@ -34,6 +34,8 @@ from serving.protocols.text_completions import (
 )
 from serving.servers.middleware.request_log import loggable_url
 from serving.stream import (
+    _INBAND_KEEPALIVE,
+    STREAM_KEEPALIVE_TICK,
     ReusableTimeout,
     StreamChunk,
     StreamText,
@@ -1519,6 +1521,8 @@ class OpenAICompatAdapter(BaseAdapter):
         grant: ClientLease | None = None,
         request_headers: dict[str, str] | None = None,
         sse_payload_only: bool = False,
+        read_timeout: float | None = None,
+        allow_keepalive_ticks: bool = False,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1550,8 +1554,14 @@ class OpenAICompatAdapter(BaseAdapter):
         (:meth:`_request_headers`) go with every key tried.
         """
 
-        def open_stream(headers: dict[str, str], selected_key: str | None) -> AsyncIterator[str]:
-            extra_kw: dict[str, Any] = {"sse_payload_only": True} if sse_payload_only else {}
+        def open_stream(headers: dict[str, str], selected_key: str | None) -> AsyncIterator[Any]:
+            extra_kw: dict[str, Any] = {}
+            if sse_payload_only:
+                extra_kw["sse_payload_only"] = True
+            if read_timeout is not None:
+                extra_kw["read_timeout"] = read_timeout
+            if allow_keepalive_ticks:
+                extra_kw["allow_keepalive_ticks"] = True
             if grant is not None:
                 req_ctx.validate_upstream_send(self, api_key=selected_key)
                 try:
@@ -2211,6 +2221,7 @@ class OpenAICompatAdapter(BaseAdapter):
             model_id = self.config.id
 
             content_text = StreamText()
+            content_text_write = content_text._buffer.write
             tool_text = StreamText()
             finish_reason = "stop"
             upstream_usage: dict[str, Any] | None = None
@@ -2375,12 +2386,14 @@ class OpenAICompatAdapter(BaseAdapter):
             stream_iter: AsyncIterator[str] | None = None
             active_lease = None
             active_slot: UpstreamSlot | None = None
+            idle_timeout = get_stream_idle_timeout_seconds()
             raw_sse = (
                 getattr(getattr(self.http, "stream_post", None), "__func__", None)
                 is AsyncHTTPClient.stream_post
                 and getattr(self._open_stream_with_pool, "__func__", None)
                 is OpenAICompatAdapter._open_stream_with_pool
             )
+            inband_keepalive_state = _INBAND_KEEPALIVE.get() if raw_sse else None
 
             async for it, lease, first, slot in self._open_stream_with_pool(
                 url,
@@ -2388,7 +2401,15 @@ class OpenAICompatAdapter(BaseAdapter):
                 timeout=stream_timeout,
                 **({"grant": grant} if grant is not None else {}),
                 **({"request_headers": request_headers} if request_headers else {}),
-                **({"sse_payload_only": True} if raw_sse else {}),
+                **(
+                    {
+                        "sse_payload_only": True,
+                        "read_timeout": idle_timeout,
+                        "allow_keepalive_ticks": True,
+                    }
+                    if raw_sse
+                    else {}
+                ),
             ):
                 stream_iter = it
                 active_lease = lease
@@ -2401,7 +2422,6 @@ class OpenAICompatAdapter(BaseAdapter):
                 key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
                 return mask_sent_keys(text_val, self._build_headers(key))
 
-            idle_timeout = get_stream_idle_timeout_seconds()
             stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
             stream_error = False
@@ -2409,8 +2429,13 @@ class OpenAICompatAdapter(BaseAdapter):
             stream_refusal = ""
             abandoned = False
             saw_output = False
+            http_handles_idle = (
+                inband_keepalive_state is not None and inband_keepalive_state.active_readers > 0
+            )
             idle_timer = (
-                ReusableTimeout() if idle_timeout is not None and stream_iter is not None else None
+                ReusableTimeout()
+                if idle_timeout is not None and stream_iter is not None and not http_handles_idle
+                else None
             )
             next_upstream = stream_iter.__anext__ if stream_iter is not None else None
             frames_seen = 1  # ``primed``
@@ -2434,12 +2459,26 @@ class OpenAICompatAdapter(BaseAdapter):
                                 endpoint_id=stream_endpoint_id,
                                 frames=frames_seen,
                             ) from exc
+                        if chunk is STREAM_KEEPALIVE_TICK:
+                            yield STREAM_KEEPALIVE_TICK
+                            continue
                         frames_seen += 1
                     else:
                         try:
                             chunk = await next_upstream()
                         except StopAsyncIteration:
                             break
+                        except TimeoutError as exc:
+                            if idle_timeout is not None:
+                                raise UpstreamStreamIdleError(
+                                    idle_timeout,
+                                    endpoint_id=stream_endpoint_id,
+                                    frames=frames_seen,
+                                ) from exc
+                            raise
+                        if chunk is STREAM_KEEPALIVE_TICK:
+                            yield STREAM_KEEPALIVE_TICK
+                            continue
                         frames_seen += 1
 
                     if raw_sse:
@@ -2463,6 +2502,68 @@ class OpenAICompatAdapter(BaseAdapter):
                         data = decode_sse_json(data_str)
                         if text_completion:
                             data = chat_chunk_from_engine(data)
+                        elif (
+                            is_default_processor
+                            and saw_output
+                            and grant is None
+                            and can_reuse_chunk
+                            and (not reasoning_asked or hidden_reported)
+                            and type(data) is dict
+                            and "usage" not in data
+                            and "error" not in data
+                            and "provider" not in data
+                        ):
+                            fast_choices = data.get("choices")
+                            if type(fast_choices) is list and len(fast_choices) == 1:
+                                c0 = fast_choices[0]
+                                if (
+                                    type(c0) is dict
+                                    and c0.get("finish_reason") is None
+                                    and c0.get("logprobs") is None
+                                ):
+                                    delta0 = c0.get("delta")
+                                    if (
+                                        type(delta0) is dict
+                                        and len(delta0) == 1
+                                        and "content" in delta0
+                                    ):
+                                        fast_content = delta0["content"]
+                                        if type(fast_content) is str and fast_content:
+                                            if (
+                                                len(c0) != 3
+                                                or "index" not in c0
+                                                or c0["index"] != 0
+                                                or type(c0["index"]) is not int
+                                                or "finish_reason" not in c0
+                                            ):
+                                                c0.clear()
+                                                c0["index"] = 0
+                                                c0["delta"] = delta0
+                                                c0["finish_reason"] = None
+                                            now_ts = int(time.time())
+                                            if (
+                                                len(data) == 5
+                                                and "id" in data
+                                                and "object" in data
+                                                and "created" in data
+                                                and "model" in data
+                                                and "choices" in data
+                                            ):
+                                                data["id"] = completion_id
+                                                data["object"] = "chat.completion.chunk"
+                                                data["created"] = now_ts
+                                                data["model"] = model_id
+                                            else:
+                                                data.clear()
+                                                data["id"] = completion_id
+                                                data["object"] = "chat.completion.chunk"
+                                                data["created"] = now_ts
+                                                data["model"] = model_id
+                                                data["choices"] = fast_choices
+                                            content_text_write(fast_content)
+                                            content_text._text = None
+                                            yield data
+                                            continue
 
                         if isinstance(data, dict):
                             raw_provider = data.get("provider")
@@ -2630,8 +2731,10 @@ class OpenAICompatAdapter(BaseAdapter):
                         },
                     )
 
-                if grant is not None and stream_iter is not None:
-                    await stream_iter.aclose()
+                if stream_iter is not None:
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
 
             if not is_default_processor:
                 final_chunks = processor.flush()

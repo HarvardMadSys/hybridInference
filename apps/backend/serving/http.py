@@ -31,6 +31,11 @@ from serving.exceptions import (
 )
 from serving.servers.middleware.request_log import loggable_url
 from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEParser
+from serving.stream import (
+    _INBAND_KEEPALIVE,
+    STREAM_KEEPALIVE_TICK,
+    ReusableTimeout,
+)
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
@@ -799,7 +804,9 @@ class AsyncHTTPClient:
         single_attempt: bool = False,
         before_attempt: Callable[[], None] | None = None,
         sse_payload_only: bool = False,
-    ) -> AsyncIterator[str]:
+        read_timeout: float | None = None,
+        allow_keepalive_ticks: bool = False,
+    ) -> AsyncIterator[Any]:
         """Stream a POST request line-by-line.
 
         Performs at most one transparent retry when the underlying TCP socket
@@ -943,44 +950,202 @@ class AsyncHTTPClient:
                 message_count = 0
                 saw_done = False
 
-                async for raw in resp.content.iter_chunked(4096):
-                    chunk_count += 1
-                    if debugging and key_mask is not None:
-                        shown_bytes = key_mask.feed(raw)
-                        if chunk_count <= 5 or chunk_count % 10 == 0:
-                            logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
-                            preview = shown_bytes[:200].decode("utf-8", errors="replace")
-                            logger.debug(f"Chunk {chunk_count} preview: {preview}")
-
+                if isinstance(resp.content, aiohttp.StreamReader):
+                    keepalive_state = _INBAND_KEEPALIVE.get() if allow_keepalive_ticks else None
+                    if keepalive_state is not None:
+                        keepalive_state.active_readers += 1
+                    content = resp.content
+                    content_readany = content.readany
+                    content_buffer = getattr(content, "_buffer", None)
+                    read_timer = (
+                        ReusableTimeout()
+                        if (keepalive_state is not None or read_timeout is not None)
+                        else None
+                    )
+                    loop_time = asyncio.get_running_loop().time if read_timer is not None else None
+                    idle_deadline = 0.0
+                    need_idle_deadline = True
+                    keepalive_deadline = 0.0
                     try:
-                        payloads = parser.feed_data(raw)
-                    except SSEFrameTooLarge as exc:
-                        raise UpstreamPayloadTooLarge(str(exc)) from exc
-                    if debugging and payloads and chunk_count <= 5:
-                        logger.debug(
-                            f"Chunk {chunk_count} parser produced {len(payloads)} messages"
-                        )
+                        while True:
+                            enforce_idle = read_timeout is not None and message_count > 0
+                            armed_keepalive = keepalive_state is not None and keepalive_state.armed
+                            armed_this_iter = False
+                            if content_buffer:
+                                raw = await content_readany()
+                            elif read_timer is not None and loop_time is not None:
+                                wait_s: float | None = None
+                                now_checked: float | None = None
+                                if armed_keepalive and keepalive_state is not None:
+                                    if keepalive_deadline == 0.0:
+                                        wait_s = keepalive_state.interval
+                                    else:
+                                        now_checked = loop_time()
+                                        rem_ka = keepalive_deadline - now_checked
+                                        if rem_ka <= 0.0:
+                                            if (
+                                                enforce_idle
+                                                and not need_idle_deadline
+                                                and now_checked >= idle_deadline - 1e-6
+                                            ):
+                                                raise TimeoutError("stream_post idle timeout")
+                                            keepalive_deadline = (
+                                                now_checked + keepalive_state.interval
+                                            )
+                                            yield STREAM_KEEPALIVE_TICK
+                                            continue
+                                        wait_s = rem_ka
+                                if enforce_idle:
+                                    assert read_timeout is not None
+                                    if need_idle_deadline:
+                                        rem_idle = read_timeout
+                                    else:
+                                        if now_checked is None:
+                                            now_checked = loop_time()
+                                        rem_idle = idle_deadline - now_checked
+                                        if rem_idle <= 0.0:
+                                            raise TimeoutError("stream_post idle timeout")
+                                    wait_s = rem_idle if wait_s is None else min(wait_s, rem_idle)
+                                if wait_s is not None:
+                                    armed_this_iter = True
+                                    try:
+                                        with read_timer.arm(wait_s):
+                                            raw = await content_readany()
+                                    except TimeoutError:
+                                        if not armed_keepalive or keepalive_state is None:
+                                            raise
+                                        now = loop_time()
+                                        if enforce_idle:
+                                            assert read_timeout is not None
+                                            if need_idle_deadline:
+                                                idle_deadline = read_timer.last_start + read_timeout
+                                                need_idle_deadline = False
+                                            if now >= idle_deadline - 1e-6:
+                                                raise
+                                        keepalive_deadline = now + keepalive_state.interval
+                                        yield STREAM_KEEPALIVE_TICK
+                                        continue
+                                else:
+                                    raw = await content_readany()
+                            else:
+                                raw = await content_readany()
+                            if not raw:
+                                break
 
-                    for data in payloads:
-                        message_count += 1
-                        if debugging:
-                            shown = mask_sent_keys(data, headers)
-                            if message_count <= 10 or message_count % 10 == 0:
-                                logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
-                        if data == "[DONE]" or (data[0] != "{" and data.strip() == "[DONE]"):
-                            if debugging:
-                                logger.debug(
-                                    f"Received [DONE], total chunks: {chunk_count}, "
-                                    f"total messages: {message_count}"
+                            chunk_count += 1
+                            if debugging and key_mask is not None:
+                                shown_bytes = key_mask.feed(raw)
+                                if chunk_count <= 5 or chunk_count % 10 == 0:
+                                    logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
+                                    preview = shown_bytes[:200].decode("utf-8", errors="replace")
+                                    logger.debug(f"Chunk {chunk_count} preview: {preview}")
+
+                            try:
+                                payloads = parser.feed_data(raw)
+                            except SSEFrameTooLarge as exc:
+                                raise UpstreamPayloadTooLarge(str(exc)) from exc
+                            if not payloads and loop_time is not None:
+                                start_t = (
+                                    read_timer.last_start
+                                    if (armed_this_iter and read_timer is not None)
+                                    else loop_time()
                                 )
-                            saw_done = True
-                            yield "[DONE]" if sse_payload_only else "data: [DONE]"
+                                now_after: float | None = None
+                                if enforce_idle:
+                                    assert read_timeout is not None
+                                    if need_idle_deadline:
+                                        idle_deadline = start_t + read_timeout
+                                        need_idle_deadline = False
+                                    now_after = loop_time()
+                                    if now_after >= idle_deadline - 1e-6:
+                                        raise TimeoutError("stream_post idle timeout")
+                                if armed_keepalive and keepalive_state is not None:
+                                    if keepalive_deadline == 0.0:
+                                        keepalive_deadline = start_t + keepalive_state.interval
+                                    if now_after is None:
+                                        now_after = loop_time()
+                                    if now_after >= keepalive_deadline - 1e-6:
+                                        keepalive_deadline = now_after + keepalive_state.interval
+                                        yield STREAM_KEEPALIVE_TICK
+                            if debugging and payloads and chunk_count <= 5:
+                                logger.debug(
+                                    f"Chunk {chunk_count} parser produced {len(payloads)} messages"
+                                )
+
+                            for data in payloads:
+                                message_count += 1
+                                if debugging:
+                                    shown = mask_sent_keys(data, headers)
+                                    if message_count <= 10 or message_count % 10 == 0:
+                                        logger.debug(
+                                            f"Message {message_count} SSE data: {shown[:200]}"
+                                        )
+                                need_idle_deadline = True
+                                keepalive_deadline = 0.0
+                                if data == "[DONE]" or (
+                                    data[0] != "{" and data.strip() == "[DONE]"
+                                ):
+                                    if debugging:
+                                        logger.debug(
+                                            f"Received [DONE], total chunks: {chunk_count}, "
+                                            f"total messages: {message_count}"
+                                        )
+                                    saw_done = True
+                                    yield "[DONE]" if sse_payload_only else "data: [DONE]"
+                                    break
+                                if debugging and message_count <= 5:
+                                    logger.debug(
+                                        f"Yielding message {message_count}: data: {shown[:200]}"
+                                    )
+                                yield data if sse_payload_only else f"data: {data}"
+                            if saw_done:
+                                break
+                    finally:
+                        if read_timer is not None:
+                            read_timer.close()
+                        if keepalive_state is not None:
+                            keepalive_state.active_readers -= 1
+                else:
+                    async for raw in resp.content.iter_chunked(4096):
+                        chunk_count += 1
+                        if debugging and key_mask is not None:
+                            shown_bytes = key_mask.feed(raw)
+                            if chunk_count <= 5 or chunk_count % 10 == 0:
+                                logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
+                                preview = shown_bytes[:200].decode("utf-8", errors="replace")
+                                logger.debug(f"Chunk {chunk_count} preview: {preview}")
+
+                        try:
+                            payloads = parser.feed_data(raw)
+                        except SSEFrameTooLarge as exc:
+                            raise UpstreamPayloadTooLarge(str(exc)) from exc
+                        if debugging and payloads and chunk_count <= 5:
+                            logger.debug(
+                                f"Chunk {chunk_count} parser produced {len(payloads)} messages"
+                            )
+
+                        for data in payloads:
+                            message_count += 1
+                            if debugging:
+                                shown = mask_sent_keys(data, headers)
+                                if message_count <= 10 or message_count % 10 == 0:
+                                    logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
+                            if data == "[DONE]" or (data[0] != "{" and data.strip() == "[DONE]"):
+                                if debugging:
+                                    logger.debug(
+                                        f"Received [DONE], total chunks: {chunk_count}, "
+                                        f"total messages: {message_count}"
+                                    )
+                                saw_done = True
+                                yield "[DONE]" if sse_payload_only else "data: [DONE]"
+                                break
+                            if debugging and message_count <= 5:
+                                logger.debug(
+                                    f"Yielding message {message_count}: data: {shown[:200]}"
+                                )
+                            yield data if sse_payload_only else f"data: {data}"
+                        if saw_done:
                             break
-                        if debugging and message_count <= 5:
-                            logger.debug(f"Yielding message {message_count}: data: {shown[:200]}")
-                        yield data if sse_payload_only else f"data: {data}"
-                    if saw_done:
-                        break
 
                 if not saw_done:
                     # Clean EOF flush: emit an unterminated trailing frame held in the parser.

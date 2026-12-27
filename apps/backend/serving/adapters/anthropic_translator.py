@@ -22,7 +22,7 @@ import aiohttp
 from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
-from serving.stream import PreparedSSEEvent, encode_sse_json_bytes
+from serving.stream import STREAM_KEEPALIVE_TICK, PreparedSSEEvent, encode_sse_json_bytes
 from serving.utils.token_utils import (
     extract_cache_tokens,
     extract_reasoning_tokens,
@@ -1902,6 +1902,9 @@ async def stream_messages_from_chat(
     async with aclosing(upstream) as chunks:
         try:
             async for chunk in chunks:
+                if chunk is STREAM_KEEPALIVE_TICK:
+                    yield STREAM_KEEPALIVE_TICK
+                    continue
                 fast = try_feed_fast(chunk)
                 if fast is not not_fast:
                     yield fast
