@@ -32,6 +32,10 @@ make bench ARGS="--suite throughput-smoke --output $out"
 out=$(mktemp -d)/mixed-smoke
 make bench ARGS="--suite mixed-smoke --output $out"
 
+# Protocol parity, 3 input profiles, tool/reasoning, and anomaly/fault smoke (Chat & Messages)
+out=$(mktemp -d)/protocol-smoke
+make bench ARGS="--suite protocol-smoke --output $out"
+
 # Compare two versioned report directories (rejects mismatched configs by default)
 uv run python -m benchmark.compare "$out_base" "$out_candidate"
 ```
@@ -227,6 +231,69 @@ make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_P
   per-repeat smooth-vs-burst workload comparability, and sustained per-stage
   recovery breakdowns. Every active side requires an explicit applicable budget
   before `target_pass=true`; unbudgeted runs emit `target_pass=null`.
+
+### Protocols, input profiles, and anomaly/fault checks (`--protocol`, `--input-profile`, `--protocol-checks`)
+
+Select client wire protocol (`--protocol chat|messages`; `responses` is deferred
+to a follow-up PR and rejected during preflight) and representative input
+profiles (`--input-profile custom|short_en_1k|zh_multi_turn_100k|long_tools_300k`)
+across `streaming`, `throughput`, and `mixed` workloads, or run the dedicated
+end-to-end protocol parity and anomaly/fault verification suite:
+
+```sh
+# Dry-run plan for protocol-smoke
+make bench ARGS="--suite protocol-smoke --plan-only"
+
+# Unified Messages streaming run + full Chat/Messages parity, 3 input profiles, tool/reasoning & fault checks
+# (exits non-zero unless both protocol_checks and the main Messages trial pass delivery & per-request reconciliation)
+out=$(mktemp -d)/protocol-smoke
+make bench ARGS="--suite protocol-smoke --db private-tmpfs --compare-full-content --cpu-plan $CPU_PLAN --output $out"
+
+# Standalone protocol parity + 3 input profiles + metadata vs full-content + anomaly/fault matrix
+out=$(mktemp -d)/protocol-suite
+uv run python -m benchmark.common.protocol_suite --db private-tmpfs --accounting local --compare-full-content --cpu-plan "$CPU_PLAN" --output "$out/protocol_checks.json"
+
+# Direct Chat vs Messages streaming comparison on identical synthetic input profiles
+make bench ARGS="--scenario streaming --protocol chat --input-profile zh_multi_turn_100k --concurrencies 4 --frames 40 --ttft-ms 50 --frame-interval-ms 20 --ramp-sec 2 --duration-sec 8 --cpu-plan $CPU_PLAN --output $out/chat-100k"
+make bench ARGS="--scenario streaming --protocol messages --input-profile zh_multi_turn_100k --concurrencies 4 --frames 40 --ttft-ms 50 --frame-interval-ms 20 --ramp-sec 2 --duration-sec 8 --cpu-plan $CPU_PLAN --output $out/messages-100k"
+uv run python -m benchmark.compare "$out/chat-100k" "$out/messages-100k" --allow-diff git.commit,protocol
+```
+
+- **Real Messages -> OpenAI translation path**: The loopback Go Mock serves only
+  `/v1/chat/completions` (returning `404` on `/v1/messages`). Messages traffic
+  always traverses `/v1/messages` -> `anthropic_translator` -> `openai_compat`,
+  verified by both Mock `request_path == "/v1/chat/completions"` and
+  `api_logs.metadata->>'surface' == "anthropic_messages"`. Direct baseline
+  calibration uses the equivalent OpenAI `chat` upstream request rather than
+  sending `/v1/messages` to a Chat-only server.
+- **Strict stream, terminal-stop, and tool/reasoning integrity**: Excludes empty
+  `role` frames, `message_start`, and `content_block_start` from first valid
+  content / TTFT; tracks `wire_sse_events`, `wire_bytes`, and post-replacement
+  `request_bytes_avg`/`request_bytes_max` across both long and short workloads;
+  enforces exact stop reasons (`stop` for Chat, `end_turn` for Messages,
+  `tool_calls`/`tool_use` for tools) and Anthropic event ordering in both the Go
+  engine and Python validators; separates tool first-delta and reasoning
+  first-delta latencies from text TTFT; enforces full JSON object completeness
+  on fragmented tool arguments; and rejects missing stop markers, block
+  lifecycle violations, trailing post-stop data, and end-of-stream duplicate
+  full-text (without double-counting duplicate markers into logical frames).
+- **Per-request reconciliation & ID separation**: All protocol suite cases and
+  main benchmark trials reconcile per-request `api_logs` (rejecting duplicates),
+  in-process ledger charges, `request_id_map`/`writes`, identity (`user_id`,
+  `api_key_id`, `project_id`), and all 4 PostgreSQL counter scopes per entity.
+  Messages transport IDs (`X-Request-ID`) and server log IDs (`amsg_*`) are
+  verified separately via per-request scope linking without relaxing Chat
+  `req_*` mismatch detection. Mid-stream disconnects reconcile `499` logs,
+  estimated prompt/output usage across protocol templates, ledger charges, and
+  zero leftover reservations.
+- **Three representative input profiles**: `short_en_1k` (~1 KiB English),
+  `zh_multi_turn_100k` (~100 KiB Chinese multi-turn), and `long_tools_300k`
+  (~300 KiB long context with 12 tool definitions). Requests are transmitted as
+  exact compact UTF-8 JSON matching `serialized_request_bytes` alongside
+  `content_utf8_bytes`, `estimated_tokens`, and Go's post-replacement observed
+  request bytes. `--compare-full-content` runs a targeted second pass over the
+  3 input profiles with `--store-full-content` enabled and compares latency and
+  reconciled `has_content` flags against metadata-only logging.
 
 ## Streaming capacity (legacy entrypoint)
 

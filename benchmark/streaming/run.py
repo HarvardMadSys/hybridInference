@@ -56,6 +56,12 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.protocols import (
+    direct_calibration_protocol,
+    expected_log_surface,
+    measure_input_profile,
+    write_payload_template,
+)
 from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
@@ -1227,6 +1233,7 @@ async def _snapshot_streaming_post_trial_async(
                 project_id AS col_project_id,
                 metadata->>'api_key_id' AS kid,
                 metadata->>'project_id' AS project_id,
+                metadata->>'surface' AS surface,
                 coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
                 status_code, round(cost_usd * 1000000)::bigint AS amount,
                 prompt_tokens, completion_tokens,
@@ -1402,7 +1409,46 @@ def run_from_spec(
                 prompt_bytes=traf.prompt_bytes,
                 frame_interval_ms=traf.frame_interval_ms,
                 padding_style="streaming",
+                protocol=traf.protocol,
+                input_profile=traf.input_profile,
+                expected_surface=expected_log_surface(traf.protocol),
             )
+
+            direct_proto = direct_calibration_protocol(traf.protocol)
+            gw_payload_tmpl: Path | None = None
+            direct_payload_tmpl: Path | None = None
+            if traf.input_profile != "custom":
+                gw_payload_tmpl = tmpdir / f"payload_{traf.protocol}_{traf.input_profile}.json"
+                input_profile_metrics = write_payload_template(
+                    gw_payload_tmpl,
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    input_profile=traf.input_profile,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                ).to_dict()
+                direct_payload_tmpl = (
+                    tmpdir / f"payload_direct_{direct_proto}_{traf.input_profile}.json"
+                )
+                write_payload_template(
+                    direct_payload_tmpl,
+                    protocol=direct_proto,
+                    model=harness.BENCH_UPSTREAM_MODEL,
+                    input_profile=traf.input_profile,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                )
+            else:
+                input_profile_metrics = measure_input_profile(
+                    "custom",
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                ).to_dict()
 
             direct = None
             if not traf.skip_direct:
@@ -1414,8 +1460,12 @@ def run_from_spec(
                     load_cpus=load_cpus,
                     shared_cpus=allocation.shared,
                     concurrency=max_c,
+                    protocol=direct_proto,
+                    payload_template=direct_payload_tmpl,
                     **common,
                 )
+                if isinstance(direct, dict):
+                    direct["direct_calibration_protocol"] = direct_proto
                 _wait_idle(mock_url)
 
             use_cluster = dep.workers > 1 or dep.topology == "ports"
@@ -1486,6 +1536,8 @@ def run_from_spec(
                 duration_sec=2.0,
                 drain_timeout_sec=10.0,
                 prompt_bytes=traf.prompt_bytes,
+                protocol=traf.protocol,
+                payload_template=gw_payload_tmpl,
             )
             if cluster is not None:
                 _require_idle_cluster_or_record(
@@ -1556,6 +1608,8 @@ def run_from_spec(
                             records_file=records_path,
                             mock_events_file=mock_events_path,
                             concurrency=conc,
+                            protocol=traf.protocol,
+                            payload_template=gw_payload_tmpl,
                             **tel_flag_kwargs,
                             **common,
                         )
@@ -1776,6 +1830,8 @@ def run_from_spec(
                             mock_events_file=mock_events_path,
                             concurrency=conc,
                             telemetry_url=gw_url,
+                            protocol=traf.protocol,
+                            payload_template=gw_payload_tmpl,
                             **common,
                         )
                         rss = s_poller.stop(
@@ -1868,6 +1924,21 @@ def run_from_spec(
                 else:
                     _wait_idle(mock_url, gw_url)
                 disc_count = max(16, dep.workers * 4)
+                disc_frames = max(traf.frames, 200)
+                disc_payload_tmpl: Path | None = None
+                if traf.input_profile != "custom":
+                    disc_payload_tmpl = (
+                        tmpdir / f"payload_disc_{traf.protocol}_{traf.input_profile}.json"
+                    )
+                    write_payload_template(
+                        disc_payload_tmpl,
+                        protocol=traf.protocol,
+                        model=harness.BENCH_MODEL_ID,
+                        input_profile=traf.input_profile,
+                        stream=True,
+                        frames=disc_frames,
+                        prompt_bytes=traf.prompt_bytes,
+                    )
                 disc = _run_load(
                     engine_bin,
                     target_arg,
@@ -1877,11 +1948,13 @@ def run_from_spec(
                     shared_cpus=allocation.shared,
                     keys_file=keys_file,
                     concurrency=disc_count,
-                    frames=max(traf.frames, 200),
+                    frames=disc_frames,
                     frame_interval_ms=traf.frame_interval_ms,
                     ramp_sec=0,
                     duration_sec=5.0,
                     prompt_bytes=traf.prompt_bytes,
+                    protocol=traf.protocol,
+                    payload_template=disc_payload_tmpl,
                     disconnect_count=disc_count,
                 )
                 if (
@@ -1947,12 +2020,37 @@ def run_from_spec(
                 "diagnosis": diagnose_first_bottleneck(rungs, mode=exp.check_mode),
             }
             if obs.output_dir is not None:
+                obs_avgs = [
+                    float((t.get("streaming") or {}).get("request_bytes_avg") or 0.0)
+                    for t in unified_trials
+                    if isinstance((t.get("streaming") or {}).get("request_bytes_avg"), (int, float))
+                    and float(t["streaming"]["request_bytes_avg"]) > 0
+                ]
+                obs_maxes = [
+                    int(t["streaming"]["request_bytes_max"])
+                    for t in unified_trials
+                    if isinstance((t.get("streaming") or {}).get("request_bytes_max"), int)
+                    and int(t["streaming"]["request_bytes_max"]) > 0
+                ]
+                final_profile_metrics = dict(input_profile_metrics)
+                if obs_avgs:
+                    final_profile_metrics["observed_request_bytes_avg"] = round(
+                        sum(obs_avgs) / len(obs_avgs), 3
+                    )
+                    final_profile_metrics["observed_request_bytes_max"] = (
+                        max(obs_maxes) if obs_maxes else None
+                    )
                 manifest = build_manifest(
                     spec=spec,
                     allocation=allocation,
                     engine=engine_info,
                     database=db_handle,
-                    runtime=gw_rt,
+                    runtime={
+                        **dict(gw_rt),
+                        "protocol": traf.protocol,
+                        "direct_calibration_protocol": direct_proto,
+                        "input_profile_metrics": final_profile_metrics,
+                    },
                     calibration=direct,
                     disconnect_check=disc,
                     workers_roster=workers_roster,

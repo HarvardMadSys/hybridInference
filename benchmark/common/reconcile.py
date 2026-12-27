@@ -47,6 +47,12 @@ class UsageContract:
     frame_interval_ms: float = 0.0
     padding_style: Literal["throughput", "streaming"] = "throughput"
     require_usage: bool = True
+    protocol: str = "chat"
+    input_profile: str = "custom"
+    expected_surface: str | None = None
+    response_plan: str | None = None
+    ttft_ms: float | None = None
+    stall_spec: str = ""
 
     @classmethod
     def standard_synthetic(
@@ -61,6 +67,12 @@ class UsageContract:
         prompt_tokens: int = 16,
         completion_tokens: int | None = None,
         require_usage: bool = True,
+        protocol: str = "chat",
+        input_profile: str = "custom",
+        expected_surface: str | None = None,
+        response_plan: str | None = None,
+        ttft_ms: float | None = None,
+        stall_spec: str = "",
     ) -> UsageContract:
         """Build the standard synthetic fixture contract (16 prompt, max(1, frames) completion)."""
         price = Decimal(str(price_per_million))
@@ -76,6 +88,12 @@ class UsageContract:
             frame_interval_ms=frame_interval_ms,
             padding_style=padding_style,
             require_usage=require_usage,
+            protocol=protocol,
+            input_profile=input_profile,
+            expected_surface=expected_surface,
+            response_plan=response_plan,
+            ttft_ms=ttft_ms,
+            stall_spec=stall_spec,
         )
 
     def expected_micro_usd(self, prompt_tokens: int, completion_tokens: int) -> int:
@@ -172,8 +190,10 @@ def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
         amt = _int_or_none(entry.get("amount"))
         if amt is None:
             return None
+        has_new_id_fields = "transport_request_id" in entry or "log_request_id" in entry
         return {
             "rich": True,
+            "has_new_id_fields": has_new_id_fields,
             "user_id": entry.get("user_id"),
             "api_key_id": entry.get("api_key_id"),
             "project_id": entry.get("project_id"),
@@ -181,6 +201,9 @@ def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
             "day_ambiguous": bool(entry.get("day_ambiguous")),
             "amount": amt,
             "request_id": entry.get("request_id"),
+            "transport_request_id": entry.get("transport_request_id"),
+            "client_request_id": entry.get("client_request_id"),
+            "log_request_id": entry.get("log_request_id"),
         }
     if isinstance(entry, (list, tuple)) and len(entry) == 2:
         amt = _int_or_none(entry[1])
@@ -188,12 +211,16 @@ def _parse_charge_entry(entry: Any) -> dict[str, Any] | None:
             return None
         return {
             "rich": False,
+            "has_new_id_fields": False,
             "user_id": None,
             "api_key_id": entry[0],
             "project_id": None,
             "day": None,
             "amount": amt,
             "request_id": None,
+            "transport_request_id": None,
+            "client_request_id": None,
+            "log_request_id": None,
         }
     return None
 
@@ -440,29 +467,212 @@ def _build_streaming_padding(target_bytes: int) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def estimate_cancelled_usage(bench_id: str, contract: UsageContract, chars: int) -> tuple[int, int]:
-    """Recompute gateway estimated usage independently of observed database charges."""
+def _reconstruct_sent_payload(bench_id: str, contract: UsageContract) -> dict[str, Any]:
+    """Reconstruct the exact JSON payload sent by Go for *bench_id* and *contract*.
+
+    For non-``custom`` profiles, builds the ``__BENCH_TAG__`` template identical to
+    ``write_payload_template`` and applies the exact Go tag replacement without altering
+    padding length. For ``custom``, matches Go's ``streaming``/``throughput``/``mixed`` tag
+    and padding rules verbatim.
+    """
+    from benchmark.common.protocols import build_go_rendered_payload, format_go_bench_tag
+
+    if contract.input_profile != "custom":
+        body, _ = build_go_rendered_payload(
+            protocol=contract.protocol,
+            model="bench-chat",
+            input_profile=contract.input_profile,
+            bench_id=bench_id,
+            stream=contract.frames > 0,
+            frames=contract.frames,
+            interval_ms=contract.frame_interval_ms,
+            prompt_bytes=contract.prompt_bytes,
+            padding_style=contract.padding_style,
+            plan=contract.response_plan,
+            ttft_ms=contract.ttft_ms,
+            stall_spec=contract.stall_spec,
+        )
+        return body
+
+    tag = format_go_bench_tag(
+        bench_id=bench_id,
+        padding_style=contract.padding_style,
+        frames=contract.frames,
+        interval_ms=contract.frame_interval_ms,
+        plan=contract.response_plan,
+        ttft_ms=contract.ttft_ms,
+        stall_spec=contract.stall_spec,
+    )
+    if contract.padding_style == "streaming":
+        padding = _build_streaming_padding(contract.prompt_bytes)
+        content = f"{tag} {padding}"
+    else:
+        pad_len = max(0, contract.prompt_bytes - len(tag))
+        content = tag + ("bench text " * (contract.prompt_bytes // 11 + 1))[:pad_len]
+    return {"model": "bench-chat", "messages": [{"role": "user", "content": content}]}
+
+
+def _replay_texts_tokens_with_phase(
+    texts: list[str], *, max_chars: int, phase: float | None = None
+) -> int:
+    """Replay ``serving.utils.tokens.estimate_texts_tokens_bounded`` deterministically for *phase*.
+
+    When ``sum(len(t) for t in texts) <= max_chars`` (exact path), calls the production
+    function directly. Beyond ``max_chars``, replays the exact window-sampling formula using
+    the observed per-request *phase* without mutating any production or global RNG state.
+    """
+    import bisect
+    import itertools
+
     from serving.utils.tokens import (
-        INLINE_ESTIMATE_MAX_CHARS,
-        estimate_prompt_tokens_bounded,
+        _SAMPLE_WINDOW_BYTES,
+        _count_with_tiktoken,
+        _dense_floor,
+        _utf8_size,
         estimate_texts_tokens_bounded,
     )
 
-    if contract.padding_style == "streaming":
-        padding = _build_streaming_padding(contract.prompt_bytes)
-        content = (
-            f"[bench_id:{bench_id}][frames:{contract.frames}]"
-            f"[interval_ms:{contract.frame_interval_ms:.3f}] {padding}"
+    non_empty = [t for t in texts if t]
+    if sum(len(t) for t in non_empty) <= max_chars:
+        return int(estimate_texts_tokens_bounded(non_empty, max_chars=max_chars))
+    if phase is None:
+        return int(estimate_texts_tokens_bounded(non_empty, max_chars=max_chars))
+
+    sizes = [_utf8_size(t) for t in non_empty]
+    total = sum(sizes)
+    width = _SAMPLE_WINDOW_BYTES
+    windows = max(1, max_chars // width)
+    stride = total / windows
+    starts = list(itertools.accumulate(sizes, initial=0))
+    encoded: dict[int, bytes] = {}
+    estimate = 0.0
+    for window_index in range(windows):
+        offset = min(int((window_index + phase) * stride), total - 1)
+        index = bisect.bisect_right(starts, offset) - 1
+        text, size = non_empty[index], sizes[index]
+        if size <= width:
+            estimate += _count_with_tiktoken(text) * stride / size
+            continue
+        begin = max(0, min(offset - starts[index] - width // 2, size - width))
+        cut_edges = (begin > 0) + (begin + width < size)
+        if size == len(text):
+            window = text[begin : begin + width]
+        else:
+            data = encoded.get(index)
+            if data is None:
+                data = encoded[index] = text.encode("utf-8", "surrogatepass")
+            window = data[begin : begin + width].decode("utf-8", "ignore")
+        window_size = _utf8_size(window)
+        if not window_size:
+            continue
+        toks = max(_count_with_tiktoken(window) - cut_edges / 2, 0.0)
+        estimate += toks * stride / window_size
+    return max(round(estimate), _dense_floor(non_empty, sizes))
+
+
+def _prompt_token_parts_for_body(
+    body: Mapping[str, Any], protocol: str
+) -> tuple[int, list[str], int]:
+    """Extract ``(fixed_tokens, text_parts, total_chars)`` matching gateway prompt estimators."""
+    from serving.utils.tokens import _prompt_token_parts, tool_and_reasoning_texts
+
+    raw_msgs = body.get("messages")
+    est_messages: list[dict[str, Any]] = list(raw_msgs) if isinstance(raw_msgs, list) else []
+    if protocol == "messages":
+        system = body.get("system")
+        if system:
+            est_messages = [{"role": "system", "content": system}, *est_messages]
+    tool_texts: tuple[str, ...] = ()
+    tools = body.get("tools")
+    if isinstance(tools, list) and tools:
+        tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    fixed, texts = _prompt_token_parts(est_messages)
+    texts.extend(tool_texts)
+    texts.extend(tool_and_reasoning_texts(raw_msgs))
+    non_empty = [t for t in texts if t]
+    return int(fixed), non_empty, sum(len(t) for t in non_empty)
+
+
+def estimate_body_prompt_tokens(
+    body: Mapping[str, Any],
+    protocol: str,
+    *,
+    prompt_sample_phase: float | None = None,
+) -> tuple[int, bool]:
+    """Compute exact or phase-replayed prompt tokens for *body*, returning ``(tokens, sampled)``."""
+    from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS
+
+    fixed, texts, total_chars = _prompt_token_parts_for_body(body, protocol)
+    needs_sampling = total_chars > INLINE_ESTIMATE_MAX_CHARS
+    if not needs_sampling and protocol == "messages":
+        from serving.servers.routers.anthropic_messages import _estimate_request_input_tokens
+
+        return int(_estimate_request_input_tokens(dict(body))), False
+    est = fixed + _replay_texts_tokens_with_phase(
+        texts, max_chars=INLINE_ESTIMATE_MAX_CHARS, phase=prompt_sample_phase
+    )
+    return int(est), needs_sampling
+
+
+def cancelled_usage_needs_sampling(
+    bench_id: str, contract: UsageContract, chars: int
+) -> tuple[bool, bool]:
+    """Return ``(prompt_needs_sampling, output_needs_sampling)`` for a cancelled request."""
+    from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS
+
+    body = _reconstruct_sent_payload(bench_id, contract)
+    _, _, total_chars = _prompt_token_parts_for_body(body, contract.protocol)
+    prompt_sampled = total_chars > INLINE_ESTIMATE_MAX_CHARS
+    output_sampled = contract.protocol != "messages" and chars > INLINE_ESTIMATE_MAX_CHARS
+    return prompt_sampled, output_sampled
+
+
+def _is_valid_sample_phase(val: Any) -> bool:
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(float(val))
+        and 0.0 <= float(val) < 1.0
+    )
+
+
+def estimate_cancelled_usage(
+    bench_id: str,
+    contract: UsageContract,
+    chars: int,
+    *,
+    prompt_sample_phase: float | None = None,
+    output_sample_phase: float | None = None,
+) -> tuple[int, int]:
+    """Recompute gateway estimated usage independently from the exact sent payload.
+
+    Reuses the real production estimators (``anthropic_messages._estimate_request_input_tokens``
+    and ``tokens.estimate_prompt_tokens_bounded`` / ``estimate_text_tokens``) on the exact
+    Go-rendered request body. For prompts exceeding ``INLINE_ESTIMATE_MAX_CHARS``, pass the
+    per-request ``prompt_sample_phase`` observed by the benchmark probe to replay the exact
+    token count with zero tolerance and without modifying production RNG state.
+    """
+    from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_text_tokens
+
+    body = _reconstruct_sent_payload(bench_id, contract)
+    prompt, _ = estimate_body_prompt_tokens(
+        body, contract.protocol, prompt_sample_phase=prompt_sample_phase
+    )
+
+    frames_text = "".join(f"[{i:06d}]" for i in range(contract.frames))
+    partial_text = frames_text[:chars]
+    if contract.protocol == "messages":
+        output = (
+            max(1, len(partial_text) // 4)
+            if len(partial_text) > 400_000
+            else estimate_text_tokens(partial_text)
         )
     else:
-        tag = f"[bench_id:{bench_id}]"
-        pad_len = max(0, contract.prompt_bytes - len(tag))
-        content = tag + ("bench text " * (contract.prompt_bytes // 11 + 1))[:pad_len]
-    prompt = estimate_prompt_tokens_bounded([{"role": "user", "content": content}])
-    frames_text = "".join(f"[{i:06d}]" for i in range(contract.frames))
-    output = estimate_texts_tokens_bounded(
-        [frames_text[:chars]], max_chars=INLINE_ESTIMATE_MAX_CHARS
-    )
+        output = _replay_texts_tokens_with_phase(
+            [partial_text],
+            max_chars=INLINE_ESTIMATE_MAX_CHARS,
+            phase=output_sample_phase,
+        )
     return prompt, output
 
 
@@ -977,6 +1187,49 @@ def reconcile_trial(
         invalid_response = result in _INVALID_RESPONSE_RESULTS
         usage: tuple[int, int] | None = None
         estimated = False
+        usage_unverifiable = False
+
+        def _compute_cancel_usage(
+            chars_val: int,
+            *,
+            req_uid: str = uid,
+            req_cancel: Mapping[str, Any] | None = cancellation,
+        ) -> tuple[int, int] | None:
+            nonlocal usage_unverifiable
+            p_sampled, o_sampled = cancelled_usage_needs_sampling(req_uid, contract, chars_val)
+            raw_p_phase = (
+                req_cancel.get("prompt_sample_phase") if isinstance(req_cancel, Mapping) else None
+            )
+            raw_o_phase = (
+                req_cancel.get("output_sample_phase") if isinstance(req_cancel, Mapping) else None
+            )
+            p_phase: float | None = None
+            o_phase: float | None = None
+            if p_sampled:
+                if raw_p_phase is None:
+                    missing_evidence.append("missing_cancel_sample_phase")
+                    usage_unverifiable = True
+                    return None
+                if not _is_valid_sample_phase(raw_p_phase):
+                    issues["invalid_cancel_sample_phase"] += 1
+                    return None
+                p_phase = float(raw_p_phase)
+            if o_sampled:
+                if raw_o_phase is None:
+                    missing_evidence.append("missing_cancel_sample_phase")
+                    usage_unverifiable = True
+                    return None
+                if not _is_valid_sample_phase(raw_o_phase):
+                    issues["invalid_cancel_sample_phase"] += 1
+                    return None
+                o_phase = float(raw_o_phase)
+            return estimate_cancelled_usage(
+                req_uid,
+                contract,
+                chars_val,
+                prompt_sample_phase=p_phase,
+                output_sample_phase=o_phase,
+            )
 
         if success:
             client_ok += 1
@@ -1056,7 +1309,7 @@ def reconcile_trial(
                             for ev in attempts
                         ):
                             issues["upstream_attempt_frames"] += 1
-                    usage = estimate_cancelled_usage(uid, contract, chars)
+                    usage = _compute_cancel_usage(chars)
                 elif cancellation["usage"]:
                     usage = expected_usage
                     if not has_upstream:
@@ -1097,7 +1350,7 @@ def reconcile_trial(
                         for ev in attempts
                     ):
                         issues["upstream_attempt_frames"] += 1
-                usage = estimate_cancelled_usage(uid, contract, chars)
+                usage = _compute_cancel_usage(chars)
             elif cancellation["usage"]:
                 usage = (contract.prompt_tokens, contract.completion_tokens)
                 if not has_upstream:
@@ -1188,12 +1441,27 @@ def reconcile_trial(
                     or bool(log.get("estimated")) != estimated
                 ):
                     issues["usage_or_cost"] += 1
-            elif int(log.get("amount") or 0) != 0:
+            elif not usage_unverifiable and int(log.get("amount") or 0) != 0:
                 issues["error_cost"] += 1
             if (success or server_completed_200) and (
                 bool(log.get("has_content")) != contract.store_full_content
             ):
                 issues["content_mode"] += 1
+            if "surface" in log:
+                expected_surf = (
+                    "anthropic_messages"
+                    if (
+                        contract.protocol == "messages"
+                        or contract.expected_surface == "anthropic_messages"
+                    )
+                    else contract.expected_surface
+                )
+                obs_surf = log.get("surface")
+                if expected_surf is not None:
+                    if obs_surf != expected_surf:
+                        issues["protocol_surface_mismatch"] += 1
+                elif obs_surf not in (None, ""):
+                    issues["protocol_surface_mismatch"] += 1
             if success or persisted_billed:
                 req_id = log.get("request_id")
                 if has_writes_map:
@@ -1231,7 +1499,9 @@ def reconcile_trial(
         # Validate per-request ledger charge attribution (user, key, project, day, amount).
         parsed_charges: list[dict[str, Any]] = []
         if request_probe not in ("light", None) and has_charges_map:
-            if not usage:
+            if usage_unverifiable:
+                pass
+            elif not usage:
                 if observed_charges:
                     issues["charge"] += 1
             else:
@@ -1255,11 +1525,68 @@ def reconcile_trial(
                             elif not _is_iso_day(parsed["day"]):
                                 issues["charge_attribution"] += 1
                             if (
-                                parsed["request_id"]
-                                and mapped_server_ids
-                                and parsed["request_id"] not in mapped_server_ids
+                                parsed.get("client_request_id") is not None
+                                and parsed["client_request_id"] != uid
                             ):
                                 issues["request_id_mismatch"] += 1
+                            is_messages_surface = (
+                                contract.protocol == "messages"
+                                or contract.expected_surface == "anthropic_messages"
+                            )
+                            charge_log_id = parsed.get("log_request_id")
+                            charge_transport_id = parsed.get("transport_request_id")
+                            charge_req_id = parsed.get("request_id")
+                            single_mapped_id = (
+                                str(mapped_server_ids[0])
+                                if isinstance(mapped_server_ids, (list, tuple))
+                                and len(mapped_server_ids) == 1
+                                else None
+                            )
+                            if is_messages_surface:
+                                # /v1/messages mints server log ID ``amsg_*`` in schedule_log while
+                                # keeping middleware ``ctx.request_id == X-Request-ID`` (bench_id).
+                                # New probe format MUST carry client bench_id in transport/request_id
+                                # AND single mapped amsg_* in log_request_id; legacy fallback applies
+                                # ONLY when neither new field key is present.
+                                if parsed.get("has_new_id_fields"):
+                                    if charge_transport_id != uid or charge_req_id != uid:
+                                        issues["request_id_mismatch"] += 1
+                                    if mapped_server_ids and (
+                                        single_mapped_id is None
+                                        or charge_log_id is None
+                                        or charge_log_id != single_mapped_id
+                                    ):
+                                        issues["request_id_mismatch"] += 1
+                                else:
+                                    # Legacy charge fixture without transport_request_id / log_request_id keys.
+                                    if mapped_server_ids:
+                                        if (
+                                            charge_req_id is None
+                                            or single_mapped_id is None
+                                            or charge_req_id != single_mapped_id
+                                        ):
+                                            issues["request_id_mismatch"] += 1
+                                    elif charge_req_id is not None and charge_req_id != uid:
+                                        issues["request_id_mismatch"] += 1
+                            else:
+                                # /v1/chat/completions writes the server log ID back into
+                                # ctx.request_id, so charge.request_id MUST match mapped_server_ids.
+                                if (
+                                    charge_req_id
+                                    and mapped_server_ids
+                                    and (
+                                        single_mapped_id is None
+                                        or charge_req_id != single_mapped_id
+                                    )
+                                ) or (
+                                    charge_log_id is not None
+                                    and mapped_server_ids
+                                    and (
+                                        single_mapped_id is None
+                                        or charge_log_id != single_mapped_id
+                                    )
+                                ):
+                                    issues["request_id_mismatch"] += 1
                         elif require_probe_evidence:
                             missing_charge_attribution = True
 
@@ -1403,7 +1730,7 @@ def reconcile_trial(
     collapsed_deltas, neg_buckets = _counter_summary_by_kind(
         before_map, after_map, bucketed=bucketed
     )
-    if verify_db_counters:
+    if verify_db_counters and "missing_cancel_sample_phase" not in missing_evidence:
         if neg_buckets > 0:
             issues["negative_counter_delta"] += neg_buckets
 
