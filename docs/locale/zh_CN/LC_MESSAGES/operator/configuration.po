@@ -1225,6 +1225,23 @@ msgstr ""
 "的收件人没有收到邮件，但其中正在发送的那一批（最多 50 人）可能已经收到。新的群发会发给所选角色和状态下的所有人，无法只发给这些尚未收到的"
 "收件人。"
 
+#: ../operator/configuration.md:448
+msgid ""
+"Open a broadcast under **Send History** to see why deliveries failed. "
+"Once it has ended, **Retry failed** sends it again to the failed "
+"recipients only, now or at a chosen time. It never mails those marked "
+"`sent` or `pending`, and leaves out addresses the provider reported as "
+"undeliverable and accounts deleted or suspended since. A delivery that "
+"timed out counts as failed but may have arrived, so a retry can send a "
+"second copy. Nothing is retried automatically. If the gateway is killed "
+"during a retry, the recipients it had not recorded stay `pending`, and "
+"can't be retried."
+msgstr ""
+"在 **Send History** 中打开一次群发，可以查看投递失败的原因。群发结束后，**Retry failed** "
+"只向投递失败的收件人重新发送，可以立即发送，也可以指定时间。它不会发给标记为 `sent` 或 `pending` "
+"的收件人，也会跳过服务商报告为无法投递的地址，以及此后被删除或停用的账户。超时的投递会记为失败，但邮件可能已经送达，因此重试可能会让对方收到第二封。系统不会自动重试。如果网关在重试过程中被强制终止，尚未记录结果的收件人会停留在"
+" `pending`，无法再重试。"
+
 #: ../operator/configuration.md:433
 msgid ""
 "`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "

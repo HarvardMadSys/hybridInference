@@ -64,7 +64,7 @@ async def test_running_jobs_counts_a_job_until_it_ends(scheduler):
 async def test_an_immediate_broadcast_counts_while_it_sends(scheduler, monkeypatch):
     gate = asyncio.Event()
 
-    async def send(broadcast_id: str) -> None:
+    async def send(broadcast_id: str, _attempt: int) -> None:
         await gate.wait()
 
     monkeypatch.setattr(email_scheduler, "execute_broadcast", send)

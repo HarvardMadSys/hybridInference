@@ -1,6 +1,7 @@
 """Email sending utilities for user verification and password reset."""
 
 import html as html_lib
+import re
 import smtplib
 import socket
 import ssl
@@ -288,6 +289,8 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
             server.login(config["user"], config["password"])
             stage = "send"
             server.send_message(msg)
+            # The server has it. A connection that then ends badly changes nothing.
+            stage = "sent"
 
         logger.info(f"Email sent successfully to {to_email}")
         return EmailDelivery(True)
@@ -315,12 +318,35 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
         )
 
     except Exception as e:
+        if stage == "sent":
+            logger.info(f"Email sent to {to_email}; the SMTP connection then ended badly: {e}")
+            return EmailDelivery(True)
         logger.error(f"Failed to send email to {to_email}: {e}")
         return EmailDelivery(
             False,
             _smtp_failure(e, stage, where, str(config["from_email"])),
             _smtp_failure_kind(e, stage, str(config["from_email"])),
+            address_invalid=_smtp_address_invalid(e),
         )
+
+
+#: Enhanced status codes (RFC 3463, RFC 7505) that say the recipient's address
+#: is undeliverable. Others a server answers ``RCPT`` with are about a limit, a
+#: policy, or the sender (``5.1.8``).
+_SMTP_BAD_ADDRESS = re.compile(rb"\s*5\.1\.(?:1|2|3|6|10)\b")
+
+
+def _smtp_address_invalid(error: Exception) -> bool:
+    """Whether the server reported the recipient's address itself as undeliverable.
+
+    Only an enhanced status code tells: servers also refuse a recipient with a
+    bare 550 at a sending limit, or because of the sender or the relay.
+    """
+    return (
+        isinstance(error, smtplib.SMTPRecipientsRefused)
+        and bool(error.recipients)
+        and all(_SMTP_BAD_ADDRESS.match(text) for _code, text in error.recipients.values())
+    )
 
 
 def _smtp_failure_kind(error: Exception, stage: str, sender: str) -> DeliveryFailure:

@@ -463,6 +463,15 @@ History**. Recipients still marked `pending` were not reached, except that up to
 50 of them, the batch being sent, may have got the mail. A new broadcast goes to
 everyone its roles and statuses select; it can't be limited to those pending.
 
+Open a broadcast under **Send History** to see why deliveries failed. Once it
+has ended, **Retry failed** sends it again to the failed recipients only, now or
+at a chosen time. It never mails those marked `sent` or `pending`, and leaves out
+addresses the provider reported as undeliverable and accounts deleted or
+suspended since. A delivery that timed out counts as failed but may have arrived,
+so a retry can send a second copy. Nothing is retried automatically. If the
+gateway is killed during a retry, the recipients it had not recorded stay
+`pending`, and can't be retried.
+
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,
 so binding or removing one needs the password (or a fresh identity-provider

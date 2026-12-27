@@ -12,6 +12,7 @@ vi.mock('@/lib/api/admin', () => ({
   getBroadcastDetail: vi.fn(),
   listBroadcasts: vi.fn(),
   previewBroadcast: vi.fn(),
+  retryFailedBroadcast: vi.fn(),
   sendTestBroadcastEmail: vi.fn(),
 }));
 
@@ -33,7 +34,9 @@ import {
   getBroadcastDetail,
   listBroadcasts,
   previewBroadcast,
+  retryFailedBroadcast,
   sendTestBroadcastEmail,
+  type BroadcastDetailResponse,
   type BroadcastListItem,
   type BroadcastPreviewResponse,
   type CreateBroadcastResponse,
@@ -47,6 +50,9 @@ const BROADCAST: BroadcastListItem = {
   subject: 'Maintenance tonight',
   status: 'sent',
   recipient_count: 2,
+  sent_count: 1,
+  failed_count: 0,
+  pending_count: 0,
   scheduled_at: null,
   sent_at: '2026-10-22T10:00:00Z',
   created_by: 'admin',
@@ -58,6 +64,9 @@ const SCHEDULED: BroadcastListItem = {
   subject: 'November maintenance',
   status: 'scheduled',
   recipient_count: 42,
+  sent_count: 0,
+  failed_count: 0,
+  pending_count: 42,
   scheduled_at: '2026-11-01T09:30:00Z',
   sent_at: null,
   created_by: 'admin',
@@ -106,6 +115,8 @@ beforeEach(() => {
     recipients: [
       { user_id: 'u1', email: 'a@example.com', status: 'sent', error: null, sent_at: null },
     ],
+    failure_reasons: [],
+    retryable_count: 0,
   });
   // No prompt in this tab is a native one: a call here is a regression.
   nativeConfirm = vi.fn(() => true);
@@ -136,6 +147,7 @@ function expectNoWrites() {
   expect(createBroadcast).not.toHaveBeenCalled();
   expect(sendTestBroadcastEmail).not.toHaveBeenCalled();
   expect(cancelBroadcast).not.toHaveBeenCalled();
+  expect(retryFailedBroadcast).not.toHaveBeenCalled();
 }
 
 /** Open the composer and write the subject and body of BASE_REQUEST. */
@@ -196,15 +208,17 @@ describe('BroadcastsTab', () => {
 
       // Opens at once, with a loading line, then the list.
       expect(toggle).toHaveAttribute('aria-expanded', 'true');
-      expect(await within(history).findByText('Recipients (1)')).toBeInTheDocument();
+      expect(await within(history).findByRole('button', { name: 'All (1)' })).toBeInTheDocument();
       expect(getBroadcastDetail).toHaveBeenCalledTimes(1);
-      expect(getBroadcastDetail).toHaveBeenCalledWith('b1');
+      expect(getBroadcastDetail).toHaveBeenCalledWith('b1', 100, 0, null);
       expect(escapingScreenReaderText(history)).toEqual([]);
 
       fireEvent.click(
         within(history).getByRole('button', { name: 'Hide recipients of Maintenance tonight' }),
       );
-      await waitFor(() => expect(within(history).queryByText('Recipients (1)')).toBeNull());
+      await waitFor(() =>
+        expect(within(history).queryByRole('button', { name: 'All (1)' })).toBeNull(),
+      );
       expect(getBroadcastDetail).toHaveBeenCalledTimes(1);
     });
 
@@ -220,7 +234,7 @@ describe('BroadcastsTab', () => {
       expect(alert).toHaveTextContent('Recipients could not be loaded: timeout');
 
       fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
-      expect(await within(history).findByText('Recipients (1)')).toBeInTheDocument();
+      expect(await within(history).findByRole('button', { name: 'All (1)' })).toBeInTheDocument();
       expect(getBroadcastDetail).toHaveBeenCalledTimes(2);
     });
 
@@ -237,6 +251,8 @@ describe('BroadcastsTab', () => {
         broadcast,
         total_recipients: 103,
         recipients: recipients(from, count),
+        failure_reasons: [],
+        retryable_count: 0,
       });
       const open = (history: HTMLElement, subject = BROADCAST.subject) =>
         fireEvent.click(
@@ -261,7 +277,7 @@ describe('BroadcastsTab', () => {
         vi.mocked(getBroadcastDetail).mockResolvedValueOnce(answer(101, 3));
         fireEvent.click(within(history).getByRole('button', { name: 'Load more' }));
         expect(await within(history).findByText('Showing 103 of 103')).toBeInTheDocument();
-        expect(getBroadcastDetail).toHaveBeenLastCalledWith('b1', 500, 100);
+        expect(getBroadcastDetail).toHaveBeenLastCalledWith('b1', 500, 100, null);
         expect(within(history).getByText('r1@example.com')).toBeInTheDocument();
         expect(within(history).getByText('r103@example.com')).toBeInTheDocument();
         expect(within(history).queryByRole('alert')).toBeNull();
@@ -640,6 +656,143 @@ describe('BroadcastsTab', () => {
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(toast.success).not.toHaveBeenCalled();
       expect(screen.getByRole('button', { name: 'Send test to me' })).toBeEnabled();
+    });
+  });
+
+  describe('failed deliveries', () => {
+    const PARTLY: BroadcastListItem = {
+      ...BROADCAST,
+      recipient_count: 1123,
+      sent_count: 1000,
+      failed_count: 123,
+    };
+    const detailOf = (broadcast: BroadcastListItem): BroadcastDetailResponse => ({
+      broadcast,
+      total_recipients: 1123,
+      recipients: [
+        { user_id: 'u1', email: 'a@example.com', status: 'failed', error: 'limit', sent_at: null },
+      ],
+      failure_reasons: [
+        { error: 'The daily limit is reached.', count: 120 },
+        { error: 'The address bounced.', count: 3 },
+      ],
+      retryable_count: 120,
+    });
+
+    const openHistory = async (broadcast = PARTLY) => {
+      vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [broadcast] });
+      vi.mocked(getBroadcastDetail).mockResolvedValue(detailOf(broadcast));
+      vi.mocked(retryFailedBroadcast).mockResolvedValue({ ...CREATED, id: 'b1' });
+      render(<BroadcastsTab />);
+      const history = await screen.findByRole('region', { name: 'Email broadcasts' });
+      fireEvent.click(await within(history).findByRole('button', { name: /^Show recipients of/ }));
+      await within(history).findByText('Why deliveries failed');
+      return history;
+    };
+
+    it('counts them in the list, groups their reasons and filters the recipients', async () => {
+      const history = await openHistory();
+      expect(within(history).getByText('1,000 sent')).toBeInTheDocument();
+      expect(within(history).getByText('123 failed')).toBeInTheDocument();
+      expect(within(history).queryByText(/^0 /)).toBeNull();
+      const reasons = within(history)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent);
+      expect(reasons).toEqual(['120 × The daily limit is reached.', '3 × The address bounced.']);
+      expect(within(history).getByText(/A retry leaves out 3 of them/)).toBeInTheDocument();
+
+      const failed = within(history).getByRole('button', { name: 'Failed (123)' });
+      expect(failed).toHaveAttribute('aria-pressed', 'false');
+      fireEvent.click(failed);
+      expect(failed).toHaveAttribute('aria-pressed', 'true');
+      await waitFor(() =>
+        expect(getBroadcastDetail).toHaveBeenLastCalledWith('b1', 100, 0, 'failed'),
+      );
+      expectNoWrites();
+    });
+
+    it('drops the answer of a filter that is no longer chosen', async () => {
+      const history = await openHistory();
+      let arrive!: (page: BroadcastDetailResponse) => void;
+      vi.mocked(getBroadcastDetail).mockImplementationOnce(
+        () => new Promise((resolve) => (arrive = resolve)),
+      );
+      fireEvent.click(within(history).getByRole('button', { name: 'Sent (1,000)' }));
+      fireEvent.click(within(history).getByRole('button', { name: 'Failed (123)' }));
+      await act(async () => arrive({ ...detailOf(PARTLY), recipients: [] }));
+
+      expect(within(history).getByText('a@example.com')).toBeInTheDocument();
+    });
+
+    it('retries them once, on Confirm, after warning of a possible second copy', async () => {
+      const history = await openHistory();
+      fireEvent.click(within(history).getByRole('button', { name: 'Retry failed (120)' }));
+
+      expect(dialog()).toHaveTextContent('Retry 120 failed deliveries now?');
+      expect(dialog()).toHaveTextContent('120 it failed to reach, nobody else');
+      expect(dialog()).toHaveTextContent('can get this email twice');
+      expectNoWrites();
+
+      const queued = { ...PARTLY, status: 'retry_scheduled' };
+      vi.mocked(getBroadcastDetail).mockResolvedValue(detailOf(queued));
+      vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [queued] });
+      clickInDialog('Retry 120 recipients');
+      clickInDialog('Retrying…');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      expect(retryFailedBroadcast).toHaveBeenCalledTimes(1);
+      expect(retryFailedBroadcast).toHaveBeenCalledWith('b1', null);
+      expect(toast.success).toHaveBeenCalledWith('Retry queued');
+      // It is under way, so it is not offered again.
+      expect(within(history).queryByRole('button', { name: /^Retry failed/ })).toBeNull();
+    });
+
+    it('needs a time to retry later, and sends it as ISO time', async () => {
+      const history = await openHistory();
+      fireEvent.click(within(history).getByRole('radio', { name: 'At a chosen time' }));
+      const retry = within(history).getByRole('button', { name: 'Retry failed (120)' });
+      expect(retry).toBeDisabled();
+
+      fireEvent.change(within(history).getByLabelText('Retry time'), {
+        target: { value: '2026-11-02T09:30' },
+      });
+      fireEvent.click(retry);
+      expect(dialog()).toHaveTextContent('Schedule a retry of 120 failed deliveries?');
+      clickInDialog('Schedule retry');
+
+      await waitFor(() =>
+        expect(retryFailedBroadcast).toHaveBeenCalledWith(
+          'b1',
+          new Date('2026-11-02T09:30').toISOString(),
+        ),
+      );
+    });
+
+    it('keeps a refused retry in its confirmation', async () => {
+      const history = await openHistory();
+      vi.mocked(retryFailedBroadcast).mockRejectedValue(new Error('already scheduled'));
+      fireEvent.click(within(history).getByRole('button', { name: 'Retry failed (120)' }));
+      clickInDialog('Retry 120 recipients');
+
+      expect(await within(dialog()).findByText('already scheduled')).toBeInTheDocument();
+    });
+
+    it('shows when a scheduled retry is due, and says what cancelling it keeps', async () => {
+      const at = '2026-11-02T09:30:00Z';
+      const history = await openHistory({
+        ...PARTLY,
+        status: 'retry_scheduled',
+        scheduled_at: at,
+      });
+      expect(
+        within(history).getByText(`For ${new Date(at).toLocaleString('en-US')}`),
+      ).toBeInTheDocument();
+
+      fireEvent.click(within(history).getByRole('button', { name: /^Cancel retry scheduled/ }));
+      expect(dialog()).toHaveTextContent('Cancel the scheduled retry of “Maintenance tonight”?');
+      expect(dialog()).toHaveTextContent('can be retried later');
+      clickInDialog('Cancel retry');
+      await waitFor(() => expect(cancelBroadcast).toHaveBeenCalledWith('b1'));
     });
   });
 
