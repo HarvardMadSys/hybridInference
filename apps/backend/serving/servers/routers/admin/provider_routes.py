@@ -7536,20 +7536,15 @@ def nimbus_model_defaults(services, model_id: str) -> dict:
             reconciler = getattr(services, "routing_reconciler", None)
             catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
             seed = catalog_seeds.get(bundle.model_id)
-            if seed is not None and isinstance(seed.nimbus_params, Mapping):
-                params = dict(seed.nimbus_params)
-            elif (
-                resolve_active_live_routing_table(services, getattr(services, "router", None))
-                is None
-            ):
-                params = registry.get_nimbus_params(model_id) or {}
+            if seed is not None and seed.configured_strategy == "nimbus":
+                params = dict(seed.router_params)
         strategy = bundle.strategy
     else:
         params = registry.get_nimbus_params(model_id) or {}
         strategy = registry.get_router_name(model_id)
     return {
         "active": strategy == "nimbus",
-        "cloud_ttft": params.get("cloud_ttft"),
+        "cloud_ttft": _thaw_value(params.get("cloud_ttft")),
         "cloud_max_input_tokens": params.get("cloud_max_input_tokens"),
         "remote_strategy": "routewise"
         if strategy == "routewise" or params.get("routewise") is not None
