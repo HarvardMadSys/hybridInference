@@ -128,10 +128,12 @@ def build_reproduce_command(spec: RunSpec) -> str:
             args.extend(["--long-ttft-ms", str(mx.long_ttft_ms)])
             args.extend(["--long-frame-interval-ms", str(mx.long_frame_interval_ms)])
             args.extend(["--long-prompt-bytes", str(mx.long_prompt_bytes)])
+            args.extend(["--long-input-profile", mx.long_input_profile])
             args.extend(["--short-frames", str(mx.short_frames)])
             args.extend(["--short-ttft-ms", str(mx.short_ttft_ms)])
             args.extend(["--short-frame-interval-ms", str(mx.short_frame_interval_ms)])
             args.extend(["--short-prompt-bytes", str(mx.short_prompt_bytes)])
+            args.extend(["--short-input-profile", mx.short_input_profile])
             if mx.short_warm_sec:
                 args.extend(["--short-warm-sec", str(mx.short_warm_sec)])
             if mx.short_stages:
@@ -181,8 +183,13 @@ def build_reproduce_command(spec: RunSpec) -> str:
         args.append("--single-project")
     if data.contention_checks:
         args.append("--contention-checks")
+    if data.protocol_checks:
+        args.append("--protocol-checks")
+    if data.compare_full_content:
+        args.append("--compare-full-content")
     args.extend(["--router", rout.router])
     args.extend(["--protocol", traf.protocol])
+    args.extend(["--input-profile", traf.input_profile])
     if dep.cpu_plan is not None and not dep.cpu_plan.shared:
         args.extend(["--cpu-plan", "$CPU_PLAN"])
     if dep.engine_bin is not None:
@@ -250,9 +257,12 @@ def _normalize_disconnect_check(
             "status": status,
             "passed": passed,
             "skipped": False,
+            "protocol": disconnect_check.get("protocol"),
             "requested": int(disconnect_check.get("requested", 0)),
             "cancelled_after_frame_2": int(disconnect_check.get("cancelled_after_frame_2", 0)),
             "drain_elapsed_ms": disconnect_check.get("drain_elapsed_ms"),
+            "request_bytes_avg": disconnect_check.get("request_bytes_avg"),
+            "request_bytes_max": disconnect_check.get("request_bytes_max"),
             "upstream_released": bool(disconnect_check.get("upstream_released", False)),
             "reacquire_all_ok": disconnect_check.get("reacquire_all_ok"),
             "reacquire_checks": list(disconnect_check.get("reacquire_checks") or []),
@@ -297,6 +307,7 @@ def build_manifest(
     disconnect_check: dict[str, Any] | None = None,
     workers_roster: list[dict[str, Any]] | None = None,
     contention_checks: dict[str, Any] | None = None,
+    protocol_checks: dict[str, Any] | None = None,
     rlimit_nofile: tuple[int, int] | None = None,
     git_info: dict[str, Any] | None = None,
     run_id: str | None = None,
@@ -339,6 +350,7 @@ def build_manifest(
         "disconnect_check": disc_record,
         "workers": list(workers_roster) if workers_roster is not None else [],
         "contention_checks": contention_checks,
+        "protocol_checks": protocol_checks,
         "thresholds": {
             "check_mode": spec.experiment.check_mode,
             "ttft_p99_budget_ms": spec.experiment.ttft_p99_budget_ms,
@@ -660,6 +672,8 @@ def _evaluate_streaming_verdict(
             "missing_usage_streams",
             "usage_mismatch_streams",
             "trailing_after_done_streams",
+            "block_protocol_errors",
+            "stop_reason_mismatch_streams",
         )
     )
     log_q_raw = telemetry.get("log_queue")
@@ -1277,6 +1291,10 @@ def build_streaming_trial_record(
             "error_rate": float(load.get("error_rate", 0.0)),
             "window_error_rate": float(load.get("window_error_rate", 0.0)),
             "error_reasons": dict(load.get("error_reasons") or {}),
+            "wire_sse_events": load.get("wire_sse_events"),
+            "wire_bytes": load.get("wire_bytes"),
+            "request_bytes_avg": load.get("request_bytes_avg"),
+            "request_bytes_max": load.get("request_bytes_max"),
             "integrity": dict(load.get("integrity") or {}),
         },
         "short": None,
@@ -1693,6 +1711,10 @@ def build_throughput_trial_record(
             "measured_window_sec": go_win_s,
             "has_window_time_evidence": bool(load.get("has_window_time_evidence", False)),
             "scheduler_ms": dict(load.get("scheduler_ms") or {}),
+            "wire_sse_events": load.get("wire_sse_events"),
+            "wire_bytes": load.get("wire_bytes"),
+            "request_bytes_avg": load.get("request_bytes_avg"),
+            "request_bytes_max": load.get("request_bytes_max"),
             "outcomes": dict(load.get("outcomes") or {}),
         },
         "memory": memory,
@@ -2747,6 +2769,8 @@ def build_mixed_trial_record(
                 "missing_usage_streams",
                 "usage_mismatch_streams",
                 "trailing_after_done_streams",
+                "block_protocol_errors",
+                "stop_reason_mismatch_streams",
             )
         )
         if l_bad > 0:
@@ -3231,6 +3255,24 @@ def render_summary_markdown(
         lines.append(
             f"- **Contention Checks**: all_passed=`{cc.get('all_passed')}`, "
             f"workers={cc.get('workers')}, accounting=`{cc.get('accounting_mode')}`"
+        )
+        lines.append("")
+
+    if isinstance(manifest.get("protocol_checks"), dict):
+        pc = manifest["protocol_checks"]
+        pscope = pc.get("execution_scope") if isinstance(pc.get("execution_scope"), dict) else {}
+        topo = pscope.get("topology", "single_gateway_isolated")
+        pworkers = pscope.get("workers", 1)
+        extra_note = (
+            ", metadata_vs_full_content=`smoke_sample_only(n=1/cell, not_overhead_benchmark)`"
+            if pc.get("compare_full_content")
+            else ""
+        )
+        lines.append(
+            f"- **Protocol Checks** (isolated single-gateway, separate from main trial verdict): "
+            f"all_passed=`{pc.get('all_passed')}`, topology=`{topo}`, workers={pworkers}, "
+            f"protocols=`{','.join(pc.get('protocols') or ())}`, "
+            f"cases={len(pc.get('cases') or {})}{extra_note}"
         )
         lines.append("")
 

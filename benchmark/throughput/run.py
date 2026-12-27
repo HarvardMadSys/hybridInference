@@ -48,6 +48,12 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.protocols import (
+    direct_calibration_protocol,
+    expected_log_surface,
+    measure_input_profile,
+    write_payload_template,
+)
 from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
@@ -164,6 +170,20 @@ def load_stats(rows, mock, seconds, deadline, *, meta=None):
     sent_in_window = sum(0 <= r["Sent"] < window for r in sent)
     completed_in_window = sum(0 <= r["End"] < window for r in ok)
 
+    wire_sse_events = sum(int(r.get("WireSSEEvents") or 0) for r in rows)
+    wire_bytes = sum(int(r.get("WireBytes") or 0) for r in rows)
+    req_byte_vals = [int(r["RequestBytes"]) for r in rows if int(r.get("RequestBytes") or 0) > 0]
+    req_bytes_avg = (
+        round(sum(req_byte_vals) / len(req_byte_vals), 3)
+        if req_byte_vals
+        else (meta.get("request_bytes_avg") if isinstance(meta, dict) else None)
+    )
+    req_bytes_max = (
+        max(req_byte_vals)
+        if req_byte_vals
+        else (meta.get("request_bytes_max") if isinstance(meta, dict) else None)
+    )
+
     return {
         "scheduled_rps": len(rows) / denom_sec,
         "sent_rps": sent_in_window / denom_sec,
@@ -182,6 +202,10 @@ def load_stats(rows, mock, seconds, deadline, *, meta=None):
         "outcomes": Counter(f"{r['Status']}/{r['Result']}" for r in rows),
         "peak": max((r["Active"] for r in rows), default=0),
         "late_writes": sum(r["Sent"] >= window for r in sent),
+        "wire_sse_events": wire_sse_events,
+        "wire_bytes": wire_bytes,
+        "request_bytes_avg": req_bytes_avg,
+        "request_bytes_max": req_bytes_max,
         "scheduler_ms": distribution(r["Dispatch"] - r["Plan"] for r in rows if r["Dispatch"]),
         "client_queue_ms": distribution(r["Sent"] - r["Dispatch"] for r in sent),
         "client_ttft_ms": distribution(client_ttft_samples),
@@ -419,6 +443,9 @@ def reconcile(
         store_full_content=bool(getattr(args, "store_full_content", False)),
         prompt_bytes=int(getattr(args, "size", 1024)),
         padding_style="throughput",
+        protocol=str(getattr(args, "protocol", "chat")),
+        input_profile=str(getattr(args, "input_profile", "custom")),
+        expected_surface=expected_log_surface(str(getattr(args, "protocol", "chat"))),
     )
     res = reconcile_trial(
         requests=rows,
@@ -602,6 +629,16 @@ async def trial(
             cmd.extend(["--urls", ",".join(cluster.urls)])
     else:
         cmd.extend(["--url", gw or mock])
+    req_protocol = (
+        str(getattr(args, "protocol", "chat"))
+        if has_gw
+        else direct_calibration_protocol(str(getattr(args, "protocol", "chat")))
+    )
+    req_tmpl = (
+        getattr(args, "_gw_payload_template", None)
+        if has_gw
+        else getattr(args, "_direct_payload_template", None)
+    )
     cmd.extend(
         [
             "--model",
@@ -618,8 +655,12 @@ async def trial(
             str(args.frames),
             "--limit",
             str(args.limit),
+            "--protocol",
+            req_protocol,
         ]
     )
+    if req_tmpl:
+        cmd.extend(["--payload-template", str(req_tmpl)])
     with tempfile.TemporaryDirectory(prefix="bench_req_meta_") as meta_dir:
         meta_path = Path(meta_dir) / f"{prefix}_meta.json"
         cmd.extend(["--meta-file", str(meta_path)])
@@ -1084,6 +1125,7 @@ async def trial(
              project_id AS col_project_id,
              metadata->>'api_key_id' AS kid,
              metadata->>'project_id' AS project_id,
+             metadata->>'surface' AS surface,
              coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
              status_code, round(cost_usd * 1000000)::bigint AS amount,
              prompt_tokens, completion_tokens,
@@ -1601,6 +1643,8 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         disable_gc=dep.disable_gc,
         ttft_ms=traf.ttft_ms,
         frame_interval_ms=traf.frame_interval_ms,
+        protocol=traf.protocol,
+        input_profile=traf.input_profile,
         engine_bin=dep.engine_bin,
         allow_stale_engine=dep.allow_stale_engine,
         _capture_engine_info=True,
@@ -1609,7 +1653,43 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
     os.environ["GOMAXPROCS"] = str(max(2, len(load_cpus) or 2))
     os.environ["NO_PROXY"] = "127.0.0.1"
     with tempfile.TemporaryDirectory(prefix="hi-req-bench-") as path:
-        asyncio.run(run(args, Path(path)))
+        tmp_dir = Path(path)
+        direct_proto = direct_calibration_protocol(traf.protocol)
+        if traf.input_profile != "custom":
+            gw_tmpl = tmp_dir / f"payload_{traf.protocol}_{traf.input_profile}.json"
+            input_profile_metrics = write_payload_template(
+                gw_tmpl,
+                protocol=traf.protocol,
+                model=base.BENCH_MODEL_ID,
+                input_profile=traf.input_profile,
+                stream=traf.frames > 0,
+                frames=traf.frames,
+                prompt_bytes=traf.prompt_bytes,
+            ).to_dict()
+            direct_tmpl = tmp_dir / f"payload_direct_{direct_proto}_{traf.input_profile}.json"
+            write_payload_template(
+                direct_tmpl,
+                protocol=direct_proto,
+                model=base.BENCH_UPSTREAM_MODEL,
+                input_profile=traf.input_profile,
+                stream=traf.frames > 0,
+                frames=traf.frames,
+                prompt_bytes=traf.prompt_bytes,
+            )
+            args._gw_payload_template = gw_tmpl
+            args._direct_payload_template = direct_tmpl
+        else:
+            input_profile_metrics = measure_input_profile(
+                "custom",
+                protocol=traf.protocol,
+                model=base.BENCH_MODEL_ID,
+                stream=traf.frames > 0,
+                frames=traf.frames,
+                prompt_bytes=traf.prompt_bytes,
+            ).to_dict()
+            args._gw_payload_template = None
+            args._direct_payload_template = None
+        asyncio.run(run(args, tmp_dir))
 
     meta = getattr(args, "_run_meta", {})
     engine_info = getattr(args, "_engine_info", None)
@@ -1640,6 +1720,25 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         t_rows.extend({"stage": "probe", **pt} for pt in (rep_data.get("timeline") or []))
         timelines[trial_id] = t_rows
 
+    obs_req_avgs = [
+        float(t["short"]["request_bytes_avg"])
+        for t in unified_trials
+        if isinstance((t.get("short") or {}).get("request_bytes_avg"), (int, float))
+        and float(t["short"]["request_bytes_avg"]) > 0
+    ]
+    obs_req_maxes = [
+        int(t["short"]["request_bytes_max"])
+        for t in unified_trials
+        if isinstance((t.get("short") or {}).get("request_bytes_max"), int)
+        and int(t["short"]["request_bytes_max"]) > 0
+    ]
+    if obs_req_avgs:
+        input_profile_metrics = {
+            **input_profile_metrics,
+            "observed_request_bytes_avg": round(sum(obs_req_avgs) / len(obs_req_avgs), 3),
+            "observed_request_bytes_max": max(obs_req_maxes) if obs_req_maxes else None,
+        }
+
     direct_rep = getattr(args, "_direct_report", None)
     db_info_raw = meta.get("database_info") if isinstance(meta.get("database_info"), dict) else None
     manifest_db = (
@@ -1665,7 +1764,12 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
         allocation=allocation,
         engine=engine_info,
         database=manifest_db,
-        runtime=meta.get("runtime") or {},
+        runtime={
+            **dict(meta.get("runtime") or {}),
+            "protocol": traf.protocol,
+            "direct_calibration_protocol": direct_proto,
+            "input_profile_metrics": input_profile_metrics,
+        },
         calibration=direct_rep.get("load") if isinstance(direct_rep, dict) else None,
         workers_roster=workers_roster,
         rlimit_nofile=nofile,

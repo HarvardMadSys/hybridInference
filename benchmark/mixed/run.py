@@ -46,6 +46,12 @@ from benchmark.common.config import (
     mixed_calibration_window,
 )
 from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.protocols import (
+    direct_calibration_protocol,
+    expected_log_surface,
+    measure_input_profile,
+    write_payload_template,
+)
 from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
@@ -401,6 +407,7 @@ async def _snapshot_post_trial_async(
                 project_id AS col_project_id,
                 metadata->>'api_key_id' AS kid,
                 metadata->>'project_id' AS project_id,
+                metadata->>'surface' AS surface,
                 coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
                 status_code, round(cost_usd * 1000000)::bigint AS amount,
                 prompt_tokens, completion_tokens,
@@ -761,6 +768,11 @@ def run_from_spec(
                 prompt_bytes=mx.long_prompt_bytes,
                 frame_interval_ms=mx.long_frame_interval_ms,
                 padding_style="streaming",
+                protocol=traf.protocol,
+                input_profile=mx.long_input_profile,
+                expected_surface=expected_log_surface(traf.protocol),
+                response_plan="long",
+                ttft_ms=mx.long_ttft_ms,
             )
             short_contract = UsageContract.standard_synthetic(
                 frames=mx.short_frames,
@@ -769,7 +781,84 @@ def run_from_spec(
                 prompt_bytes=mx.short_prompt_bytes,
                 frame_interval_ms=mx.short_frame_interval_ms,
                 padding_style="throughput",
+                protocol=traf.protocol,
+                input_profile=mx.short_input_profile,
+                expected_surface=expected_log_surface(traf.protocol),
+                response_plan="short",
+                ttft_ms=mx.short_ttft_ms,
             )
+
+            direct_proto = direct_calibration_protocol(traf.protocol)
+            gw_long_tmpl: Path | None = None
+            direct_long_tmpl: Path | None = None
+            gw_short_tmpl: Path | None = None
+            direct_short_tmpl: Path | None = None
+            if mx.long_input_profile != "custom":
+                gw_long_tmpl = tmpdir / f"mixed_long_{traf.protocol}_{mx.long_input_profile}.json"
+                long_profile_metrics = write_payload_template(
+                    gw_long_tmpl,
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    input_profile=mx.long_input_profile,
+                    stream=True,
+                    frames=mx.long_frames,
+                    prompt_bytes=mx.long_prompt_bytes,
+                ).to_dict()
+                direct_long_tmpl = (
+                    tmpdir / f"mixed_long_direct_{direct_proto}_{mx.long_input_profile}.json"
+                )
+                write_payload_template(
+                    direct_long_tmpl,
+                    protocol=direct_proto,
+                    model=harness.BENCH_UPSTREAM_MODEL,
+                    input_profile=mx.long_input_profile,
+                    stream=True,
+                    frames=mx.long_frames,
+                    prompt_bytes=mx.long_prompt_bytes,
+                )
+            else:
+                long_profile_metrics = measure_input_profile(
+                    "custom",
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    stream=True,
+                    frames=mx.long_frames,
+                    prompt_bytes=mx.long_prompt_bytes,
+                ).to_dict()
+            if mx.short_input_profile != "custom":
+                gw_short_tmpl = (
+                    tmpdir / f"mixed_short_{traf.protocol}_{mx.short_input_profile}.json"
+                )
+                short_profile_metrics = write_payload_template(
+                    gw_short_tmpl,
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    input_profile=mx.short_input_profile,
+                    stream=mx.short_frames > 0,
+                    frames=mx.short_frames,
+                    prompt_bytes=mx.short_prompt_bytes,
+                ).to_dict()
+                direct_short_tmpl = (
+                    tmpdir / f"mixed_short_direct_{direct_proto}_{mx.short_input_profile}.json"
+                )
+                write_payload_template(
+                    direct_short_tmpl,
+                    protocol=direct_proto,
+                    model=harness.BENCH_UPSTREAM_MODEL,
+                    input_profile=mx.short_input_profile,
+                    stream=mx.short_frames > 0,
+                    frames=mx.short_frames,
+                    prompt_bytes=mx.short_prompt_bytes,
+                )
+            else:
+                short_profile_metrics = measure_input_profile(
+                    "custom",
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    stream=mx.short_frames > 0,
+                    frames=mx.short_frames,
+                    prompt_bytes=mx.short_prompt_bytes,
+                ).to_dict()
 
             # Direct mixed calibration (verifies independent long TTFT & short TTFT simultaneously on one Mock)
             direct_cal: dict[str, Any] | None = None
@@ -784,6 +873,9 @@ def run_from_spec(
                     harness.BENCH_UPSTREAM_MODEL,
                     load_cpus=load_cpus,
                     shared_cpus=allocation.shared,
+                    protocol=direct_proto,
+                    long_payload_template=direct_long_tmpl,
+                    short_payload_template=direct_short_tmpl,
                     prefix="calmix",
                     ramp_sec=cal_ramp,
                     duration_sec=cal_dur,
@@ -801,6 +893,8 @@ def run_from_spec(
                     short_limit=mx.short_in_flight_limit,
                     short_slo_ms=mx.short_slo_ms,
                 )
+                if isinstance(direct_cal, dict):
+                    direct_cal["direct_calibration_protocol"] = direct_proto
 
             cluster = WorkerCluster.start(
                 tmpdir=tmpdir,
@@ -833,6 +927,9 @@ def run_from_spec(
                 harness.BENCH_MODEL_ID,
                 load_cpus=load_cpus,
                 shared_cpus=allocation.shared,
+                protocol=traf.protocol,
+                long_payload_template=gw_long_tmpl,
+                short_payload_template=gw_short_tmpl,
                 long_keys_file=long_keys_path,
                 short_keys_file=short_keys_path,
                 long_account_base=long_acc_base,
@@ -936,6 +1033,9 @@ def run_from_spec(
                         harness.BENCH_MODEL_ID,
                         load_cpus=load_cpus,
                         shared_cpus=allocation.shared,
+                        protocol=traf.protocol,
+                        long_payload_template=gw_long_tmpl,
+                        short_payload_template=gw_short_tmpl,
                         long_keys_file=long_keys_path,
                         short_keys_file=short_keys_path,
                         long_account_base=long_acc_base,
@@ -1215,8 +1315,55 @@ def run_from_spec(
 
             attach_mixed_baselines(unified_trials)
 
+            long_obs_avgs = [
+                float((t.get("streaming") or {}).get("request_bytes_avg") or 0.0)
+                for t in unified_trials
+                if isinstance((t.get("streaming") or {}).get("request_bytes_avg"), (int, float))
+                and float(t["streaming"]["request_bytes_avg"]) > 0
+            ]
+            long_obs_maxes = [
+                int(t["streaming"]["request_bytes_max"])
+                for t in unified_trials
+                if isinstance((t.get("streaming") or {}).get("request_bytes_max"), int)
+                and int(t["streaming"]["request_bytes_max"]) > 0
+            ]
+            short_obs_avgs = [
+                float((t.get("short") or {}).get("request_bytes_avg") or 0.0)
+                for t in unified_trials
+                if isinstance((t.get("short") or {}).get("request_bytes_avg"), (int, float))
+                and float(t["short"]["request_bytes_avg"]) > 0
+            ]
+            short_obs_maxes = [
+                int(t["short"]["request_bytes_max"])
+                for t in unified_trials
+                if isinstance((t.get("short") or {}).get("request_bytes_max"), int)
+                and int(t["short"]["request_bytes_max"]) > 0
+            ]
+            final_long_metrics = dict(long_profile_metrics)
+            if long_obs_avgs:
+                final_long_metrics["observed_request_bytes_avg"] = round(
+                    sum(long_obs_avgs) / len(long_obs_avgs), 3
+                )
+                final_long_metrics["observed_request_bytes_max"] = (
+                    max(long_obs_maxes) if long_obs_maxes else None
+                )
+            final_short_metrics = dict(short_profile_metrics)
+            if short_obs_avgs:
+                final_short_metrics["observed_request_bytes_avg"] = round(
+                    sum(short_obs_avgs) / len(short_obs_avgs), 3
+                )
+                final_short_metrics["observed_request_bytes_max"] = (
+                    max(short_obs_maxes) if short_obs_maxes else None
+                )
+
             runtime_meta = {
                 **dict(cluster.workers[0].runtime),
+                "protocol": traf.protocol,
+                "direct_calibration_protocol": direct_proto,
+                "input_profile_metrics": {
+                    "long": final_long_metrics,
+                    "short": final_short_metrics,
+                },
                 "account_contention_verified": contention_meta,
             }
             if abort_reason is not None:

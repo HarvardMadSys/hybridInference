@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--suite",
-        choices=("smoke", "throughput-smoke", "mixed-smoke"),
+        choices=("smoke", "throughput-smoke", "mixed-smoke", "protocol-smoke"),
         help="Run a versioned preset",
     )
     p.add_argument("--scenario", choices=("streaming", "throughput", "mixed"))
@@ -88,7 +88,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Legacy compatibility alias (maps to --check for streaming or --accounting for throughput)",
     )
     p.add_argument("--router", default="fixed")
-    p.add_argument("--protocol", default="chat")
+    p.add_argument("--protocol", default=None)
+    p.add_argument(
+        "--input-profile",
+        choices=("custom", "short_en_1k", "zh_multi_turn_100k", "long_tools_300k"),
+        default=None,
+        help="Representative input profile (default: custom / --prompt-bytes)",
+    )
+    p.add_argument(
+        "--long-input-profile",
+        choices=("custom", "short_en_1k", "zh_multi_turn_100k", "long_tools_300k"),
+        default=None,
+        help="Input profile for mixed long streams",
+    )
+    p.add_argument(
+        "--short-input-profile",
+        choices=("custom", "short_en_1k", "zh_multi_turn_100k", "long_tools_300k"),
+        default=None,
+        help="Input profile for mixed short requests",
+    )
 
     p.add_argument("--concurrencies", default=None)
     p.add_argument("--streams", default=None, help="Comma-separated long-stream slots for mixed")
@@ -169,6 +187,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--contention-checks",
         action="store_true",
         help="Run contention, cross-PID overlap and slot-release checks at the largest worker count",
+    )
+    p.add_argument(
+        "--protocol-checks",
+        action="store_true",
+        help="Run Chat vs Messages parity, translation proof, 3 input profiles, tool/reasoning, and fault suite",
+    )
+    p.add_argument(
+        "--compare-full-content",
+        action="store_true",
+        help="Include metadata vs store_full_content large-input comparison inside protocol checks",
     )
     p.add_argument("--skip-direct", action="store_true")
     p.add_argument("--skip-disconnect", action="store_true")
@@ -348,6 +376,9 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
                 long_prompt_bytes=args.long_prompt_bytes
                 if args.long_prompt_bytes is not None
                 else base_mx.long_prompt_bytes,
+                long_input_profile=args.long_input_profile
+                if args.long_input_profile is not None
+                else (args.input_profile or base_mx.long_input_profile),
                 long_frames=args.long_frames
                 if args.long_frames is not None
                 else base_mx.long_frames,
@@ -361,6 +392,9 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
                 short_prompt_bytes=args.short_prompt_bytes
                 if args.short_prompt_bytes is not None
                 else base_mx.short_prompt_bytes,
+                short_input_profile=args.short_input_profile
+                if args.short_input_profile is not None
+                else (args.input_profile or base_mx.short_input_profile),
                 short_frames=args.short_frames
                 if args.short_frames is not None
                 else base_mx.short_frames,
@@ -425,7 +459,10 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             else base.traffic.direct_seconds,
             skip_direct=args.skip_direct or base.traffic.skip_direct,
             skip_disconnect=args.skip_disconnect or base.traffic.skip_disconnect,
-            protocol=args.protocol,
+            protocol=args.protocol if args.protocol is not None else base.traffic.protocol,
+            input_profile=args.input_profile
+            if args.input_profile is not None
+            else base.traffic.input_profile,
             mixed=resolved_mx,
         )
         data = DataSpec(
@@ -440,6 +477,8 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             analytics=args.analytics,
             cases=args.cases,
             contention_checks=args.contention_checks,
+            protocol_checks=args.protocol_checks or base.data.protocol_checks,
+            compare_full_content=bool(args.compare_full_content or base.data.compare_full_content),
             price_per_million=base.data.price_per_million,
         )
         return (
@@ -539,6 +578,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             streams=mx_streams,
             rates=mx_rates,
             long_prompt_bytes=long_pb_val,
+            long_input_profile=args.long_input_profile or args.input_profile or "custom",
             long_frames=long_frames_val,
             long_ttft_ms=long_ttft_val,
             long_frame_interval_ms=long_iv_val,
@@ -546,6 +586,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             short_prompt_bytes=args.short_prompt_bytes
             if args.short_prompt_bytes is not None
             else 1024,
+            short_input_profile=args.short_input_profile or args.input_profile or "custom",
             short_frames=args.short_frames if args.short_frames is not None else 0,
             short_ttft_ms=args.short_ttft_ms if args.short_ttft_ms is not None else 10.0,
             short_frame_interval_ms=args.short_frame_interval_ms
@@ -622,7 +663,8 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             direct_seconds=args.direct_seconds if args.direct_seconds is not None else 60,
             skip_direct=args.skip_direct,
             skip_disconnect=args.skip_disconnect,
-            protocol=args.protocol,
+            protocol=args.protocol if args.protocol is not None else "chat",
+            input_profile=args.input_profile or "custom",
             mixed=mixed_spec,
         ),
         data=DataSpec(
@@ -637,6 +679,8 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             analytics=args.analytics,
             cases=args.cases,
             contention_checks=args.contention_checks,
+            protocol_checks=args.protocol_checks,
+            compare_full_content=bool(args.compare_full_content),
             price_per_million="1",
         ),
         routing=RoutingSpec(router=args.router),
@@ -697,10 +741,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if plan_only:
+        run_protocol = any(s.data.protocol_checks for s in specs)
         if len(specs) == 1:
             plan = build_execution_plan(specs[0], allocations[0], engine_plan=engine_plan)
             if run_contention:
                 plan["contention_checks"] = True
+            if run_protocol:
+                plan["protocol_checks"] = True
             print(json.dumps(plan, indent=2))
         else:
             plans = [
@@ -714,6 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                         "plan_only": True,
                         "worker_sweep": [s.deployment.workers for s in specs],
                         "contention_checks": run_contention,
+                        "protocol_checks": run_protocol,
                         "plans": plans,
                     },
                     indent=2,
@@ -785,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
                 calibration_status=manifest_doc.get("calibration_status"),
                 disconnect_check=manifest_doc.get("disconnect_check"),
                 contention_checks=cont_res,
+                abort_reason=(manifest_doc.get("runtime") or {}).get("abort_reason"),
             )
             trial_doc["verdict"] = overall_verdict
             trial_doc["contention_checks"] = cont_res
@@ -802,7 +851,106 @@ def main(argv: list[str] | None = None) -> int:
         if not cont_res["all_passed"]:
             return 1
 
+    run_protocol = any(s.data.protocol_checks for s in specs)
+    if run_protocol:
+        from benchmark.common.protocol_suite import run_protocol_suite
+        from benchmark.common.report import (
+            _aggregate_run_verdict,
+            _atomic_write_json,
+            _atomic_write_text,
+            render_summary_markdown,
+        )
+
+        assert top_spec.observability.output_dir is not None
+        out_root = (
+            top_spec.observability.output_dir.parent
+            if len(specs) > 1
+            else top_spec.observability.output_dir
+        )
+        proto_res = run_protocol_suite(
+            db_mode="private-disk" if top_spec.data.db_mode == "private-disk" else "private-tmpfs",
+            accounting_mode=top_spec.data.accounting_mode,
+            cpu_plan=top_spec.deployment.cpu_plan,
+            engine_bin=top_spec.deployment.engine_bin,
+            allow_stale_engine=top_spec.deployment.allow_stale_engine,
+            compare_full_content=bool(top_spec.data.compare_full_content),
+            output_path=out_root / "protocol_checks.json",
+        )
+        all_bundles_passed = bool(proto_res.get("all_passed"))
+        for spec_item in specs:
+            bundle_dir = spec_item.observability.output_dir
+            assert bundle_dir is not None
+            manifest_path = bundle_dir / "manifest.json"
+            trial_path = bundle_dir / "trial.json"
+            if not (manifest_path.is_file() and trial_path.is_file()):
+                return 1
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            trial_doc = json.loads(trial_path.read_text(encoding="utf-8"))
+            trials_list = list(trial_doc.get("trials") or [])
+            bundle_abort_reason = (
+                (manifest_doc.get("runtime") or {}).get("abort_reason")
+                if isinstance(manifest_doc.get("runtime"), dict)
+                else None
+            )
+            # Keep every main trial's verdict strictly scoped to its own topology and workers;
+            # never fold the isolated single-gateway protocol suite into trial_doc["verdict"].
+            main_verdict = _aggregate_run_verdict(
+                trials_list,
+                scenario=str(manifest_doc.get("scenario", "streaming")),
+                calibration=manifest_doc.get("calibration"),
+                calibration_status=manifest_doc.get("calibration_status"),
+                disconnect_check=manifest_doc.get("disconnect_check"),
+                contention_checks=manifest_doc.get("contention_checks"),
+                abort_reason=str(bundle_abort_reason) if bundle_abort_reason else None,
+            )
+            if len(specs) == 1:
+                manifest_doc["protocol_checks"] = proto_res
+                _atomic_write_json(manifest_path, manifest_doc)
+                _atomic_write_text(
+                    bundle_dir / "summary.md",
+                    render_summary_markdown(
+                        manifest_doc,
+                        trials_list,
+                        trial_doc.get("verdict")
+                        if isinstance(trial_doc.get("verdict"), dict)
+                        else main_verdict,
+                        disconnect_check=manifest_doc.get("disconnect_check"),
+                    ),
+                )
+            if not _protocol_run_passed(manifest_doc, main_verdict, proto_res):
+                all_bundles_passed = False
+        if not all_bundles_passed:
+            return 1
+
     return 0
+
+
+def _protocol_run_passed(
+    manifest_doc: dict[str, Any],
+    overall_verdict: dict[str, Any],
+    proto_res: dict[str, Any],
+) -> bool:
+    """Strict CLI gate for ``--protocol-checks`` / ``--suite protocol-smoke``.
+
+    Requires the isolated single-gateway protocol suite AND every main trial bundle's
+    calibration, validity, delivery, per-request accounting, and non-aborted runtime to
+    pass; ``target_pass=None`` (e.g. regression/smoke mode) is allowed, while
+    ``target_pass=False`` fails.
+    """
+    if not proto_res.get("all_passed"):
+        return False
+    runtime = manifest_doc.get("runtime")
+    if isinstance(runtime, dict) and runtime.get("abort_reason"):
+        return False
+    if manifest_doc.get("calibration_status") in ("failed", "skipped_uncalibrated"):
+        return False
+    if overall_verdict.get("valid") is not True:
+        return False
+    if overall_verdict.get("delivery_pass") is not True:
+        return False
+    if overall_verdict.get("accounted") is not True:
+        return False
+    return overall_verdict.get("target_pass") is not False
 
 
 if __name__ == "__main__":

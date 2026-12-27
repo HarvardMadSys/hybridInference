@@ -11,6 +11,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from benchmark.common.protocols import (
+    VALID_INPUT_PROFILES,
+    InputProfileName,
+    validate_input_profile_name,
+    validate_protocol_name,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
@@ -151,11 +158,13 @@ class MixedSpec:
     streams: tuple[int, ...] = (4,)
     rates: tuple[int, ...] = (0, 10)
     long_prompt_bytes: int = 256
+    long_input_profile: InputProfileName = "custom"
     long_frames: int = 400
     long_ttft_ms: float = 200.0
     long_frame_interval_ms: float = 25.0
     long_pattern: LongPattern = "smooth"
     short_prompt_bytes: int = 1024
+    short_input_profile: InputProfileName = "custom"
     short_frames: int = 0
     short_ttft_ms: float = 10.0
     short_frame_interval_ms: float = 0.0
@@ -267,6 +276,7 @@ class TrafficSpec:
     skip_direct: bool = False
     skip_disconnect: bool = False
     protocol: str = "chat"
+    input_profile: InputProfileName = "custom"
     mixed: MixedSpec | None = None
 
 
@@ -285,6 +295,8 @@ class DataSpec:
     analytics: bool = False
     cases: bool = False
     contention_checks: bool = False
+    protocol_checks: bool = False
+    compare_full_content: bool = False
     price_per_million: str = "1"
 
 
@@ -639,9 +651,19 @@ def validate_run_spec(
         raise ConfigError(
             f"router {rout.router!r} is not supported yet; only router='fixed' is supported"
         )
-    if traf.protocol != "chat":
+    try:
+        validate_protocol_name(traf.protocol)
+        validate_input_profile_name(traf.input_profile)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    if data.compare_full_content and not data.protocol_checks:
         raise ConfigError(
-            f"protocol {traf.protocol!r} is not supported yet; only protocol='chat' is supported"
+            "--compare-full-content requires --protocol-checks (or --suite protocol-smoke)"
+        )
+    if data.protocol_checks and traf.skip_direct:
+        raise ConfigError(
+            "--protocol-checks / --suite protocol-smoke requires direct calibration "
+            "and cannot be combined with --skip-direct"
         )
 
     if data.db_mode not in _VALID_DB_MODES:
@@ -763,6 +785,10 @@ def validate_run_spec(
             raise ConfigError(f"unsupported sweep_direction {mx.sweep_direction!r}")
         if mx.account_contention not in _VALID_ACCOUNT_CONTENTION:
             raise ConfigError(f"unsupported account_contention {mx.account_contention!r}")
+        if mx.long_input_profile not in VALID_INPUT_PROFILES:
+            raise ConfigError(f"unsupported mixed long_input_profile {mx.long_input_profile!r}")
+        if mx.short_input_profile not in VALID_INPUT_PROFILES:
+            raise ConfigError(f"unsupported mixed short_input_profile {mx.short_input_profile!r}")
         if not mx.streams or any(c < 0 for c in mx.streams):
             raise ConfigError("mixed streams must be non-empty non-negative integers")
         if len(set(mx.streams)) != len(mx.streams):
@@ -1064,8 +1090,48 @@ def preset_run_spec(
             ),
             observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
         )
+    if suite == "protocol-smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="streaming",
+                suite="protocol-smoke",
+                profile="protocol-smoke",
+                check_mode="regression",
+                repeats=1,
+                ramp_sec=1.0,
+                duration_sec=6.0,
+                drain_timeout_sec=15.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="single",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                prompt_bytes=1024,
+                frames=100,
+                ttft_ms=10.0,
+                frame_interval_ms=20.0,
+                skip_direct=False,
+                skip_disconnect=False,
+                protocol="messages",
+                input_profile="short_en_1k",
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=16,
+                accounting_mode="local",
+                protocol_checks=True,
+                price_per_million="1",
+            ),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
+        )
     raise ConfigError(
-        f"unknown benchmark suite {suite!r} (available: smoke, throughput-smoke, mixed-smoke)"
+        f"unknown benchmark suite {suite!r} "
+        "(available: smoke, throughput-smoke, mixed-smoke, protocol-smoke)"
     )
 
 

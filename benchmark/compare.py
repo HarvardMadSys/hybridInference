@@ -16,6 +16,7 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("scenario", ("scenario",)),
     ("git.commit", ("git", "commit")),
     ("protocol", ("run_spec", "traffic", "protocol")),
+    ("input_profile", ("run_spec", "traffic", "input_profile")),
     ("router", ("run_spec", "routing", "router")),
     ("workers", ("run_spec", "deployment", "workers")),
     ("topology", ("run_spec", "deployment", "topology")),
