@@ -21,6 +21,7 @@ from aiohttp import web
 from serving.adapters.base import ModelConfig
 from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import UpstreamStreamError
+from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_upstream_limiter
 from serving.http import AsyncHTTPClient
 
 pytestmark = pytest.mark.asyncio
@@ -401,6 +402,27 @@ async def test_an_error_frame_mid_stream_raises_with_its_status(upstream):
 
     assert caught.value.status == 503
     assert "overloaded" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("message", "limit"),
+    [("Too many concurrent requests", 1), ("This key may not use the model", 2)],
+)
+async def test_a_concurrency_403_frame_shrinks_the_outbound_limit(upstream, message, limit):
+    limiter = UpstreamConcurrencyLimiter(initial_limit=2)
+    reset_upstream_limiter(limiter)
+    upstream.lines = [_frame({"error": {"code": 403, "message": message}})]
+    # Declared, because the limiter exempts a loopback address left to "auto".
+    adapter = _adapter(upstream, deployment_type="provider_api")
+    try:
+        with pytest.raises(UpstreamStreamError) as caught:
+            [c async for c in adapter.stream_chat_completion(USER)]
+    finally:
+        reset_upstream_limiter()
+
+    assert caught.value.status == 403
+    [state] = limiter.snapshot().values()
+    assert (state["limit"], state["in_flight"]) == (limit, 0)
 
 
 async def test_a_body_that_ends_without_a_finish_reason_is_a_truncation(upstream):

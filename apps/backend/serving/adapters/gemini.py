@@ -31,6 +31,8 @@ from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
     outcome_status,
+    refusal_status,
+    refusal_text,
     single_key_upstream_slot,
 )
 
@@ -714,6 +716,7 @@ class GeminiAdapter(BaseAdapter):
                         raise UpstreamStreamError(
                             mask_sent_keys(_stream_error_message(error), headers),
                             _stream_error_status(error),
+                            refusal_text(error),
                         )
                     if _prompt_blocked(data):
                         finish_reason_raw = "SAFETY"
@@ -864,7 +867,9 @@ class GeminiAdapter(BaseAdapter):
         except Exception as exc:
             # An error frame names its status; a 429 one shrinks the limit.
             upstream_outcome = (
-                exc.status if isinstance(exc, UpstreamStreamError) else outcome_status(exc)
+                refusal_status(exc.status, exc.refusal)
+                if isinstance(exc, UpstreamStreamError)
+                else outcome_status(exc)
             )
             raise
         finally:

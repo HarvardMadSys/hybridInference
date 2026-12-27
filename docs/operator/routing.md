@@ -195,12 +195,12 @@ address there's no pin.
 
 The gateway caps open requests per provider label and API key and queues the
 rest, trying another key with room first. The cap starts at
-`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429`, and rises by one
-every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first
-success a minute after it last changed. That minute doubles, up to 32, each
-time a rise draws a `429`. A request queued past
-`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` fails over without counting against
-the breaker.
+`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429` (or per `403` that
+names a concurrency limit), and rises by one every
+`UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first success
+a minute after it last changed. That minute doubles, up to 32, each time a rise
+draws a `429`. A request queued past `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`
+fails over without counting against the breaker.
 
 Self-hosted engines schedule their own work and bypass the cap. Mark each
 route with `deployment_type` in `route:` or the Admin Routing tab. It affects
