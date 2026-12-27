@@ -60,6 +60,12 @@ No schema change: experiments stay `site_settings` rows and results stay in
 
 ## 2. Identity: a second client
 
+**Registration update, 2026-12-23.** The distribution registers the second
+client, its display name, verified-email permission and callback setting
+through the [backend extension](../../developer/backend-extensions.md#additional-identity-clients).
+The console reads the configured label from `/site-config`. The following
+protocol applies to a distribution with that registration.
+
 `IDENTITY_CLIENTS` (`serving/utils/identity_tokens.py`) maps each client to the
 setting that lists its callbacks: `cloud-agent` to
 `IDENTITY_ALLOWED_REDIRECTS`, `openeval` to `IDENTITY_OPENEVAL_REDIRECTS`. A
@@ -73,7 +79,7 @@ need to know who applied, and it learns an address only at that account's own
 sign-in. `assert_issuance_configured(client_id)` checks the named client's
 callbacks; the cloud agent behaves as before, its tokens without an email.
 
-The console's `/authorize` page knows `openeval` by name. It used to apply the
+The console's `/authorize` page uses the registered application name. It used to apply the
 Cloud Agent's access policy to every client, which would have refused openEval
 sign-ins to accounts without agent access; that policy now applies to the
 cloud agent only.

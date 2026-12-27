@@ -34,7 +34,7 @@ import { moneyCurrency } from '@/lib/utils/money';
 
 import { AlertMutesSection } from './AlertMutesSection';
 import { AlertSnoozeSection } from './AlertSnoozeSection';
-import { UsageInsightsSettingsSection } from './UsageInsightsSettingsSection';
+import { useReports } from '@/report-ui/useReports';
 import { BatchConcurrencySection } from './BatchConcurrencySection';
 import { RoutewiseSettingsSection } from './RoutewiseSettingsSection';
 import { RuntimeSettingsSection } from './RuntimeSettingsSection';
@@ -223,6 +223,7 @@ export function SettingsTab({
   initialTab?: SettingsTabKey;
   initialMissingOnly?: boolean;
 }) {
+  const { insights } = useReports();
   const money = useMoney();
   const router = useRouter();
   const pathname = usePathname();
@@ -497,6 +498,7 @@ export function SettingsTab({
           runtimeSettings.some((setting) => runtimeGroupOf(setting.key) === block.group)
         );
       case 'panel':
+        if (block.panel === 'usage-insights' && !insights) return false;
         return editor.config !== null || !needsConfiguration(block);
     }
   };
@@ -686,9 +688,8 @@ export function SettingsTab({
           />
         );
       case 'usage-insights':
-        return (
-          <UsageInsightsSettingsSection onToast={flashToast} onUnsavedChange={onUnsavedChange} />
-        );
+        if (!insights) return null;
+        return <insights.Settings onToast={flashToast} onUnsavedChange={onUnsavedChange} />;
       case 'signup-policy':
         return (
           <SignupPolicySection

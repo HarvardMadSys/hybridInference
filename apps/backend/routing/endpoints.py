@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def lab_machine_for_adapter(adapter: Any) -> str | None:
     no machine can have, so no switch can turn its route on.
     """
     route_metadata = getattr(getattr(adapter, "config", None), "route_metadata", None)
-    if not isinstance(route_metadata, dict):
+    if not isinstance(route_metadata, Mapping):
         return None
     value = route_metadata.get(LAB_MACHINE_METADATA_KEY)
     if not value:
@@ -73,7 +74,7 @@ def route_id_for_adapter(adapter: BaseAdapter) -> str:
     API has never touched carries no such id and is named by its endpoint id.
     """
     route_metadata = getattr(adapter.config, "route_metadata", None)
-    if isinstance(route_metadata, dict):
+    if isinstance(route_metadata, Mapping):
         route_id = route_metadata.get("route_id")
         if route_id:
             return str(route_id)

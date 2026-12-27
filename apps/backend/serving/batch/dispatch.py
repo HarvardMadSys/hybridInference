@@ -489,26 +489,34 @@ async def _chat_services(services: Any, app: Any) -> Any:
         completions_logger=await get_completions_logger(services),
         pricing_lookup=await get_pricing_lookup(services),
         cost_tracker=await get_cost_tracker(services),
-        # The services the route reads off its application: auto-mode config.
-        app_services=getattr(getattr(app, "state", None), "services", None),
+        # The services the route reads off its application: auto-mode config and
+        # live routing table.
+        app_services=getattr(getattr(app, "state", None), "services", None) or services,
     )
 
 
 async def _run_embeddings(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
+    from serving.routing_runtime.view import resolve_active_live_routing_table
     from serving.servers.routers.embeddings import EmbeddingServices, execute_embeddings
 
     try:
         payload = EmbeddingRequest.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(400, "The request is not a valid embeddings request.") from exc
+    app_services = getattr(getattr(app, "state", None), "services", None) or services
+    embedding_adapters = (
+        {}
+        if resolve_active_live_routing_table(app_services, services.router) is not None
+        else (getattr(services, "embedding_adapters", None) or {})
+    )
     return await execute_embeddings(
         payload,
         body,
         ctx,
         EmbeddingServices(
-            embedding_adapters=getattr(services, "embedding_adapters", None) or {},
+            embedding_adapters=embedding_adapters,
             # The access gate recorded on the router (refusing a model without
             # one) and its runtime overrides apply as on /v1/embeddings.
             router=services.router,
@@ -517,7 +525,7 @@ async def _run_embeddings(
             completions_logger=await get_completions_logger(services),
             op_store=getattr(services, "operational_store", None),
             runtime_settings=None,
-            app_services=getattr(getattr(app, "state", None), "services", None) or services,
+            app_services=app_services,
         ),
     )
 
@@ -542,8 +550,8 @@ async def _run_messages(
             visibility=getattr(services, "model_visibility_resolver", None),
             completions_logger=await get_completions_logger(services),
             # The services the Messages route reads off its application: the
-            # auto-mode configuration and where a rejection row is written.
-            app_services=getattr(getattr(app, "state", None), "services", None),
+            # auto-mode configuration, live routing table, and rejection logging.
+            app_services=getattr(getattr(app, "state", None), "services", None) or services,
         ),
         # Served only by an adapter that takes the item as written, never
         # rerouted, under the anthropic-version the batch was created with.
@@ -576,7 +584,11 @@ async def _run_responses(
     )
     if isinstance(outcome, ResponsesStream):
         # Never expected (stream is forced off); closed here, answered as a 502.
-        await outcome.events.aclose()
+        try:
+            await outcome.events.aclose()
+        finally:
+            if outcome.chat_stream is not None:
+                await outcome.chat_stream.aclose()
     return outcome
 
 

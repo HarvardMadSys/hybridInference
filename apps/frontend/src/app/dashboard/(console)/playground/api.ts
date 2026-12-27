@@ -2,7 +2,7 @@
 
 import { branding as neutralBranding } from '@/config/branding';
 
-import type { HistoryMessage, RoutingInfo } from './turns';
+import type { HistoryMessage, RoutingInfo, UsageCost } from './turns';
 import {
   chatTools,
   formatHistory,
@@ -47,6 +47,11 @@ export interface RequestOptions {
   tools?: SelectedTool[];
 }
 
+function messagesReasoning(effort: string | null): Record<string, unknown> {
+  if (effort === 'none') return { thinking: { type: 'disabled' } };
+  return effort ? { output_config: { effort } } : {};
+}
+
 /** The body each API format expects, from the same session state. */
 export function buildRequest(api: PlaygroundApi, options: RequestOptions): Record<string, unknown> {
   const { model, history, systemPrompt, temperature, maxTokens, reasoningEffort, provider } =
@@ -72,7 +77,7 @@ export function buildRequest(api: PlaygroundApi, options: RequestOptions): Recor
       messages: formatHistory('messages', history),
       temperature,
       max_tokens: maxTokens,
-      ...(reasoningEffort ? { output_config: { effort: reasoningEffort } } : {}),
+      ...messagesReasoning(reasoningEffort),
       ...(tools.length ? { tools: messagesTools(tools) } : {}),
       stream: true,
     };
@@ -97,12 +102,16 @@ export interface ToolCallDelta {
   /** Chat Completions streams names in fragments; whole names replace. */
   nameMode?: 'append' | 'replace';
   arguments?: string;
+  /** Arguments stream in fragments; a finished item carries them whole, and replaces. */
+  argumentsMode?: 'append' | 'replace';
 }
 
 export interface StreamEvent {
   content?: string;
   reasoning?: string;
   tokens?: number;
+  promptTokens?: number;
+  cost?: UsageCost;
   finishReason?: string;
   error?: string;
   routing?: RoutingInfo;
@@ -152,6 +161,19 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/**
+ * The prompt's token count and the charge in a usage block. The gateway adds the
+ * charge to Chat Completions and Responses, not to Anthropic Messages.
+ */
+function usageFigures(usage: Record<string, unknown>, promptField: string): Partial<StreamEvent> {
+  const promptTokens = usage[promptField];
+  const { cost, cost_usd, currency } = usage as UsageCost;
+  return {
+    ...(typeof promptTokens === 'number' && promptTokens ? { promptTokens } : {}),
+    ...(cost != null || cost_usd != null ? { cost: { cost, cost_usd, currency } } : {}),
+  };
+}
+
 /** Why a reply stopped early, by the name Chat Completions gives it. */
 const CHAT_FINISH_REASONS = new Map([
   ['max_output_tokens', 'length'], // Responses
@@ -178,6 +200,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
     if (typeof usage.completion_tokens === 'number' && usage.completion_tokens) {
       result.tokens = usage.completion_tokens;
     }
+    Object.assign(result, usageFigures(usage, 'prompt_tokens'));
     const choices = Array.isArray(event.choices) ? event.choices : [];
     const choice = asRecord(choices[0]);
     if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
@@ -232,6 +255,9 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
             index,
             ...(typeof item.call_id === 'string' && item.call_id ? { id: item.call_id } : {}),
             ...(typeof item.name === 'string' && item.name ? { name: item.name } : {}),
+            ...(typeof item.arguments === 'string' && item.arguments
+              ? { arguments: item.arguments, argumentsMode: 'replace' as const }
+              : {}),
           },
         ];
       }
@@ -240,6 +266,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
       if (typeof usage.output_tokens === 'number' && usage.output_tokens) {
         result.tokens = usage.output_tokens;
       }
+      Object.assign(result, usageFigures(usage, 'input_tokens'));
       const { reason } = asRecord(response.incomplete_details);
       if (typeof reason === 'string' && reason) result.finishReason = chatFinishReason(reason);
       else if (typeof response.status === 'string') result.finishReason = response.status;
@@ -378,9 +405,9 @@ export function buildPythonCode(
       `    model=${JSON.stringify(options.model)},`,
       `    max_tokens=${options.maxTokens},`,
       `    temperature=${options.temperature},`,
-      ...(options.reasoningEffort
-        ? [`    output_config={"effort": ${JSON.stringify(options.reasoningEffort)}},`]
-        : []),
+      ...Object.entries(messagesReasoning(options.reasoningEffort)).flatMap(([key, value]) =>
+        pyBlock(key, value),
+      ),
       ...system,
       ...pyHistory('messages', options.history, ''),
       ...pyTools('messages', options.tools ?? []),

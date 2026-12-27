@@ -38,13 +38,13 @@ from routing.routers import (
     UnsupportedInputModalityError,
 )
 from routing.strategies import build_router, validate_router_config
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.routewise import _warm_envelope
 
@@ -98,7 +98,7 @@ class _Process(BaseAdapter):
         return len(self.told)
 
     def _asked(self) -> None:
-        self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
+        self.told.append(attempt_context.get_attempt_state().admission_terms)
         if self.answer_with is not None:
             raise self.answer_with
 
@@ -139,7 +139,7 @@ class _Cloud(BaseAdapter):
 
     def _asked(self) -> None:
         self.calls += 1
-        self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
+        self.told.append(attempt_context.get_attempt_state().admission_terms)
         if self.fail_with is not None:
             raise self.fail_with
 
@@ -429,37 +429,41 @@ async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monk
     router.attach_route_table(table, model_scope={MODEL})
     await router.start()
     try:
-        with req_ctx.push(affinity_key="caller"):
-            first = await router.chat_completion(
-                MODEL,
-                MESSAGES,
-                routing_options=RoutingRequestOptions(preferred_endpoint_id=PROCESS_ID),
-            )
-            assert first["_routing"]["endpoint_id"] == PROCESS_ID
-            pin = table._affinity["caller", MODEL]
-            gpu_a.answer_with = _declined()
-            options = RoutingRequestOptions(preferred_endpoint_id=CLOUD_ID)
-            if mode == "stream":
-                routing = _routing(await _stream(router, routing_options=options))
-            else:
-                routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
-                    "_routing"
-                ]
-            assert routing["endpoint_id"] == ("cloud-backup" if fail_primary else CLOUD_ID)
-            assert routing["offload"] == "declined_at_cutoff"
-            assert "routewise" not in routing
-            assert (gpu_a.calls, gpu_b.calls, primary.calls, backup.calls) == (
-                2,
-                0,
-                1,
-                int(fail_primary),
-            )
-            # A lucky draw on the next turn must not hide a lost pin.
-            assert table._affinity["caller", MODEL] is pin
-            gpu_a.answer_with = None
-            again = await router.chat_completion(MODEL, MESSAGES)
-            assert again["_routing"]["endpoint_id"] == PROCESS_ID
-            assert (gpu_a.calls, gpu_b.calls) == (3, 0)
+        first = await router.chat_completion(
+            MODEL,
+            MESSAGES,
+            routing_options=RoutingRequestOptions(
+                preferred_endpoint_id=PROCESS_ID,
+                affinity_key="caller",
+            ),
+        )
+        assert first["_routing"]["endpoint_id"] == PROCESS_ID
+        pin = table._affinity["caller", MODEL]
+        gpu_a.answer_with = _declined()
+        options = RoutingRequestOptions(preferred_endpoint_id=CLOUD_ID, affinity_key="caller")
+        if mode == "stream":
+            routing = _routing(await _stream(router, routing_options=options))
+        else:
+            routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+                "_routing"
+            ]
+        assert routing["endpoint_id"] == ("cloud-backup" if fail_primary else CLOUD_ID)
+        assert routing["offload"] == "declined_at_cutoff"
+        assert "routewise" not in routing
+        assert (gpu_a.calls, gpu_b.calls, primary.calls, backup.calls) == (
+            2,
+            0,
+            1,
+            int(fail_primary),
+        )
+        # A lucky draw on the next turn must not hide a lost pin.
+        assert table._affinity["caller", MODEL] is pin
+        gpu_a.answer_with = None
+        again = await router.chat_completion(
+            MODEL, MESSAGES, routing_options=RoutingRequestOptions(affinity_key="caller")
+        )
+        assert again["_routing"]["endpoint_id"] == PROCESS_ID
+        assert (gpu_a.calls, gpu_b.calls) == (3, 0)
     finally:
         await router.stop()
 

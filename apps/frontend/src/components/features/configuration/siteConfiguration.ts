@@ -9,8 +9,8 @@
  * - `site.public_base_url` and `site.support_email`: what the public pages and
  *   backend-produced content show, unless the `SITE_*` settings override them.
  * - `features.*`: switches. `public_signup`, `rag` and `organizations` are on
- *   unless set to `false`; `public_stats` and `openinfra` are off unless set to
- *   `true`. A switch at its default leaves the key out, or keeps the explicit
+ *   unless set to `false`; `rag_public`, `public_stats` and `openinfra` are off
+ *   unless set to `true`. A switch at its default leaves the key out, or keeps the explicit
  *   default the document already had.
  * - `accounting.currency`: the ledger currency the gateway expects. The backend
  *   refuses a change the ledger has not been migrated for.
@@ -39,7 +39,13 @@ export interface FeatureDefinition {
   hint: string;
 }
 
-export type FeatureKey = 'public_signup' | 'organizations' | 'rag' | 'public_stats' | 'openinfra';
+export type FeatureKey =
+  | 'public_signup'
+  | 'organizations'
+  | 'rag'
+  | 'rag_public'
+  | 'public_stats'
+  | 'openinfra';
 
 export const FEATURES: readonly FeatureDefinition[] = [
   {
@@ -59,6 +65,12 @@ export const FEATURES: readonly FeatureDefinition[] = [
     label: 'Documentation search (RAG)',
     defaultOn: true,
     hint: 'The RAG endpoints the documentation assistant uses. Off makes them answer 403.',
+  },
+  {
+    key: 'rag_public',
+    label: 'Docs assistant for visitors',
+    defaultOn: false,
+    hint: 'Lets people who are not signed in ask the documentation assistant, one question every 4 seconds per IP address. The RAG_API_KEY account pays, so its daily quota is the most they can spend together. Needs Documentation search on.',
   },
   {
     key: 'public_stats',

@@ -83,6 +83,18 @@ async def test_unpublished_disabled_and_embedding_models_are_excluded():
     assert await agent_visible_models(router_exec, user_ctx=user_ctx) == ["usable"]
 
 
+async def test_completion_only_models_are_excluded_without_published_snapshot():
+    """Completion-only routes are excluded on standalone router_exec, matching snapshot mode."""
+    router_exec = _exec(
+        {
+            "chat-model": _route("chat-model"),
+            "base-model": _route("base-model", model_type="completion"),
+        }
+    )
+
+    assert await agent_visible_models(router_exec, user_ctx={"role": "free"}) == ["chat-model"]
+
+
 async def test_grant_catalog_never_offers_embedding_models():
     """Grant scopes stay chat-only: the mint cannot offer an embedding model.
 

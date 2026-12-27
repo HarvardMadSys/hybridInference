@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from serving.config.app_config import config_value
-from serving.config.app_config_registry import static_entry
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -19,23 +19,31 @@ _logger = get_logger(__name__)
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-(.*?))?\}")
 
-
-def _registered_default(key: str) -> str | None:
-    """Return the registered default of a static setting, the value the console reports unset."""
-    entry = static_entry(key)
-    return entry.default if entry is not None and entry.default else None
+VarResolver = Callable[[str], str | None]
 
 
-def _expand_env_value(val: Any) -> Any:
+def _no_default(_key: str) -> str | None:
+    """Return ``None`` when no external fallback default resolver is supplied."""
+    return None
+
+
+def _expand_env_value(
+    val: Any,
+    *,
+    resolve_var: VarResolver,
+    resolve_default: VarResolver,
+) -> Any:
     """Recursively expand ``${VAR}`` references in configuration values.
 
     Supports ${VAR} and ${VAR:-default} syntax. Applies to strings, lists, and
-    dicts. A variable resolves through ``config_value`` — its database-backed
-    setting, then the environment — then the inline ``:-default``, then the
-    registered default of a static setting that has one, and else to ``""``.
+    dicts. A variable resolves through ``resolve_var``, then the inline
+    ``:-default``, then ``resolve_default``, and else to ``""``.
 
     Args:
         val: Configuration value to process (str, list, dict, or other).
+        resolve_var: Lookup function for a referenced variable name.
+        resolve_default: Optional fallback default lookup when unset and no
+            inline default is present.
 
     Returns:
         The value with environment variables expanded.
@@ -45,16 +53,22 @@ def _expand_env_value(val: Any) -> Any:
         def repl(match: re.Match[str]) -> str:
             key = match.group(1)
             inline_default = match.group(2)
-            value = config_value(key)
+            value = resolve_var(key)
             if value is None:
-                value = inline_default if inline_default is not None else _registered_default(key)
+                value = inline_default if inline_default is not None else resolve_default(key)
             return value or ""
 
         return _ENV_PATTERN.sub(repl, val)
     if isinstance(val, list):
-        return [_expand_env_value(v) for v in val]
+        return [
+            _expand_env_value(v, resolve_var=resolve_var, resolve_default=resolve_default)
+            for v in val
+        ]
     if isinstance(val, dict):
-        return {k: _expand_env_value(v) for k, v in val.items()}
+        return {
+            k: _expand_env_value(v, resolve_var=resolve_var, resolve_default=resolve_default)
+            for k, v in val.items()
+        }
     return val
 
 
@@ -221,11 +235,19 @@ def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:
     return expanded
 
 
-def routing_config_from_data(raw: Any) -> RoutingConfig:
+def routing_config_from_data(
+    raw: Any,
+    *,
+    resolve_var: VarResolver | None = None,
+    resolve_default: VarResolver | None = None,
+) -> RoutingConfig:
     """Validate a parsed routing document and expand its ``${VAR}`` references.
 
     Args:
         raw: The parsed document. A mapping is required.
+        resolve_var: Optional variable resolver; defaults to ``os.environ.get``.
+        resolve_default: Optional fallback default resolver when a variable is
+            unset and has no inline ``:-default``; defaults to returning ``None``.
 
     Returns:
         Validated RoutingConfig object with references expanded.
@@ -235,7 +257,13 @@ def routing_config_from_data(raw: Any) -> RoutingConfig:
     """
     if not isinstance(raw, dict):
         raise ValueError("Invalid routing config: document must be a mapping")
-    expanded = _expand_env_value(raw)
+    var_resolver = os.environ.get if resolve_var is None else resolve_var
+    default_resolver = _no_default if resolve_default is None else resolve_default
+    expanded = _expand_env_value(
+        raw,
+        resolve_var=var_resolver,
+        resolve_default=default_resolver,
+    )
     expanded = _drop_unset_deployments(expanded)
     try:
         return cast("RoutingConfig", RoutingConfig.model_validate(expanded))
@@ -243,11 +271,18 @@ def routing_config_from_data(raw: Any) -> RoutingConfig:
         raise ValueError(f"Invalid routing config: {e}") from e
 
 
-def load_routing_config(path: Path) -> RoutingConfig:
+def load_routing_config(
+    path: Path,
+    *,
+    resolve_var: VarResolver | None = None,
+    resolve_default: VarResolver | None = None,
+) -> RoutingConfig:
     """Load and validate routing configuration from YAML file.
 
     Args:
         path: Path to the YAML configuration file.
+        resolve_var: Optional variable resolver; defaults to ``os.environ.get``.
+        resolve_default: Optional fallback default resolver; defaults to ``None``.
 
     Returns:
         Validated RoutingConfig object with environment variables expanded.
@@ -255,4 +290,8 @@ def load_routing_config(path: Path) -> RoutingConfig:
     Raises:
         ValueError: If configuration is invalid or file cannot be read.
     """
-    return routing_config_from_data(yaml.safe_load(path.read_text()) or {})
+    return routing_config_from_data(
+        yaml.safe_load(path.read_text()) or {},
+        resolve_var=resolve_var,
+        resolve_default=resolve_default,
+    )

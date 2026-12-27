@@ -8,6 +8,14 @@ import { APIError } from '@/lib/utils/errors';
 
 import { renderSettings } from './settingsTabHarness';
 
+let enableReports = false;
+function ReportSettings() {
+  return <section aria-label="Usage Insights">Example report settings</section>;
+}
+vi.mock('@/report-ui/useReports', () => ({
+  useReports: () => ({ insights: enableReports ? { Settings: ReportSettings } : undefined }),
+}));
+
 const replaceMock = vi.fn();
 
 vi.mock('next/navigation', () => ({
@@ -205,11 +213,6 @@ vi.mock('@/lib/api/admin', async () => {
       seconds_remaining: 0,
     })),
     listAlertMutes: vi.fn(async () => ({ types: [] })),
-    getUsageInsightsSettings: vi.fn(async () => ({
-      configured: false,
-      api_key_hint: null,
-      model: 'gpt-4o-mini',
-    })),
     listSignupAllowedDomains: vi.fn(async () => ({ domains: [] })),
     listModelVisibility: vi.fn(async () => ({ models: [] })),
     listModelConcurrency: vi.fn(async () => ({ models: [] })),
@@ -240,6 +243,7 @@ import { listRuntimeSettings, updateRuntimeSetting } from '@/lib/api/admin';
 let sharedMount = false;
 
 afterEach(() => {
+  enableReports = false;
   if (!sharedMount) cleanup();
   vi.clearAllMocks();
 });
@@ -859,7 +863,17 @@ describe('Admin → Settings sub-tabs', () => {
     ).toBeInTheDocument();
   });
 
+  it('omits the settings of an unavailable report from search', async () => {
+    await renderLoaded();
+    fireEvent.change(screen.getByLabelText('Search settings'), {
+      target: { value: 'Usage insight' },
+    });
+    expect(screen.queryByRole('region', { name: 'Usage Insights' })).toBeNull();
+    expect(screen.getByText('No settings match.')).toBeVisible();
+  });
+
   it('finds a section with its own API by its name, which has no settings to search', async () => {
+    enableReports = true;
     await renderLoaded();
 
     fireEvent.change(screen.getByLabelText('Search settings'), {

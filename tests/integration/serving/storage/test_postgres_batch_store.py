@@ -2743,7 +2743,8 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
     [row] = [row for row in health["models"] if row["model_id"] == model]
     counts = {key: row[key] for key in ("running", "stalled", "ready", "backing_off")}
     assert counts == {"running": 1, "stalled": 1, "ready": 3, "backing_off": 1}
-    assert (row["paused"], row["held"], row["retrying"], row["ready_owners"]) == (2, 1, 1, 1)
+    assert (row["paused"], row["held"], row["retrying"]) == (2, 1, 1)
+    assert "ready_owners" not in row
     assert row["oldest_ready_at"] is not None
     assert abs(row["next_retry_at"] - retry_at) < timedelta(seconds=1)
     assert health["interactive"] == {model: 2}

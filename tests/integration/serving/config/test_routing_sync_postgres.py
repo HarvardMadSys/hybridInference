@@ -94,7 +94,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
             sync = RoutingSynchronizer(services, pool)
             await sync.refresh()
             assert sync.state == "applied"
-            assert MODEL in router.routes
+            assert services.live_routing_table.resolve(MODEL) is not None
             assert GPU_BOX in dynamic_keys.get_known_providers()
 
             # The other process deletes the model, and its route with it, then
@@ -105,7 +105,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
             await sync.refresh()
 
             assert sync.state == "applied"
-            assert MODEL not in router.routes
+            assert services.live_routing_table.resolve(MODEL) is None
             assert GPU_BOX not in dynamic_keys.get_known_providers()
         finally:
             for managed in list(services.managed_routers):

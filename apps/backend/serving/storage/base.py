@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from decimal import Decimal
 
     from serving.accounting import AccountingPolicy
+    from serving.analytics.duplicate_accounts import AccountScan
     from serving.audit import AuditActor, AuditTarget
     from serving.storage.organizations import AccountsOf
 
@@ -3434,39 +3435,16 @@ class LogStore(ABC):
         """
 
     @abstractmethod
-    async def get_user_automation_score(
-        self, user_id: str, *, days: int = 30
-    ) -> dict[str, Any] | None:
-        """Return one user's human-vs-script automation score, or None with no traffic.
-
-        See :mod:`serving.analytics.automation_score`: the record's ``score`` in
-        ``[0, 1]`` is HIGH (→1) for script/batch/cron-driven ``api_logs`` over the
-        trailing ``days`` and LOW (→0) for interactive-human usage.
-        """
-
-    @abstractmethod
-    async def get_bulk_user_automation_scores(
+    async def get_user_activity_features(
         self, user_ids: list[str], *, days: int = 30
-    ) -> dict[str, dict[str, Any]]:
-        """Return ``{user_id: automation-score record}`` for a batch of users.
-
-        Scores every requested user over the trailing ``days`` window in one
-        round-trip; users with no traffic in the window are omitted. Used by the
-        admin Users tab to score a page on demand.
-        """
+    ) -> list[dict[str, Any]]:
+        """Return aggregate activity features, omitting users with no traffic."""
 
     @abstractmethod
     async def scan_duplicate_accounts(
-        self, *, days: int, min_score: int, limit: int
+        self, *, scan_factory: Callable[..., AccountScan], days: int, min_score: int, limit: int
     ) -> dict[str, Any]:
-        """Return the groups of accounts that may belong to one person.
-
-        Sweeps the trailing ``days`` of registrations, sign-ins and requests,
-        plus the console's multi-account browsers and email aliases; see
-        :mod:`serving.analytics.duplicate_accounts` for the evidence, the
-        weights and the report's shape. Groups scoring below ``min_score`` are
-        left out, and at most ``limit`` are listed. Read-only.
-        """
+        """Gather account activity and return the registered scan's read-only report."""
 
     @abstractmethod
     async def get_key_detail_usage(

@@ -291,7 +291,7 @@ async def phone_signup(
     # Before the code is spent, so a refused request leaves it usable.
     signup_consent = research_consent.signup_consent(research_consent=body.research_consent)
     if signup_consent is None:
-        raise HTTPException(400, research_consent.SIGNUP_REFUSAL)
+        raise HTTPException(400, research_consent.signup_refusal())
     await verify_phone_code(request, body, "signup", op_store)
     status = "active" if await allowlist_is_empty(op_store) else "pending_approval"
     user_id = generate_ulid()

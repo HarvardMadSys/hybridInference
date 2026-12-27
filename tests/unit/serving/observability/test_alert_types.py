@@ -20,10 +20,17 @@ from serving.observability.alert_types import ALERT_TYPES, alert_type_of, get_al
 _BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
 
 #: Sender -> the keyword naming its dedupe key.
-_SENDERS = {"alert_on_transition": "key", "alert_slack": "dedupe_key"}
+_SENDERS = {
+    "alert_on_transition": "key",
+    "alert_slack": "dedupe_key",
+    "report_transition": "key",
+}
 
-#: The sink itself only forwards keys its callers chose.
-_EXCLUDED = {_BACKEND / "serving" / "observability" / "alerts.py"}
+#: The sinks themselves only forward keys their callers chose.
+_EXCLUDED = {
+    _BACKEND / "serving" / "observability" / "alerts.py",
+    _BACKEND / "serving" / "observability" / "routing_sink.py",
+}
 
 
 def _call_name(call: ast.Call) -> str | None:

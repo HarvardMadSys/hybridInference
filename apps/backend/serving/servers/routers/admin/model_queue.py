@@ -28,17 +28,20 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from typing import Any
-from urllib.parse import urlsplit
 
-import aiohttp
 from fastapi import APIRouter, Depends
 from pydantic import ValidationError
 
 from serving.config.app_config import config_value
-from serving.http import read_at_most
 from serving.schemas_admin import ModelQueueResponse
 from serving.servers.deps import get_batch_store, get_services, verify_admin_access
-from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.utils.admin_upstreams import (
+    AdminUpstreamAddressError,
+    AdminUpstreamConnectError,
+    AdminUpstreamTimeoutError,
+    http_origin,
+    request_admin_upstream,
+)
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -55,7 +58,6 @@ FALLBACK_API_KEY_KEY = "LOCAL_API_KEY"
 _STATUS_TIMEOUT_SECONDS = 10.0
 #: Largest status read. A host with a few dozen models answers in kilobytes.
 _MAX_STATUS_BYTES = 2 * 1024 * 1024
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 class StatusUnavailable(Exception):
@@ -66,19 +68,6 @@ def _setting(key: str) -> str:
     return (config_value(key) or "").strip()
 
 
-def _origin(url: str) -> tuple[str, str, int | None] | None:
-    """Scheme, host and port of *url*, the default port filled in; None if not a URL."""
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return None
-    if not parts.scheme or not parts.hostname:
-        return None
-    scheme = parts.scheme.lower()
-    return scheme, parts.hostname.lower(), port or _DEFAULT_PORTS.get(scheme)
-
-
 async def fetch_status(url: str, api_key: str) -> Any:
     """GET the host's status at *url*, signed with *api_key* when there is one.
 
@@ -87,27 +76,21 @@ async def fetch_status(url: str, api_key: str) -> Any:
             reached, refused the key, answered another status, more than
             ``_MAX_STATUS_BYTES`` or something other than JSON.
     """
-    if urlsplit(url).scheme.lower() not in _DEFAULT_PORTS or _origin(url) is None:
-        raise StatusUnavailable(f"{STATUS_URL_KEY} is not an http or https address.")
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     try:
-        async with (
-            aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=_STATUS_TIMEOUT_SECONDS),
-                connector=aiohttp.TCPConnector(socket_factory=admin_upstream_socket),
-            ) as session,
-            # A redirect would carry the key to wherever it points.
-            session.get(url, headers=headers, allow_redirects=False) as response,
-        ):
-            body = await read_at_most(response, _MAX_STATUS_BYTES)
-            status = response.status
-    except TimeoutError:
+        status, body = await request_admin_upstream(
+            "GET",
+            url,
+            api_key=api_key,
+            timeout_seconds=_STATUS_TIMEOUT_SECONDS,
+            max_bytes=_MAX_STATUS_BYTES,
+        )
+    except AdminUpstreamAddressError:
+        raise StatusUnavailable(f"{STATUS_URL_KEY} is not an http or https address.") from None
+    except AdminUpstreamTimeoutError:
         raise StatusUnavailable(
             f"The queue status address did not answer within {_STATUS_TIMEOUT_SECONDS:.0f} s."
         ) from None
-    except aiohttp.ClientError as exc:
+    except AdminUpstreamConnectError as exc:
         raise StatusUnavailable(f"The queue status address could not be reached: {exc}") from None
     if status in (401, 403):
         raise StatusUnavailable(
@@ -138,7 +121,9 @@ def gateway_models_by_served_name(
     For each served name: the canonical model ids, to show, and every route key,
     aliases included, under which batch requests may be queued.
     """
-    origin = _origin(status_url)
+    origin = http_origin(status_url)
+    if origin is None:
+        return {}
     found: dict[str, tuple[set[str], set[str]]] = defaultdict(lambda: (set(), set()))
     routes = getattr(getattr(services, "router", None), "routes", None) or {}
     for route_key, route in routes.items():
@@ -146,7 +131,7 @@ def gateway_models_by_served_name(
             adapter = entry[0] if isinstance(entry, tuple) else entry
             config = getattr(adapter, "config", None)
             base_url = getattr(config, "base_url", None)
-            if config is None or not base_url or _origin(base_url) != origin:
+            if config is None or not base_url or http_origin(base_url) != origin:
                 continue
             served = getattr(config, "provider_model_id", None) or config.id
             canonical, keys = found[served]

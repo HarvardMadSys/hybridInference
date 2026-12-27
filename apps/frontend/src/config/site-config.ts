@@ -1,6 +1,21 @@
 import { branding as buildTimeBranding, type Branding } from './branding';
 
+import type { ConsentCopy } from './site-config-document.server';
+
 export interface RuntimeSiteConfig {
+  consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
+  reportPanels?: Partial<
+    Record<
+      | 'usage_insights'
+      | 'user_portraits'
+      | 'automation_score'
+      | 'duplicate_accounts'
+      | 'content_export'
+      | 'research_export',
+      string
+    >
+  >;
+  identityClients?: Readonly<Record<string, string>>;
   accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;
   agentsUrl: string;
@@ -18,6 +33,8 @@ export interface RuntimeSiteConfig {
     publicSignup: boolean;
     phoneAuth: boolean;
     rag: boolean;
+    /** Visitors who are not signed in may use the docs assistant too. */
+    ragPublic: boolean;
     agents: boolean;
     publicStats: boolean;
     /** The public OpenInfra page: live metrics of the deployment's own servers. */
@@ -27,12 +44,7 @@ export interface RuntimeSiteConfig {
      * On unless the deployment turns them off.
      */
     organizations: boolean;
-    /**
-     * The deployment asks new users to consent to research use of their
-     * requests (`signup_research_consent`): the research version of the
-     * console's terms and its four sign-up confirmations. Off: neutral terms
-     * and two confirmations.
-     */
+    /** The deployment requires additional confirmations before registration. */
     researchConsent: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
@@ -66,6 +78,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     publicSignup: true,
     phoneAuth: false,
     rag: true,
+    ragPublic: false,
     agents: false,
     publicStats: false,
     openinfra: false,

@@ -9,9 +9,9 @@ with ``features.public_stats``.
 
 Only aggregates leave this module: no account ids, IP addresses, message text
 or raw User-Agent strings. Per-item account counts below
-``MIN_PUBLIC_ACCOUNTS`` are withheld (``null``). Message text is read only to
+the site minimum are withheld (``null``). Message text is read only to
 detect its language and is never stored. A model is named only while the
-catalog offers it to ``PUBLIC_MODEL_ROLE``; every other model's traffic is
+catalog offers it to the configured public role; every other model's traffic is
 counted together as "other", so an internal model's name never leaves.
 
 Each run also checkpoints the language sample and the client totals for every
@@ -64,6 +64,7 @@ from routing.model_selection import (
 )
 from serving.analytics import agent_catalog as catalog
 from serving.analytics.language_id import detect_message, user_languages
+from serving.analytics.site_reports import site_reports
 from serving.config.settings import has_role
 from serving.model_access import default_required_role_for_model
 from serving.reserved_models import reserved_models
@@ -73,24 +74,14 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from serving.analytics.site_reports import StatsPolicy
+
 logger = get_logger(__name__)
 
 SCHEMA_VERSION = 1
 # Weeks of history the charts cover; None, the default, charts everything
 # since the oldest log. The all-time totals are never bound by it.
 LOOKBACK_WEEKS: int | None = None
-# A client name or product counts once it has this many successful requests
-# (in the window for totals, in the week for weekly counts).
-MIN_CLIENT_REQUESTS = 10
-# The stricter weekly country line.
-MIN_COUNTRY_REQUESTS = 100
-# Per-item account counts below this are published as null.
-MIN_PUBLIC_ACCOUNTS = 3
-LANGUAGE_SAMPLE_PER_ACCOUNT = 8
-TOP_COUNTRIES = 12
-# A model is named when an account with this role may use it. Internal and
-# admin models, and models no longer in the catalog, are counted as "other".
-PUBLIC_MODEL_ROLE = "pro"
 KEEP_SNAPSHOTS = 30
 STATEMENT_TIMEOUT_MS = 600_000
 
@@ -358,8 +349,16 @@ def weeks_between(start: datetime, end: datetime) -> list[date]:
     return weeks
 
 
+def stats_policy() -> StatsPolicy:
+    """Require an explicit site policy before gathering any publishable data."""
+    policy = site_reports().public_stats
+    if policy is None:
+        raise RuntimeError("No public statistics policy is installed")
+    return policy
+
+
 def _public_count(n: int) -> int | None:
-    return n if n >= MIN_PUBLIC_ACCOUNTS else None
+    return n if n >= stats_policy().min_public_accounts else None
 
 
 def _share(part: float, whole: float) -> float:
@@ -414,7 +413,7 @@ def public_model_names(
 ) -> dict[str, str]:
     """Map each model id and alias the page may name to the id it is shown under.
 
-    A model is public when ``PUBLIC_MODEL_ROLE`` meets its required role, after
+    A model is public when the configured public role meets its required role, after
     the runtime override. A role the entry names explicitly is read as written
     (unknown names never satisfy the public role); an omitted role reads as
     the same cost-derived default the registry's gate enforces (a paid or
@@ -444,7 +443,7 @@ def public_model_names(
             role = overrides.get(model_id) or default_required_role_for_model(model)
         except Exception:
             continue
-        if model.get("admin_only") or not has_role(PUBLIC_MODEL_ROLE, role):
+        if model.get("admin_only") or not has_role(stats_policy().public_model_role, role):
             continue
         names[model_id] = model_id
         raw_aliases = model.get("aliases")
@@ -521,7 +520,7 @@ def build_countries(rows: Iterable[Mapping[str, Any]], weeks: list[date]) -> dic
         totals[code] += requests
         continent[code] = row["continent_code"]
         weekly_any[row["week"]] += 1
-        if requests >= MIN_COUNTRY_REQUESTS:
+        if requests >= stats_policy().min_country_requests:
             weekly_min[row["week"]] += 1
     grand = sum(totals.values())
     top = max(totals.values(), default=0)
@@ -537,12 +536,14 @@ def build_countries(rows: Iterable[Mapping[str, Any]], weeks: list[date]) -> dic
     ]
     return {
         "total": len(totals),
-        "total_min_requests": sum(1 for n in totals.values() if n >= MIN_COUNTRY_REQUESTS),
+        "total_min_requests": sum(
+            1 for n in totals.values() if n >= stats_policy().min_country_requests
+        ),
         "continents": len(set(continent.values())),
         "weekly": [{"any": weekly_any[w], "min_requests": weekly_min[w]} for w in weeks],
         "top": [
             {"code": code, "alpha2": _ALPHA3_TO_ALPHA2.get(code), "share": _share(n, grand)}
-            for code, n in totals.most_common(TOP_COUNTRIES)
+            for code, n in totals.most_common(stats_policy().top_countries)
         ],
         "all": seen,
     }
@@ -681,8 +682,10 @@ def build_agents(rows: Iterable[ClientRow], weeks: list[date]) -> dict[str, Any]
                 client_accounts[name].add(row.user_id)
                 client_weekly[row.week][name] += row.requests
 
-    clients = [name for name, n in client_requests.items() if n >= MIN_CLIENT_REQUESTS]
-    products = [p for p, n in product_requests.items() if n >= MIN_CLIENT_REQUESTS]
+    clients = [
+        name for name, n in client_requests.items() if n >= stats_policy().min_client_requests
+    ]
+    products = [p for p, n in product_requests.items() if n >= stats_policy().min_client_requests]
     agent_products = [p for p in products if product_kind[p] in catalog.AGENT_KINDS]
     total_tokens = sum(kind_tokens.values())
 
@@ -690,7 +693,8 @@ def build_agents(rows: Iterable[ClientRow], weeks: list[date]) -> dict[str, Any]
         return sum(
             1
             for name, n in counter.items()
-            if n >= MIN_CLIENT_REQUESTS and (kinds is None or product_kind.get(name) in kinds)
+            if n >= stats_policy().min_client_requests
+            and (kinds is None or product_kind.get(name) in kinds)
         )
 
     return {
@@ -823,9 +827,9 @@ def build_payload(
         ),
         "agents": build_agents(client_rows, weeks),
         "thresholds": {
-            "min_client_requests": MIN_CLIENT_REQUESTS,
-            "min_country_requests": MIN_COUNTRY_REQUESTS,
-            "min_public_accounts": MIN_PUBLIC_ACCOUNTS,
+            "min_client_requests": stats_policy().min_client_requests,
+            "min_country_requests": stats_policy().min_country_requests,
+            "min_public_accounts": stats_policy().min_public_accounts,
         },
     }
 
@@ -1317,7 +1321,7 @@ async def _sample_languages(
     is what an empty week and a deployment that stores no message text look
     like.
     """
-    if not weeks:
+    if not weeks or not stats_policy().language_sample_per_account:
         return LanguageSample({}, {}, frozenset())
     version = await conn.fetchval("SHOW server_version_num")
     valid_json = "pg_input_is_valid(l.prompt, 'jsonb')" if int(version) >= 160000 else "TRUE"
@@ -1329,7 +1333,7 @@ async def _sample_languages(
         lo = max(start, datetime.combine(w, datetime.min.time(), UTC))
         hi = min(end, datetime.combine(w + timedelta(weeks=1), datetime.min.time(), UTC))
         try:
-            rows = await conn.fetch(sql, lo, hi, LANGUAGE_SAMPLE_PER_ACCOUNT)
+            rows = await conn.fetch(sql, lo, hi, stats_policy().language_sample_per_account)
         except Exception:
             logger.warning(
                 "public_stats: language sample failed for week %s; skipping it", w, exc_info=True
@@ -1372,6 +1376,7 @@ async def compute_snapshot(
     include the checkpoint of weeks no longer in ``api_logs``. When
     ``retention_out`` is given, the checkpoint to refresh is appended to it.
     """
+    include_languages = stats_policy().language_sample_per_account > 0
     now = now or datetime.now(UTC)
     end = now.replace(minute=0, second=0, microsecond=0)
     first_log = await conn.fetchval(FIRST_LOG_SQL)
@@ -1436,23 +1441,27 @@ async def compute_snapshot(
     pruned_before = pruned_before_day(first_log, first_retained)
     week_from, week_until = weeks[0], weeks[-1] + timedelta(weeks=1)
     settled = settled_weeks(weeks, previous.window_end if previous is not None else None)
-    retained_languages, retained_language_counts = _retained_languages(
-        await conn.fetch(RETAINED_LANGUAGE_SQL, week_from, week_until),
-        await conn.fetch(RETAINED_LANGUAGE_SAMPLE_SQL, week_from, week_until),
-    )
-    # A settled week with a checkpoint is read from it, not sampled again.
-    reused_languages = frozenset(w for w in settled if w in retained_language_counts)
-    sample = await _sample_languages(
-        conn, [w for w in weeks if w not in reused_languages], start, end
-    )
-    languages, messages, language_write, language_weeks = merge_language_weeks(
-        weeks=weeks,
-        pruned_before=pruned_before,
-        sample=sample,
-        retained_by_week=retained_languages,
-        retained_messages=retained_language_counts,
-        reused=reused_languages,
-    )
+    if include_languages:
+        retained_languages, retained_language_counts = _retained_languages(
+            await conn.fetch(RETAINED_LANGUAGE_SQL, week_from, week_until),
+            await conn.fetch(RETAINED_LANGUAGE_SAMPLE_SQL, week_from, week_until),
+        )
+        # A settled week with a checkpoint is read from it, not sampled again.
+        reused_languages = frozenset(w for w in settled if w in retained_language_counts)
+        sample = await _sample_languages(
+            conn, [w for w in weeks if w not in reused_languages], start, end
+        )
+        languages, messages, language_write, language_weeks = merge_language_weeks(
+            weeks=weeks,
+            pruned_before=pruned_before,
+            sample=sample,
+            retained_by_week=retained_languages,
+            retained_messages=retained_language_counts,
+            reused=reused_languages,
+        )
+    else:
+        languages, messages, language_weeks = None, 0, 0
+        language_write = RetentionWrite((), (), (), (), ())
     retained_clients = [
         _retained_client(row)
         for row in await conn.fetch(RETAINED_CLIENT_SQL, week_from, week_until)
@@ -1541,14 +1550,16 @@ async def compute_snapshot(
         for row in await conn.fetch(RETAINED_CLIENT_SQL, ALL_TIME_START.date(), week_from)
         if _as_date(row["week"]) < week_from
     ]
-    earlier_languages, _ = _retained_languages(
-        [
-            row
-            for row in await conn.fetch(RETAINED_LANGUAGE_SQL, ALL_TIME_START.date(), week_from)
-            if _as_date(row["week"]) < week_from
-        ],
-        [],
-    )
+    earlier_languages: dict[date, dict[str, set[str]]] = {}
+    if include_languages:
+        earlier_languages, _ = _retained_languages(
+            [
+                row
+                for row in await conn.fetch(RETAINED_LANGUAGE_SQL, ALL_TIME_START.date(), week_from)
+                if _as_date(row["week"]) < week_from
+            ],
+            [],
+        )
     all_languages: dict[date, dict[str, set[str]]] | None = None
     if languages is not None or earlier_languages:
         all_languages = {**earlier_languages, **(languages or {})}
@@ -1609,10 +1620,13 @@ async def store_snapshot(
     ``retention`` refreshes language and client checkpoints in the same
     transaction, so a failed snapshot does not leave a half-written week.
     """
+    document = stats_policy().project(payload)
+    if document is None:
+        raise ValueError("The site withheld this public snapshot")
     async with conn.transaction():
         if retention is not None:
             await write_retained_facts(conn, retention)
-        await conn.execute(INSERT_SNAPSHOT_SQL, json.dumps(payload, separators=(",", ":")))
+        await conn.execute(INSERT_SNAPSHOT_SQL, json.dumps(document, separators=(",", ":")))
         await conn.execute(PRUNE_SNAPSHOTS_SQL, KEEP_SNAPSHOTS)
 
 
@@ -1620,7 +1634,12 @@ async def _main(args: argparse.Namespace) -> int:
     import asyncpg
 
     from serving.config.settings import get_settings
+    from serving.extensions import load_backend_extensions
 
+    load_backend_extensions()
+    if site_reports().public_stats is None:
+        logger.error("public_stats: no statistics policy installed")
+        return 2
     settings = get_settings()
     conn = await asyncpg.connect(
         host=settings.db_host,
@@ -1642,7 +1661,11 @@ async def _main(args: argparse.Namespace) -> int:
             retention_out=None if args.dry_run else retained,
         )
         if args.dry_run:
-            json.dump(payload, sys.stdout, indent=2)
+            document = stats_policy().project(payload)
+            if document is None:
+                logger.error("public_stats: the site withheld this snapshot")
+                return 2
+            json.dump(document, sys.stdout, indent=2)
             sys.stdout.write("\n")
         else:
             await store_snapshot(conn, payload, retained[0] if retained else None)

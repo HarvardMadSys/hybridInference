@@ -1,6 +1,6 @@
 """The research policy: what an experiment proposed by the research platform must keep.
 
-The research platform (openEval) proposes experiments through the gateway's
+A distribution can register an external experiment platform through the gateway's
 research API (:mod:`serving.servers.routers.research`); gateway administrators
 start them in Admin → Experiments. Each such experiment has an id that starts
 :data:`RESEARCH_ID_PREFIX`, and every save of one, from either side, keeps the
@@ -21,9 +21,8 @@ The rules hold for both kinds of variant a research experiment may have: an
 researcher added to the prompt. That text is the researcher's own, and the
 administrator who starts the experiment reads it first; no rule here reads it.
 
-At most :data:`MAX_RESEARCH_EXPERIMENTS` research experiments exist at once, so
-the research platform can never take up the deployment's whole
-:data:`~serving.config.experiments.MAX_EXPERIMENTS`.
+Keep the reserved id prefix even on an installation that has removed its
+platform. Otherwise historical rows could become unrestricted experiments.
 
 This module is pure: it reads an experiment and answers, and imports nothing
 from the servers.
@@ -41,9 +40,6 @@ if TYPE_CHECKING:
 #: The prefix of every research experiment's id. No other experiment has it:
 #: Admin creates no experiment under it, and the research API acts on no other.
 RESEARCH_ID_PREFIX = "oe-"
-
-#: The research experiments a deployment may hold at once.
-MAX_RESEARCH_EXPERIMENTS = 20
 
 
 def is_research_id(experiment_id: str) -> bool:

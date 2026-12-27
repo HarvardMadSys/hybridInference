@@ -91,6 +91,10 @@ from serving.config.settings import get_settings
 from serving.exceptions import scrub_error_for_user
 from serving.experiments import isolation
 from serving.experiments.variants import VariantCheck, check_variant, load_inventory
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.schemas_admin import (
     DeleteExperimentResponse,
     ExperimentCapsSpec,
@@ -380,6 +384,14 @@ async def stored_settings(op_store: Any) -> ExperimentSettings:
 
 def _canonical_problem(services: Any, model_id: str, label: str) -> str | None:
     """Why *model_id* cannot name a model here (an alias), or None."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        view = resolve_readonly_model_view(
+            services, model_id, getattr(services, "router", None), live_table=active_table
+        )
+        if view is not None and view.model_id != model_id:
+            return f"{label} {model_id!r} is an alias; name the model by its id, {view.model_id!r}"
+        return None
     canonical_id = getattr(services.router, "canonical_id", None)
     if not callable(canonical_id):
         return None
@@ -542,7 +554,7 @@ def _item(
 async def describe(services: Any, op_store: Any, experiment: Experiment) -> ExperimentItem:
     """One experiment's item, read fresh."""
     resolver, store = require_experiments(services)
-    inventory = await load_inventory(services.router, op_store)
+    inventory = await load_inventory(services.router, op_store, app_services=services)
     settings = await stored_settings(op_store)
     now = datetime.now(UTC)
     return _item(
@@ -581,7 +593,7 @@ async def list_experiments(
     experiments = [
         entry.experiment for _, entry in sorted(stored.items()) if entry.experiment is not None
     ]
-    inventory = await load_inventory(services.router, op_store)
+    inventory = await load_inventory(services.router, op_store, app_services=services)
     now = datetime.now(UTC)
     spend = await _spend(store, experiments, now=now)
     return ListExperimentsResponse(
@@ -779,7 +791,7 @@ async def save_experiment(
         vet(old, experiment, stored_experiments)
 
     if inactive_reason(experiment, now) is None:
-        inventory = await load_inventory(services.router, op_store)
+        inventory = await load_inventory(services.router, op_store, app_services=services)
         check = check_variant(
             services.router, experiment, inventory, text_storage=store.persist_text
         )

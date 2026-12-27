@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { consentTerms } from '@/test-utils/consent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
@@ -196,6 +197,7 @@ describe('UsageStats data policy', () => {
         initialConfig={{
           ...buildTimeSiteConfig,
           branding: { ...buildTimeSiteConfig.branding, dataPolicyNotice: notice },
+          consentTerms,
           features: { ...buildTimeSiteConfig.features, researchConsent },
         }}
       >
@@ -214,11 +216,7 @@ describe('UsageStats data policy', () => {
   it('reminds users of a research deployment that their data may be published', () => {
     // Matches the research terms they consented to at sign-up.
     renderWithNotice('', true);
-    expect(
-      screen.getByText(
-        /^Prompts and responses may be logged and, after anonymization, published or open-sourced for research\. Amounts are estimates/,
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/^Example data notice\. Amounts are estimates/)).toBeInTheDocument();
   });
 });
 

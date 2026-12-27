@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
 from serving.utils.token_utils import (
@@ -119,6 +120,8 @@ def anthropic_request_to_openai(
     messages = _place_tool_images(messages)
 
     params = _translate_params(body)
+    if isinstance(body.get("_resolved_reasoning"), ResolvedReasoning):
+        params["_resolved_reasoning"] = body["_resolved_reasoning"]
     return messages, params
 
 

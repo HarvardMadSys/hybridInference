@@ -21,7 +21,7 @@ from serving.accounting import USD, get_accounting_policy
 from serving.adapters import ModelConfig, OpenAICompatAdapter, provider_registry
 from serving.adapters.key_pool import KeyPool
 from serving.adapters.openrouter import openrouter_attribution_headers
-from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map
+from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map, validate_off_mode
 from serving.adapters.upstream_limiter import is_local_endpoint
 from serving.config.provider_names import by_current_provider, current_provider_name
 from serving.config.settings import ROUTE_TYPE_ORDER, get_settings, parse_provider_route_types
@@ -136,6 +136,8 @@ _PORTABLE_ACROSS_DESTINATIONS: frozenset[str] = frozenset(
         "supports_structured_output",
         "supported_params",
         "reasoning_efforts",
+        "strict_reasoning",
+        "default_reasoning_effort",
         "reasoning_effort_map",
         "reasoning_effort_declared",
         "pricing",
@@ -219,6 +221,11 @@ def _capability_config_fields(
         "input_modalities": list(capabilities["input_modalities"]),
         "supports_tools": capabilities["supports_tools"],
         EFFORT_MAP_FIELD: read_effort_map(thaw_value(capabilities.get(EFFORT_MAP_FIELD))),
+        **(
+            {"reasoning_off_mode": capabilities["reasoning_off_mode"]}
+            if capabilities.get("reasoning_off_mode")
+            else {}
+        ),
     }
 
 
@@ -280,6 +287,9 @@ def _config_to_dict(
             allowed = allowed | {"route_metadata"}
         values = {k: v for k, v in values.items() if k in allowed}
         values["reasoning_effort_declared"] = False
+        if values.get("strict_reasoning"):
+            # A different destination needs its own verified map or exact preset.
+            values.pop(EFFORT_MAP_FIELD, None)
     return values
 
 
@@ -295,6 +305,8 @@ def _baseline_capabilities_from_config(config: Any) -> dict[str, Any]:
         "input_modalities": list(config.input_modalities or ["text"]),
         "supports_tools": bool(config.supports_tools),
     }
+    if getattr(config, "reasoning_off_mode", "effort_none") != "effort_none":
+        capabilities["reasoning_off_mode"] = config.reasoning_off_mode
     effort_map = getattr(config, EFFORT_MAP_FIELD, None)
     if effort_map:
         capabilities[EFFORT_MAP_FIELD] = dict(effort_map)
@@ -492,6 +504,12 @@ def validate_route_for_strategy(
             )
         validate_model_type_for_strategy(adapter_model_type, strategy)
     admission = getattr(config, "admission", None)
+    # Other strategies can also host extensions without the gateway's ModelConfig.
+    if admission == "nimbus" or isinstance(config, ModelConfig):
+        try:
+            validate_off_mode(getattr(config, "reasoning_off_mode", "effort_none"), admission)
+        except ValueError as exc:
+            raise RoutingValidationError(str(exc)) from exc
     validate_route_type_for_strategy(
         adapter_route_type(adapter),
         strategy,
@@ -1286,6 +1304,7 @@ def compile_endpoint(
 
     same_prov = False
     same_endpoint = False
+    same_catalog_identity = False
     cfg: dict[str, Any] = {}
     if template_config is not None:
         tpl_meta = getattr(template_config, "route_metadata", None) or {}
@@ -1409,6 +1428,7 @@ def compile_endpoint(
                     {
                         **_baseline_capabilities_from_config(template_config),
                         EFFORT_MAP_FIELD: None,
+                        "reasoning_off_mode": None,
                     },
                     declared=False,
                 )
@@ -1420,8 +1440,17 @@ def compile_endpoint(
             base_declared = bool(
                 tpl_meta_caps.get("capability_baseline_token_limits_declared", False)
             )
+            cfg["reasoning_off_mode"] = true_baseline.get("reasoning_off_mode", "effort_none")
             cfg.update(_capability_config_fields(true_baseline, declared=base_declared))
             cfg[EFFORT_MAP_FIELD] = dict(true_baseline.get(EFFORT_MAP_FIELD) or {})
+    if (
+        cfg.get("strict_reasoning")
+        and spec.origin == "catalog_override"
+        and not same_catalog_identity
+        and spec.capabilities is None
+    ):
+        cfg.pop(EFFORT_MAP_FIELD, None)
+        cfg.pop("reasoning_off_mode", None)
     baseline_effort = cfg.get(EFFORT_MAP_FIELD)
     if spec.capability_override is not None:
         baseline_caps: dict[str, Any] = {
@@ -1430,6 +1459,8 @@ def compile_endpoint(
             "input_modalities": list(cfg.get("input_modalities") or ["text"]),
             "supports_tools": bool(cfg.get("supports_tools", True)),
         }
+        if cfg.get("reasoning_off_mode", "effort_none") != "effort_none":
+            baseline_caps["reasoning_off_mode"] = cfg["reasoning_off_mode"]
         if baseline_effort:
             baseline_caps[EFFORT_MAP_FIELD] = dict(baseline_effort)
         route_metadata["capability_baseline"] = baseline_caps

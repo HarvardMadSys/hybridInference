@@ -199,6 +199,20 @@ class AppServices:
             )
         if isinstance(self.router, FixedRouter):
             self.router.dispatch_gate = self.live_routing_table.security_gate
+        if self.routewise_settings_resolver is not None and hasattr(
+            self.routewise_settings_resolver, "attach_live_table"
+        ):
+            existing_table = getattr(self.routewise_settings_resolver, "_live_table", None)
+            if existing_table is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    self.live_routing_table,
+                    app_services=self,
+                )
+            elif getattr(self.routewise_settings_resolver, "_app_services", None) is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    existing_table,
+                    app_services=self,
+                )
 
     @property
     def security_gate(self) -> RoutingSecurityGate:
@@ -228,6 +242,10 @@ async def get_embedding_adapters(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     """Dependency to obtain the embedding adapters dict."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    if resolve_active_live_routing_table(services, getattr(services, "router", None)) is not None:
+        return {}
     return services.embedding_adapters or {}
 
 
@@ -353,7 +371,7 @@ async def get_pricing_lookup(
         return services.pricing_lookup
     from serving.servers.routers.completions_cost import PricingLookup as _PL
 
-    return _PL(router=services.router)
+    return _PL(router=services.router, live_table=getattr(services, "live_routing_table", None))
 
 
 async def get_cost_tracker(
@@ -373,7 +391,9 @@ async def get_cost_tracker(
         PricingLookup as _PL,
     )
 
-    pricing = services.pricing_lookup or _PL(router=services.router)
+    pricing = services.pricing_lookup or _PL(
+        router=services.router, live_table=getattr(services, "live_routing_table", None)
+    )
     return _CT(op_store=services.operational_store, pricing=pricing)
 
 
@@ -459,6 +479,21 @@ async def get_current_user(
             (:func:`refuse_suspended_organization`).
     """
     return await _session_account(authorization, op_store, check_organization=True)
+
+
+async def get_current_user_if_signed_in(
+    authorization: str | None = Header(None),
+    op_store=Depends(get_operational_store),
+) -> dict[str, Any] | None:
+    """The signed-in account, or None for a request with no ``Authorization`` header.
+
+    For a route that also serves callers without an account. A header that is
+    sent must still pass :func:`get_current_user`: an expired token is a 401 the
+    console answers by refreshing it, never a silent drop to the anonymous case.
+    """
+    if authorization is None:
+        return None
+    return await get_current_user(authorization, op_store)
 
 
 async def get_current_user_to_sign_out(

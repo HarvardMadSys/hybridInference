@@ -150,7 +150,7 @@ health verdict degraded.
 |---|---|---|
 | `weight_override` | a `provider_weight_overrides` row for that (model, endpoint) | admin console → routing weights |
 | `provider_disabled` | a `disabled_providers` row for that provider label | admin console → providers |
-| `route_disabled` | a `provider_route_states` row that disables or removes the route | admin console → routing (enable or restore the route) |
+| `route_disabled` | a `provider_route_states` row that disables or removes the route | Enable a disabled route in Admin → Routing. For a removed catalog route, use the [provider-route-removals API](#api-endpoints). |
 | `routing_yaml` | the local/remote split `RoutingManager` applies once at boot, only without a database | the overlay's `ROUTING_POLICY` |
 | `configured_zero` | `weight: 0` in the model registry | the overlay's `MODEL_CATALOG` |
 
@@ -195,12 +195,12 @@ address there's no pin.
 
 The gateway caps open requests per provider label and API key and queues the
 rest, trying another key with room first. The cap starts at
-`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429`, and rises by one
-every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first
-success a minute after it last changed. That minute doubles, up to 32, each
-time a rise draws a `429`. A request queued past
-`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` fails over without counting against
-the breaker.
+`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429` (or per `403` that
+names a concurrency limit), and rises by one every
+`UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first success
+a minute after it last changed. That minute doubles, up to 32, each time a rise
+draws a `429`. A request queued past `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`
+fails over without counting against the breaker.
 
 Self-hosted engines schedule their own work and bypass the cap. Mark each
 route with `deployment_type` in `route:` or the Admin Routing tab. It affects
@@ -557,7 +557,7 @@ Example, distribution and pinned-image deployments manage this service separatel
 
 To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine.
 
-With Docker Compose, recreate existing backend containers during the upgrade
+With Docker Compose, recreate existing gateway containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
 manager from the repository root.
@@ -601,7 +601,7 @@ sudo systemctl enable --now hybrid_inference_nimbus_manager.service
    estimates in milliseconds, the fixed delay and the delay per input token.
    The example values are placeholders. Set a maximum cloud input length if
    needed, then save the routing policy. Workers pick up the change without
-   a backend restart.
+   a gateway restart.
 
 For a managed process, use a Hugging Face model ID in the profile's `name`.
 Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events
@@ -781,7 +781,12 @@ effort. Messages requests with explicit reasoning controls also skip the
 small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking
 alongside `output_config.effort`, which Claude Code sends, is no conflict in
 Messages: a native Anthropic endpoint gets both as sent, and for any other
-endpoint the request counts as thinking off and its effort is left out.
+endpoint the request counts as thinking off and its effort is left out. When a
+candidate model enables `strict_reasoning` (see
+[Strict reasoning selection](adding-models.md#strict-reasoning-selection)),
+Auto rechecks the chosen level after leasing the candidate's published bundle
+and skips candidates that cannot satisfy both the requested level and the
+request's other constraints.
 
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations

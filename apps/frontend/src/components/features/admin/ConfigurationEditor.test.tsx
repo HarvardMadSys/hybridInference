@@ -1680,9 +1680,9 @@ describe('restart', () => {
     vi.mocked(waitForBackendRestart).mockResolvedValueOnce('timeout');
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart backend' }),
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart gateway' }),
     );
 
     expect(await screen.findByText(/has not come back after two minutes/)).toBeInTheDocument();
@@ -1697,9 +1697,9 @@ describe('restart', () => {
     });
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart backend' }),
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart gateway' }),
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Keep waiting' }));
 
@@ -1717,9 +1717,9 @@ describe('restart', () => {
     );
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     const dialog = screen.getByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart gateway' }));
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'Restart is not supported here',
@@ -1730,8 +1730,8 @@ describe('restart', () => {
   it('gives the manual command when the backend cannot restart itself', async () => {
     await renderTab(makeConfig({ restart_supported: false }));
 
-    expect(screen.queryByRole('button', { name: 'Restart backend' })).not.toBeInTheDocument();
-    expect(screen.getByText('docker restart hybridinference-backend')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart gateway' })).not.toBeInTheDocument();
+    expect(screen.getByText('docker restart hybridinference-gateway')).toBeInTheDocument();
   });
 });
 
@@ -2248,7 +2248,7 @@ describe('when a saved change applies', () => {
     expect(alerts.queryByText('Restart required')).toBeNull();
     expect(alerts.queryByText('Pending restart')).toBeNull();
     expect(alerts.getByText(/without a restart/)).toBeInTheDocument();
-    expect(alerts.queryByText('Changes apply after saving and restarting the backend.')).toBeNull();
+    expect(alerts.queryByText('Changes apply after saving and restarting the gateway.')).toBeNull();
 
     fireEvent.change(alerts.getByLabelText('FAILED_REQUEST_ALERT_THRESHOLD'), {
       target: { value: '50' },

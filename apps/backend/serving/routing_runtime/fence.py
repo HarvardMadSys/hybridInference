@@ -317,6 +317,33 @@ class RoutingSecurityGate:
                 return self._alias_to_canonical.get(cfg_id, cfg_id)
         return model_id
 
+    def _can_register_alias_locked(self, canonical_model_id: str, alias: str) -> bool:
+        if not alias or alias == canonical_model_id:
+            return False
+        if alias in self._published_policies or alias in self._transient_policies:
+            return False
+        existing_owner = self._alias_to_canonical.get(alias)
+        if existing_owner is not None and existing_owner != canonical_model_id:
+            owner_policy = self._published_policies.get(existing_owner)
+            if owner_policy is not None and owner_policy.retired:
+                return False
+        return True
+
+    def alias_owner(self, alias: str) -> str | None:
+        """Return the canonical model currently owning *alias* in this gate, if any."""
+        with self._lock:
+            return self._alias_to_canonical.get(alias)
+
+    def can_register_alias(self, canonical_model_id: str, alias: str) -> bool:
+        """Return whether *alias* may be bound to *canonical_model_id* without clobbering."""
+        with self._lock:
+            return self._can_register_alias_locked(canonical_model_id, alias)
+
+    def replace_aliases(self, canonical_model_id: str, aliases: Sequence[str]) -> None:
+        """Replace *canonical_model_id*'s owned aliases while protecting canonical/retired ids."""
+        with self._lock:
+            self._replace_aliases_locked(canonical_model_id, aliases)
+
     def _replace_aliases_locked(self, canonical_model_id: str, aliases: Sequence[str]) -> None:
         self._alias_to_canonical.pop(canonical_model_id, None)
         for owner, owner_aliases in self._aliases_by_canonical.items():
@@ -328,7 +355,12 @@ class RoutingSecurityGate:
                 self._alias_to_canonical.pop(old_alias, None)
         new_set: set[str] = set()
         for alias in aliases:
-            if alias and alias != canonical_model_id:
+            if self._can_register_alias_locked(canonical_model_id, alias):
+                prev_owner = self._alias_to_canonical.get(alias)
+                if prev_owner is not None and prev_owner != canonical_model_id:
+                    prev_set = self._aliases_by_canonical.get(prev_owner)
+                    if prev_set is not None:
+                        prev_set.discard(alias)
                 self._alias_to_canonical[alias] = canonical_model_id
                 new_set.add(alias)
         if new_set:
@@ -366,7 +398,12 @@ class RoutingSecurityGate:
             self._alias_to_canonical.pop(canonical_model_id, None)
             owned = self._aliases_by_canonical.setdefault(canonical_model_id, set())
             for alias in aliases:
-                if alias and alias != canonical_model_id:
+                if self._can_register_alias_locked(canonical_model_id, alias):
+                    prev_owner = self._alias_to_canonical.get(alias)
+                    if prev_owner is not None and prev_owner != canonical_model_id:
+                        prev_set = self._aliases_by_canonical.get(prev_owner)
+                        if prev_set is not None:
+                            prev_set.discard(alias)
                     self._alias_to_canonical[alias] = canonical_model_id
                     owned.add(alias)
 
@@ -435,12 +472,29 @@ class RoutingSecurityGate:
             canonical = self._resolve_canonical_locked(model_id)
             owned = self._aliases_by_canonical.setdefault(canonical, set())
             for alias in aliases:
+                current_owner = self._alias_to_canonical.get(alias)
+                owner_policy = (
+                    self._published_policies.get(current_owner)
+                    if current_owner is not None
+                    else None
+                )
+                if (
+                    current_owner is not None
+                    and current_owner != canonical
+                    and not (owner_policy is not None and owner_policy.retired)
+                ):
+                    owned.discard(alias)
+                    continue
                 if (
                     alias
                     and alias != canonical
                     and alias not in self._published_policies
                     and alias not in self._transient_policies
                 ):
+                    if current_owner is not None and current_owner != canonical:
+                        prev_set = self._aliases_by_canonical.get(current_owner)
+                        if prev_set is not None:
+                            prev_set.discard(alias)
                     self._alias_to_canonical[alias] = canonical
                     owned.add(alias)
             prior = self._published_policies.get(canonical)
@@ -469,6 +523,65 @@ class RoutingSecurityGate:
             canonical = self._resolve_canonical_locked(model_id)
             policy = self._published_policies.get(canonical)
             return bool(policy is not None and policy.retired)
+
+    def is_canonical_model_retired(self, canonical_model_id: str) -> bool:
+        """Return True only when *canonical_model_id* itself is tombstoned as retired."""
+        with self._lock:
+            policy = self._published_policies.get(canonical_model_id)
+            return bool(policy is not None and policy.retired)
+
+    def clear_retirement_on_publish(
+        self,
+        model_id: str,
+        *,
+        stamp: SnapshotStamp | None = None,
+        aliases: Sequence[str] = (),
+        required_role: str = "free",
+        allowed_route_ids: frozenset[str] | None = None,
+        disabled_route_ids: frozenset[str] = frozenset(),
+    ) -> None:
+        """Clear a retired tombstone for *model_id* when *model_id* itself publishes again."""
+        with self._lock:
+            prior = self._published_policies.get(model_id)
+            if prior is None or not prior.retired:
+                return
+            if (
+                prior.epoch is not None
+                and stamp is not None
+                and stamp.epoch != "boot"
+                and stamp.epoch == prior.epoch
+                and stamp.model_revision < prior.model_revision
+            ):
+                return
+            has_versioned_stamp = stamp is not None and stamp.epoch != "boot"
+            self._published_policies[model_id] = replace(
+                prior,
+                epoch=stamp.epoch if has_versioned_stamp else prior.epoch,
+                model_revision=stamp.model_revision
+                if has_versioned_stamp
+                else prior.model_revision,
+                required_role=required_role,
+                allowed_route_ids=allowed_route_ids,
+                disabled_route_ids=(
+                    disabled_route_ids
+                    if allowed_route_ids is not None
+                    else prior.disabled_route_ids
+                ),
+                retired=False,
+            )
+            transient = self._transient_policies.get(model_id)
+            if (
+                transient is not None
+                and transient.retired
+                and (
+                    transient.epoch is None
+                    or stamp is None
+                    or stamp.epoch != transient.epoch
+                    or stamp.model_revision >= transient.model_revision
+                )
+            ):
+                self._transient_policies[model_id] = replace(transient, retired=False)
+            self._replace_aliases_locked(model_id, aliases)
 
     def observe_disabled_providers(
         self,

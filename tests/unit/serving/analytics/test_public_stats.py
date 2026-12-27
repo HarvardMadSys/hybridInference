@@ -10,6 +10,13 @@ import pytest
 
 from serving.analytics import public_stats as ps
 from serving.analytics.public_stats import ClientRow
+from tests.fixtures.site_reports import ExampleStats, install_stats
+
+
+@pytest.fixture(autouse=True)
+def _site(monkeypatch):
+    install_stats(monkeypatch)
+
 
 START = datetime(2026, 7, 31, 7, 33, tzinfo=UTC)  # a Friday
 END = datetime(2026, 8, 12, 14, 0, tzinfo=UTC)  # a Wednesday
@@ -495,7 +502,7 @@ async def test_compute_snapshot_reads_from_the_first_log_to_the_hour():
     sample_calls = [c for c in conn.fetch.await_args_list if "jsonb_array_elements" in c.args[0]]
     assert len(sample_calls) == 3  # one per week in the window
     assert "pg_input_is_valid" in sample_calls[0].args[0]
-    assert sample_calls[0].args[3] == ps.LANGUAGE_SAMPLE_PER_ACCOUNT
+    assert sample_calls[0].args[3] == ps.stats_policy().language_sample_per_account
     # Without the catalog there is no per-model section.
     assert payload["models"] is None
 
@@ -1154,3 +1161,32 @@ def test_a_country_under_two_continents_is_one_row_of_a_known_one():
     rows, _, write = ps.merge_country_checkpoint(live, [], covered_from=W2, end=END)
     assert rows == [_country(W2, "TUR", "EU", 16)]
     assert write == ((W2, "TUR", "EU", 16),)
+
+
+async def test_disabled_collection_never_opens_a_connection_or_reads_logs(monkeypatch):
+    import asyncpg
+
+    install_stats(monkeypatch, None)
+    conn = _fake_conn()
+    with pytest.raises(RuntimeError, match="No public statistics policy"):
+        await ps.compute_snapshot(conn)
+    conn.fetchval.assert_not_awaited()
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    assert await ps._main(MagicMock()) == 2
+    connect.assert_not_awaited()
+
+
+async def test_no_sampling_reads_neither_text_nor_retained_languages(monkeypatch):
+    install_stats(monkeypatch, ExampleStats(language_sample_per_account=0))
+    conn = _fake_conn(sample_texts=["not to be read"])
+    writes = []
+    data = await ps.compute_snapshot(conn, now=END, retention_out=writes)
+    assert data["languages"] is None
+    assert data["all_time"]["languages"] is None
+    assert data["window"]["end"] == END.isoformat()
+    for call in conn.fetch.await_args_list:
+        assert "jsonb_array_elements" not in call.args[0]
+        assert "api_log_retained_language" not in call.args[0]
+    assert writes[0].language_weeks == writes[0].language_unsampled_weeks == ()
+    assert writes[0].client_weeks

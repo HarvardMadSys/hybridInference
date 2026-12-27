@@ -99,16 +99,9 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "security_relevant": True,
         "default": False,
         "description": (
-            "Ask users to consent to research use of their requests. On: sign-up "
-            "shows the research version of the Terms of Service with four "
-            "confirmations (age, terms, research participation, research data "
-            "sharing) and is refused without research consent; an account that has "
-            "not consented (signed up while this was off, or through single sign-on "
-            "or first-run setup) is asked at its next console sign-in, before any "
-            "page but Admin, and signed out if it declines; the dashboard says "
-            "de-identified data may be published. Off: neutral terms and two "
-            "confirmations (age, terms). API keys work either way, and a research "
-            "export takes only requests sent after their account consented."
+            "Require the consent policy registered by a deployment extension. "
+            "Without a policy, enabling this blocks new registrations. Turning it "
+            "off stops collection and preserves previous consent timestamps."
         ),
     },
     "log_full_payload": {

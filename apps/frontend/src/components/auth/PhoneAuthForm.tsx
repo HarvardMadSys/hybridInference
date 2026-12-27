@@ -37,7 +37,7 @@ type Props =
   | {
       purpose: 'signup';
       onSuccess: (result: SignupResponse) => void;
-      /** The consent step's research confirmations were given (`givesResearchConsent`). */
+      /** The consent step's research confirmations were given (`acceptsDeploymentTerms`). */
       researchConsent?: boolean;
     }
   | { purpose: 'login'; onLogin: (phone: string, code: string) => Promise<void> }

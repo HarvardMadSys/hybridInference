@@ -25,7 +25,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from routing.prefill_load import PrefillLoadTracker
+from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter, _Affinity, _DispatchReport
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.dispatch_watch import report_first_token, report_queued, report_sent
 from serving.adapters.upstream_limiter import (
@@ -116,12 +118,13 @@ def _pin(router: FixedRouter, caller: str, endpoint_id: str) -> None:
 async def _call(router: FixedRouter, caller: str, prompt: str, *, stream: bool) -> str:
     """Send one request as ``caller`` and return the endpoint that served it."""
     messages = [{"role": "user", "content": prompt}]
+    options = RoutingRequestOptions(affinity_key=caller)
     with req_ctx.push(affinity_key=caller):
         if not stream:
-            response = await router.chat_completion(MODEL, messages)
+            response = await router.chat_completion(MODEL, messages, routing_options=options)
             return response["_routing"]["endpoint_id"]
         served = None
-        async for chunk in router.stream_chat_completion(MODEL, messages):
+        async for chunk in router.stream_chat_completion(MODEL, messages, routing_options=options):
             if not isinstance(chunk, dict):
                 continue
             routing = chunk.get("_routing")
@@ -248,7 +251,7 @@ def test_the_dispatch_report_follows_the_request_and_feeds_the_watch():
     report = _DispatchReport(tracker, watch)
     report.attach(tracker.acquire("e", 1000, dispatched=False))
 
-    with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_WATCH: report}):
+    with attempt_context.push_attempt_state(dispatch_watch=report):
         report_queued()  # a media fetch
         assert (tracker.dispatched_backlog("e"), report.sent) == (0, False)
         report_sent()

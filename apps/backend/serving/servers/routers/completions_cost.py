@@ -42,16 +42,18 @@ class PricingLookup:
     installed.
     """
 
-    def __init__(self, *, router: Any) -> None:
-        """Construct with the active route executor.
+    def __init__(self, *, router: Any, live_table: Any | None = None) -> None:
+        """Construct with the active route executor and optional ``LiveRoutingTable``.
 
         Args:
             router: The :class:`routing.routers.FixedRouter` whose
-                ``.routes`` mapping holds the registered adapters. The
-                lookup walks ``router.routes[model].adapters`` to find the
-                config that matches the routing target.
+                ``.routes`` mapping holds the registered adapters in standalone
+                mode.
+            live_table: Active :class:`LiveRoutingTable` when serving from
+                published bundles; preferred over ``router.routes``.
         """
         self._router = router
+        self._live_table = live_table
         # Each value is (the config it was read from, the pricing).
         self._dict_cache: dict[tuple[str, str | None], tuple[Any, dict[str, str] | None]] = {}
         self._typed_cache: dict[tuple[str, str | None], tuple[Any, Pricing | None]] = {}
@@ -74,18 +76,20 @@ class PricingLookup:
             return _pricing_from_dict(embedded)
 
         key = self._cache_key(routing)
-        config = self._lookup_config(routing)
-        if key is None or config is None:
+        if key is None:
+            return None
+        config, token = self._lookup_config_and_token(routing)
+        if config is None:
             return None
         scheduled = has_scheduled_pricing(config)
         cached = self._typed_cache.get(key)
-        if not scheduled and cached is not None and cached[0] is config:
+        if not scheduled and cached is not None and self._token_matches(cached[0], token):
             return cached[1]
 
-        raw = self._lookup_raw_dict(routing)
+        raw = self._lookup_raw_dict_for(key, config, token, scheduled=scheduled)
         typed = _pricing_from_dict(raw) if raw is not None else None
         if not scheduled:
-            self._typed_cache[key] = (config, typed)
+            self._typed_cache[key] = (token, typed)
         return typed
 
     def raw_dict_for_routing(self, routing: RoutingInfo) -> dict[str, str] | None:
@@ -121,47 +125,121 @@ class PricingLookup:
             return ("pb", f"{routing.provider}|{routing.base_url or ''}")
         return None
 
+    @staticmethod
+    def _token_matches(cached_token: Any, current_token: Any) -> bool:
+        """Compare cache tokens by generation-aware identity."""
+        if isinstance(cached_token, tuple) and isinstance(current_token, tuple):
+            return cached_token[0] is current_token[0] and cached_token[1:] == current_token[1:]
+        return cached_token is current_token
+
+    def _lookup_raw_dict_for(
+        self,
+        key: tuple[str, str | None],
+        config: Any,
+        token: Any,
+        *,
+        scheduled: bool,
+    ) -> dict[str, str] | None:
+        """Resolve and cache static adapter pricing for an already-located *config*."""
+        cached = self._dict_cache.get(key)
+        if not scheduled and cached is not None and self._token_matches(cached[0], token):
+            return cached[1]
+
+        raw = effective_pricing(config)
+        if not scheduled:
+            self._dict_cache[key] = (token, raw)
+        return raw
+
     def _lookup_raw_dict(self, routing: RoutingInfo) -> dict[str, str] | None:
         """Resolve the registered adapter dict, with caching."""
         key = self._cache_key(routing)
         if key is None:
             return None
-        config = self._lookup_config(routing)
+        config, token = self._lookup_config_and_token(routing)
         if config is None:
             return None
-        scheduled = has_scheduled_pricing(config)
-        cached = self._dict_cache.get(key)
-        if not scheduled and cached is not None and cached[0] is config:
-            return cached[1]
+        return self._lookup_raw_dict_for(
+            key, config, token, scheduled=has_scheduled_pricing(config)
+        )
 
-        raw = effective_pricing(config)
-        if not scheduled:
-            self._dict_cache[key] = (config, raw)
-        return raw
+    def _live_bundle_for(self, model_or_alias: str) -> tuple[Any | None, int | None]:
+        live_table = self._live_table
+        if live_table is None or not (
+            live_table.has_published_history or live_table.has_any_bundle()
+        ):
+            return None, None
+        if live_table.is_model_retired(model_or_alias):
+            return None, None
+        bundle = live_table.resolve(model_or_alias)
+        if (
+            bundle is None
+            or live_table.is_model_retired(bundle.model_id)
+            or not getattr(bundle.route, "published", True)
+        ):
+            return None, None
+        return bundle, live_table.model_generation(bundle.model_id)
 
-    def _lookup_config(self, routing: RoutingInfo) -> Any | None:
+    def _lookup_config_and_token(self, routing: RoutingInfo) -> tuple[Any | None, Any | None]:
         if self._cache_key(routing) is None:
-            return None
-        return self._walk_routes_for_pricing_config(routing)
+            return None, None
+        config = self._walk_routes_for_pricing_config(routing)
+        if config is None:
+            return None, None
+        bundle, generation = self._live_bundle_for(routing.model)
+        if bundle is not None and generation is not None:
+            return config, (config, bundle.model_id, generation)
+        return config, config
 
     def _walk_routes_for_pricing_config(self, routing: RoutingInfo) -> Any | None:
-        """Walk ``router.routes[model].adapters`` to find a matching config.
+        """Walk published endpoints (or ``router.routes`` in standalone mode) for a matching config.
 
         Mirrors the prior ``get_pricing_for_provider`` heuristic from
         completions.py: match by provider, optionally narrow by base_url,
         and (now) prefer an adapter whose ``endpoint_id`` matches when set.
         """
-        if not self._router or routing.model not in getattr(self._router, "routes", {}):
-            return None
-        route_config = self._router.routes[routing.model]
+        configs: list[Any]
+        live_table = self._live_table
+        if live_table is not None and (
+            live_table.has_published_history or live_table.has_any_bundle()
+        ):
+            bundle, _generation = self._live_bundle_for(routing.model)
+            if bundle is None:
+                return None
+            # Prefer active route adapters, then fall back to any published endpoint metadata.
+            seen_ids: set[str | int] = set()
+            configs = []
+            for adapter, _weight in bundle.route.adapters:
+                cfg = getattr(adapter, "config", None)
+                if cfg is None:
+                    continue
+                marker = getattr(cfg, "endpoint_id", None) or id(cfg)
+                if marker in seen_ids:
+                    continue
+                seen_ids.add(marker)
+                configs.append(cfg)
+            for ep in bundle.endpoints:
+                cfg = getattr(ep.adapter, "config", None)
+                if cfg is None:
+                    continue
+                marker = ep.spec.endpoint_id or id(cfg)
+                if marker in seen_ids:
+                    continue
+                seen_ids.add(marker)
+                configs.append(cfg)
+        else:
+            if not self._router or routing.model not in getattr(self._router, "routes", {}):
+                return None
+            route_config = self._router.routes[routing.model]
+            configs = [
+                config
+                for adapter, _ in route_config.adapters
+                if (config := getattr(adapter, "config", None)) is not None
+            ]
 
         # Phase 1: prefer endpoint_id match when present (adapters set this
         # explicitly to disambiguate same-provider, multi-key configs).
         if routing.endpoint_id:
-            for adapter, _ in route_config.adapters:
-                config = getattr(adapter, "config", None)
-                if config is None:
-                    continue
+            for config in configs:
                 if getattr(config, "endpoint_id", None) == routing.endpoint_id:
                     pricing = getattr(config, "pricing", None)
                     if has_scheduled_pricing(config) or (isinstance(pricing, dict) and pricing):
@@ -173,10 +251,7 @@ class PricingLookup:
         base_url = routing.base_url
         if not provider:
             return None
-        for adapter, _ in route_config.adapters:
-            config = getattr(adapter, "config", None)
-            if config is None:
-                continue
+        for config in configs:
             if getattr(config, "provider", None) != provider:
                 continue
             if base_url and getattr(config, "base_url", None) and config.base_url != base_url:

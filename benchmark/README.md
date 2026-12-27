@@ -1,5 +1,7 @@
 # Gateway benchmarks
 
+For the separate console benchmark, see [Frontend benchmarks](frontend/README.md).
+
 Run these commands from the repository root on Linux with uv, Go (or a verified
 prebuilt Go engine binary) and Docker available. Each benchmark starts a local
 gateway worker and a local mock upstream. The Go load generator, mock, gateway
@@ -25,6 +27,10 @@ make bench ARGS="--suite smoke --output $out"
 # Single-worker throughput smoke with private PostgreSQL 15 and unified report bundle
 out=$(mktemp -d)/throughput-smoke
 make bench ARGS="--suite throughput-smoke --output $out"
+
+# Two-worker mixed (long streams + short open-loop) smoke with same-config single-side controls
+out=$(mktemp -d)/mixed-smoke
+make bench ARGS="--suite mixed-smoke --output $out"
 
 # Compare two versioned report directories (rejects mismatched configs by default)
 uv run python -m benchmark.compare "$out_base" "$out_candidate"
@@ -65,14 +71,162 @@ Each run directory contains:
   calibration summary, and copyable sanitized reproduction command.
 - `trial.json` (plus `trials/<trial_id>/trial.json`) — delivery metrics,
   per-worker stats, warmup idle RSS, steady-state RSS, incremental memory per
-  active stream (`null` when sampling conditions are insufficient), and layered
-  verdict (`valid`, `delivery_pass`, `accounted`, `target_pass`).
-- `timeline.ndjson` — timestamped RSS and probe samples.
+  active stream (`null` when sampling conditions are insufficient), separate
+  measurement/network-drain/backend-drain timings, per-request reconciliation
+  audit, streaming disconnect check (`passed` / `failed` / `skipped` /
+  `not_applicable`), and layered verdict (`valid`, `delivery_pass`, `accounted`,
+  `legacy_pass`, `target_pass`).
+- `timeline.ndjson` — timestamped RSS, load, and probe samples.
 - `histograms.json` — histogram bucket specification and summaries.
-- `summary.md` — human-readable summary table linked to each trial.
+- `summary.md` — human-readable summary table, reconciliation audit totals,
+  disconnect-check status, and failure reasons linked to each trial.
 
-`accounted` is `true` only when full reconciliation passes; unverified runs
-(including streaming runs without per-request reconciliation and throughput `no-log` mode) record `null`.
+### Request tracing, Mock attempts, pricing, and reconciliation
+
+Both streaming (`load`) and throughput (`requests` — short JSON and short
+streaming) emit a short, unique ASCII `bench_id` in the synthetic message tag,
+`X-Request-ID`, and `User-Agent`. The Go mock records every upstream arrival as
+an independent attempt event `(bench_id, endpoint_alias, attempt_seq)` readable
+non-destructively via `GET /__mock__/events?after=<cursor>` (while preserving
+`/__mock__/timings`, `/__mock__/drain`, and `/__mock__/stats` for compatibility).
+Single-attempt `Added TTFT` pairs client and mock timings per request, flags
+negative deltas and missing pairs instead of clamping silently, and excludes
+multi-attempt retries from single-attempt latency distributions.
+
+The standard synthetic fixture uses `prompt_tokens=16`,
+`completion_tokens=max(1, frames)` (1 for JSON, `N` for `N`-frame streams),
+`price_per_million="1"` ($1 / 1M prompt and completion tokens), and
+`include_usage_in_stream=true`, so a complete 400-frame stream costs
+416 micro-USD and a short JSON request costs 17 micro-USD. Per-request
+reconciliation (`benchmark/common/reconcile.py`) audits every logical request
+from ramp/warm through drain across `api_logs`, in-process charges,
+period-bucketed `user_daily_cost` / `api_key_daily_cost` / `spend_counters`
+deltas, `spend_reservations`, ledger confirmation, and mock active streams.
+
+`accounted` is `true` only when all required evidence is present and zero
+discrepancies exist; missing evidence or `no-log` mode records `null` (never
+`true`), while concrete discrepancies record `false`. `legacy_pass` preserves
+the historical 95%/98% slot-tolerance check alongside the strict `#2118`
+`target_pass` gate (`>=1,000` average active streams, `>=40,000` frames/s,
+`<50 ms` added TTFT P99, strictly `<0.1%` error rate, `>=3,600 s` measured
+duration, and `accounted=true` for streaming; `>=1,000` complete RPS with
+`accounted=true` and zero reservations for short requests).
+
+### Multi-worker `ports` topology and shared-state contention checks
+
+Run multiple independent single-worker gateway processes on distinct loopback
+ports (`--topology ports`) sharing one isolated PostgreSQL database and one
+loopback Go mock upstream:
+
+```sh
+# Multi-worker streaming (2 real gateway PIDs on independent ports, shared accounting)
+out=$(mktemp -d)/mw-stream
+make bench ARGS="--scenario streaming --workers 2 --topology ports --accounting shared --concurrencies 8 --frames 100 --frame-interval-ms 20 --ramp-sec 1 --duration-sec 6 --cpu-plan $CPU_PLAN --output $out"
+
+# Multi-worker throughput sweep (W=1,2 on independent ports with scaling comparison)
+out=$(mktemp -d)/mw-tp
+make bench ARGS="--scenario throughput --workers 1,2 --topology ports --accounting shared --rates 20 --frames 0 --warm-sec 1 --duration-sec 3 --direct-rate 50 --direct-seconds 2 --cpu-plan $CPU_PLAN --output $out"
+
+# Multi-worker shared-state contention, cross-PID overlap, and disconnect slot-release checks
+uv run python -m benchmark.common.contention --workers 2 --accounting shared --output "$out/contention.json"
+```
+
+- For a worker sweep, `--contention-checks` applies only to the largest worker
+  count, independent of order. Only that run's reproduction command includes it.
+  With the light probe, dispatch counts remain available, but per-worker
+  execution counts are unknown.
+- Scaling comparisons require bounded queue evidence during the measurement
+  window. A missing or failing `steady_queue_pass` or a failed disconnect check
+  limits the comparison to fixed workloads.
+- **Per-worker identity & control plane**: Every worker process carries a unique
+  `worker_id`, real OS `pid`, `generation`, `config_version`, and live
+  `accounting_mode` reported by `/__bench__/telemetry`, `/__bench__/begin`,
+  `/__bench__/progress`, and `/__bench__/samples`. Missing worker snapshots,
+  duplicate PIDs, generation mismatches, or accounting-mode mismatches invalidate
+  the trial (`valid=false`).
+- **Deterministic anti-aliased distribution**: The Go engine preserves exact
+  single-worker account sequencing (`seq % K` for open-loop requests and
+  `slotID % K` for closed-loop long streams) on every finite window while
+  rotating target worker ports with a coprime cycle stride so workers stay
+  balanced and accounts are not pinned to a single PID when `gcd(W, K) > 1`.
+- **Exact aggregation**: White-box latencies (`event_loop_lag_ms`,
+  `request_pool_timings`) are merged from raw `piecewise-v1` bucket histograms
+  before computing percentiles (never averaged P99s). Cluster queue depth and
+  RSS peaks are computed after aligning per-worker samples on one shared clock
+  (RSS totals explicitly note that summed process RSS may double-count shared
+  pages). Shared PostgreSQL counters and deltas are read once per trial, never
+  multiplied by `W`.
+- **Shared-state scopes**: Under `shared` accounting, user daily quotas, project
+  daily budgets, and key daily budgets enforce global reservation caps across
+  distinct PIDs (verified with Mock barrier/hold overlap intervals across
+  `>= 2` PIDs). User and project concurrency limits (`UserConcurrencyLimiter`)
+  are per-process in-memory counters and are explicitly reported with
+  `enforcement_scope="process_local"` rather than claimed as global caps.
+  Mid-stream disconnect checks verify that the same account can re-acquire a
+  slot on the exact same worker PID after cancellation.
+
+### Mixed workload (`--scenario mixed` / `--suite mixed-smoke`)
+
+Run long-running closed-loop SSE streams and open-loop short requests under a
+single Go coordinator (`gateway_bench_engine mixed`), one monotonic clock
+`[T0, T1)`, independent HTTP connection pools, independent account slices, and
+independent Mock response plans (`[plan:long][ttft_ms:...]` vs
+`[plan:short][ttft_ms:...]`):
+
+```sh
+# Dry-run plan for mixed-smoke (W=2 ports, shared accounting, auto single-side controls)
+make bench ARGS="--suite mixed-smoke --plan-only"
+
+# Bidirectional sweep with automatic same-config (C,0) and (0,R) single-side controls
+# (default long stream is 400 frames x 25 ms + 200 ms ~= 10.2 s, so ramp + duration > 10.2 s)
+out=$(mktemp -d)/mixed-sweep
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --streams 4,8 --rates 0,10,25 --sweep-direction bidirectional --long-ttft-ms 200 --short-ttft-ms 10 --ramp-sec 6 --duration-sec 15 --accounting shared --db private-tmpfs --output $out"
+
+# Smooth vs synchronized burst completion comparison (same total workload parameters)
+out=$(mktemp -d)/mixed-burst
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --mixed-mode burst-compare --streams 8 --rates 20 --ramp-sec 6 --duration-sec 15 --output $out"
+
+# Segmented recovery (low -> overload -> recovery reported per stage without diluting peaks)
+out=$(mktemp -d)/mixed-recovery
+make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_PLAN --mixed-mode recovery --streams 4 --ramp-sec 6 --short-stages low:10:6,overload:60:6,recovery:10:6 --output $out"
+```
+
+- **Independent scheduling & response plans**: Long streams and short requests
+  carry disjoint `bench_id` prefixes (`<prefix>-L-...` vs `<prefix>-S-...`),
+  independent connection pools, and explicit per-request Mock plan tags so long
+  TTFT (e.g., 200 ms) and short latency (e.g., 10 ms) coexist on the same Mock
+  and gateway model without cross-contamination. Direct mixed calibration
+  automatically uses a window long enough for replacement long streams to start
+  inside `[T0, T1)` so paired TTFT is actually measured without relaxing gates.
+- **Single coordinator & post-drain catch-up**: Only the coordinator resets Mock
+  once before ramp and reads `/__mock__/events?after=<cursor>` incrementally.
+  After cluster drain, the orchestrator catches up late-arriving Mock events
+  (deduplicating by `seq`) and propagates `dropped_events` high-water marks.
+  Any drain timeout invalidates the trial and stops subsequent trials rather
+  than reusing an undrained cluster.
+- **Account contention modes**: Choose `--account-contention disjoint` (default,
+  distinct users/projects/keys; incompatible with `--single-project`),
+  `same-project` (distinct API keys sharing one project and its owner `user_id`
+  under the current single-owner project schema; requires `--accounts >= 2`),
+  or `same-account` (single shared user/project/key). Seeded DB owners are
+  verified at runtime and recorded in `manifest.json`. Policy rejections
+  (`401`/`429`), resource errors (`503`/5xx/timeouts), and client drops are
+  evaluated separately.
+- **Silence, T1 cutoff & missed-dispatch guards**: Active stream silence is
+  sampled live and intersected with `[T0, T1)` so stalled streams cannot
+  disappear from ITL; short open-loop scheduling stops dispatching at `T1`
+  (flagging `late_cutoff` / `late_writes`), checks `scheduled == expected_scheduled`
+  and `schedule_miss_count == 0`, and rebases `rss` and `probe` timelines onto
+  Go's exact `T0 = 0.0s` anchor.
+- **Reconciliation & Section 6.2 capacity table**: `reconcile_mixed_trial`
+  audits long streams, short requests, and combined DB counter deltas + resource
+  release independently and together (marking non-disjoint per-class charged
+  totals as `null` while reporting the exact combined total). `summary.md`
+  renders the Section 6.2 capacity table with valid same-config, same-repeat
+  degradation deltas (`(mixed - base) / base`, abs-diff only when `base == 0`),
+  per-repeat smooth-vs-burst workload comparability, and sustained per-stage
+  recovery breakdowns. Every active side requires an explicit applicable budget
+  before `target_pass=true`; unbudgeted runs emit `target_pass=null`.
 
 ## Streaming capacity (legacy entrypoint)
 

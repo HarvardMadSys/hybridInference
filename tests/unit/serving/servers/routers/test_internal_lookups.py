@@ -9,6 +9,7 @@ split is for.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import Mock
 
@@ -156,6 +157,19 @@ def test_the_catalog_is_resolved_for_the_named_user_s_role(client: TestClient) -
     body = client.get("/internal/model-catalog?user_id=user_1", headers=AUTH).json()
     assert body["role"] == "pro"
     assert body["models"] == ["glm-5.1", "kimi-k2"]
+
+
+def test_efforts_and_defaults_only_describe_visible_strict_models(client, monkeypatch):
+    for name in ("glm-5.1", "admin-only-model"):
+        monkeypatch.setattr(
+            _FakeRouter.routes[name],
+            "reasoning_policy",
+            SimpleNamespace(supported_efforts=("none", "max"), default_effort="max"),
+            raising=False,
+        )
+    body = client.get("/internal/model-catalog?user_id=user_1", headers=AUTH).json()
+    assert body["reasoning_efforts"] == {"glm-5.1": ["none", "max"]}
+    assert body["default_reasoning_efforts"] == {"glm-5.1": "max"}
 
 
 def test_the_catalog_hides_a_model_the_owner_disabled(client, store, monkeypatch) -> None:
@@ -357,3 +371,47 @@ def test_a_name_that_is_both_a_model_and_an_alias_refuses_the_catalog(
 
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "ambiguous_model_catalog"
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_holds_one_view_while_checking_access(store, monkeypatch):
+    from serving.model_catalog import agent_visible_models
+
+    monkeypatch.setattr(internal_lookups, "agent_visible_models", agent_visible_models)
+
+    def route(level, role):
+        return SimpleNamespace(
+            canonical_model_id="m",
+            adapters=[(SimpleNamespace(config=SimpleNamespace(id="m")), 1)],
+            required_role=role,
+            published=True,
+            reasoning_policy=SimpleNamespace(supported_efforts=(level,), default_effort=level),
+        )
+
+    old, new = route("high", "free"), route("max", "admin")
+    router = SimpleNamespace(routes={"m": old, "old-name": old})
+
+    class PublishDuringVisibility:
+        async def get_effective_required_role(self, model, role):
+            assert model == "m"
+            router.routes.clear()
+            router.routes.update({"m": new, "new-name": new})
+            return role
+
+    async def catalog():
+        return await internal_lookups.model_catalog(
+            user_id="user_1",
+            store=store,
+            router_exec=router,
+            visibility_resolver=PublishDuringVisibility(),
+        )
+
+    first = await catalog()
+    assert first["models"] == ["m"]
+    assert first["aliases"] == {"old-name": "m"}
+    assert first["reasoning_efforts"] == {"m": ["high"]}
+    assert first["default_reasoning_efforts"] == {"m": "high"}
+    second = await catalog()
+    assert second["models"] == []
+    assert second["aliases"] == second["reasoning_efforts"] == {}
+    assert "default_reasoning_efforts" not in second

@@ -82,7 +82,7 @@ The tool issues no DDL and fetches no rate: you pass a positive `--usd-to-curren
 
    The read-only preview shows both policies and, per monetary column, row counts, the USD total and the proposed native total. Reconcile each table separately, since logs and rollups overlap.
 4. Run the same command with `--apply`. In one serializable transaction it fills every native amount, records `accounting:policy` and `accounting:migration` in `site_settings` and writes an audit row to `accounting_currency_migrations`, leaving `*_usd` values alone. Keep the JSON result and check that `applied` and `migration_complete` are true. Rerunning the same policy returns `already_applied`; any other policy or rate is refused.
-5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the backend image:
+5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the gateway image:
 
    ```json
    {"schema_version": 1, "distribution": {"id": "<id>"}, "accounting": {"currency": "CNY"}}

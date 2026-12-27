@@ -348,7 +348,7 @@ export function LiveConfigStatus({
       aria-label="Applied configuration"
       className="my-3 rounded-lg border border-gray-200 bg-gray-50/60 p-3"
     >
-      <h3 className="text-[12px] font-semibold text-gray-900">Applied in each backend process</h3>
+      <h3 className="text-[12px] font-semibold text-gray-900">Applied in each gateway process</h3>
       {error ? (
         <p className="mt-1 text-[12px] text-red-700" role="alert">
           Could not read the status: {error}
@@ -373,7 +373,7 @@ export function LiveConfigStatus({
           {group ? <GroupStatus group={group} status={status} /> : null}
           <p className="text-[11px] text-gray-500">
             {groupName === 'routing.runtime'
-              ? 'Route edits apply across registered backend processes. Model catalog changes marked Restart required still need a backend restart.'
+              ? 'Route edits apply across registered gateway processes. Model catalog changes marked Restart required still need a gateway restart.'
               : 'Applied means the process uses the saved channel and thresholds. Use Send test to check delivery.'}
           </p>
         </div>

@@ -606,7 +606,9 @@ def _lab_router(proxy_base: str) -> FixedRouter:
 
 def _lab_adapter(services: AppServices) -> tuple[Any, str]:
     """lab-a's live route and its route id."""
-    adapter, _weight, endpoint_id = services.router.routes[LAB_MODEL].raw_adapters[0]
+    bundle = services.live_routing_table.resolve(LAB_MODEL)
+    route = bundle.route if bundle is not None else services.router.routes[LAB_MODEL]
+    adapter, _weight, endpoint_id = route.raw_adapters[0]
     return adapter, endpoint_id
 
 

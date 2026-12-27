@@ -30,11 +30,9 @@ import type {
   UserSsoIdentity,
 } from '@/lib/api/admin';
 import { useLeaveGuard } from '../useLeaveGuard';
-import { UserAutomationPanel } from './UserAutomationPanel';
+import { useReports } from '@/report-ui/useReports';
 import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
-import { UserPortraitsPanel } from './UserPortraitsPanel';
-import { UserUsageInsights } from './UserUsageInsights';
 import { UserActiveHours } from './UserActiveHours';
 import { UserTagsSection } from './UserTagsSection';
 import { TIER_LABELS } from './filters/TierFilter';
@@ -1014,6 +1012,7 @@ function ServiceAccountKey({
 }
 
 export function UserDetailPanel(props: UserDetailPanelProps) {
+  const { automation, insights, portraits } = useReports();
   const money = useMoney();
   const {
     user: u,
@@ -1366,11 +1365,11 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
       {/* When the account sends requests, by weekday and hour. */}
       <UserActiveHours key={`active-hours-${u.id}`} userId={u.id} />
       {/* On-demand automation score. */}
-      <UserAutomationPanel key={`automation-${u.id}`} userId={u.id} />
+      {automation && <automation.User key={`automation-${u.id}`} userId={u.id} />}
       {/* The daily scan's portraits of this account. */}
-      <UserPortraitsPanel key={`portraits-${u.id}`} userId={u.id} />
+      {portraits && <portraits.User key={`portraits-${u.id}`} userId={u.id} />}
       {/* LLM analysis of this user's requests. */}
-      <UserUsageInsights key={`insights-${u.id}`} userId={u.id} />
+      {insights && <insights.User key={`insights-${u.id}`} userId={u.id} />}
       {/* Recent requests made by this user. */}
       <UserRecentRequests key={`recent-${u.id}`} userId={u.id} />
     </div>

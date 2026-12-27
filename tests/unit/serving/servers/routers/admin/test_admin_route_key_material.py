@@ -69,12 +69,11 @@ class Store:
 
 @pytest.fixture
 def keys(monkeypatch):
-    """The provider's pools, pool-less static and settings keys, and DB-source bookkeeping."""
+    """The provider's pools, pool-less static and settings keys, and tier declarations."""
     state: dict[str, Any] = {
         "pool": [],
         "static": [],
         "settings": [],
-        "marked": [],
         "declared": [],
     }
 
@@ -93,11 +92,6 @@ def keys(monkeypatch):
         dynamic_keys, "configured_env_keys_for_provider", lambda provider: list(state["settings"])
     )
     monkeypatch.setattr(dynamic_keys, "is_env_key_disabled", lambda provider, key_hash: False)
-    monkeypatch.setattr(
-        dynamic_keys,
-        "mark_db_key_for_provider",
-        lambda provider, key: state["marked"].append((provider, key)),
-    )
 
     async def declare(store, provider):
         state["declared"].append(provider)
@@ -110,10 +104,14 @@ def _unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(values))
 
 
-async def _resolve(store, api_key_id=None, provider="zai"):
-    credentials = await provider_routes._resolve_credentials_http(
+async def _resolve_credentials(store, api_key_id=None, provider="zai"):
+    return await provider_routes._resolve_credentials_http(
         store, key_provider=provider, api_key_id=api_key_id
     )
+
+
+async def _resolve(store, api_key_id=None, provider="zai"):
+    credentials = await _resolve_credentials(store, api_key_id=api_key_id, provider=provider)
     return credentials.api_key, credentials.api_keys
 
 
@@ -130,12 +128,16 @@ async def test_without_a_key_id_every_active_key_is_used_once(keys):
     keys["pool"] = [POOL_P, ENV_A, " "]
     keys["settings"] = [ENV_A, ENV_B]
     store = Store(disabled=[ENV_B], db_keys=[DB_C, ENV_A, ""])
+    mark_before = dynamic_keys.credential_mutation_mark()
 
-    assert await _resolve(store) == (None, [POOL_P, ENV_A, DB_C])
+    credentials = await _resolve_credentials(store)
+    assert (credentials.api_key, credentials.api_keys) == (None, [POOL_P, ENV_A, DB_C])
     # Pre-commit key resolution stays side-effect-free; RoutingReconciler commits
     # tier declarations and DB-key provenance atomically upon publication.
+    assert credentials.db_keys_to_mark == (DB_C, ENV_A, "")
     assert keys["declared"] == []
-    assert keys["marked"] == []
+    assert dynamic_keys.credential_mutation_mark() == mark_before
+    assert not dynamic_keys._db_injected_keys
 
 
 async def test_a_single_key_adapter_without_a_pool_supplies_its_key(keys):
@@ -316,9 +318,13 @@ async def test_a_built_in_provider_given_no_key_is_refused_unasked(keys, gpu_box
 
 async def test_a_settings_key_is_chosen_by_its_id(keys):
     keys["settings"] = [ENV_A, ENV_B]
+    mark_before = dynamic_keys.credential_mutation_mark()
 
-    assert await _resolve(Store(), dynamic_keys.env_key_id(ENV_B)) == (None, [ENV_B])
-    assert keys["marked"] == []  # a settings key is not DB-sourced
+    credentials = await _resolve_credentials(Store(), dynamic_keys.env_key_id(ENV_B))
+    assert (credentials.api_key, credentials.api_keys) == (None, [ENV_B])
+    assert credentials.db_keys_to_mark == ()  # a settings key is not DB-sourced
+    assert dynamic_keys.credential_mutation_mark() == mark_before
+    assert not dynamic_keys._db_injected_keys
 
 
 async def test_a_disabled_settings_key_cannot_be_chosen_by_id(keys):
@@ -334,18 +340,26 @@ async def test_a_disabled_settings_key_cannot_be_chosen_by_id(keys):
 
 async def test_a_key_row_is_used_alone_without_precommit_pool_mutation(keys):
     store = Store(rows={"row-1": ("zai", DB_C)}, db_keys=[DB_C])
+    mark_before = dynamic_keys.credential_mutation_mark()
 
-    assert await _resolve(store, "row-1") == (None, [DB_C])
-    assert keys["marked"] == []
+    credentials = await _resolve_credentials(store, "row-1")
+    assert (credentials.api_key, credentials.api_keys) == (None, [DB_C])
+    assert credentials.db_keys_to_mark == (DB_C,)
+    assert credentials.bound_db_keys == (DB_C,)
+    assert keys["declared"] == []
+    assert dynamic_keys.credential_mutation_mark() == mark_before
+    assert not dynamic_keys._db_injected_keys
 
 
 async def test_a_disabled_key_row_is_not_key_material(keys):
     # A restart restores every stored route through here: building one with a
     # disabled row would serve the revoked credential again.
     store = Store(rows={"row-1": ("zai", DB_C)})
+    mark_before = dynamic_keys.credential_mutation_mark()
 
     assert await _status(store, "row-1") == (409, "Provider key is disabled")
-    assert keys["marked"] == []
+    assert dynamic_keys.credential_mutation_mark() == mark_before
+    assert not dynamic_keys._db_injected_keys
 
 
 async def test_a_key_row_whose_status_cannot_be_read_is_a_503(keys):
@@ -359,12 +373,14 @@ async def test_a_key_row_whose_status_cannot_be_read_is_a_503(keys):
 
 async def test_another_providers_key_row_is_not_borrowed(keys):
     store = Store(rows={"row-1": ("deepseek", DB_C)})
+    mark_before = dynamic_keys.credential_mutation_mark()
 
     assert await _status(store, "row-1") == (
         400,
         "Provider key belongs to 'deepseek', expected 'zai'",
     )
-    assert keys["marked"] == []
+    assert dynamic_keys.credential_mutation_mark() == mark_before
+    assert not dynamic_keys._db_injected_keys
 
 
 async def test_an_unknown_key_row_is_a_404(keys):

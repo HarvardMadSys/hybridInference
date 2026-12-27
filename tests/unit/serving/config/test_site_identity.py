@@ -201,14 +201,6 @@ def test_quota_note_is_empty_by_default_and_follows_the_setting(monkeypatch):
     assert noted.increase_request_message == "Quotas adjust with load."
 
 
-def test_usage_insights_targets_the_configured_gateway(monkeypatch):
-    """Analysis calls follow the operator's own public base URL."""
-    from serving.servers.routers.admin.usage_insights import _analysis_base_url
-
-    monkeypatch.setenv("SITE_PUBLIC_BASE_URL", "https://acme.example")
-    assert _analysis_base_url() == "https://acme.example/v1"
-
-
 def test_no_module_hardcodes_openrouter_attribution():
     """Every OpenRouter call must attribute to whoever is running the gateway.
 

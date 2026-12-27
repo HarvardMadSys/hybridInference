@@ -34,6 +34,7 @@ from routing.backends import CloudBackend, FixedCloudBackend, LocalBackend, Rout
 from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.pool_attempts import (
     AttemptLedger,
@@ -52,19 +53,20 @@ from routing.routers import (
     _serves_caller,
     adapter_supports_modalities,
 )
-from serving.adapters.engine_admission import AdmissionTerms, admission_context
+from serving.adapters import attempt_context
+from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     engine_address,
     is_local_endpoint,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
 
     from routing.routers import FixedRouter, RoutingObservation
+    from routing.routewise.quota import QuotaFetcherResolver
     from routing.routewise.router import RouteWiseRouter
     from routing.strategies.nimbus import CloudTtft, NimbusParams
 
@@ -393,13 +395,19 @@ class NimbusRouter:
         params: NimbusParams,
         health_registry: Any = None,
         dispatch_gate: Any = None,
+        quota_fetcher_resolver: QuotaFetcherResolver | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: Any = None,
         stage_runtime_state: bool = False,
+        worker_count: int | None = None,
     ) -> None:
         self._health_registry = health_registry
         self._dispatch_gate = dispatch_gate
+        self._quota_fetcher_resolver = quota_fetcher_resolver
+        self._task_tracker = task_tracker
         self._runtime_state = runtime_state
         self._stage_runtime_state = bool(stage_runtime_state)
+        self._worker_count = worker_count
         self._params = params
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
@@ -513,6 +521,9 @@ class NimbusRouter:
             RouterBuildDependencies(
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
+                quota_fetcher_resolver=self._quota_fetcher_resolver,
+                task_tracker=self._task_tracker,
+                worker_count=self._worker_count,
             )
             if self._health_registry is not None
             else None
@@ -529,8 +540,11 @@ class NimbusRouter:
                 params=validated_rw,
                 health_registry=self._health_registry,
                 dispatch_gate=self._dispatch_gate,
+                quota_fetcher_resolver=self._quota_fetcher_resolver,
+                task_tracker=self._task_tracker,
                 runtime_state=self._runtime_state,
                 stage_runtime_state=self._stage_runtime_state,
+                worker_count=self._worker_count,
             )
         else:
             router = cast(
@@ -539,6 +553,20 @@ class NimbusRouter:
             )
             if self._dispatch_gate is not None and getattr(router, "dispatch_gate", None) is None:
                 router.dispatch_gate = self._dispatch_gate
+            if (
+                self._quota_fetcher_resolver is not None
+                and getattr(router, "_quota_fetcher_resolver", None) is None
+            ):
+                router._quota_fetcher_resolver = self._quota_fetcher_resolver
+                if getattr(router.quota_snapshots, "_resolver", None) is None:
+                    router.quota_snapshots._resolver = self._quota_fetcher_resolver
+            if (
+                self._task_tracker is not noop_task_tracker
+                and getattr(router, "_task_tracker", noop_task_tracker) is noop_task_tracker
+            ):
+                router._task_tracker = self._task_tracker
+            if self._worker_count is not None and getattr(router, "_worker_count", None) is None:
+                router._worker_count = self._worker_count
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,
@@ -682,6 +710,15 @@ class NimbusRouter:
             self._started = True
             return True
 
+    async def pause_maintenance(self) -> None:
+        """Pause cloud background maintenance loops without stopping this router."""
+        async with self._lifecycle_lock:
+            cloud_rw = self.cloud_routewise_router
+            if cloud_rw is not None:
+                pause_fn = getattr(cloud_rw, "pause_maintenance", None)
+                if callable(pause_fn):
+                    await pause_fn()
+
     async def stop(self) -> bool:
         """Stop this router and its owned cloud work once."""
         async with self._lifecycle_lock:
@@ -744,6 +781,7 @@ class NimbusRouter:
             required_modalities=base.required_modalities,
             session_id=params.get("session_id"),
             request_id=params.get("request_id"),
+            caller_role=base.caller_role,
         )
         return _Plan(
             base=base,
@@ -772,6 +810,7 @@ class NimbusRouter:
         required_modalities: frozenset[str] = frozenset(),
         session_id: str | None = None,
         request_id: str | None = None,
+        caller_role: str | None = None,
     ) -> AdmissionSurfacePlan:
         """Plan a request for a surface that dispatches its own adapter.
 
@@ -805,7 +844,11 @@ class NimbusRouter:
                 in_range = formats
             local, too_long_local = self._fitting(model_id, in_range, prompt_tokens)
         cloud, too_long_cloud, capped = self._cloud_range(
-            model_id, imposed, prompt_tokens, required_modalities
+            model_id,
+            imposed,
+            prompt_tokens,
+            required_modalities,
+            caller_role=caller_role,
         )
         line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
@@ -857,6 +900,8 @@ class NimbusRouter:
         imposed: frozenset[str] | None,
         prompt_tokens: int,
         required_modalities: frozenset[str],
+        *,
+        caller_role: str | None = None,
     ) -> tuple[frozenset[str], frozenset[str], bool]:
         """Return the cloud endpoints a step may use now, those too small, and whether the cap cut it."""
         fixed, _local_pool, cloud_pool = self._require_attached()
@@ -865,7 +910,8 @@ class NimbusRouter:
         cloud = frozenset(
             endpoint
             for adapter in self._adapters()
-            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud and _serves_caller(adapter)
+            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud
+            and _serves_caller(adapter, caller_role=caller_role)
         )
         cloud, too_long = self._fitting(model_id, cloud, prompt_tokens)
         cap = self._params.cloud_max_input_tokens
@@ -880,7 +926,11 @@ class NimbusRouter:
     def _cloud_options(self, model_id: str, plan: _Plan) -> RoutingRequestOptions | None:
         """Return the cloud step's options with its range worked out now, or None for none."""
         cloud, _too_long, _capped = self._cloud_range(
-            model_id, plan.imposed, plan.prompt_tokens, plan.base.required_modalities
+            model_id,
+            plan.imposed,
+            plan.prompt_tokens,
+            plan.base.required_modalities,
+            caller_role=plan.base.caller_role,
         )
         # The shared router's affinity belongs to the caller's local engine.
         return replace(plan.base, endpoint_scope=cloud, affinity=False) if cloud else None
@@ -1062,7 +1112,7 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     return await fixed.chat_completion(
                         model_id, messages, routing_options=routing_options, **params
                     )
@@ -1087,7 +1137,7 @@ class NimbusRouter:
 
             step = _Step(decision=self.decision_metadata(model_id, local=True))
             if plan.local is not None:
-                with req_ctx.push(**admission_context(plan.terms)):
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
                     response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
                 if response is not None:
                     return step.served(response, _LOCAL)
@@ -1129,7 +1179,7 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     async with aclosing(
                         fixed.stream_chat_completion(
                             model_id, messages, routing_options=routing_options, **params
@@ -1177,7 +1227,7 @@ class NimbusRouter:
                 outcome = StreamOutcome()
                 # Pushed around the whole step, as the shared router pushes its own
                 # dispatch terms around a stream: the adapter reads them as it sends.
-                with req_ctx.push(**admission_context(plan.terms)):
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
                     async with run(
                         local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
                     ) as chunks:

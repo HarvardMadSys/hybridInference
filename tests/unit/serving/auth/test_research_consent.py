@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,7 @@ CONSENTED = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def _environment(monkeypatch):
+def _environment(monkeypatch, consent_policy):
     monkeypatch.delenv("SIGNUP_RESEARCH_CONSENT", raising=False)
     get_settings.cache_clear()
     yield
@@ -87,3 +88,80 @@ async def test_a_cached_row_older_than_the_consent_does_not_ask_again(store):
 
     row = {"id": "u-1", "research_consent_at": None}
     assert await research_consent.consent_pending(store, row) is False
+
+
+def test_registration_cannot_replace_an_existing_policy(consent_policy):
+    with pytest.raises(ValueError, match="already registered"):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+@pytest.mark.parametrize("bad_id", ["age", "terms", ""])
+def test_invalid_confirmation_ids_abort_startup(consent_policy, monkeypatch, bad_id):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["en"]["items"][0]["id"] = bad_id
+    with pytest.raises(ValueError):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+@pytest.mark.parametrize(
+    ("screen", "order"),
+    [
+        ("signup", ["terms", "extra"]),
+        ("signup", ["age", "extra"]),
+        ("sign_in", ["age", "terms"]),
+        ("sign_in", ["terms", "extra", "extra"]),
+        ("sign_in", ["terms", "extra", "unknown"]),
+    ],
+)
+def test_screen_cannot_silently_drop_a_confirmation_or_introduce_one(
+    screen, order, consent_policy, monkeypatch
+):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["en"][screen]["confirmations"] = order
+    with pytest.raises(ValueError, match="screen confirmations"):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+def test_changing_locale_cannot_change_the_flow(consent_policy, monkeypatch):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["zh-CN"] = deepcopy(consent_policy["en"])
+    consent_policy["zh-CN"]["sign_in"]["confirmations"].reverse()
+    with pytest.raises(ValueError, match="translations"):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+def test_empty_bullet_lists_are_rejected_before_publication(consent_policy, monkeypatch):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    consent_policy["en"]["items"][0]["body"] = [[]]
+    with pytest.raises(ValueError):
+        research_consent.register_consent_policy(
+            terms=consent_policy, refusal="No", signup=bool, pending=AsyncMock(), eligible=bool
+        )
+
+
+def test_missing_or_uncertain_evidence_does_not_authorize_data_use(monkeypatch):
+    from dataclasses import replace
+
+    assert not research_consent.eligible(None, CONSENTED)
+    assert not research_consent.eligible("yesterday", CONSENTED)
+    assert not research_consent.eligible(CONSENTED.replace(tzinfo=None), CONSENTED)
+    assert research_consent.eligible(CONSENTED, CONSENTED)
+
+    def unavailable(*args):
+        raise RuntimeError("policy unavailable")
+
+    for decision in (unavailable, lambda *_: 1, lambda *_: None):
+        monkeypatch.setattr(
+            research_consent, "_policy", replace(research_consent._policy, eligible=decision)
+        )
+        assert not research_consent.eligible(CONSENTED, CONSENTED)
+    monkeypatch.setattr(research_consent, "_policy", None)
+    assert not research_consent.eligible(CONSENTED, CONSENTED)

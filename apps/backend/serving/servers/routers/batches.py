@@ -399,14 +399,11 @@ def _admission_context(
     visibility_resolver: Any,
     anthropic_version: str | None = None,
 ) -> AdmissionContext:
-    return AdmissionContext(
-        user_ctx=user_ctx,
-        routes=router_exec.routes,
+    return AdmissionContext.from_services(
+        user_ctx,
         services=services,
+        router_exec=router_exec,
         visibility_resolver=visibility_resolver,
-        embedding_adapters=getattr(services, "embedding_adapters", None),
-        embedding_routes=getattr(router_exec, "embedding_routes", None),
-        batch_routes=getattr(router_exec, "batch_route_resolver", None),
         profile=PROFILES[anthropic_version] if anthropic_version else None,
     )
 

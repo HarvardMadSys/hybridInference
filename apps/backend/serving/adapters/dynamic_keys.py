@@ -1262,12 +1262,6 @@ def add_key_to_provider(provider: str, key: str, min_role: str | None = None) ->
         return attached
 
 
-def mark_db_key_for_provider(provider: str, key: str) -> None:
-    """Track *key* as DB-sourced without injecting it into existing pools."""
-    with _lock:
-        _db_injected_keys.setdefault(provider, set()).add(key)
-
-
 def remove_key_from_provider(provider: str, key: str) -> int:
     """Remove *key* from every KeyPool registered for *provider*.
 

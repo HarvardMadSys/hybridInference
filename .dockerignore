@@ -33,6 +33,7 @@ var/
 **/*.dump
 
 # Dev/test
+benchmark/frontend/
 tests/
 docs/
 

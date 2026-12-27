@@ -537,3 +537,105 @@ async def test_an_event_stream_answer_is_read_like_json_lines(terminator, caplog
     assert payloads[-1]["usage"]["prompt_tokens"] == 7
     assert payloads[-1]["usage"]["completion_tokens"] == 3
     assert "Failed to parse JSON" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_vertex_stream_shares_completion_id_across_text_tool_and_final_chunks():
+    """Real ClaudeAdapter streams share one completion id across text, tool, and final chunks."""
+    adapter = _make_vertex_adapter()
+    events = [
+        json.dumps(
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 12, "cache_read_input_tokens": 3}},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Checking..."},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_v1", "name": "lookup"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"q": "hi"}'},
+            }
+        ),
+        json.dumps({"type": "content_block_stop", "index": 1}),
+        json.dumps(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 9},
+            }
+        ),
+        json.dumps({"type": "message_stop"}),
+    ]
+
+    async def mock_stream(*args, **kwargs):
+        for line in events:
+            yield line
+
+    adapter.http.stream_post = mock_stream
+    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "Hi"}])]
+
+    assert chunks[-1] == "data: [DONE]\n\n"
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
+    assert len(payloads) == 3
+    text_chunk, tool_chunk, final_chunk = payloads
+    assert text_chunk["id"].startswith("chatcmpl-")
+    assert {c["id"] for c in payloads} == {text_chunk["id"]}
+    assert tool_chunk["choices"][0]["delta"]["tool_calls"][0]["function"] == {
+        "name": "lookup",
+        "arguments": '{"q": "hi"}',
+    }
+    assert final_chunk["choices"][0]["finish_reason"] == "tool_calls"
+    assert final_chunk["usage"] == {
+        "prompt_tokens": 15,
+        "completion_tokens": 9,
+        "total_tokens": 24,
+        "cache_read_tokens": 3,
+    }
+    assert final_chunk["_routing"]["provider"] == "claude"
+
+
+@pytest.mark.asyncio
+async def test_vertex_oneshot_message_shares_completion_id_across_text_tool_and_final_chunks():
+    """Vertex one-shot message fallback also shares one completion id across every chunk."""
+    adapter = _make_vertex_adapter()
+    payload = json.dumps(
+        {
+            "type": "message",
+            "content": [
+                {"type": "text", "text": "Checking..."},
+                {"type": "tool_use", "id": "toolu_v2", "name": "lookup", "input": {"q": "x"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 12, "output_tokens": 8},
+        }
+    )
+
+    async def mock_stream(*args, **kwargs):
+        yield payload
+
+    adapter.http.stream_post = mock_stream
+    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "Hi"}])]
+
+    assert chunks[-1] == "data: [DONE]\n\n"
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
+    assert len(payloads) == 3
+    text_chunk, _tool_chunk, final_chunk = payloads
+    assert text_chunk["id"].startswith("chatcmpl-")
+    assert {c["id"] for c in payloads} == {text_chunk["id"]}
+    assert final_chunk["choices"][0]["finish_reason"] == "tool_calls"
+    assert final_chunk["_routing"]["provider"] == "claude"

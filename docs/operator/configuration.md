@@ -26,9 +26,9 @@ audit, security confirmation and backup as other settings:
 
 | Setting | Contents | Edit in | Applies |
 |---|---|---|---|
-| `MODEL_CATALOG` | Model metadata, aliases, router parameters and base routes | **Admin → Routing → Models** | After a backend restart |
-| `ROUTING_POLICY` | Optional deployment routing policy | **Routing** tab | After a backend restart |
-| `ALERT_RULES` | Optional alert thresholds and rule switches | **Alerts** tab | After a backend restart |
+| `MODEL_CATALOG` | Model metadata, aliases, router parameters and base routes | **Admin → Routing → Models** | After a gateway restart |
+| `ROUTING_POLICY` | Optional deployment routing policy | **Routing** tab | After a gateway restart |
+| `ALERT_RULES` | Optional alert thresholds and rule switches | **Alerts** tab | After a gateway restart |
 | `SITE_CONFIGURATION` | Public site identity and feature restrictions | **General** tab, as **Site & features** | On settings refresh |
 | `SITE_BRANDING` | Public branding | **General** tab | On settings refresh |
 | `SSO_PROVIDERS` | Identity providers for [single sign-on](sso.md) | **Sign-in & security** tab | On settings refresh |
@@ -76,7 +76,7 @@ When you upgrade from a release that read YAML files:
   thresholds, so signup or RAG that the old manifest turned off is on. Store
   them before you open the release to users, in **Admin → Settings** or with
   `python -m serving.config.manage document <kind> <file>` (`distribution`,
-  `branding` or `alerts`) in a one-off container of the new backend image.
+  `branding` or `alerts`) in a one-off container of the new gateway image.
 
 ## The model registry
 
@@ -152,8 +152,8 @@ empty for the default), and changes apply after a restart:
 The model catalog is the baseline; runtime models, routes, overrides, weights
 and availability apply on top of it without editing it.
 
-- Provider, key and route changes reach every backend process within about ten
-  seconds. **Applied in each backend process** (**Admin → Routing → Models**)
+- Provider, key and route changes reach every gateway process within about ten
+  seconds. **Applied in each gateway process** (**Admin → Routing → Models**)
   shows how many reporting processes applied the current revision. Expand
   **Missing heartbeats** to inspect the last reports from other processes.
   They may still serve requests. Check your deployment's process list before
@@ -335,7 +335,7 @@ and [user tags](user-tags.md) with their limits; for those, run
 ### When a change applies
 
 Ordinary settings apply within about ten seconds. The model catalog, routing
-policy, alert rules and catalog route credentials need a backend restart,
+policy, alert rules and catalog route credentials need a gateway restart,
 which interrupts requests in flight, streams included.
 
 ### Settings that apply without a restart
@@ -360,14 +360,14 @@ still need a restart.
 #### Activating a live group
 
 Until activated, the group's settings are marked **Restart required**. Activate
-it once every backend process runs a build that supports it:
+it once every gateway process runs a build that supports it:
 
 1. Deploy the build everywhere, and check that each process registered:
    `python -m serving.config.manage live status`.
 2. Preview the activation:
    `python -m serving.config.manage live preview alerts.runtime`.
    Values saved while a restart was pending apply as soon as you activate.
-3. Activate with the version the preview printed and your number of backend
+3. Activate with the version the preview printed and your number of gateway
    processes:
    `python -m serving.config.manage live activate alerts.runtime --expect <epoch>:<revision> --expect-instances <N>`.
    It refuses if the configuration changed, a process doesn't support the
@@ -401,7 +401,7 @@ to pass a pipe:
 
 ```bash
 read -rs VALUE
-printf '%s' "$VALUE" | docker exec -i hybridinference-backend \
+printf '%s' "$VALUE" | docker exec -i hybridinference-gateway \
   python -m serving.config.manage set API_KEY_SECRET --value-file -
 ```
 

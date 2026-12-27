@@ -19,6 +19,7 @@ from serving.adapters import (
     dynamic_keys,
 )
 from serving.exceptions import scrub_provider_identity
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.servers.registry import _make_adapter
 
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 20.0
@@ -167,11 +168,23 @@ def _adapter_key_provider(adapter: object) -> str:
     return dynamic_keys.normalize_key_provider(str(provider))
 
 
+def _serving_routes(services: Any) -> list[Any]:
+    """The routes requests use: the published models, else a standalone router's own."""
+    router = getattr(services, "router", None)
+    table = resolve_active_live_routing_table(services, router)
+    if table is None:
+        return list((getattr(router, "routes", None) or {}).values())
+    return [
+        bundle.route
+        for bundle in table.all_bundles().values()
+        if bundle.model_type != "embedding" and not table.is_model_retired(bundle.model_id)
+    ]
+
+
 def find_verification_adapter(services: Any, provider: str) -> object | None:
     """Find a route adapter suitable for probing a candidate provider key."""
-    routes = getattr(getattr(services, "router", None), "routes", {}) or {}
     bindings = dynamic_keys.snapshot_adapter_key_providers()
-    for route in routes.values():
+    for route in _serving_routes(services):
         for adapter, _weight in _route_entries(route):
             config = getattr(adapter, "config", None)
             if config is None:

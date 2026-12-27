@@ -39,11 +39,11 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import ValidationError
 
@@ -61,7 +61,7 @@ from serving.config.lab_machines import (
     decode_document,
     encode_document,
 )
-from serving.http import read_at_most
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     LabMachineBatchItem,
     LabMachineItem,
@@ -80,8 +80,15 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.routers.admin.provider_routes import BASELINE_ENTRIES_ATTR, _route_secrets
-from serving.utils.admin_upstreams import admin_upstream_socket
+from serving.servers.routers.admin.provider_routes import _route_secrets
+from serving.utils.admin_upstreams import (
+    AdminUpstreamAddressError,
+    AdminUpstreamConnectError,
+    AdminUpstreamTimeoutError,
+    HttpOrigin as _Origin,
+    http_origin as _origin,
+    request_admin_upstream,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -103,11 +110,6 @@ _PROXY_TIMEOUT_SECONDS = 10.0
 _MAX_STATUS_BYTES = 2 * 1024 * 1024
 #: Largest answer read from the preemptible switch, which is only acknowledged.
 _MAX_SYNC_BYTES = 64 * 1024
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-_SCHEMES = frozenset(_DEFAULT_PORTS)
-
-#: Scheme, host and port of an address, the scheme's default port filled in.
-_Origin = tuple[str, str, int]
 
 _MACHINE_ID = Path(
     ...,
@@ -139,32 +141,21 @@ async def _proxy_call(
             be reached in time.
     """
     try:
-        scheme = urlsplit(url).scheme.lower()
-    except ValueError:
-        scheme = ""
-    if scheme not in _SCHEMES:
-        raise ProxyUnavailable("The proxy's address is not an http or https address.")
-    headers = {"Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    try:
-        async with (
-            aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=_PROXY_TIMEOUT_SECONDS),
-                connector=aiohttp.TCPConnector(socket_factory=admin_upstream_socket),
-            ) as session,
-            # A redirect would carry the key to wherever it points.
-            session.request(
-                method, url, headers=headers, json=body, allow_redirects=False
-            ) as response,
-        ):
-            payload = await read_at_most(response, max_bytes)
-            return response.status, payload
-    except TimeoutError:
+        return await request_admin_upstream(
+            method,
+            url,
+            api_key=api_key,
+            json_body=body,
+            timeout_seconds=_PROXY_TIMEOUT_SECONDS,
+            max_bytes=max_bytes,
+        )
+    except AdminUpstreamAddressError:
+        raise ProxyUnavailable("The proxy's address is not an http or https address.") from None
+    except AdminUpstreamTimeoutError:
         raise ProxyUnavailable(
             f"The proxy did not answer within {_PROXY_TIMEOUT_SECONDS:.0f} s."
         ) from None
-    except aiohttp.ClientError as exc:
+    except AdminUpstreamConnectError as exc:
         raise ProxyUnavailable(f"The proxy could not be reached: {exc}") from None
 
 
@@ -236,14 +227,38 @@ class _LabRoute:
 
 def _lab_routes(services: Any) -> dict[str, list[_LabRoute]]:
     """Map each machine id a published route names to its lab routes, in route order."""
-    routes = getattr(getattr(services, "router", None), "routes", None)
+    router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        found: dict[str, list[_LabRoute]] = defaultdict(list)
+        for bundle in active_table.all_bundles().values():
+            if (
+                bundle.model_type == "embedding"
+                or active_table.is_model_retired(bundle.model_id)
+                or not getattr(bundle.route, "published", True)
+            ):
+                continue
+            route_keys = frozenset({bundle.model_id, *bundle.aliases})
+            for entry in getattr(bundle.route, "adapters", None) or ():
+                adapter = entry[0]
+                machine_id = lab_machine_for_adapter(adapter)
+                if machine_id is not None:
+                    found[machine_id].append(
+                        _LabRoute(
+                            model_id=bundle.model_id,
+                            adapter=adapter,
+                            route_keys=route_keys,
+                        )
+                    )
+        return dict(found)
+    routes = getattr(router, "routes", None)
     if not isinstance(routes, dict):
         return {}
     items = list(routes.items())
     keys: dict[str, set[str]] = defaultdict(set)
     for route_key, route in items:
         keys[getattr(route, "canonical_model_id", None) or route_key].add(route_key)
-    found: dict[str, list[_LabRoute]] = defaultdict(list)
+    found = defaultdict(list)
     seen: set[str] = set()
     for route_key, route in items:
         canonical = getattr(route, "canonical_model_id", None) or route_key
@@ -262,37 +277,22 @@ def _lab_routes(services: Any) -> dict[str, list[_LabRoute]]:
     return dict(found)
 
 
-def _origin(url: str | None) -> _Origin | None:
-    """Scheme, host and port of an http(s) *url*; None for anything else."""
-    if not url:
-        return None
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        return None
-    scheme = parts.scheme.lower()
-    if scheme not in _DEFAULT_PORTS or not parts.hostname:
-        return None
-    return scheme, parts.hostname.rstrip(".").lower(), port or _DEFAULT_PORTS[scheme]
-
-
 def _origin_text(origin: _Origin) -> str:
     scheme, host, port = origin
     return f"{scheme}://{f'[{host}]' if ':' in host else host}:{port}"
 
 
 def _catalog_adapters(route: Any) -> list[Any]:
-    """The adapters the catalog gave *route*, whatever the Routing tab has made of them since.
-
-    The Routing tab saves a catalog model's routes (``BASELINE_ENTRIES_ATTR``)
-    before it first changes the model, and no later edit, restore, reconcile or
-    saved edit reapplied at start changes that copy; until the first change the
-    live routes are the catalog's. A model created on the Routing tab has none.
-    """
-    catalog = getattr(route, BASELINE_ENTRIES_ATTR, None)
-    entries = getattr(route, "adapters", None) if catalog is None else catalog
-    return [entry[0] for entry in entries or ()]
+    """The catalog-origin adapters on *route* when no explicit ``CatalogModelSeed`` is present."""
+    entries = getattr(route, "adapters", None) or ()
+    return [
+        entry[0]
+        for entry in entries
+        if not (
+            isinstance(getattr(entry[0].config, "route_metadata", None), Mapping)
+            and entry[0].config.route_metadata.get("runtime_candidate") is True
+        )
+    ]
 
 
 def _key_origins(
@@ -311,15 +311,42 @@ def _key_origins(
     base URL.
     """
     found: dict[str, set[_Origin]] = defaultdict(set)
-    routes = getattr(getattr(services, "router", None), "routes", None)
-    if isinstance(routes, dict):
-        # Aliases share their model's route: each route once.
-        for route in {id(route): route for route in list(routes.values())}.values():
-            for adapter in _catalog_adapters(route):
+    router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        reconciler = getattr(services, "routing_reconciler", None)
+        catalog_seeds = getattr(reconciler, "catalog_seeds", None) or {}
+        for seed in catalog_seeds.values():
+            if seed.model_type == "embedding" or active_table.is_model_retired(seed.model_id):
+                continue
+            for r_seed in seed.routes:
+                machine_id = lab_machine_for_adapter(r_seed.adapter)
+                origin = _origin(getattr(r_seed.adapter.config, "base_url", None))
+                if machine_id is not None and origin is not None:
+                    found[machine_id].add(origin)
+        for bundle in active_table.all_bundles().values():
+            if (
+                bundle.model_type == "embedding"
+                or bundle.origin == "runtime"
+                or bundle.model_id in catalog_seeds
+                or active_table.is_model_retired(bundle.model_id)
+            ):
+                continue
+            for adapter in _catalog_adapters(bundle.route):
                 machine_id = lab_machine_for_adapter(adapter)
                 origin = _origin(getattr(adapter.config, "base_url", None))
                 if machine_id is not None and origin is not None:
                     found[machine_id].add(origin)
+    else:
+        routes = getattr(router, "routes", None)
+        if isinstance(routes, dict):
+            # Aliases share their model's route: each route once.
+            for route in {id(route): route for route in list(routes.values())}.values():
+                for adapter in _catalog_adapters(route):
+                    machine_id = lab_machine_for_adapter(adapter)
+                    origin = _origin(getattr(adapter.config, "base_url", None))
+                    if machine_id is not None and origin is not None:
+                        found[machine_id].add(origin)
     for machine_id, machine_routes in lab_routes.items():
         for lab_route in machine_routes:
             origin = _origin(getattr(lab_route.adapter.config, "base_url", None))
@@ -355,7 +382,10 @@ def _route_item(services: Any, lab_route: _LabRoute) -> LabMachineRouteItem:
     resolver = getattr(router, "batch_route_resolver", None)
     route_id = route_id_for_adapter(lab_route.adapter)
     served = lab_routes_served(
-        router, getattr(services, "model_router_registry", None), lab_route.model_id
+        router,
+        getattr(services, "model_router_registry", None),
+        lab_route.model_id,
+        app_services=services,
     )
     return LabMachineRouteItem(
         model_id=lab_route.model_id,

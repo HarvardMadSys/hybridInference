@@ -141,10 +141,6 @@ from serving.servers.routers.admin.provider_routes import (
     reconcile_live_routes_from_store,
 )
 from serving.servers.routers.admin.reauthentication import confirm_administrator
-from serving.servers.routers.admin.usage_insights import (
-    _SETTING_API_KEY as USAGE_INSIGHTS_API_KEY,
-    _SETTING_MODEL as USAGE_INSIGHTS_MODEL,
-)
 from serving.setup_state import SETUP_CODE_KEY, SETUP_MARKER_KEY
 from serving.utils.admin_upstreams import ALLOW_PRIVATE_KEY, private_upstreams_allowed
 
@@ -165,6 +161,11 @@ _LEDGER_SITE_SETTING_KEYS: frozenset[str] = frozenset({POLICY_KEY, MIGRATION_KEY
 
 #: What a restore leaves as this deployment has it.
 _KEPT_SITE_SETTING_KEYS: frozenset[str] = _EXCLUDED_SITE_SETTING_KEYS | _LEDGER_SITE_SETTING_KEYS
+
+# Historical rows still require protection when a deployment removes the
+# report. The backup contract must be independent of extension availability.
+USAGE_INSIGHTS_API_KEY = "usage_insights_api_key"
+USAGE_INSIGHTS_MODEL = "usage_insights_model"
 
 #: The one secret ``site_settings`` row; its own admin API shows only a hint.
 _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})

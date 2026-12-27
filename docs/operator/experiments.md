@@ -20,9 +20,8 @@ explains why, and what may follow.
 
 Manage experiments in **Admin → Experiments**
 ([The Experiments tab](#the-experiments-tab)) or the [Admin API](#admin-api).
-Outside researchers propose experiments through openEval; their ids start
-`oe-`, which Admin's own experiments can't use, they follow a stricter policy,
-and only an administrator starts one ([Research Platform](research-platform.md)).
+
+A distribution can accept outside proposals through a [research platform](research-platform.md). The `oe-` prefix stays reserved for those records. The gateway enforces a stricter policy and only an administrator can start one.
 
 ## Variants
 

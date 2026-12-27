@@ -41,6 +41,13 @@ export interface HistoryMessage {
   toolCalls?: ToolCall[];
 }
 
+/** The charge in the gateway's usage block, in the shape `useMoney` reads. */
+export interface UsageCost {
+  cost?: number | string;
+  cost_usd?: number | string;
+  currency?: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant';
@@ -52,11 +59,17 @@ export interface Message {
   ttftMs?: number;
   /** Time spent streaming reasoning before the first answer token. */
   reasoningMs?: number;
+  /** Tokens the provider counted in the request; Anthropic Messages turns leave it out. */
+  promptTokens?: number;
   completionTokens?: number;
+  /** What the gateway charged; absent when it did not say. */
+  cost?: UsageCost;
   finishReason?: string;
   /** Why the turn did not complete; any partial content is kept alongside. */
   status?: 'error' | 'aborted';
   error?: string;
+  /** Refused by the account's concurrency cap, and sent again when a slot frees up. */
+  waiting?: boolean;
   /** The model asked for this reply; the picker may have moved on since. */
   modelId?: string;
   modelName?: string;

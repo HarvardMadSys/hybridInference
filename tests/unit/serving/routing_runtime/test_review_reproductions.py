@@ -269,6 +269,7 @@ async def test_nimbus_routewise_slo_inheritance_and_two_worker_consistency(
         services_1.operational_store,
         None,
         services_1.model_router_registry,
+        live_table=services_1.live_routing_table,
     )
     services_1.routewise_settings_resolver = rw_resolver_1
     seed_cloud_candidate(db, route_id=f"{MODEL_ID}:cloud-9101", port=9101)

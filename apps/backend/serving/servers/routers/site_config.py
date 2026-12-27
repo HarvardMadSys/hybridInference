@@ -20,13 +20,17 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from serving.accounting import get_accounting_policy
+from serving.analytics.site_reports import site_reports
+from serving.auth.research_consent import public_terms
 from serving.auth.signup_policy import is_public_signup_enabled, research_consent_required
 from serving.config.app_config import get_config_health
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.setup_state import refresh_setup_state
+from serving.utils.identity_tokens import public_identity_clients
 from serving.utils.sms import is_sms_enabled
 
 router = APIRouter()
@@ -41,17 +45,23 @@ _NEUTRAL: dict[str, Any] = {
 
 
 async def _deployment_state(
-    router_exec: Any = None, *, site_invalid: bool = False
+    router_exec: Any = None, *, services: Any = None, site_invalid: bool = False
 ) -> dict[str, Any]:
     """Return the top-level ``setup`` and ``configuration`` flags.
 
     An invalid site document leaves the configuration incomplete too: the
     console then sends an administrator to Admin Settings to correct it.
     """
-    routes = getattr(router_exec, "routes", None)
-    no_models = (
-        isinstance(routes, dict) and not routes and not getattr(router_exec, "embedding_routes", {})
-    )
+    active_table = resolve_active_live_routing_table(services, router_exec)
+    if active_table is not None:
+        no_models = not active_table.has_any_bundle()
+    else:
+        routes = getattr(router_exec, "routes", None)
+        no_models = (
+            isinstance(routes, dict)
+            and not routes
+            and not getattr(router_exec, "embedding_routes", {})
+        )
     return {
         "setup": {"required": await refresh_setup_state()},
         "configuration": {
@@ -63,9 +73,10 @@ async def _deployment_state(
 
 # Feature flags that are off unless a deployment turns them on, each newer than
 # some console still in use. Consoles read a missing one as off.
-# ``research_consent`` is the ``signup_research_consent`` setting: the console
-# shows the research version of its terms and sign-up confirmations.
-_OPT_IN_FEATURES = frozenset({"public_stats", "phone_auth", "openinfra", "research_consent"})
+# Advertise consent collection only when the switch and policy are active.
+_OPT_IN_FEATURES = frozenset(
+    {"public_stats", "phone_auth", "openinfra", "research_consent", "rag_public"}
+)
 # Feature flags that are on unless a deployment turns them off, each newer than
 # some console still in use. Consoles read a missing one as on.
 _OPT_OUT_FEATURES = frozenset({"organizations"})
@@ -76,8 +87,8 @@ def _public_features(features: dict[str, Any]) -> dict[str, Any]:
 
     Consoles parse ``features`` strictly, so an older console would reject the
     whole document, and with it every page, over a key it does not know.
-    Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``)
-    while it is off, and an opt-out flag (``organizations``) while it is on,
+    Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``,
+    ``rag_public``) while it is off, and an opt-out flag (``organizations``) while it is on,
     keeps such a console working: it only ever sees the key on a deployment
     that changed the feature from its default, which needs a console that
     knows the feature anyway.
@@ -113,12 +124,23 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         # The distribution module logs it, once per configuration change.
         config, site_invalid = None, True
     public_signup = False if site_invalid else await is_public_signup_enabled()
-    research_consent = research_consent_required()
+    terms = public_terms()
+    research_consent = terms is not None
+    if research_consent_required() and not research_consent:
+        public_signup = False
     services = getattr(request.app.state, "services", None) if request is not None else None
     deployment_state = await _deployment_state(
-        getattr(services, "router", None), site_invalid=site_invalid
+        getattr(services, "router", None), services=services, site_invalid=site_invalid
     )
+    if terms is not None:
+        deployment_state["consent_terms"] = terms
+    clients = public_identity_clients()
+    if clients:
+        deployment_state["identity_clients"] = clients
     phone_auth_enabled = is_sms_enabled()
+    panels = site_reports().panels()
+    if panels:
+        deployment_state["report_panels"] = panels
     phone_policy = (
         {"phone_auth_policy": {"default_country_code": get_settings().sms_default_country_code}}
         if phone_auth_enabled
@@ -157,6 +179,8 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         "features": _public_features(
             {
                 **config.features.model_dump(),
+                "public_stats": config.features.public_stats
+                and site_reports().public_stats is not None,
                 "public_signup": public_signup,
                 "phone_auth": phone_auth_enabled,
                 "research_consent": research_consent,

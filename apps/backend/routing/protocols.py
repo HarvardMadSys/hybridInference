@@ -73,6 +73,20 @@ class RoutingRequestOptions:
             batch surfaces set it only for a model the shared ``FixedRouter``
             routes: under any other strategy a lab route serves nothing, batch
             work included.
+        caller_role: Authenticated caller's role for policy gates and key-pool
+            eligibility checks. ``None`` denotes an unrestricted internal
+            caller.
+        model_role_exempt: Whether the caller has a reservation exempting this
+            dispatch from model-level role checks.
+        affinity_key: Caller identity used for sticky endpoint affinity and
+            warm-prefix accounting, or ``None`` when unavailable.
+        caller_id: Account-or-affinity caller identifier used by endpoint health
+            to isolate per-caller failure bursts from deployment-wide outages.
+        caller_label: Human-readable caller label for affected-caller circuit
+            breaker alerts.
+        bundle_lease: Active published-bundle lease for this request, forwarded
+            so hedged cleanup tasks can fork it without reading ambient request
+            context.
     """
 
     pin_provider: str | None = None
@@ -86,6 +100,10 @@ class RoutingRequestOptions:
     batch: bool = False
     caller_role: str | None = None
     model_role_exempt: bool = False
+    affinity_key: str | None = None
+    caller_id: str | None = None
+    caller_label: str | None = None
+    bundle_lease: Any | None = None
 
 
 @runtime_checkable

@@ -36,6 +36,52 @@ function renderEffort(effortRows: EffortRow[], effort: RouteEffortContext) {
 }
 
 describe('reasoning effort levels', () => {
+  it('warns when the last route for the default would disappear', () => {
+    renderEffort([{ publicLevel: 'low', upstreamLevel: 'low' }], {
+      mappable: true,
+      coverage: { default_effort: 'high', levels: [{ effort: 'high', local: 1, cloud: 0 }] },
+      original: {
+        reasoning_included: true,
+        self_hosted: true,
+        reasoning_efforts_published: ['high'],
+      },
+      draftLocal: false,
+    });
+    expect(screen.getByText('No route left for the default')).toBeVisible();
+    expect(screen.getByText('1 cloud · Cloud only · Single route')).toBeVisible();
+  });
+
+  it('keeps an offline default visible when only other levels are published', () => {
+    renderEffort([], {
+      mappable: true,
+      coverage: { default_effort: 'high', levels: [{ effort: 'low', local: 1, cloud: 0 }] },
+      original: {
+        reasoning_included: false,
+        self_hosted: true,
+        reasoning_efforts_published: ['high'],
+      },
+    });
+    expect(screen.getByText('high (default)').parentElement).toHaveTextContent(
+      'No route left for the default',
+    );
+  });
+
+  it('leaves coverage unchanged for a disabled or batch-only route', () => {
+    renderEffort([{ publicLevel: 'low', upstreamLevel: 'low' }], {
+      mappable: true,
+      coverage: { default_effort: null, levels: [{ effort: 'high', local: 1, cloud: 0 }] },
+      original: {
+        reasoning_included: false,
+        self_hosted: true,
+        reasoning_efforts_published: ['high'],
+      },
+      draftLocal: false,
+    });
+    expect(screen.getByText(/Coverage stays unchanged/)).toBeVisible();
+    expect(screen.getByText('1 local · Single route')).toBeVisible();
+    expect(screen.queryByText(/Cloud only/)).toBeNull();
+  });
+
   it('shows the levels the model lists and offers the standard names when mapping', () => {
     const { container } = renderEffort([{ publicLevel: 'high', upstreamLevel: 'high' }], {
       mappable: true,

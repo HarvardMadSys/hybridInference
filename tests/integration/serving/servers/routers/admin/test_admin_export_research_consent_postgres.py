@@ -18,6 +18,7 @@ from fastapi import Request
 from serving.servers.routers.admin import export
 from tests.fixtures import postgres
 from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.site_reports import install_exports
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -34,7 +35,8 @@ async def _cleanup(pool) -> None:
 
 
 @pytest_asyncio.fixture
-async def pool():
+async def pool(consent_policy, monkeypatch):
+    install_exports(monkeypatch)
     pool = await postgres.create_pool(min_size=1, max_size=3)
     await _cleanup(pool)
     async with pool.acquire() as conn:
@@ -136,3 +138,18 @@ async def test_a_research_export_with_content_carries_no_client_address(pool):
         {"ip": "203.0.113.7", "surface": "anthropic_messages"},
         {"user": "ada@example.edu", "temperature": 0},
     )
+
+
+async def test_a_distribution_can_narrow_but_never_expand_research_exports(pool, monkeypatch):
+    from dataclasses import replace
+
+    from serving.auth import research_consent
+
+    policy = replace(research_consent._policy, eligible=lambda at, received: at == received)
+    monkeypatch.setattr(research_consent, "_policy", policy)
+    records = await _records(pool, research_consent=True)
+    assert [row["request_id"] for row in records] == [f"{REQUESTS}at"]
+    assert "research_consent_at" not in records[0]
+    monkeypatch.setattr(research_consent, "_policy", None)
+    assert not await _records(pool, research_consent=True, include_content=True)
+    assert len(await _records(pool, research_consent=False)) == 5

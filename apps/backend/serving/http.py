@@ -877,12 +877,17 @@ class AsyncHTTPClient:
                 if isinstance(err, aiohttp.ClientConnectorError) or attempt == max_attempts - 1:
                     raise
                 stale.append(err)
+                from serving.adapters import attempt_context
+
                 ctx = req_ctx.get()
+                provider = attempt_context.get_attempt_state().provider or str(
+                    ctx.get("provider", "unknown")
+                )
                 logger.info(
                     "http_retry",
                     extra={
                         "event": "http_retry",
-                        "provider": str(ctx.get("provider", "unknown")),
+                        "provider": provider,
                         "reason": type(err).__name__,
                         "attempt": attempt + 1,
                     },

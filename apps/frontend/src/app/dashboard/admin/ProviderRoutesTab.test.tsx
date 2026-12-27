@@ -102,6 +102,7 @@ vi.mock('@/lib/api/admin', () => ({
       buckets: [],
     }),
   ),
+  listModelProviderRoutes: vi.fn(),
   listOffloadRoutes: vi.fn(),
   listOpenRouterProviderOptions: vi.fn(),
   listProviderKeys: vi.fn(),
@@ -112,7 +113,6 @@ vi.mock('@/lib/api/admin', () => ({
   ),
   listRouteWeights: vi.fn(),
   removeProviderRoute: vi.fn(),
-  restoreProviderRoute: vi.fn(),
   updateProviderRouteBatch: vi.fn(),
   updateProviderRouteState: vi.fn(),
   listRoutewiseProbeSamples: vi.fn(),
@@ -156,6 +156,7 @@ import {
   createProviderRouteCandidate,
   deleteProviderRoute,
   deleteProviderRouteCandidate,
+  listModelProviderRoutes,
   listOffloadRoutes,
   listOpenRouterProviderOptions,
   listProviderKeys,
@@ -165,7 +166,6 @@ import {
   listRoutewiseProbeSamples,
   listRoutewiseSettings,
   removeProviderRoute,
-  restoreProviderRoute,
   updateProviderRouteBatch,
   updateProviderRouteState,
   runRoutewiseProbe,
@@ -281,6 +281,11 @@ const ROUTE_CAPABILITIES = {
   input_modalities: ['text'],
   supports_tools: true,
 };
+
+const highCoverage = (cloud: number) => ({
+  default_effort: 'high',
+  levels: [{ effort: 'high', local: 0, cloud }],
+});
 
 const route = {
   model_id: 'minimax-fast',
@@ -966,11 +971,7 @@ describe('ProviderRoutesTab', () => {
         '4,877 left / 5,000',
       );
 
-      const removedRow = within(
-        within(remoteCard).getByText(removed.endpoint_id).closest<HTMLElement>('.grid')!,
-      );
-      expect(removedRow.getByText('Limit').parentElement).toHaveTextContent('—');
-      expect(removedRow.queryByRole('spinbutton')).not.toBeInTheDocument();
+      expect(within(remoteCard).queryByText(removed.endpoint_id)).not.toBeInTheDocument();
       const limit = within(remoteCard).getByLabelText(
         `Concurrency limit for ${concurrency.endpoint_id}`,
       );
@@ -1007,24 +1008,54 @@ describe('ProviderRoutesTab', () => {
       expect(screen.getByLabelText('Selected model')).toBeEnabled();
     });
 
-    it('describes inactive Nimbus routes and restoring their saved settings', async () => {
+    it('hides deleted Nimbus routes but keeps disabled routes available to enable', async () => {
       const removed = { ...cloudRoute, route_id: 'removed', endpoint_id: 'removed', removed: true };
       showRoutes([localRoute, { ...cloudRoute, disabled: true }, removed]);
       expect(await screen.findByText('Disabled')).toHaveAttribute(
         'title',
         'This route is excluded from routing.',
       );
-      expect(screen.getByText('Deleted')).toHaveAttribute(
-        'title',
-        'This route stays deleted after restarts. Restore returns it with its saved settings and enabled state.',
-      );
+      const remote = within(screen.getByTestId('nimbus-remote-card'));
+      expect(remote.getByRole('button', { name: 'Enable' })).toBeEnabled();
+      expect(remote.queryByText(removed.endpoint_id)).not.toBeInTheDocument();
+      expect(remote.queryByRole('button', { name: 'Restore' })).not.toBeInTheDocument();
       expect(screen.queryByTitle(/weight/i)).not.toBeInTheDocument();
 
       const row = within(screen.getByText(localRoute.endpoint_id).closest<HTMLElement>('.grid')!);
       fireEvent.click(row.getByRole('button', { name: 'Delete' }));
       const dialog = screen.getByRole('dialog');
-      expect(dialog).toHaveTextContent('saved settings');
-      expect(dialog).not.toHaveTextContent(/weight/i);
+      expect(dialog).toHaveTextContent('cannot undo this here');
+      expect(dialog).not.toHaveTextContent(/restore|weight|add provider/i);
+    });
+
+    it('shows an empty Remote card when all remote routes were deleted', async () => {
+      showRoutes([fixedLocal, { ...fixedRemote, removed: true }]);
+      const remote = within(await screen.findByTestId('nimbus-remote-card'));
+      expect(remote.getByText('No remote providers configured.')).toBeVisible();
+      expect(remote.getByRole('button', { name: 'Add provider' })).toBeEnabled();
+      expect(remote.queryByText('Candidate')).not.toBeInTheDocument();
+      expect(remote.queryByText(fixedRemote.endpoint_id)).not.toBeInTheDocument();
+    });
+
+    it('offers OpenRouter without listing deleted routes or restore actions', async () => {
+      const pin = {
+        ...fixedRemote,
+        route_id: 'saved-pin',
+        endpoint_id: 'edited-endpoint',
+        openrouter_provider: 'deepinfra',
+        source: 'override' as const,
+        disabled: true,
+        removed: true,
+      };
+      const other = { ...fixedRemote, openrouter_provider: 'parasail', removed: true };
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+      showRoutes([fixedLocal, other, pin]);
+
+      const remote = within(await screen.findByTestId('nimbus-remote-card'));
+      fireEvent.click(remote.getByRole('button', { name: 'Add provider' }));
+      const menu = openOptions(screen.getByLabelText('Provider'));
+      expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
+      expect(menu).not.toHaveTextContent(/deleted|restore|saved-pin|parasail|deepinfra/i);
     });
 
     it('describes weights only for the Fixed remote route when the single engine has no weight field', async () => {
@@ -1044,7 +1075,7 @@ describe('ProviderRoutesTab', () => {
         expect.stringContaining('weight is 0'),
       );
       fireEvent.click(remote.getByRole('button', { name: 'Delete' }));
-      expect(screen.getByRole('dialog')).toHaveTextContent('edits and weight');
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(/restore|add provider/i);
     });
 
     it.each(['fixed', 'routewise'] as const)(
@@ -1483,8 +1514,77 @@ describe('ProviderRoutesTab', () => {
     expect(setRouteWeight).toHaveBeenCalledTimes(1);
   });
 
+  it('refreshes strict reasoning coverage for only the edited model on zero and reset', async () => {
+    const snapshot = (enabled: boolean) => {
+      const shared = {
+        strategy: 'fixed',
+        reasoning_efforts_published: ['high'],
+        model_reasoning_coverage: highCoverage(enabled ? 2 : 1),
+      };
+      return {
+        model_id: route.model_id,
+        provider_options: providerOptions,
+        routes: [
+          { ...route, ...shared, effective_weight: enabled ? 1 : 0, reasoning_included: enabled },
+          { ...quotaRoute, ...shared, reasoning_included: true },
+        ],
+      };
+    };
+    const fixed = { ...route, strategy: 'fixed' };
+    const other = { ...fixed, model_id: 'other', route_id: 'other:api', endpoint_id: 'other:api' };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      routes: [...snapshot(true).routes, other],
+    });
+    vi.mocked(listModelProviderRoutes)
+      .mockResolvedValueOnce(snapshot(false))
+      .mockResolvedValueOnce(snapshot(true));
+    vi.mocked(listProviderKeys).mockResolvedValue(providerKeysResponse('chutes'));
+    vi.mocked(listRouteWeights).mockResolvedValue([]);
+    vi.mocked(setRouteWeight).mockResolvedValue({
+      ...fixed,
+      override_weight: 0,
+      effective_weight: 0,
+    });
+    vi.mocked(clearRouteWeight).mockResolvedValue({ ...fixed, override_weight: null });
+    render(<ProviderRoutesTab />);
+    const input = await screen.findByLabelText('Runtime weight for minimax-fast:featherless-api');
+    fireEvent.change(input, { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+    const reset = await screen.findByLabelText(
+      'Clear minimax-fast:featherless-api weight override',
+    );
+    await waitFor(() => expect(reset).toBeEnabled());
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([[route.model_id]]);
+    expect(screen.getByText('Disabled')).toBeVisible();
+
+    // The weight response changes the badge. Only the read updates the sibling's coverage.
+    const expectSiblingCoverage = (text: string) => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[1]);
+      const dialog = within(screen.getByRole('dialog', { name: 'Edit provider route' }));
+      expect(dialog.getByText(/minimax-fast \/ chutes/)).toBeVisible();
+      expect(dialog.getByText(text)).toBeVisible();
+      fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+    };
+    expectSiblingCoverage('1 cloud · Cloud only · Single route');
+
+    fireEvent.click(reset);
+    const selector = screen.getByLabelText('Selected model');
+    await waitFor(() => expect(selector).toBeEnabled());
+    expect(input).toHaveValue(1);
+    expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([
+      [route.model_id],
+      [route.model_id],
+    ]);
+    expectSiblingCoverage('2 cloud · Cloud only');
+    chooseValue(selector, 'other');
+    expect(screen.getByLabelText('Runtime weight for other:api')).toBeVisible();
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+  });
+
   it('edits fixed route weights in place, saves each change on Save, and resets one on its click', async () => {
-    const fixedRoute = { ...route, strategy: 'fixed' };
+    const fixedRoute = { ...route, strategy: 'fixed', model_reasoning_coverage: highCoverage(1) };
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
       openrouter_provider_options: openRouterProviderOptions,
@@ -1570,6 +1670,9 @@ describe('ProviderRoutesTab', () => {
         1,
       );
     });
+    // Both writes kept the weight positive.
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+    expect(listModelProviderRoutes).not.toHaveBeenCalled();
   });
 
   it('holds a weight Reset while that weight has an unsaved change', async () => {
@@ -1669,7 +1772,7 @@ describe('ProviderRoutesTab', () => {
     expect(clearRouteWeight).not.toHaveBeenCalled();
   });
 
-  it('deletes a config route restorably and restores it', async () => {
+  it('keeps a deleted config route out of both the table and Add provider', async () => {
     const otherRoute = {
       ...route,
       route_id: 'minimax-fast:openrouter[deepinfra]-api',
@@ -1689,12 +1792,7 @@ describe('ProviderRoutesTab', () => {
       provider_options: providerOptions,
       routes: [{ ...route, removed: true }, otherRoute],
     });
-    vi.mocked(restoreProviderRoute).mockResolvedValue({
-      model_id: 'minimax-fast',
-      strategy: 'routewise',
-      provider_options: providerOptions,
-      routes: [route, otherRoute],
-    });
+    vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
 
     render(<ProviderRoutesTab />);
 
@@ -1706,8 +1804,8 @@ describe('ProviderRoutesTab', () => {
     expect(message).toContain('Delete config route minimax-fast:featherless-api');
     expect(message).toContain('stays deleted after restarts');
     expect(message).not.toContain('models.yaml');
-    expect(message).toContain('Restore');
-    expect(message).toContain('Reset config is different');
+    expect(message).toContain('Disable');
+    expect(message).not.toMatch(/restore|add provider/i);
     // The model keeps another route, so nothing leaves the catalog: no password.
     expect(within(screen.getByRole('dialog')).queryByLabelText('Your password')).toBeNull();
     expect(removeProviderRoute).not.toHaveBeenCalled();
@@ -1717,20 +1815,31 @@ describe('ProviderRoutesTab', () => {
     });
     expect(deleteProviderRouteCandidate).not.toHaveBeenCalled();
 
-    expect(await screen.findByText('Deleted')).toBeInTheDocument();
-    const deletedRow = (await screen.findAllByText(route.route_id, { selector: 'div' }))[0]
-      .parentElement!.parentElement as HTMLElement;
-    expect(within(deletedRow).queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
-    // Restore undoes the delete, so it writes on its click.
-    fireEvent.click(within(deletedRow).getByRole('button', { name: 'Restore' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(row).not.toBeInTheDocument());
+    expect(screen.queryByText(route.endpoint_id)).not.toBeInTheDocument();
+    expect(screen.queryByText('Deleted')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restore' })).not.toBeInTheDocument();
+    expect(screen.getByText(otherRoute.endpoint_id)).toBeVisible();
+    expect(toast.success).toHaveBeenCalledWith('Provider route deleted');
 
-    await waitFor(() => {
-      expect(restoreProviderRoute).toHaveBeenCalledWith('minimax-fast', route.route_id);
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+    const provider = screen.getByLabelText('Provider');
+    expect(within(openOptions(provider)).queryByText('Deleted routes')).toBeNull();
+    fireEvent.keyDown(provider, { key: 'Escape' });
+    chooseValue(screen.getByLabelText('Route type'), 'concurrency');
+    const menu = openOptions(provider);
+    expect(menu).not.toHaveTextContent(/deleted|restore|featherless/i);
+    expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
+  });
+
+  it('does not enable Add provider just because a deleted route exists', async () => {
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: [],
+      routes: [quotaRoute, { ...route, removed: true }],
     });
-    await waitFor(() => {
-      expect(screen.queryByText('Deleted')).not.toBeInTheDocument();
-    });
+    render(<ProviderRoutesTab />);
+    await screen.findByText(quotaRoute.endpoint_id);
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeDisabled();
   });
 
   it('removes a config model when its last route is deleted', async () => {
@@ -1830,13 +1939,14 @@ describe('ProviderRoutesTab', () => {
     });
 
     it('confirms removing the model with the password', async () => {
-      // The catalog route was deleted earlier and is still listed, to restore.
+      // The hidden route still identifies this as a catalog model.
       showRoutes([{ ...route, removed: true }, addedRoute]);
       vi.mocked(deleteProviderRouteCandidate).mockResolvedValue(gone);
       render(<ProviderRoutesTab />);
 
       const dialog = await deleteAddedRoute();
 
+      expect(screen.queryByText(route.endpoint_id)).not.toBeInTheDocument();
       expect(dialog).toHaveTextContent('so the model is removed from the configuration');
       fireEvent.change(within(dialog).getByLabelText('Your password'), {
         target: { value: 'admin-password' },
@@ -3578,18 +3688,22 @@ describe('ProviderRoutesTab', () => {
       expect(setRouteWeight).not.toHaveBeenCalled();
     });
 
-    it('reports a partial weight save and retries only the unsaved weight', async () => {
+    it('retries only the unsaved weight after a partial save and a failed coverage read', async () => {
       vi.mocked(listProviderRoutes).mockResolvedValue({
         provider_options: providerOptions,
         openrouter_provider_options: openRouterProviderOptions,
-        routes: [fixedRoute, secondFixedRoute],
+        routes: [fixedRoute, secondFixedRoute].map((row) => ({
+          ...row,
+          model_reasoning_coverage: highCoverage(2),
+        })),
       });
+      vi.mocked(listModelProviderRoutes).mockRejectedValueOnce(new Error('read failed'));
       vi.mocked(listRouteWeights).mockResolvedValue([
         weightFor(fixedRoute.endpoint_id, 1),
         weightFor(secondFixedRoute.endpoint_id, 1),
       ]);
       vi.mocked(setRouteWeight)
-        .mockResolvedValueOnce(weightFor(fixedRoute.endpoint_id, 2))
+        .mockResolvedValueOnce(weightFor(fixedRoute.endpoint_id, 0))
         .mockRejectedValueOnce(new Error('write failed'))
         .mockResolvedValueOnce(weightFor(secondFixedRoute.endpoint_id, 4));
 
@@ -3597,7 +3711,7 @@ describe('ProviderRoutesTab', () => {
 
       fireEvent.change(
         await screen.findByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`),
-        { target: { value: '2' } },
+        { target: { value: '0' } },
       );
       fireEvent.change(
         screen.getByLabelText(`Runtime weight for ${secondFixedRoute.endpoint_id}`),
@@ -3611,7 +3725,10 @@ describe('ProviderRoutesTab', () => {
       ).toHaveTextContent('1 change was saved; the rest are still unsaved.');
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       expect(screen.getByText('1 unsaved change')).toBeVisible();
-      expect(screen.getByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`)).toHaveValue(2);
+      expect(toast.error).toHaveBeenCalledWith(
+        'Could not refresh reasoning coverage. Reload before editing mappings.',
+      );
+      expect(screen.getByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`)).toHaveValue(0);
       expect(
         screen.getByLabelText(`Runtime weight for ${secondFixedRoute.endpoint_id}`),
       ).toHaveValue(4);
@@ -3624,10 +3741,12 @@ describe('ProviderRoutesTab', () => {
         ).not.toBeInTheDocument(),
       );
       expect(vi.mocked(setRouteWeight).mock.calls).toEqual([
-        ['minimax-fast', fixedRoute.endpoint_id, 2],
+        ['minimax-fast', fixedRoute.endpoint_id, 0],
         ['minimax-fast', secondFixedRoute.endpoint_id, 4],
         ['minimax-fast', secondFixedRoute.endpoint_id, 4],
       ]);
+      expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([[fixedRoute.model_id]]);
     });
 
     it('refuses an invalid concurrency limit before any write', async () => {
@@ -4048,6 +4167,37 @@ describe('ProviderRoutesTab', () => {
           target: { value: upstream },
         });
       };
+
+      it('previews changes to strict route coverage while editing a mapping', async () => {
+        const dialog = await renderWithRoute({
+          ...mappedRoute,
+          self_hosted: false,
+          deployment_type: 'provider_api',
+          reasoning_included: true,
+          reasoning_efforts_published: ['none', 'high'],
+          model_reasoning_efforts_published: ['none', 'high', 'max'],
+          model_reasoning_coverage: {
+            default_effort: 'high',
+            levels: [
+              { effort: 'none', local: 0, cloud: 1 },
+              { effort: 'high', local: 1, cloud: 1 },
+              { effort: 'max', local: 1, cloud: 0 },
+            ],
+          },
+        });
+        const form = within(dialog);
+        expect(form.getByText('high (default)')).toBeVisible();
+        expect(form.getByText('1 local · 1 cloud')).toBeVisible();
+        expect(form.getByText('1 cloud · Cloud only · Single route')).toBeVisible();
+        expect(form.getByText('1 local · Single route')).toBeVisible();
+        expect(form.queryByText(/levels all its routes take/)).toBeNull();
+        addRow(dialog, 'max', 'max');
+        expect(form.getByText('No longer listed')).toBeVisible();
+        expect(form.getByText('max').parentElement).toHaveTextContent('1 local · 1 cloud');
+        expect(form.getByText('high (default)').parentElement).toHaveTextContent(
+          '1 local · Single route',
+        );
+      });
 
       it("updates the model's levels on its other routes after a save", async () => {
         const levels = ['low', 'high', 'max'];

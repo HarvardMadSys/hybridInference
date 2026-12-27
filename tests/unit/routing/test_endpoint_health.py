@@ -199,3 +199,35 @@ async def test_a_proxy_upstream_timeout_does_not_trip_the_breaker(monkeypatch, c
     assert snapshot["availability"] == 1.0
     assert registry.allow_request(endpoint_id) is True
     assert [r for r in caplog.records if r.getMessage() == "upstream_timeout_skip_breaker"]
+
+
+def test_applied_health_settings_skip_invalid_env_only_for_overridden_fields(monkeypatch):
+    """Applied DB overrides take precedence per field without parsing shadowed invalid env vars."""
+    from routing.endpoint_health import EndpointHealthSettings, apply_endpoint_health_settings
+
+    monkeypatch.setenv("ROUTER_HEALTH_EWMA_ALPHA", "bad-float")
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "bad-int")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "18.5")
+    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "bad-float")
+    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "bad-float")
+
+    try:
+        apply_endpoint_health_settings(
+            EndpointHealthSettings(
+                ewma_alpha=0.3,
+                failure_threshold=7,
+                cooldown_seconds=None,
+                min_availability=0.8,
+                caller_window_seconds=45.0,
+            )
+        )
+        registry = EndpointHealthRegistry()
+        registry.ensure("ep")
+        assert registry._health["ep"].alpha == 0.3
+        breaker = registry._circuits["ep"]
+        assert breaker.failure_threshold == 7
+        assert breaker.cooldown_seconds == 18.5
+        assert breaker.min_availability == 0.8
+        assert breaker.caller_window_seconds == 45.0
+    finally:
+        apply_endpoint_health_settings(None)

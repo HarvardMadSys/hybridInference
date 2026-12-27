@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from serving.audit import AuditActor, AuditTarget
 from serving.config import nimbus_routes
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import (
     ListAllRouteWeightsResponse,
     ListRouteWeightsResponse,
@@ -37,10 +39,31 @@ router = APIRouter(prefix="/admin")
 
 
 def _strategy_for_model(services, model_id: str) -> str:
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if bundle is not None and not active_table.is_model_retired(bundle.model_id):
+            return bundle.strategy
     registry = getattr(services, "model_router_registry", None)
     if registry is None:
         return "fixed"
     return registry.get_router_name(model_id)
+
+
+def _canonical_chat_routes(services) -> dict[str, object]:
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        return {
+            bundle.model_id: bundle.route
+            for bundle in active_table.all_bundles().values()
+            if bundle.model_type != "embedding"
+            and not active_table.is_model_retired(bundle.model_id)
+        }
+    return {
+        model_id: route
+        for model_id, route in services.router.routes.items()
+        if is_canonical_model(model_id, route)
+    }
 
 
 def _raw_route_entries(route) -> list[tuple[object, float, str]]:
@@ -50,7 +73,13 @@ def _raw_route_entries(route) -> list[tuple[object, float, str]]:
 
 
 def _zeroing_refusal(
-    router, model_id: str, endpoint_id: str, overrides: dict[str, float], strategy: str
+    router,
+    model_id: str,
+    endpoint_id: str,
+    overrides: dict[str, float],
+    strategy: str,
+    *,
+    route=None,
 ) -> str | None:
     """Check the remaining routes when this endpoint's weight becomes zero.
 
@@ -58,7 +87,8 @@ def _zeroing_refusal(
     even if their configured weights are positive. Batch-only lab routes
     cannot keep an interactive pool alive.
     """
-    route = router.routes[model_id]
+    if route is None:
+        route = router.routes[model_id]
     entries = _raw_route_entries(route)
     remaining = {
         key
@@ -125,6 +155,17 @@ def _route_row(
 
 
 def _validate_canonical_route(services, model_id: str):
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or bundle.model_id != model_id
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+        return bundle.route
     route = services.router.routes.get(model_id)
     if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
@@ -132,10 +173,11 @@ def _validate_canonical_route(services, model_id: str):
 
 
 def _split_model_endpoint_path(services, model_endpoint_path: str):
-    for model_id in sorted(services.router.routes, key=len, reverse=True):
-        route = services.router.routes[model_id]
+    routes = _canonical_chat_routes(services)
+    for model_id in sorted(routes, key=len, reverse=True):
+        route = routes[model_id]
         prefix = f"{model_id}/"
-        if is_canonical_model(model_id, route) and model_endpoint_path.startswith(prefix):
+        if model_endpoint_path.startswith(prefix):
             return model_id, model_endpoint_path[len(prefix) :], route
     raise HTTPException(status_code=404, detail="Unknown model")
 
@@ -220,10 +262,9 @@ async def list_all_route_weights(
         overrides_by_model.setdefault(model_id, {})[str(row["endpoint_id"])] = float(row["weight"])
 
     all_rows: list[RouteWeightItem] = []
-    for model_id in sorted(services.router.routes):
-        route = services.router.routes[model_id]
-        if not is_canonical_model(model_id, route):
-            continue
+    routes = _canonical_chat_routes(services)
+    for model_id in sorted(routes):
+        route = routes[model_id]
         all_rows.extend(
             _build_routes_for_model(services, model_id, route, overrides_by_model.get(model_id, {}))
         )
@@ -293,9 +334,28 @@ async def _change_route_weight(
         old_override = overrides.get(endpoint_id)
         effective_weight = weight if weight is not None else yaml_weight
         if effective_weight == 0:
-            refusal = _zeroing_refusal(view.router, model_id, endpoint_id, overrides, strategy)
+            refusal = _zeroing_refusal(
+                view.router, model_id, endpoint_id, overrides, strategy, route=route
+            )
             if refusal:
                 raise HTTPException(status_code=400, detail=refusal)
+        elif (
+            overrides.get(endpoint_id, yaml_weight) == 0
+            and getattr(route, "reasoning_policy", None) is not None
+        ):
+            # A stopped strict route may lack an effort map. Re-enabling it
+            # (including by clearing a zero override) must be publishable.
+            proposed_weights = dict(snapshot.weight_overrides)
+            if weight is None:
+                proposed_weights.pop(endpoint_id, None)
+            else:
+                proposed_weights[endpoint_id] = weight
+            await provider_routes._preflight_proposed_snapshot(
+                services,
+                op_store,
+                replace(snapshot, weight_overrides=proposed_weights),
+                strict=False,
+            )
 
         reconciler = services.routing_reconciler
         try:

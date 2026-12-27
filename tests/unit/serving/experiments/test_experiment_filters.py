@@ -56,9 +56,10 @@ def test_each_filter_names_itself(filters, features, reason):
     assert rejection(filters, _features(**features)) == reason
 
 
-def test_consent_must_come_at_or_before_the_request():
+def test_consent_must_come_at_or_before_the_request(consent_policy):
     only = ExperimentFilters(research_consent_only=True)
     assert rejection(only, _features()) == "research_consent"
+    assert rejection(only, _features(user_id=None, research_consent_at=NOW)) == "research_consent"
     assert rejection(only, _features(research_consent_at=NOW + timedelta(seconds=1))) == (
         "research_consent"
     )

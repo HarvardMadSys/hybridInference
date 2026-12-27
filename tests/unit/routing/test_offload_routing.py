@@ -25,6 +25,7 @@ from routing.offload import (
 )
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
@@ -33,7 +34,6 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
     upstream_slot,
 )
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -78,7 +78,12 @@ class _SlotAdapter(BaseAdapter):
 
     def _record(self) -> None:
         self.calls += 1
-        self.deadlines.append(req_ctx.get().get(req_ctx.UPSTREAM_QUEUE_DEADLINE, UNSET))
+        state = attempt_context.get_attempt_state()
+        self.deadlines.append(
+            state.queue_deadline
+            if attempt_context.is_attempt_field_set("queue_deadline")
+            else UNSET
+        )
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any

@@ -55,7 +55,6 @@ from .routers import (
     public_stats,
     qdrant_proxy,
     rag,
-    research,
     responses,
     retired_message_batches,
     setup,
@@ -107,17 +106,22 @@ async def lifespan(app: FastAPI):
         await stop_runtime()
         raise
     app.state.services = services  # type: ignore[attr-defined]
-    # The batch worker reads services off this app (as the routes do), so it
-    # starts only once the services are reachable from the app.
-    bootstrap.start_batch_scheduler(app, services)
-
-    import logging as _logging
-
-    _sec_logger = _logging.getLogger(__name__)
-    if not get_settings().admin_token:
-        _sec_logger.warning("admin_token is empty — legacy admin-token access is disabled")
-
     try:
+        # Bootstrap loads the configured extensions. Only now is the complete
+        # set of optional routes known.
+        from serving.analytics.site_reports import install_report_routes
+
+        install_report_routes(app)
+        # The batch worker reads services off this app (as the routes do), so it
+        # starts only once the services are reachable from the app.
+        bootstrap.start_batch_scheduler(app, services)
+
+        import logging as _logging
+
+        _sec_logger = _logging.getLogger(__name__)
+        if not get_settings().admin_token:
+            _sec_logger.warning("admin_token is empty — legacy admin-token access is disabled")
+
         async with rag.docs_mcp_transport(app):
             # Again for any route added during startup; costs nothing without one.
             _compile_routes(app)
@@ -263,7 +267,6 @@ def create_app() -> FastAPI:
     app.include_router(application_accounts.router)
     app.include_router(agent_grants.router)
     app.include_router(internal_lookups.router)
-    app.include_router(research.router)
     app.include_router(alert_history_ingest.router)
 
     # Override HTTPException handler to emit Anthropic-format errors on

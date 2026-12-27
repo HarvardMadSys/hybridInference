@@ -1,0 +1,82 @@
+name: Retire the legacy backend package
+
+# One migration after the release workflow stops writing the alias. Never run
+# on push or PR. The confirmation is not used to construct any API path.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type hybridinference-backend to delete the entire package and all its versions
+        type: string
+        required: true
+
+permissions:
+  packages: write
+
+concurrency:
+  group: retire-hybridinference-backend
+  cancel-in-progress: false
+
+jobs:
+  retire:
+    if: >-
+      github.repository == 'HarvardMadSys/hybridInference' &&
+      github.ref == 'refs/heads/dev' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the original alias, delete it and check both release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.confirm }}
+        shell: python
+        run: |
+          import http.client
+          import json
+          import os
+
+          legacy = "hybridinference-backend"
+          gateway = "hybridinference-gateway"
+          console = "hybridinference-console"
+          if os.environ["CONFIRM"] != legacy:
+              raise SystemExit("The confirmation must match the retired package name exactly.")
+
+          def request(path, method="GET", expected=200):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=20)
+              try:
+                  conn.request(method, "/orgs/HarvardMadSys/packages/container/" + path, headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "User-Agent": "hybridInference-package-retirement",
+                      "Accept": "application/vnd.github+json",
+                  })
+                  response = conn.getresponse()
+                  if response.status != expected:
+                      raise SystemExit(f"{method} {path} returned {response.status}, expected {expected}")
+                  if expected == 200:
+                      return json.load(response)
+              finally:
+                  conn.close()
+
+          # The two names shared this signed index at 89f58ed4. A new package
+          # created under the retired name cannot own this old version ID.
+          digest = "sha256:495a031c5c85eb19896f9a0dc9a5285d91ec8f560bd4bf94e5e8eb253a5de181"
+          if request(legacy + "/versions/1849264523")["name"] != digest:
+              raise SystemExit("Unexpected legacy version.")
+          page = 1
+          while True:
+              versions = request(f"{gateway}/versions?per_page=100&page={page}")
+              if any(version["name"] == digest for version in versions):
+                  break
+              if len(versions) < 100:
+                  raise SystemExit("Cannot confirm the matching gateway image.")
+              page += 1
+          kept = {name: request(name)["id"] for name in (gateway, console)}
+
+          request(legacy, method="DELETE", expected=204)
+          print("GitHub accepted deletion of hybridinference-backend.")
+          request(legacy, expected=404)
+          for name, package_id in kept.items():
+              if request(name)["id"] != package_id:
+                  raise SystemExit(f"Package identity changed for {name}.")
+          print("Verified backend is absent and gateway and console are still present.")

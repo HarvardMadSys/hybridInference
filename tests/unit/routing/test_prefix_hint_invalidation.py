@@ -21,11 +21,11 @@ import pytest
 from routing import prefill_load
 from routing.endpoint_health import failure_may_lose_prefix_cache
 from routing.prefill_load import PrefillLoadTracker
+from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.exceptions import UpstreamModelQueued
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -128,12 +128,18 @@ def test_failures_that_can_mean_a_restart_lose_the_cache(exc):
 # ---------------------------------------------------------------------------
 
 
-async def _dispatch(router: FixedRouter, *, stream: bool) -> None:
+async def _dispatch(
+    router: FixedRouter,
+    *,
+    stream: bool,
+    affinity_key: str | None = None,
+) -> None:
+    options = RoutingRequestOptions(affinity_key=affinity_key) if affinity_key else None
     if stream:
-        async for _ in router.stream_chat_completion("m", _PROMPT):
+        async for _ in router.stream_chat_completion("m", _PROMPT, routing_options=options):
             pass
     else:
-        await router.chat_completion("m", _PROMPT)
+        await router.chat_completion("m", _PROMPT, routing_options=options)
 
 
 _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
@@ -152,10 +158,9 @@ async def test_a_failure_the_endpoint_survives_leaves_every_callers_hints(stream
     router.register_route("m", [(_RaisingAdapter(_cfg("bad"), error), 1.0)])
     endpoint_id = "bad"
     _warm(router.prefill_load, endpoint_id, caller="someone-else")
-    req_ctx.set({"affinity_key": "attacker"})
 
     with pytest.raises(type(error)):
-        await _dispatch(router, stream=stream)
+        await _dispatch(router, stream=stream, affinity_key="attacker")
 
     assert _is_warm(router.prefill_load, endpoint_id, caller="someone-else")
 

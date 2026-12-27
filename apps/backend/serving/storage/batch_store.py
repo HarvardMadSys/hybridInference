@@ -3936,10 +3936,9 @@ class BatchStore:
             for its owner's quota, budget or role), ``held`` (queued in a batch
             nothing may be claimed from for another reason: still being
             prepared, cancelling, being deleted, its window just closed),
-            ``retrying`` (queued after a failed attempt), ``ready_owners``
-            (the owners of the ready items: each runs only their role's batch
-            quota at a time per worker), ``oldest_ready_at`` (when the
-            longest-waiting ready item was created) and ``next_retry_at``.
+            ``retrying`` (queued after a failed attempt), ``oldest_ready_at``
+            (when the longest-waiting ready item was created) and
+            ``next_retry_at``.
 
             ``interactive``: the interactive requests in flight per canonical
             model id, as every process last published them within
@@ -3983,10 +3982,6 @@ class BatchStore:
                        count(*) FILTER (
                            WHERE i.status = 'queued' AND i.attempts > 0
                        ) AS retrying,
-                       count(DISTINCT j.user_id) FILTER (
-                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
-                             AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
-                       ) AS ready_owners,
                        min(i.created_at) FILTER (
                            WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
                              AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())

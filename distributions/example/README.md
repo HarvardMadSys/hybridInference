@@ -29,7 +29,7 @@ the settings from `deploy/docker-compose.demo.yml` there, and logs a one-time
 setup code:
 
 ```bash
-docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
+docker logs hybridinference-example-gateway 2>&1 | grep 'setup code'
 ```
 
 Open <http://localhost:13001>, enter the code (reprinted at every start until
@@ -59,7 +59,7 @@ where they outrank `deploy/backend.env` and your shell. In the Admin Console,
 open **Settings → Providers** and set `EXAMPLE_UPSTREAM_BASE_URL` to
 `http://host.docker.internal:8000/v1`, `EXAMPLE_UPSTREAM_API_KEY` to
 `local-placeholder` and `EXAMPLE_UPSTREAM_MODEL` to the served model name. Then
-select **Save** and **Restart backend**. Clients still request `example-chat`.
+select **Save** and **Restart gateway**. Clients still request `example-chat`.
 To make the change from a terminal, as CI does:
 
 ```bash

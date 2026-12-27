@@ -235,7 +235,7 @@ pooled by kind, so one `LOCAL_API_KEY` serves both.
   others keep serving.
 - `provider_display_name` alone renames a provider without splitting it.
 - If a custom provider from Routing → Providers already uses the label, it
-  keeps its keys and target and the backend logs an error at startup; rename
+  keeps its keys and target and the gateway logs an error at startup; rename
   the label.
 - Old rows keep the old label until they age out of `provider_hourly_stats`
   (30 days).

@@ -220,8 +220,12 @@ async def test_model_settings_patch_isolates_models_and_persists_canonical_key(a
     assert response.json()["default_value"] == 0.2
     assert response.json()["source"] == "runtime_override"
     assert response.json()["overridden"] is True
-    router_a = registry.get_router("model-a")
-    router_b = registry.get_router("model-b")
+    services = client._transport.app.state.services
+    bundle_a = services.live_routing_table.resolve("model-a")
+    bundle_b = services.live_routing_table.resolve("model-b")
+    assert bundle_a is not None and bundle_b is not None
+    router_a = bundle_a.router
+    router_b = bundle_b.router
     assert isinstance(router_a, RouteWiseRouter)
     assert isinstance(router_b, RouteWiseRouter)
     assert router_a.config.budget_alpha == 0.4
@@ -316,7 +320,10 @@ async def test_model_settings_patch_keeps_durable_value_when_live_apply_fails(
     resolved = await resolver.get_resolved("model-a", "routewise_budget_alpha")
     assert resolved.value == 0.4
     assert resolved.source == "runtime_override"
-    live_router = registry.get_router("model-a")
+    services = client._transport.app.state.services
+    bundle_a = services.live_routing_table.resolve("model-a")
+    assert bundle_a is not None
+    live_router = bundle_a.router
     assert isinstance(live_router, RouteWiseRouter)
     assert live_router.config.budget_alpha == 0.4
 
@@ -606,13 +613,17 @@ async def test_patch_routewise_setting_refreshes_live_routewise_router(admin_cli
     )
 
     assert response.status_code == 200
-    owner = registry.get_router("test-model")
+    bundle = services.live_routing_table.resolve("test-model")
+    assert bundle is not None
+    owner = bundle.router
     live_rw = owner.cloud_routewise_router if strategy == "nimbus" else owner
     assert isinstance(live_rw, RouteWiseRouter)
     assert live_rw.config.budget_alpha == 0.25
     assert live_rw.config.latency_slo_sec == 1.5
-    for managed in list(services.managed_routers):
-        await managed.stop()
+    services.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=services.managed_routers
+    )
+    await services.live_routing_table.await_drain_tasks()
 
 
 @pytest.mark.asyncio
@@ -738,14 +749,18 @@ async def test_routewise_patch_refreshes_canonical_and_alias_cache_once(admin_cl
     )
 
     assert response.status_code == 200
-    live_router = registry.get_router("test-model")
+    bundle = services.live_routing_table.resolve("test-model")
+    assert bundle is not None
+    assert services.live_routing_table.resolve("test-alias") is bundle
+    live_router = bundle.router
     assert isinstance(live_router, RouteWiseRouter)
-    assert registry.get_router("test-alias") is live_router
     assert live_router.config.budget_alpha == 0.25
     assert live_router.config.latency_slo_sec == 1.5
     reconcile_spy.assert_awaited_once()
-    for managed in list(services.managed_routers):
-        await managed.stop()
+    services.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=services.managed_routers
+    )
+    await services.live_routing_table.await_drain_tasks()
 
 
 def test_routewise_router_collection_rejects_invalid_runtime_override():

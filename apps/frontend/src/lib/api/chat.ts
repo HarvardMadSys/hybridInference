@@ -4,7 +4,7 @@
 // the retrieved citations, then OpenAI-format completion chunks, then `[DONE]`.
 
 import { config } from '@/config/env';
-import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { fetchWithAuth, jsonOrThrow, safeFetch } from '@/lib/api/client';
 import { APIError } from '@/lib/utils/errors';
 
 interface ChatMessage {
@@ -49,6 +49,8 @@ export interface RagSource {
 
 interface StreamRagChatOptions {
   messages: ChatMessage[];
+  /** Asked without an account, where the deployment lets visitors ask. */
+  visitor?: boolean;
   signal?: AbortSignal;
   onSources?: (sources: RagSource[]) => void;
   onToken?: (delta: string) => void;
@@ -96,7 +98,7 @@ function handleEvent(raw: string, opts: StreamRagChatOptions): boolean {
 }
 
 export async function streamRagChat(opts: StreamRagChatOptions): Promise<void> {
-  const resp = await fetchWithAuth(config.apiBase, '/v1/rag/chat', {
+  const init: RequestInit = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -104,7 +106,11 @@ export async function streamRagChat(opts: StreamRagChatOptions): Promise<void> {
       stream: true,
     }),
     signal: opts.signal,
-  });
+  };
+  // A visitor has no session to refresh first, or to end on a refusal.
+  const resp = opts.visitor
+    ? await safeFetch(`${config.apiBase}/v1/rag/chat`, { ...init, credentials: 'omit' })
+    : await fetchWithAuth(config.apiBase, '/v1/rag/chat', init);
 
   if (!resp.ok || !resp.body) {
     // Reuse the shared error mapper for a typed APIError with a useful message.

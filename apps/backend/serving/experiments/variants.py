@@ -67,6 +67,7 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
 from serving.adapters.engine_admission import admission_context
+from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
 from serving.config.experiments import EngineVariant, PromptVariant
 from serving.config.settings import VALID_ROLES
@@ -75,6 +76,7 @@ from serving.experiments.context import namespaced
 from serving.experiments.sampler import weighted_pick
 from serving.model_access import baseline_required_role
 from serving.pricing import PricingUnavailableError, effective_pricing
+from serving.protocols.reasoning import ReasoningIntent
 from serving.protocols.responses_translator import (
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -82,12 +84,16 @@ from serving.protocols.responses_translator import (
 from serving.protocols.structured_output import requested_format
 from serving.protocols.text_completions import is_completion_model
 from serving.reserved_models import reserved_models
+from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
+from serving.routing_runtime.reasoning import ReasoningRefusal
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Mapping
 
+    from routing.route_scope import CanonicalEndpointIds
     from serving.config.experiments import EngineTarget, Experiment
 
 #: The request parameters an admission process is told the request asks for.
@@ -209,10 +215,32 @@ def unpriced(adapter: Any) -> bool:
     return True
 
 
-def route_table(router: Any) -> dict[str, list[Route]]:
+def route_table(router: Any, *, live_table: Any | None = None) -> dict[str, list[Route]]:
     """Every published model's routes, by canonical model id."""
+    if live_table is not None:
+        table: dict[str, list[Route]] = {}
+        for bundle in live_table.all_bundles().values():
+            if bundle.model_type == "embedding" or live_table.is_model_retired(bundle.model_id):
+                continue
+            model_id = bundle.model_id
+            effective_route = bundle.route_table.effective_route_for_model(model_id)
+            if effective_route is None:
+                continue
+            exclusion_of = getattr(bundle.route_table, "route_admin_exclusion", None)
+            table[model_id] = [
+                Route(
+                    model_id=model_id,
+                    route_id=route_id_for_adapter(adapter),
+                    endpoint_id=endpoint_id_for_adapter(adapter),
+                    adapter=adapter,
+                    weight=float(weight),
+                    exclusion=exclusion_of(model_id, adapter) if callable(exclusion_of) else None,
+                )
+                for adapter, weight in effective_route.adapters
+            ]
+        return table
     exclusion_of = getattr(router, "route_admin_exclusion", None)
-    table: dict[str, list[Route]] = {}
+    table = {}
     for route in router.iter_effective_routes():
         model_id = route.canonical_model_id
         table[model_id] = [
@@ -229,14 +257,23 @@ def route_table(router: Any) -> dict[str, list[Route]]:
     return table
 
 
-def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory:
+def build_inventory(
+    router: Any,
+    role_overrides: Mapping[str, str],
+    *,
+    live_table: Any | None = None,
+) -> Inventory:
     """The inventory of *router*'s routes, given the stored per-model role overrides."""
-    table = route_table(router)
-    route_configs = getattr(router, "routes", {})
+    table = route_table(router, live_table=live_table)
+    route_configs = {} if live_table is not None else getattr(router, "routes", {})
     reserved = reserved_models()
     serves_users: set[str] = set()
     for model_id in table:
-        config = route_configs.get(model_id)
+        if live_table is not None:
+            bundle = live_table.resolve(model_id)
+            config = bundle.route if bundle is not None else None
+        else:
+            config = route_configs.get(model_id)
         role = baseline_required_role(config) if config is not None else "free"
         override = role_overrides.get(model_id)
         if override is not None:
@@ -266,15 +303,26 @@ def build_inventory(router: Any, role_overrides: Mapping[str, str]) -> Inventory
     )
 
 
-async def load_inventory(router: Any, op_store: Any) -> Inventory:
+async def load_inventory(
+    router: Any,
+    op_store: Any,
+    *,
+    live_table: Any | None = None,
+    app_services: Any | None = None,
+) -> Inventory:
     """The inventory of *router*'s routes, with the role overrides read from *op_store*."""
+    active_table = (
+        live_table
+        if live_table is not None
+        else resolve_active_live_routing_table(app_services, router)
+    )
     overrides: dict[str, str] = {}
     if op_store is not None:
         overrides = {
             str(row["model_id"]): row["required_role"]
             for row in await op_store.list_model_visibility_overrides()
         }
-    return build_inventory(router, overrides)
+    return build_inventory(router, overrides, live_table=active_table)
 
 
 def shared_endpoint(routes: list[Route], inventory: Inventory) -> str | None:
@@ -557,8 +605,17 @@ def capability_gap(adapter: Any, needs: RequestNeeds) -> str | None:
 # -- where a shadow goes --------------------------------------------------------
 
 
-def live_router(router: Any, registry: Any, model_id: str) -> Any:
+def live_router(router: Any, registry: Any, model_id: str, *, live_table: Any | None = None) -> Any:
     """The live router of *model_id*, never one built for a shadow; None when it has none."""
+    if live_table is not None:
+        bundle = live_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or live_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.route_table if bundle.router is router else bundle.router
     if registry is None:
         return router
     try:
@@ -596,6 +653,7 @@ def plan_engine(
     *,
     router: Any,
     registry: Any,
+    live_table: Any | None = None,
 ) -> ServingPlan:
     """Where a shadow of *experiment*'s engine target goes.
 
@@ -617,7 +675,7 @@ def plan_engine(
         key = f"router:{target.model}"
         if check.problem is not None:
             return ServingPlan(target.model, key, decline="target_unavailable")
-        found = live_router(router, registry, target.model)
+        found = live_router(router, registry, target.model, live_table=live_table)
         if found is None:
             return ServingPlan(target.model, key, decline="target_unavailable")
         if all(capability_gap(route.adapter, needs) for route in check.routes):
@@ -652,6 +710,9 @@ def route_admission_terms(
     required_modalities: Iterable[str],
     session_id: str | None,
     request_id: str | None,
+    has_bundle_lease: bool = False,
+    leased_planner: Any | None = None,
+    live_table: Any | None = None,
 ) -> Any:
     """The terms for the admission process at *route*, if it has one.
 
@@ -659,23 +720,36 @@ def route_admission_terms(
     requests to the route are; a route whose model has none is sent no terms,
     which the adapter reads as no cloud time to beat.
     """
-    if getattr(route.adapter.config, "admission", None) is None or registry is None:
+    if getattr(route.adapter.config, "admission", None) is None:
         return None
-    try:
-        planner = registry.get_cached_router(route.model_id)
-    except Exception:
-        return None
+    if has_bundle_lease:
+        planner = leased_planner
+    else:
+        if registry is None and live_table is None:
+            return None
+        planner = None
+        if live_table is not None:
+            bundle = live_table.resolve(route.model_id)
+            if bundle is not None and not live_table.is_model_retired(bundle.model_id):
+                planner = bundle.router
+        elif registry is not None:
+            try:
+                planner = registry.get_cached_router(route.model_id)
+            except Exception:
+                return None
     plan = getattr(planner, "surface_plan", None)
     if not callable(plan):
         return None
-    return plan(
-        route.model_id,
-        prefill_tokens,
-        asks=dict(asks),
-        required_modalities=frozenset(required_modalities),
-        session_id=session_id,
-        request_id=request_id,
-    ).terms
+    plan_kwargs: dict[str, Any] = {
+        "asks": dict(asks),
+        "required_modalities": frozenset(required_modalities),
+        "session_id": session_id,
+        "request_id": request_id,
+    }
+    caller_role = req_ctx.get().get(req_ctx.USER_ROLE) or None
+    if caller_role is not None:
+        plan_kwargs["caller_role"] = caller_role
+    return plan(route.model_id, prefill_tokens, **plan_kwargs).terms
 
 
 def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
@@ -683,6 +757,27 @@ def _set_routing(exc: BaseException, routing: Mapping[str, Any]) -> None:
     if getattr(exc, "_routing", None) is None:
         with contextlib.suppress(Exception):
             exc._routing = dict(routing)  # type: ignore[attr-defined]
+
+
+def _target_reasoning(
+    bundle: Any,
+    plan: ServingPlan,
+    source: ResolvedReasoning,
+    modalities: frozenset[str] | None,
+) -> tuple[ResolvedReasoning, CanonicalEndpointIds]:
+    """Replay the public level against the target version held by this shadow."""
+    policy = getattr(bundle, "reasoning_policy", None)
+    if policy is None:
+        raise ReasoningRefusal("The shadow target cannot guarantee this reasoning effort")
+    resolved = policy.resolve(ReasoningIntent("effort", source.level))
+    assert resolved is not None
+    scope = policy.scope(
+        resolved,
+        bundle.route,
+        modalities=modalities,
+        existing=frozenset({plan.route.endpoint_id}) if plan.route is not None else None,
+    )
+    return resolved, scope
 
 
 class EngineDispatch:
@@ -693,13 +788,26 @@ class EngineDispatch:
     shadow serves elsewhere.
     """
 
-    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+    def __init__(
+        self,
+        plan: ServingPlan,
+        *,
+        experiment_id: str,
+        registry: Any = None,
+        bundle_lease: Any | None = None,
+        live_table: Any | None = None,
+    ) -> None:
         """Dispatch to *plan*'s target; *registry* plans an admission process's terms."""
         if plan.decline is not None or (plan.route is None) == (plan.router is None):
             raise ValueError("an engine dispatch needs a route or a router to send to")
         self._plan = plan
         self._experiment_id = experiment_id
         self._registry = registry
+        self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
+        self._target_router: Any = plan.router
+        self._live_table = live_table
+        self._sync_router_from_lease(bundle_lease)
         self._leaf = (
             None
             if plan.route is None
@@ -719,6 +827,42 @@ class EngineDispatch:
         """Where the shadow goes."""
         return self._plan
 
+    @property
+    def has_bundle_lease(self) -> bool:
+        """Whether this dispatch currently holds an explicit target bundle lease."""
+        return self._bundle_lease is not None
+
+    def _sync_router_from_lease(self, lease: Any | None) -> None:
+        """Bind router-mode execution to the leased bundle's own router instance."""
+        if lease is None:
+            return
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
+        if self._plan.router is None:
+            return
+        leased_router = getattr(leased_bundle, "router", None)
+        if leased_router is not None:
+            self._target_router = leased_router
+
+    def bind_bundle_lease(self, lease: Any | None) -> None:
+        """Bind a target bundle lease owned by this shadow dispatch."""
+        self._bundle_lease = lease
+        self._sync_router_from_lease(lease)
+
+    def bind_task(self, task: Any) -> None:
+        """Transfer target bundle lease task ownership to the spawned shadow task."""
+        bind = getattr(self._bundle_lease, "bind_task", None)
+        if callable(bind):
+            bind(task, replace=True)
+
+    def release(self) -> None:
+        """Idempotently release the target bundle lease held by this shadow dispatch."""
+        lease = self._bundle_lease
+        self._bundle_lease = None
+        if lease is not None:
+            lease.release()
+
     # -- the router protocol the replay calls -----------------------------------
 
     async def chat_completion(
@@ -726,12 +870,13 @@ class EngineDispatch:
     ) -> Any:
         """Send one non-streaming call to the target."""
         self.calls += 1
-        target_router = self._plan.router
+        target_router = self._target_router
         if target_router is not None:
             try:
-                return await target_router.chat_completion(
-                    self._plan.target_model, messages, **self._router_params(params)
-                )
+                with req_ctx.push_bundle_lease(self._bundle_lease):
+                    return await target_router.chat_completion(
+                        self._plan.target_model, messages, **self._router_params(params)
+                    )
             except Exception as exc:
                 self.target_error = exc
                 raise
@@ -739,7 +884,10 @@ class EngineDispatch:
         leaf_params = self._leaf_params(params)
         routing = self._routing()
         try:
-            with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+            with (
+                req_ctx.push_bundle_lease(self._bundle_lease),
+                req_ctx.push(**self._dispatch_context(messages, params, leaf_params)),
+            ):
                 reply = await self._leaf.chat_completion(messages, **leaf_params)
         except Exception as exc:
             self.target_error = exc
@@ -758,7 +906,7 @@ class EngineDispatch:
     ) -> AsyncIterator[Any]:
         """Open one streaming call to the target, which starts when first read."""
         self.calls += 1
-        if self._plan.router is not None:
+        if self._target_router is not None:
             return self._router_stream(messages, params)
         return self._route_stream(messages, params)
 
@@ -767,7 +915,7 @@ class EngineDispatch:
 
         In route and model mode no router chose the route, so none learns from it.
         """
-        target_router = self._plan.router
+        target_router = self._target_router
         if target_router is None:
             return
         target_router.record_observation(
@@ -782,11 +930,15 @@ class EngineDispatch:
         assert self._leaf is not None
         leaf_params = self._leaf_params(params)
         routing = self._routing()
-        with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
+        with (
+            req_ctx.push_bundle_lease(self._bundle_lease),
+            req_ctx.push(**self._dispatch_context(messages, params, leaf_params)),
+        ):
             # First, as a router's stream does, so the replay's row names the
             # target and its price whatever the stream carries.
             yield {"choices": [], "_routing": routing}
-            stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            raw_stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
             try:
                 async for chunk in stream:
                     yield chunk
@@ -814,8 +966,27 @@ class EngineDispatch:
     def _leaf_params(self, params: Mapping[str, Any]) -> dict[str, Any]:
         """*params* as the route's adapter takes them: no router controls, a namespaced session."""
         out = {name: value for name, value in params.items() if name != "routing_options"}
+        self._bind_reasoning(out, params.get("routing_options"))
         self._namespace_session(out)
         return out
+
+    def _bind_reasoning(
+        self, out: dict[str, Any], options: RoutingRequestOptions | None
+    ) -> CanonicalEndpointIds | None:
+        source = out.get("_resolved_reasoning")
+        if not isinstance(source, ResolvedReasoning):
+            return None
+        try:
+            out["_resolved_reasoning"], scope = _target_reasoning(
+                self._leased_bundle,
+                self._plan,
+                source,
+                options.required_modalities if options else None,
+            )
+        except ReasoningRefusal as exc:
+            self.target_error = exc
+            raise
+        return scope
 
     def _dispatch_context(
         self,
@@ -844,7 +1015,10 @@ class EngineDispatch:
         """The terms for the admission process at the planned route (:func:`route_admission_terms`)."""
         route = self._plan.route
         assert route is not None
-        if getattr(route.adapter.config, "admission", None) is None or self._registry is None:
+        has_bundle_lease = self._leased_bundle is not None or self._bundle_lease is not None
+        if getattr(route.adapter.config, "admission", None) is None or (
+            not has_bundle_lease and self._registry is None and self._live_table is None
+        ):
             return None
         options = params.get("routing_options")
         prefill = prefill_load.estimate_prefill_tokens(
@@ -860,6 +1034,9 @@ class EngineDispatch:
             required_modalities=getattr(options, "required_modalities", None) or (),
             session_id=leaf_params.get("session_id"),
             request_id=leaf_params.get("request_id"),
+            has_bundle_lease=has_bundle_lease,
+            leased_planner=getattr(self._leased_bundle, "router", None),
+            live_table=self._live_table,
         )
 
     # -- router mode ------------------------------------------------------------------
@@ -878,9 +1055,18 @@ class EngineDispatch:
         experiment let it in, so the user's role is not asked for.
         """
         out = dict(params)
+        ctx = req_ctx.get()
         options = out.get("routing_options") or RoutingRequestOptions()
         out["routing_options"] = dataclasses.replace(
-            options, endpoint_scope=None, batch=False, model_role_exempt=True
+            options,
+            endpoint_scope=self._bind_reasoning(out, options),
+            batch=False,
+            model_role_exempt=True,
+            affinity_key=options.affinity_key or ctx.get("affinity_key") or None,
+            caller_id=options.caller_id or req_ctx.caller(),
+            caller_label=options.caller_label or req_ctx.caller_label(),
+            caller_role=options.caller_role or ctx.get(req_ctx.USER_ROLE) or None,
+            bundle_lease=self._bundle_lease or options.bundle_lease or req_ctx.get_bundle_lease(),
         )
         self._namespace_session(out)
         return out
@@ -888,10 +1074,12 @@ class EngineDispatch:
     async def _router_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
-        target_router = self._plan.router
-        stream = target_router.stream_chat_completion(
-            self._plan.target_model, messages, **self._router_params(params)
-        )
+        target_router = self._target_router
+        with req_ctx.push_bundle_lease(self._bundle_lease):
+            raw_stream = target_router.stream_chat_completion(
+                self._plan.target_model, messages, **self._router_params(params)
+            )
+        stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
         try:
             async for chunk in stream:
                 yield chunk
@@ -937,7 +1125,7 @@ class ShadowHealth:
     def end_dispatch(self, claim: DispatchClaim | None) -> None:
         """Hand back nothing: no claim holds a probe."""
 
-    def record_success(self, endpoint_id: str) -> None:
+    def record_success(self, endpoint_id: str, *, caller_id: str | None = None) -> None:
         """Record nothing."""
 
     def record_failure(
@@ -947,6 +1135,8 @@ class ShadowHealth:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         """Keep what the target failed with, and record nothing.
 
@@ -972,15 +1162,35 @@ class MessagesTarget:
     has none (``EngineVariant.surfaces``).
     """
 
-    __slots__ = ("_experiment_id", "_plan", "_registry", "health", "prefill")
+    __slots__ = (
+        "_bundle_lease",
+        "_experiment_id",
+        "_leased_bundle",
+        "_live_table",
+        "_plan",
+        "_registry",
+        "health",
+        "prefill",
+    )
 
-    def __init__(self, plan: ServingPlan, *, experiment_id: str, registry: Any = None) -> None:
+    def __init__(
+        self,
+        plan: ServingPlan,
+        *,
+        experiment_id: str,
+        registry: Any = None,
+        bundle_lease: Any | None = None,
+        live_table: Any | None = None,
+    ) -> None:
         """Send to *plan*'s route; *registry* plans an admission process's terms."""
         if plan.decline is not None or plan.route is None:
             raise ValueError("a Messages shadow needs a route to send to")
         self._plan = plan
         self._experiment_id = experiment_id
         self._registry = registry
+        self._bundle_lease = bundle_lease
+        self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
+        self._live_table = live_table
         #: The health registry the execution claims and reports through.
         self.health = ShadowHealth()
         #: The prefill accounting the execution charges, apart from every router's.
@@ -992,11 +1202,46 @@ class MessagesTarget:
         return self._plan
 
     @property
+    def has_bundle_lease(self) -> bool:
+        """Whether this target currently holds an explicit target bundle lease."""
+        return self._bundle_lease is not None
+
+    def bind_bundle_lease(self, lease: Any | None) -> None:
+        """Bind a target bundle lease owned by this shadow target."""
+        self._bundle_lease = lease
+        leased_bundle = getattr(lease, "bundle", None)
+        if leased_bundle is not None:
+            self._leased_bundle = leased_bundle
+
+    def bind_task(self, task: Any) -> None:
+        """Transfer target bundle lease task ownership to the spawned shadow task."""
+        bind = getattr(self._bundle_lease, "bind_task", None)
+        if callable(bind):
+            bind(task, replace=True)
+
+    def release(self) -> None:
+        """Idempotently release the target bundle lease held by this shadow target."""
+        lease = self._bundle_lease
+        self._bundle_lease = None
+        if lease is not None:
+            lease.release()
+
+    @property
     def adapter(self) -> Any:
         """The planned route's adapter, which the execution sends the request to."""
         route = self._plan.route
         assert route is not None
         return route.adapter
+
+    def bind_reasoning(
+        self, source: ResolvedReasoning, modalities: frozenset[str] | None
+    ) -> tuple[ResolvedReasoning, CanonicalEndpointIds]:
+        """Bind Messages to the planned target, even when endpoint IDs coincide."""
+        try:
+            return _target_reasoning(self._leased_bundle, self._plan, source, modalities)
+        except ReasoningRefusal as exc:
+            self.health.target_error = exc
+            raise
 
     @property
     def target_error(self) -> BaseException | None:
@@ -1028,5 +1273,8 @@ class MessagesTarget:
             required_modalities=required_modalities,
             session_id=namespaced(self._experiment_id, session_id) if session_id else None,
             request_id=request_id,
+            has_bundle_lease=(self._leased_bundle is not None or self._bundle_lease is not None),
+            leased_planner=getattr(self._leased_bundle, "router", None),
+            live_table=self._live_table,
         )
         return {} if terms is None else admission_context(terms)

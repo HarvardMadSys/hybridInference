@@ -10,6 +10,20 @@ import { APIError } from '@/lib/utils/errors';
 import { UserTable } from './UserTable';
 import type { UserRow } from './types';
 
+vi.mock('@/report-ui/active', () => ({
+  reports: {
+    insights: {
+      User: () => (
+        <div>
+          Usage insights<button>Analyze usage</button>
+          <button>View user turns</button>
+        </div>
+      ),
+    },
+    automation: { User: () => <button>Compute automation score</button> },
+  },
+}));
+
 /** Whether the page asks before it is left. */
 function guarded(): boolean {
   const event = new Event('beforeunload', { cancelable: true });
@@ -507,7 +521,16 @@ describe('UserTable admin note', () => {
     });
 
     const onUpdate = vi.fn(async () => undefined);
-    renderTable(baseUser, { onUpdate });
+    render(
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          reportPanels: { usage_insights: 'Insights', automation_score: 'Automation' },
+        }}
+      >
+        <UserTable {...tableProps(baseUser, { onUpdate })} />
+      </SiteConfigProvider>,
+    );
 
     fireEvent.click(screen.getByText('user@example.com'));
     await screen.findByText('Usage insights');

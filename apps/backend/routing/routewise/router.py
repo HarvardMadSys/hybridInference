@@ -53,6 +53,7 @@ from routing.backends import LeafBackend
 from routing.dispatch import DispatchMismatchError, binding_for_adapter, execution_adapter
 from routing.endpoint_health import EndpointHealthRegistry, is_client_error_status
 from routing.endpoints import endpoint_id_for_adapter
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import (
     ROUTE_REFUSAL_CIRCUIT_OPEN,
@@ -75,12 +76,33 @@ from routing.telemetry import (
     is_uncharged_failure,
     routing_chunk,
 )
+from serving.adapters import attempt_context
 from serving.adapters.key_pool import KeyPoolEmpty
 from serving.exceptions import operator_safe_error
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens_bounded
-from serving.utils.workers import configured_worker_count
+
+_WORKER_COUNT_ENV_KEYS = (
+    "WEB_CONCURRENCY",
+    "UVICORN_WORKERS",
+    "GUNICORN_WORKERS",
+)
+
+
+def _default_worker_count() -> int | None:
+    """Fallback worker-count detection using process-wiring env vars."""
+    for key in _WORKER_COUNT_ENV_KEYS:
+        raw = os.getenv(key)
+        if raw is None:
+            continue
+        try:
+            count = int(raw)
+        except ValueError:
+            continue
+        if count > 0:
+            return count
+    return None
+
 
 from .candidates import (
     CandidatePricing,
@@ -108,7 +130,7 @@ from .hedging import HedgedAdapter
 from .latency import ProviderProfile
 from .lp import LPCandidate, LPSolution, solve_cost_budgeted_mean_ttft
 from .predictor import BucketMeanOutputPredictor, BucketMeanPrediction
-from .quota import ProviderQuotaSnapshotStore, QuotaPool
+from .quota import ProviderQuotaSnapshotStore, QuotaFetcherResolver, QuotaPool
 
 logger = get_logger(__name__)
 
@@ -597,18 +619,23 @@ class RouteWiseRouter:
         health_registry: EndpointHealthRegistry | None = None,
         *,
         dispatch_gate: Any | None = None,
+        quota_fetcher_resolver: QuotaFetcherResolver | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
         runtime_state: RouteWiseRuntimeState | None = None,
         stage_runtime_state: bool = False,
+        worker_count: int | None = None,
     ) -> None:
         self._health_registry = (
             health_registry if health_registry is not None else EndpointHealthRegistry()
         )
         self._dispatch_gate = dispatch_gate
+        self._quota_fetcher_resolver = quota_fetcher_resolver
+        self._task_tracker = task_tracker
+        self._worker_count = worker_count
         self._staged_runtime_state = bool(stage_runtime_state)
         self._staged_concurrency_limits: dict[str, int] = {}
         self._staged_local_quota_fallbacks: dict[QuotaSource, int] = {}
         self._bundle_lease_source: Callable[[], Any] | None = None
-        self._inflight_bundle_lease_fork: Callable[[], Any] | None = None
 
         if config is None and params is not None:
             from .config import RouteWiseConfig as _RWC
@@ -660,7 +687,7 @@ class RouteWiseRouter:
             runtime_state = RouteWiseRuntimeState(
                 predictor=predictor,
                 envelope=envelope,
-                quota_snapshots=ProviderQuotaSnapshotStore(),
+                quota_snapshots=ProviderQuotaSnapshotStore(resolver=quota_fetcher_resolver),
                 active_owner=None if self._staged_runtime_state else self,
             )
         elif not self._staged_runtime_state:
@@ -703,6 +730,7 @@ class RouteWiseRouter:
         self._lifecycle_lock = asyncio.Lock()
         self._probe_task_reconcile_lock = asyncio.Lock()
         self._lifecycle_started = False
+        self._maintenance_paused = False
         self._operational_store: Any | None = None
         self._last_probe_results: list[RouteWiseProbeResult] = []
         self._probe_holder_id = f"{os.getpid()}:{uuid.uuid4().hex}"
@@ -824,8 +852,13 @@ class RouteWiseRouter:
     def _ensure_health(self, endpoint_id: str) -> None:
         self._health_registry.ensure(endpoint_id)
 
-    def _on_success(self, endpoint_id: str) -> None:
-        self._health_registry.record_success(endpoint_id)
+    def _on_success(
+        self,
+        endpoint_id: str,
+        *,
+        caller_id: str | None = None,
+    ) -> None:
+        self._health_registry.record_success(endpoint_id, caller_id=caller_id)
 
     def _on_failure(
         self,
@@ -834,12 +867,16 @@ class RouteWiseRouter:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         self._health_registry.record_failure(
             endpoint_id,
             reason=reason,
             detail=detail,
             exc=exc,
+            caller_id=caller_id,
+            caller_label=caller_label,
         )
 
     def get_provider_status(self) -> dict[str, dict[str, Any]]:
@@ -1028,6 +1065,7 @@ class RouteWiseRouter:
         """
         if (
             not self._lifecycle_started
+            or self._maintenance_paused
             or not self._is_active_runtime_owner()
             or not self._quota_sources()
         ):
@@ -1067,6 +1105,7 @@ class RouteWiseRouter:
             self._validate_envelope_calibration()
             already_started = self._lifecycle_started
             self._lifecycle_started = True
+            self._maintenance_paused = False
             try:
                 if self._is_active_runtime_owner():
                     self._ensure_quota_refresh_task()
@@ -1112,12 +1151,30 @@ class RouteWiseRouter:
             if task is not None:
                 task.cancel()
                 await _await_cancelled_child(task)
-            if desired[0] and self._lifecycle_started:
+            if desired[0] and self._lifecycle_started and not self._maintenance_paused:
                 self._probe_task = asyncio.create_task(
                     self._routewise_probe_loop(),
                     name="RouteWiseRouter.active_probe",
                 )
                 self._probe_task_config = desired
+
+    async def pause_maintenance(self) -> None:
+        """Pause periodic probe and quota tasks without stopping or retiring this router."""
+        async with self._lifecycle_lock:
+            self._maintenance_paused = True
+            quota_refresh_task = self._quota_refresh_task
+            self._quota_refresh_task = None
+            if quota_refresh_task is not None:
+                quota_refresh_task.cancel()
+                await _await_cancelled_child(quota_refresh_task)
+
+            async with self._probe_task_reconcile_lock:
+                probe_task = self._probe_task
+                self._probe_task = None
+                self._probe_task_config = None
+                if probe_task is not None:
+                    probe_task.cancel()
+                    await _await_cancelled_child(probe_task)
 
     async def stop(self) -> None:
         """Stop periodic maintenance tasks."""
@@ -1429,12 +1486,9 @@ class RouteWiseRouter:
     def bind_bundle_lease_source(
         self,
         source: Callable[[], Any] | None,
-        *,
-        inflight_fork_source: Callable[[], Any] | None = None,
     ) -> None:
-        """Bind active and in-flight bundle-lease factories for probes and detached hedges."""
+        """Bind active bundle-lease factory for background probes."""
         self._bundle_lease_source = source
-        self._inflight_bundle_lease_fork = inflight_fork_source or source
 
     async def _probe_endpoint(
         self,
@@ -1457,7 +1511,7 @@ class RouteWiseRouter:
         if callable(lease_source) and probe_bundle_lease is None:
             return None
         model_id = sorted(self._endpoint_models.get(endpoint_id) or {adapter.config.id})[0]
-        prior_validator = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
+        prior_validator = attempt_context.get_attempt_state().send_validator
 
         def _validate_probe_send(send_adapter: Any, selected_api_key: Any = None) -> None:
             if callable(prior_validator):
@@ -1486,7 +1540,7 @@ class RouteWiseRouter:
                         or self._endpoint_adapter.get(endpoint_id) is not adapter
                     ):
                         return None
-                    with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: _validate_probe_send}):
+                    with attempt_context.push_attempt_state(send_validator=_validate_probe_send):
                         ttft_ms = await asyncio.wait_for(
                             self._measure_probe_ttft_ms(self._leaf_for_adapter(adapter, model_id)),
                             timeout=max(float(self.config.routewise_probe_timeout_sec), 1.0),
@@ -1856,7 +1910,9 @@ class RouteWiseRouter:
             self._validate_stateful_provider_worker_scope()
 
     def _validate_stateful_provider_worker_scope(self) -> None:
-        worker_count = configured_worker_count()
+        worker_count = (
+            self._worker_count if self._worker_count is not None else _default_worker_count()
+        )
         if worker_count is not None and worker_count > 1:
             if self.config.stateful_providers_single_worker_only:
                 raise RuntimeError(
@@ -2036,6 +2092,22 @@ class RouteWiseRouter:
             output_price_per_m=pricing.completion,
         )
 
+    def _reference_candidates(self, model_id: str) -> Iterable[RouteProviderCandidate]:
+        """All on-demand routes used by decision metadata and terminal feedback."""
+        entries = self.route_candidates.get(self.canonical_model_id(model_id), ())
+        return (
+            candidate for candidate in entries if candidate.provider_type is ProviderType.ON_DEMAND
+        )
+
+    def require_reference_pricing(self, model_id: str, endpoint_scope: Collection[str]) -> None:
+        """Check model-wide reference prices before a scoped stream can commit its headers."""
+        entries = self.route_candidates.get(self.canonical_model_id(model_id), ())
+        # Nimbus may be constrained to local admission, with no cloud attempt possible.
+        if not any(c.endpoint_id in endpoint_scope for c in entries):
+            return
+        for candidate in self._reference_candidates(model_id):
+            candidate.effective_pricing()
+
     def _cheapest_api_cost(
         self,
         model_id: str,
@@ -2043,16 +2115,13 @@ class RouteWiseRouter:
         prompt_tokens: int,
         output_tokens: float,
     ) -> float | None:
-        model_id = self.canonical_model_id(model_id)
-        entries = self.route_candidates.get(model_id, [])
         costs = [
             self._api_cost_for_pricing(
                 candidate.effective_pricing(),
                 prompt_tokens=prompt_tokens,
                 output_tokens=output_tokens,
             )
-            for candidate in entries
-            if candidate.provider_type is ProviderType.ON_DEMAND
+            for candidate in self._reference_candidates(model_id)
         ]
         return min(costs) if costs else None
 
@@ -2394,7 +2463,7 @@ class RouteWiseRouter:
     def _decision_metadata(
         self,
         *,
-        model_id: str,
+        api_cost: float | None,
         request_id: str | None,
         prompt_tokens: int,
         prediction: BucketMeanPrediction,
@@ -2405,11 +2474,6 @@ class RouteWiseRouter:
         hedge_plan: HedgePlan | None = None,
     ) -> dict[str, Any]:
         selected_weight = solution.weights.get(selected.endpoint_id, 0.0)
-        api_cost = self._reference_api_cost(
-            model_id,
-            prompt_tokens=prompt_tokens,
-            output_tokens=prediction.tokens,
-        )
         quota_used_fraction, quota_remaining = self._quota_metadata_state(selected)
         selected_quota_source = (
             getattr(self.quota_pools.get(selected.quota_pool), "source", None)
@@ -2668,6 +2732,8 @@ class RouteWiseRouter:
         routing_opts = context.get("routing_options") if context is not None else None
         caller_role = routing_opts.caller_role if routing_opts is not None else None
         model_role_exempt = routing_opts.model_role_exempt if routing_opts is not None else False
+        caller_id = routing_opts.caller_id if routing_opts is not None else None
+        caller_label = routing_opts.caller_label if routing_opts is not None else None
         backup_leaf = self._leaf_for_adapter(
             backup.adapter,
             model_id,
@@ -2681,7 +2747,12 @@ class RouteWiseRouter:
             )
         except KeyPoolEmpty as refusal:
             # Logged, never charged, as when a primary is chosen.
-            self._on_failure(backup.endpoint_id, exc=refusal)
+            self._on_failure(
+                backup.endpoint_id,
+                exc=refusal,
+                caller_id=caller_id,
+                caller_label=caller_label,
+            )
             return None
         except (TargetUnavailableError, AllCircuitsOpenError):
             return None
@@ -3062,6 +3133,8 @@ class RouteWiseRouter:
             model_role_exempt = (
                 routing_opts.model_role_exempt if routing_opts is not None else False
             )
+            caller_id = routing_opts.caller_id if routing_opts is not None else None
+            caller_label = routing_opts.caller_label if routing_opts is not None else None
             leaf = self._leaf_for_adapter(
                 execution,
                 model_id,
@@ -3077,12 +3150,25 @@ class RouteWiseRouter:
                 if isinstance(refusal, KeyPoolEmpty):
                     # Logged, never charged. No attempt follows that would log
                     # it, and the key-pool exhaustion burst rule counts these.
-                    self._on_failure(selected.endpoint_id, exc=refusal)
+                    self._on_failure(
+                        selected.endpoint_id,
+                        exc=refusal,
+                        caller_id=caller_id,
+                        caller_label=caller_label,
+                    )
                 admission_refused.add(selected.endpoint_id)
                 candidates = [c for c in candidates if c.endpoint_id != selected.endpoint_id]
                 if not candidates:
                     return None
                 continue
+            # A scoped solve can omit an on-demand endpoint that still supplies
+            # the model-wide reference. Resolve it before the non-refundable
+            # quota commit, even for callers that bypass HTTP preflight.
+            api_cost = self._reference_api_cost(
+                model_id,
+                prompt_tokens=prompt_tokens,
+                output_tokens=prediction.tokens,
+            )
             reservation = self._commit_candidate(selected)
             if reservation is not None:
                 try:
@@ -3091,7 +3177,7 @@ class RouteWiseRouter:
                         now=now,
                     )
                     metadata = self._decision_metadata(
-                        model_id=model_id,
+                        api_cost=api_cost,
                         request_id=trace.request_id,
                         prompt_tokens=prompt_tokens,
                         prediction=prediction,
@@ -3136,11 +3222,13 @@ class RouteWiseRouter:
                                 checkpoint_ts=checkpoint_ts,
                             )
 
-                        request_bundle_lease = req_ctx.get_bundle_lease()
+                        request_bundle_lease = (
+                            routing_opts.bundle_lease if routing_opts is not None else None
+                        ) or attempt_context.get_bundle_lease()
                         fork_bundle_lease = (
                             request_bundle_lease.fork
                             if callable(getattr(request_bundle_lease, "fork", None))
-                            else self._inflight_bundle_lease_fork
+                            else None
                         )
                         decision.adapter = HedgedAdapter(
                             primary=leaf,
@@ -3153,6 +3241,9 @@ class RouteWiseRouter:
                             primary_release_handoff=reservation.hand_off,
                             backup_after_primary_failure=_primary_failure_starts_backup,
                             fork_bundle_lease=fork_bundle_lease,
+                            task_tracker=self._task_tracker,
+                            caller_id=caller_id,
+                            caller_label=caller_label,
                         )
                     return decision
                 except BaseException:
@@ -3490,18 +3581,23 @@ class RouteWiseRouter:
         decision: RoutingDecision,
         model_id: str,
         messages: list[dict[str, Any]],
+        *,
+        caller_id: str | None = None,
         **params: Any,
     ) -> dict[str, Any]:
         adapter = decision.adapter
         original_config = getattr(adapter, "config", None)
         try:
             endpoint_id = endpoint_id_for_adapter(adapter)
-            # No req_ctx.UPSTREAM_PRIORITY here, deliberately: see the note on
+            # No priority override here, deliberately: see the note on
             # _execute_stream_adapter.
             # A non-streaming response has no first token to time: what the call
             # takes is mostly the generation the caller asked for.
             decision.metadata[_ATTEMPT_TTFT_MS_KEY] = None
-            with req_ctx.push(model=model_id, provider=adapter.config.provider):
+            with attempt_context.push_attempt_state(
+                model=model_id,
+                provider=adapter.config.provider,
+            ):
                 self._ensure_health(endpoint_id)
                 result = await adapter.chat_completion(messages, **params)
                 # HedgedAdapter reports every leg outcome, including the winner,
@@ -3510,7 +3606,7 @@ class RouteWiseRouter:
                 if not getattr(adapter, "reports_leg_outcomes", False):
                     # A composite adapter may replace its config with the leg
                     # that actually served, so resolve the endpoint after the call.
-                    self._on_success(endpoint_id_for_adapter(adapter))
+                    self._on_success(endpoint_id_for_adapter(adapter), caller_id=caller_id)
             decision.metadata[_ATTEMPT_COMPLETED_KEY] = True
             if getattr(adapter, "config", None) is not original_config:
                 decision.metadata["backup_won"] = True
@@ -3527,6 +3623,8 @@ class RouteWiseRouter:
         decision: RoutingDecision,
         model_id: str,
         messages: list[dict[str, Any]],
+        *,
+        caller_id: str | None = None,
         **params: Any,
     ) -> AsyncIterator[Any]:
         adapter = decision.adapter
@@ -3534,7 +3632,7 @@ class RouteWiseRouter:
         stream: AsyncIterator[Any] | None = None
         try:
             endpoint_id = endpoint_id_for_adapter(adapter)
-            # Deliberately no req_ctx.UPSTREAM_PRIORITY, in either execution
+            # Deliberately no priority override, in either execution
             # path. A priority ranks a request by the *un-cached* prefill it
             # imposes, and that discount comes from the per-caller prompt-size
             # memory in FixedRouter's PrefillLoadTracker -- which this router
@@ -3548,7 +3646,10 @@ class RouteWiseRouter:
             # So `priority_scheduling: true` is inert for a model on
             # `router: routewise`. Giving RouteWise its own prefill accounting
             # is what would fix it, and that is a larger change than this.
-            with req_ctx.push(model=model_id, provider=adapter.config.provider):
+            with attempt_context.push_attempt_state(
+                model=model_id,
+                provider=adapter.config.provider,
+            ):
                 self._ensure_health(endpoint_id)
                 first = True
                 decision.metadata[_ATTEMPT_TTFT_MS_KEY] = None
@@ -3564,7 +3665,7 @@ class RouteWiseRouter:
                         # other adapters, resolve the endpoint after first output
                         # in case the adapter swapped its serving config.
                         if not getattr(adapter, "reports_leg_outcomes", False):
-                            self._on_success(endpoint_id_for_adapter(adapter))
+                            self._on_success(endpoint_id_for_adapter(adapter), caller_id=caller_id)
                     yield chunk
                 decision.metadata[_ATTEMPT_COMPLETED_KEY] = True
         finally:
@@ -3642,6 +3743,8 @@ class RouteWiseRouter:
             ),
             "routing_options": routing_options,
         }
+        caller_id = routing_options.caller_id if routing_options is not None else None
+        caller_label = routing_options.caller_label if routing_options is not None else None
         trace = RoutingTrace(request_id=str(request_id))
         decision: RoutingDecision | None = None
         last_attempted: BaseAdapter | None = None
@@ -3666,7 +3769,9 @@ class RouteWiseRouter:
                 primary = decision.adapter
                 last_attempted = primary
                 try:
-                    resp = await self._execute_adapter(decision, model_id, messages, **params)
+                    resp = await self._execute_adapter(
+                        decision, model_id, messages, caller_id=caller_id, **params
+                    )
                     self._ensure_response_routing(
                         resp,
                         primary,
@@ -3685,6 +3790,8 @@ class RouteWiseRouter:
                                 reason=prior_err.__class__.__name__,
                                 detail=operator_safe_error(prior_err),
                                 exc=prior_err,
+                                caller_id=caller_id,
+                                caller_label=caller_label,
                             )
                         trace.record_failed_attempt(failed_attempt(primary, prior_err))
                     raise
@@ -3705,6 +3812,8 @@ class RouteWiseRouter:
                             # user's bad request opens the circuit for every
                             # user.
                             exc=exc,
+                            caller_id=caller_id,
+                            caller_label=caller_label,
                         )
                     attempt = failed_attempt(primary, exc)
                     trace.record_failed_attempt(attempt)
@@ -3791,6 +3900,8 @@ class RouteWiseRouter:
             ),
             "routing_options": routing_options,
         }
+        caller_id = routing_options.caller_id if routing_options is not None else None
+        caller_label = routing_options.caller_label if routing_options is not None else None
         trace = RoutingTrace(request_id=str(request_id))
         decision: RoutingDecision | None = None
         last_attempted: BaseAdapter | None = None
@@ -3827,6 +3938,7 @@ class RouteWiseRouter:
                         decision,
                         model_id,
                         messages,
+                        caller_id=caller_id,
                         **params,
                     )
                     try:
@@ -3868,6 +3980,8 @@ class RouteWiseRouter:
                                 reason=prior_err.__class__.__name__,
                                 detail=operator_safe_error(prior_err),
                                 exc=prior_err,
+                                caller_id=caller_id,
+                                caller_label=caller_label,
                             )
                         trace.record_failed_attempt(failed_attempt(primary, prior_err))
                     raise
@@ -3891,6 +4005,8 @@ class RouteWiseRouter:
                             # user's bad request opens the circuit for every
                             # user.
                             exc=exc,
+                            caller_id=caller_id,
+                            caller_label=caller_label,
                         )
                     attempt = failed_attempt(primary, exc)
                     trace.record_failed_attempt(attempt)

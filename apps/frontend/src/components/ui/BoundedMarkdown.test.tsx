@@ -2,9 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { UsageInsightsReport } from '@/components/features/admin/UsageInsightsReport';
-import { UserPortraitCard } from '@/components/features/admin/UserPortraitCard';
-
+import { BoundedMarkdown } from './BoundedMarkdown';
 import { Markdown } from './Markdown';
 import { costsTooMuch } from './markdownCost';
 import { nestsTooDeep } from './markdownNesting';
@@ -91,38 +89,10 @@ describe('Markdown that nests too deeply or holds too much to render', () => {
     expect(container.querySelector('pre')?.textContent).toBe(text);
   });
 
-  it('shows it as written in a report and in a portrait too', () => {
+  it('falls back to plain text when rendering a standalone summary', () => {
     const text = DEEP['bullets on one line'];
-    const written = { model: 'analysis-model', generated_at: '2026-11-06T12:00:00Z' };
-    const report = render(
-      <UsageInsightsReport
-        result={{ ...written, analysis: text, sampled_requests: 3, scope: 'all users' }}
-      />,
-    );
-    expect(report.container.querySelector('pre')?.textContent).toBe(text);
-
-    const portrait = render(
-      <UserPortraitCard
-        portrait={{
-          ...written,
-          user_id: 'u-1',
-          email: null,
-          user_name: null,
-          day: '2026-11-06',
-          status: 'ok',
-          stats: {},
-          portrait: 'Mostly code.',
-          summary: text,
-          topics: [],
-          labels: [],
-          risk: 'none',
-          concerns: null,
-          sampled_requests: 3,
-          error: null,
-        }}
-      />,
-    );
-    expect(portrait.container.querySelector('pre')?.textContent).toBe(text);
+    const { container } = render(<BoundedMarkdown text={text} />);
+    expect(container.querySelector('pre')?.textContent).toBe(text);
   });
 
   it('does not check an answer again for each piece once it is over a limit', () => {

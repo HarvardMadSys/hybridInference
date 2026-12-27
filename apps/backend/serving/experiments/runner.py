@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.analytics.site_reports import site_reports
 from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
     MAX_IN_FLIGHT_KEY,
@@ -73,6 +74,7 @@ from serving.experiments.filters import (
 )
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_prompt
+from serving.experiments.research_policy import is_research_id
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -90,6 +92,8 @@ from serving.experiments.variants import (
 from serving.experiments.writer import ResultWriter
 from serving.model_access import route_canonical_model_id
 from serving.protocols.structured_output import requested_format
+from serving.routing_runtime.checkout import acquire_shadow_target_lease
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.servers.middleware.timeout import longest_request_seconds
 from serving.servers.routers.anthropic_messages import (
     may_reroute_small_call,
@@ -327,12 +331,26 @@ class ExperimentRunner:
             # As the Messages execution reads it: an Anthropic name, or one
             # marked for the long context, names the gateway's model.
             model = resolve_anthropic_alias(model)
-        routes = getattr(self._router, "routes", None)
-        route = routes.get(model) if isinstance(model, str) and isinstance(routes, dict) else None
-        if route is None:
-            # Not a routed model: an auto model, an embedding model, or none.
-            return None
-        source_model = route_canonical_model_id(route, model)
+        active_table = resolve_active_live_routing_table(self._live, self._router)
+        if active_table is not None:
+            bundle = active_table.resolve(model) if isinstance(model, str) else None
+            if (
+                bundle is None
+                or bundle.model_type == "embedding"
+                or active_table.is_model_retired(bundle.model_id)
+            ):
+                return None
+            route = bundle.route
+            source_model = bundle.model_id
+        else:
+            routes = getattr(self._router, "routes", None)
+            route = (
+                routes.get(model) if isinstance(model, str) and isinstance(routes, dict) else None
+            )
+            if route is None:
+                # Not a routed model: an auto model, an embedding model, or none.
+                return None
+            source_model = route_canonical_model_id(route, model)
         now = datetime.now(UTC)
         experiments = self._resolver.experiments_for_model(source_model, now=now)
         if not experiments:
@@ -348,6 +366,13 @@ class ExperimentRunner:
         request_id = (req_ctx.get() or {}).get("request_id") or secrets.token_hex(12)
         features: RequestFeatures | None = None
         for experiment in experiments:
+            # An old row may still be running when a site removes the platform.
+            # Never replay it without both a mounted platform and a consent filter.
+            if is_research_id(experiment.experiment_id) and (
+                site_reports().research_platform is None
+                or not experiment.filters.research_consent_only
+            ):
+                continue
             unit = unit_key(
                 experiment.sample_by,
                 request_id=str(request_id),
@@ -438,8 +463,15 @@ class ExperimentRunner:
                     capture.origin.route_path,
                 )
                 return None
+        active_table = resolve_active_live_routing_table(self._live, self._router)
         plan = plan_engine(
-            experiment, check, unit, needs, router=self._router, registry=self._registry
+            experiment,
+            check,
+            unit,
+            needs,
+            router=self._router,
+            registry=self._registry,
+            live_table=active_table,
         )
         reason = prompt_decline or plan.decline
         if (
@@ -498,6 +530,18 @@ class ExperimentRunner:
             shadow_request_id=shadow_id,
         )
 
+        target_lease: Any | None = None
+        if reason is None:
+            target_ok, target_lease = acquire_shadow_target_lease(
+                active_table,
+                target_model=plan.target_model,
+                adapter=plan.route.adapter if plan.route is not None else None,
+                router=plan.router,
+            )
+            if not target_ok:
+                self._in_flight.release(experiment.experiment_id, plan.target_key)
+                reason = "target_unavailable"
+
         if reason is not None:
             sample = dataclasses.replace(sample, decline_reason=reason)
             if not self._pairs.open_declined(shadow_id, sample, wait_s=wait_s):
@@ -506,16 +550,27 @@ class ExperimentRunner:
             self.counts[f"declined:{reason}"] += 1
             return fork
 
+        dispatch: EngineDispatch | MessagesTarget | None = None
+        pair_opened = False
         try:
-            dispatch: EngineDispatch | MessagesTarget = (
+            dispatch = (
                 MessagesTarget(
-                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                    plan,
+                    experiment_id=experiment.experiment_id,
+                    registry=self._registry,
+                    bundle_lease=target_lease,
+                    live_table=active_table,
                 )
                 if capture.surface == SURFACE_MESSAGES
                 else EngineDispatch(
-                    plan, experiment_id=experiment.experiment_id, registry=self._registry
+                    plan,
+                    experiment_id=experiment.experiment_id,
+                    registry=self._registry,
+                    bundle_lease=target_lease,
+                    live_table=active_table,
                 )
             )
+            target_lease = None
             request = ShadowRequest(
                 surface=capture.surface,
                 body=capture.raw_body,
@@ -535,35 +590,50 @@ class ExperimentRunner:
             services = shadow_services(
                 self._live, dispatch, batch=capture.batch is not None, surface=capture.surface
             )
+            if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
+                dispatch.release()
+                self._in_flight.release(experiment.experiment_id, plan.target_key)
+                self.counts["registry_full"] += 1
+                return None
+            pair_opened = True
+            self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
+            job = _Shadow(
+                experiment=experiment,
+                key=shadow_id,
+                sample=sample,
+                target_key=plan.target_key,
+                request=request,
+                services=services,
+                dispatch=dispatch,
+                captured_at=time.monotonic(),
+                keep_text=keep_text,
+            )
+            context = shadow_context(
+                experiment_id=experiment.experiment_id,
+                shadow_request_id=shadow_id,
+                role=features.role,
+                priority=priority,
+                primary_context=req_ctx.get() or {},
+            )
+            loop = asyncio.get_running_loop()
+            coro = self._run(job)
+            try:
+                task = loop.create_task(
+                    coro, name=f"experiment:{experiment.experiment_id}", context=context
+                )
+            except BaseException:
+                coro.close()
+                raise
         except BaseException:
+            if pair_opened:
+                self._pairs.discard(shadow_id)
+            if dispatch is not None:
+                dispatch.release()
+            elif target_lease is not None:
+                target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
-        if not self._pairs.open(shadow_id, sample, wait_s=wait_s):
-            self._in_flight.release(experiment.experiment_id, plan.target_key)
-            self.counts["registry_full"] += 1
-            return None
-        self._usage.add_copy(experiment.experiment_id, day=_row_day(sample))
-        job = _Shadow(
-            experiment=experiment,
-            key=shadow_id,
-            sample=sample,
-            target_key=plan.target_key,
-            request=request,
-            services=services,
-            dispatch=dispatch,
-            captured_at=time.monotonic(),
-            keep_text=keep_text,
-        )
-        context = shadow_context(
-            experiment_id=experiment.experiment_id,
-            shadow_request_id=shadow_id,
-            role=features.role,
-            priority=priority,
-            primary_context=req_ctx.get() or {},
-        )
-        task = asyncio.get_running_loop().create_task(
-            self._run(job), name=f"experiment:{experiment.experiment_id}", context=context
-        )
+        dispatch.bind_task(task)
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
         self.counts["shadowed"] += 1
@@ -699,6 +769,7 @@ class ExperimentRunner:
     def _settle(self, job: _Shadow, failure: BaseException | None) -> None:
         """Release the shadow's caps and hand its arm to the pair registry."""
         job.settled = True
+        job.dispatch.release()
         experiment_id = job.experiment.experiment_id
         self._in_flight.release(experiment_id, job.target_key)
         try:
@@ -968,7 +1039,11 @@ class ExperimentRunner:
 
     async def refresh_inventory(self) -> None:
         """Re-read the route table and who it serves."""
-        self._inventory = await load_inventory(self._router, self._op_store)
+        self._inventory = await load_inventory(
+            self._router,
+            self._op_store,
+            live_table=resolve_active_live_routing_table(self._live, self._router),
+        )
         self._inventory_at = time.monotonic()
         self._checks = {}
 

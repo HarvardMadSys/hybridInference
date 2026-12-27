@@ -74,6 +74,15 @@ if TYPE_CHECKING:
 router = APIRouter(prefix="/admin")
 
 _PATH = "/experiments"
+_research_source: str | None = None
+
+
+def register_research_source(label: str) -> None:
+    """Name the deployment's external proposer on the admin experiment list only."""
+    global _research_source
+    if _research_source is not None or not label.strip():
+        raise ValueError("Invalid or duplicate research source")
+    _research_source = label.strip()
 
 
 # -- confirmation and audit ---------------------------------------------------
@@ -102,12 +111,16 @@ def _keep_research_policy(
                 "choose another id"
             ),
         )
+    from serving.analytics.site_reports import site_reports
+
     problems = research_problems(experiment)
     if problems:
         raise HTTPException(
             status_code=422,
             detail="A research experiment keeps the research policy: " + "; ".join(problems),
         )
+    if experiment.state == "running" and site_reports().research_platform is None:
+        raise HTTPException(409, detail="The research platform is disabled")
 
 
 def _widens_setting(old: ExperimentSettings, name: str, value: Any) -> bool:
@@ -128,7 +141,9 @@ async def list_experiments(
 ) -> ListExperimentsResponse:
     """List every experiment, whether it runs now and why not, and its spend today."""
     control.require_db(op_store)
-    return await control.list_experiments(services, op_store)
+    listing = await control.list_experiments(services, op_store)
+    listing.research_source = _research_source
+    return listing
 
 
 @router.get(f"{_PATH}/settings", response_model=ExperimentSettings)

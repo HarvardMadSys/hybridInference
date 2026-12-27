@@ -695,7 +695,6 @@ def _health_model(model_id: str, **counts) -> dict:
         "paused": 0,
         "held": 0,
         "retrying": 0,
-        "ready_owners": 0,
         "oldest_ready_at": None,
         "next_retry_at": None,
     }
@@ -715,7 +714,6 @@ async def test_health_sizes_each_models_room_as_a_worker_claims(admin_client, st
                 running=2,
                 stalled=1,
                 ready=3,
-                ready_owners=2,
                 oldest_ready_at=_T,
                 next_retry_at=_T,
             ),

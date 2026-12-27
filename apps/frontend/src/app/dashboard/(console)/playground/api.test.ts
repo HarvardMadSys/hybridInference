@@ -34,6 +34,34 @@ describe('buildRequest', () => {
     });
   });
 
+  it.each(['chat', 'responses', 'messages'] as const)(
+    'omits all controls on Auto for %s',
+    (api) => {
+      const body = buildRequest(api, OPTIONS);
+      for (const key of ['thinking', 'reasoning', 'reasoning_effort', 'output_config']) {
+        expect(body).not.toHaveProperty(key);
+        for (const { value } of CODE_LANGUAGES) {
+          expect(buildCode(value, api, 'https://test', OPTIONS)).not.toContain(key);
+        }
+      }
+    },
+  );
+
+  it('uses the protocol-specific Off switch in requests and copied examples', () => {
+    const options = { ...OPTIONS, reasoningEffort: 'none' };
+    expect(buildRequest('chat', options)).toMatchObject({ reasoning_effort: 'none' });
+    expect(buildRequest('responses', options)).toMatchObject({ reasoning: { effort: 'none' } });
+    const body = buildRequest('messages', options);
+    expect(body).toMatchObject({ thinking: { type: 'disabled' } });
+    expect(body).not.toHaveProperty('output_config');
+    for (const { value } of CODE_LANGUAGES) {
+      const code = buildCode(value, 'messages', 'https://test', options);
+      expect(code).toContain('thinking');
+      expect(code).toContain('"type": "disabled"');
+      expect(code).not.toContain('effort');
+    }
+  });
+
   it('sends the reasoning effort in each format shape', () => {
     const options = { ...OPTIONS, reasoningEffort: 'high' };
     expect(buildRequest('chat', options)).toMatchObject({ reasoning_effort: 'high' });
@@ -53,7 +81,7 @@ describe('parseStreamEvent', () => {
         choices: [
           { index: 0, delta: { content: 'Hi', reasoning_content: 'hmm' }, finish_reason: 'stop' },
         ],
-        usage: { completion_tokens: 7 },
+        usage: { prompt_tokens: 5, completion_tokens: 7, cost_usd: 0.25 },
         _playground_route: {
           provider: 'zai',
           endpoint_id: 'glm-4.6:zai-api',
@@ -64,6 +92,8 @@ describe('parseStreamEvent', () => {
       content: 'Hi',
       reasoning: 'hmm',
       tokens: 7,
+      promptTokens: 5,
+      cost: { cost_usd: 0.25 },
       finishReason: 'stop',
       routing: {
         provider: 'zai',
@@ -83,9 +113,17 @@ describe('parseStreamEvent', () => {
     expect(
       parseStreamEvent('responses', {
         type: 'response.completed',
-        response: { status: 'completed', usage: { output_tokens: 12 } },
+        response: {
+          status: 'completed',
+          usage: { input_tokens: 5, output_tokens: 12, cost: 2, currency: 'CNY' },
+        },
       }),
-    ).toEqual({ tokens: 12, finishReason: 'completed' });
+    ).toEqual({
+      tokens: 12,
+      promptTokens: 5,
+      cost: { cost: 2, currency: 'CNY' },
+      finishReason: 'completed',
+    });
   });
 
   it('reads Anthropic text and thinking deltas, stop reason and usage', () => {
@@ -318,6 +356,26 @@ describe('tools', () => {
         delta: '{"q":"x"}',
       })?.toolCalls,
     ).toEqual([{ index: 1, arguments: '{"q":"x"}' }]);
+    expect(
+      parseStreamEvent('responses', {
+        type: 'response.output_item.done',
+        output_index: 1,
+        item: {
+          type: 'function_call',
+          call_id: 'call-2',
+          name: 'search',
+          arguments: '{"q":"x"}',
+        },
+      })?.toolCalls,
+    ).toEqual([
+      {
+        index: 1,
+        id: 'call-2',
+        name: 'search',
+        arguments: '{"q":"x"}',
+        argumentsMode: 'replace',
+      },
+    ]);
 
     expect(
       parseStreamEvent('messages', {

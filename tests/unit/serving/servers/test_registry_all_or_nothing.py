@@ -52,3 +52,24 @@ def test_an_adapter_that_will_not_build_registers_nothing_and_names_its_model(mo
 
     assert router.routes == {}
     assert dynamic_keys.get_known_providers() == set()
+
+
+@pytest.mark.parametrize("mapping", [{"high": "high"}, None])
+def test_invalid_strict_model_isolated_before_boot_publication(mapping):
+    bad = _model("bad", **({"reasoning_effort_map": mapping} if mapping else {}))
+    bad.update(strict_reasoning=True, default_reasoning_effort="max")
+    router = FixedRouter()
+    with pytest.raises(RegistryConfigError, match="reasoning"):
+        register_from_models_document(router, _catalog(bad))
+    assert not router.routes
+    register_from_models_document(router, _catalog(bad), skip_invalid_entries=True)
+    assert set(router.routes) == {"valid-before", "valid-after"}
+
+
+def test_catalog_rejects_impossible_explicit_strict_default():
+    bad = _model("bad", reasoning_effort_map={"high": "high"})
+    bad.update(strict_reasoning=True, default_reasoning_effort="max")
+    with pytest.raises(RegistryConfigError, match="default_reasoning_effort"):
+        registry.check_model_entry(bad)
+    bad["route"].append(dict(bad["route"][0], weight=0, reasoning_effort_map={"max": "xhigh"}))
+    registry.check_model_entry(bad)

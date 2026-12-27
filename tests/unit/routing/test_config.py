@@ -59,14 +59,31 @@ def test_an_orphaned_entry_is_warned_about_once(caplog):
 
 
 @pytest.mark.unit
-def test_a_deployment_on_a_registered_default_is_kept(tmp_path, monkeypatch):
-    """It used to expand to "" and be dropped as unset, though the console shows it set."""
+def test_a_deployment_on_a_fallback_default_is_kept(tmp_path, monkeypatch):
+    """A variable resolved through ``resolve_default`` keeps its deployment."""
     monkeypatch.delenv("CHUTES_BASE_URL", raising=False)
     yaml_path = tmp_path / "routing.yaml"
     yaml_path.write_text(
         "remote_deployment:\n  - endpoint: ${CHUTES_BASE_URL}\n    models:\n      - glm-4.7\n"
     )
 
-    cfg = load_routing_config(yaml_path)
+    cfg = load_routing_config(
+        yaml_path,
+        resolve_default=lambda key: (
+            "https://llm.chutes.ai/v1" if key == "CHUTES_BASE_URL" else None
+        ),
+    )
 
     assert [d.endpoint for d in cfg.remote_deployment] == ["https://llm.chutes.ai/v1"]
+
+
+@pytest.mark.unit
+def test_custom_resolve_var_overrides_environment(monkeypatch):
+    """An injected ``resolve_var`` takes precedence over ``os.environ``."""
+    monkeypatch.setenv("ZAI_BASE_URL", "https://env.example")
+    cfg = routing_config_from_data(
+        {"remote_deployment": [{"endpoint": "${ZAI_BASE_URL}", "models": ["glm-4.7"]}]},
+        resolve_var=lambda key: "https://db.example" if key == "ZAI_BASE_URL" else None,
+    )
+
+    assert [d.endpoint for d in cfg.remote_deployment] == ["https://db.example"]

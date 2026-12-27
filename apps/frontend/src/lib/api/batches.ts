@@ -716,8 +716,6 @@ export interface BatchHealthModel {
   held: number;
   /** Queued after a failed attempt. */
   retrying: number;
-  /** The owners of the ready requests: each runs only their role's batch quota at a time per worker. */
-  ready_owners: number;
   oldest_ready_at: number | null;
   next_retry_at: number | null;
   /** Interactive requests in flight on the model, which batch work yields to. */

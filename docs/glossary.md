@@ -143,14 +143,14 @@ Setting
   [Settings stored in the database](operator/configuration.md#settings-stored-in-the-database).
 
 Live group
-: Settings that every backend process validates and applies together, without
+: Settings that every gateway process validates and applies together, without
   a restart, when an operator activates the group. `alerts.runtime` is the only
   one. See
   [Settings that apply without a restart](operator/configuration.md#settings-that-apply-without-a-restart).
 
 First-run setup
 : Creating a new deployment's first administrator by entering the one-time
-  setup code from the backend log at the console's `/setup` page. See [First-run setup](operator/installation.md#first-run-setup).
+  setup code from the gateway log at the console's `/setup` page. See [First-run setup](operator/installation.md#first-run-setup).
 
 Runtime model
 : A model created in the admin console instead of the model registry. It

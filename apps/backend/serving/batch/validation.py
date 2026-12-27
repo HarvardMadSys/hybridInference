@@ -300,14 +300,11 @@ async def validate_file_batch(
         )
         return "failed"
     router = getattr(services, "router", None)
-    ctx = AdmissionContext(
-        user_ctx=user_ctx,
-        routes=getattr(router, "routes", {}) if router is not None else {},
+    ctx = AdmissionContext.from_services(
+        user_ctx,
         services=services,
+        router_exec=router,
         visibility_resolver=getattr(services, "model_visibility_resolver", None),
-        embedding_adapters=getattr(services, "embedding_adapters", None),
-        embedding_routes=getattr(router, "embedding_routes", None),
-        batch_routes=getattr(router, "batch_route_resolver", None),
         profile=profile if target == TARGET_MESSAGES else None,
     )
     errors: list[dict[str, Any]] = []

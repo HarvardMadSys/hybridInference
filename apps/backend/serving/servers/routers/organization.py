@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from serving import organizations
 from serving.accounting import get_accounting_policy
 from serving.model_access import route_canonical_model_id
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.schemas_organization import (
     ListMembersResponse,
     ListOrganizationAuditResponse,
@@ -51,6 +52,7 @@ from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
     get_router,
+    get_services,
     require_organization_admin,
 )
 from serving.servers.routers.models import _build_model_list_async
@@ -361,7 +363,12 @@ async def _member_account(
 
 
 async def _member_models(
-    account: dict[str, Any], *, router_exec: Any, embedding_adapters: Any, resolver: Any
+    account: dict[str, Any],
+    *,
+    router_exec: Any,
+    embedding_adapters: Any,
+    resolver: Any,
+    services: Any = None,
 ) -> MemberModelsResponse:
     """The models of a member as its organization sets them.
 
@@ -380,12 +387,20 @@ async def _member_models(
             "is_admin": account.get("role") == "admin",
             "disabled_models": lists["platform_disabled_models"],
         },
+        app_services=services,
     )
-    routes = {**getattr(router_exec, "embedding_routes", {}), **router_exec.routes}
-    available = {
-        route_canonical_model_id(routes[item.id], item.id) if item.id in routes else item.id
-        for item in listed.data
-    }
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    if snapshot is not None:
+        available = {
+            (view.model_id if (view := snapshot.resolve_model(item.id)) is not None else item.id)
+            for item in listed.data
+        }
+    else:
+        routes = {**getattr(router_exec, "embedding_routes", {}), **router_exec.routes}
+        available = {
+            route_canonical_model_id(routes[item.id], item.id) if item.id in routes else item.id
+            for item in listed.data
+        }
     return MemberModelsResponse(available=sorted(available), **lists)
 
 
@@ -394,6 +409,7 @@ async def get_member_models(
     user_id: str,
     admin: OrganizationAdmin = Depends(require_organization_admin),
     op_store=Depends(get_operational_store),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -413,6 +429,7 @@ async def get_member_models(
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         resolver=model_visibility_resolver,
+        services=services,
     )
 
 
@@ -422,6 +439,7 @@ async def set_member_models(
     payload: SetMemberModelsRequest,
     admin: OrganizationAdmin = Depends(require_organization_admin),
     op_store=Depends(get_operational_store),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -443,6 +461,7 @@ async def set_member_models(
         "router_exec": router_exec,
         "embedding_adapters": embedding_adapters,
         "resolver": model_visibility_resolver,
+        "services": services,
     }
     before = await _member_models(await _member_account(op_store, admin, user_id), **sources)
     known = {*before.available, *before.disabled_models}

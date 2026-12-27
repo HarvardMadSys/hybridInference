@@ -18,7 +18,7 @@ and other metadata **Create model** doesn't offer.
 
 A catalog change applies after `make restart s=backend`. A route's context,
 output limit, image input, tool support and reasoning-effort map, edited in
-**Admin → Routing → Routes**, apply live in every backend process; the catalog
+**Admin → Routing → Routes**, apply live in every gateway process; the catalog
 only sets their defaults ([Routing tab](configuration.md#routing-tab)).
 Reference credentials, browser session cookies included, as `${NAME}` secret
 settings: the catalog refuses inline ones.
@@ -158,7 +158,7 @@ and check that `/v1/chat/completions` answers `400`.
   passes any level on while the route has no map. Record which are accepted and
   the median reasoning length over a few samples of a question that needs
   thought.
-- Set `reasoning_efforts` to the levels every route accepted; `/v1/models`
+- In the default mode, set `reasoning_efforts` to the levels every route accepted; `/v1/models`
   lists only those. `/v1/chat/completions` and `/v1/responses` don't enforce
   the list, so to refuse other levels or rename them, use a
   `reasoning_effort_map` that includes `medium` (OpenAI's default) and `high`
@@ -243,7 +243,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 
 ### Opening the model
 
-- After the restart, look in the backend log for `Registered N routes` and any
+- After the restart, look in the gateway log for `Registered N routes` and any
   warning about the model; the line appears even when a model is skipped. Read
   the model's `/v1/models` entry with an admin key. It shows the smallest
   context and output limit across routes, tools if any route has them, and
@@ -267,8 +267,12 @@ Delete the model's last route in **Admin → Routing**. The model leaves
 `MODEL_CATALOG`, stops serving at once, drops out of other processes at their
 next refresh and isn't registered at the next start. Admin asks you to confirm
 with a code, your password or a fresh single sign-on; `ADMIN_TOKEN` can't.
-Deleting a route while others remain only hides it, and **Restore** brings it
-back.
+
+When other routes remain, deleting a catalog route stops traffic to it and
+hides it from both the route list and **Add provider**. The gateway still
+reserves its IDs. The console cannot undo this deletion. For a temporary
+pause, use **Disable** and then **Enable**. Runtime-added routes are deleted
+permanently and can be added again.
 
 ## Verify it through the gateway
 
@@ -356,7 +360,10 @@ Anthropic shape (an `anthropic-version` header, or `/anthropic/v1/models`) as
 `capabilities.effort` with `supported` plus `{"supported": true|false}` for
 each of `low`, `medium`, `high`, `xhigh` and `max`.
 
-A value is listed only if every route delivers it. A route delivers:
+By default, the listing contains only levels that every route delivers.
+[Strict models](#strict-reasoning-selection) list the union of levels from
+enabled interactive routes in first-seen order. A route delivers the following
+levels in the default mode.
 
 1. the keys of its `reasoning_effort_map`;
 2. otherwise, on the OpenAI-compatible adapter (OpenRouter included) with
@@ -398,13 +405,69 @@ the route. Keys are public levels: what clients send as `reasoning_effort`,
   client's level.
 - The route always forwards `reasoning_effort`, regardless of
   `supported_params`, and ignores `reasoning_efforts`.
-- No level in the request means none is sent; the gateway adds no default.
+- By default, a request without a level leaves the choice to the upstream.
   Claude Code sends `output_config.effort: high` when its user chose nothing.
 
 Maps are route-only and only on OpenAI-compatible kinds (a configuration error
 on `anthropic`, `claude` or `gemini`). Keys and values are up to 32 letters,
 digits, `_`, `.` or `-`. Admins can also set them in the console
 ([Routing tab](configuration.md#routing-tab)).
+
+### Strict reasoning selection
+
+Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict
+each request to endpoints that support its level. Leave it off during a rolling
+upgrade until all workers support this setting. Every enabled non-lab route
+must use an OpenAI-compatible adapter with a map or matching preset.
+An optional model field, `default_reasoning_effort`, supplies a public level
+when neither the caller nor Auto supplies one. At least one configured non-lab
+route must support it. Disabling its last serving route or setting that
+route's weight to zero keeps the default configured but removes it from
+the available levels. Requests that rely on that default receive 503 until
+a route returns. Other supported levels remain available.
+
+For example, a route with `"reasoning_effort_map": {"none":"none","high":"xhigh"}`
+accepts Off and High. A second route with only `{"high":"high"}` may serve High
+and cannot take an Off request, even after the first route fails. The public
+catalog lists both `none` and `high`. A disabled or batch-only lab route
+cannot add a choice to this list.
+
+The OpenAI listing includes `reasoning.default_effort` for strict models.
+A null value means there is no model default. Playground shows **Auto**
+to omit the control and **Off** only when `none` is offered. Off sends
+`reasoning_effort: "none"` in Chat, `reasoning.effort: "none"` in Responses,
+and `thinking: {"type": "disabled"}` in Messages. Anthropic listings keep
+their five effort flags and never include `none` as an effort level.
+
+In Admin, check **Reasoning coverage** before saving a mapping. A single
+route has no fallback for that level. A cloud-only level may incur provider
+charges. Counts describe configured coverage, independent of current health,
+request-specific restrictions and provider quotas.
+
+Declare `none` only after verifying the engine actually disables thinking.
+For endpoints with a different switch, set `reasoning_off_mode` on that route
+or in its capability override. Removing `none` from an Admin mapping
+deactivates the saved switch. Restoring that level reuses the switch.
+Chat also recognizes `chat_template_kwargs.thinking=false` and
+`chat_template_kwargs.enable_thinking=false` as Off. Conflicting
+switches return 400 before dispatch.
+
+| Mode | Upstream control | Nimbus admission |
+|---|---|---|
+| `effort_none` (default) | `reasoning_effort` with the mapped value of `none` | Yes |
+| `template_thinking_false` | `chat_template_kwargs.thinking=false` | Yes |
+| `template_enable_thinking_false` | `chat_template_kwargs.enable_thinking=false` | Yes |
+| `thinking_disabled` | `thinking.type=disabled` | No |
+| `reasoning_disabled` | `reasoning.enabled=false` | No |
+
+A resolved choice replaces conflicting reasoning controls in `extra_body`.
+Other template options stay intact. A level and its input modalities must
+fit the same endpoint within the caller's routing and batch restrictions.
+An unsupported combination returns 400. A temporary outage of the eligible
+endpoints returns 503 before streaming starts. A request already sent
+upstream retains the existing provider error and stream semantics.
+Native budgets and adaptive thinking have no strict effort mapping and
+are refused on strict models.
 
 ### Deployment presets
 

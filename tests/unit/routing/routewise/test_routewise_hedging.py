@@ -66,7 +66,8 @@ class _FakeEventSink:
         self.failures: list[tuple[str, str]] = []
         self.failure_excs: list[BaseException | None] = []
 
-    def record_success(self, endpoint_id: str) -> None:
+    def record_success(self, endpoint_id: str, *, caller_id: str | None = None) -> None:
+        del caller_id
         self.successes.append(endpoint_id)
 
     def record_failure(
@@ -76,7 +77,10 @@ class _FakeEventSink:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
+        del caller_id, caller_label
         self.failures.append((endpoint_id, reason))
         self.failure_excs.append(exc)
 

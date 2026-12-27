@@ -13,7 +13,6 @@ from fastapi import HTTPException
 
 from serving.admin import usage_insights_engine as engines
 from serving.http import AsyncHTTPClient
-from serving.servers.routers.admin import usage_insights as ui
 
 BRIDGE = "http://host.docker.internal:8791"
 
@@ -56,86 +55,20 @@ def _bridge_error(status: int, message: str) -> aiohttp.ClientResponseError:
     return err
 
 
-class TestResolve:
-    def test_the_gateway_is_the_default_and_needs_its_key(self, no_bridge):
-        engine = engines.resolve({ui._SETTING_API_KEY: "sk-x"})
-        assert (engine.kind, engine.model, engine.label, engine.problem) == (
-            "gateway",
-            ui._DEFAULT_MODEL,
-            ui._DEFAULT_MODEL,
-            None,
-        )
-        assert "sk-x" not in repr(engine)
-        assert "API key" in engines.resolve({}).problem
-
-    def test_an_agent_needs_the_bridge_and_a_choice(self, no_bridge, monkeypatch):
-        values = {engines.SETTING_ENGINE: "agent", engines.SETTING_AGENT: "claude"}
-        assert engines.DEFAULT_AGENTS_DIR in engines.resolve(values).problem
-        monkeypatch.setenv(engines.ENV_AGENTS_URL, BRIDGE)
-        monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "t")
-        assert engines.resolve(values).problem is None
-        # No model: the agent's default, and the label is the agent alone.
-        assert engines.resolve(values).label == "claude"
-        assert "No agent chosen" in engines.resolve({engines.SETTING_ENGINE: "agent"}).problem
+def test_no_implicit_host_discovery(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in (engines.ENV_AGENTS_DIR, engines.ENV_AGENTS_URL, engines.ENV_AGENTS_TOKEN):
+        monkeypatch.delenv(key, raising=False)
+    for folder in (tmp_path, tmp_path / "var/data/agent-bridge"):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "url").write_text(BRIDGE)
+        (folder / "token").write_text("fixture")
+    assert not engines.agents_configured()
+    monkeypatch.setenv(engines.ENV_AGENTS_DIR, "var/data/agent-bridge")
+    assert engines.agents_configured()
 
 
-class TestCall:
-    @pytest.mark.asyncio
-    async def test_an_engine_that_cannot_run_is_refused_before_any_call(self, no_bridge, http):
-        with pytest.raises(HTTPException) as exc:
-            await engines.call(
-                engines.resolve({}),
-                "c",
-                system_prompt="s",
-                max_tokens=1,
-                timeout_sec=1,
-                interactive=True,
-                user_agent="ua",
-            )
-        assert exc.value.status_code == 400
-        http.json_post.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("interactive", "timeout"),
-        [
-            (True, engines.AGENT_INTERACTIVE_TIMEOUT_SEC),
-            (False, engines.AGENT_BACKGROUND_TIMEOUT_SEC),
-        ],
-    )
-    async def test_an_agent_call_goes_to_the_bridge(self, bridge_env, http, interactive, timeout):
-        engine = engines.resolve(
-            {
-                engines.SETTING_ENGINE: "agent",
-                engines.SETTING_AGENT: "agy",
-                engines.SETTING_AGENT_MODEL: "gemini-4-neon-low",
-            }
-        )
-        text = await engines.call(
-            engine,
-            "the sample",
-            system_prompt="be brief",
-            max_tokens=100,
-            timeout_sec=55,
-            interactive=interactive,
-            user_agent="hybridinference-user-portraits/1.0",
-        )
-        assert text == "the answer"
-        url = http.json_post.await_args.args[0]
-        kwargs = http.json_post.await_args.kwargs
-        assert url == f"{BRIDGE}/v1/chat/completions"
-        assert kwargs["json"] == {
-            "model": "agy:gemini-4-neon-low",
-            "messages": [
-                {"role": "system", "content": "be brief"},
-                {"role": "user", "content": "the sample"},
-            ],
-            "timeout": timeout,
-        }
-        assert kwargs["headers"]["Authorization"] == "Bearer bridge-token"
-        # The bridge times the agent out; the HTTP call only waits a little longer.
-        assert kwargs["timeout"].total == timeout + 30
-
+class TestBridgeErrors:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("bridge_status", "status", "text"),
@@ -143,7 +76,7 @@ class TestCall:
             (409, 400, "Agent claude: claude is not signed in on the host"),
             # A stale copy of the token, or a bridge started before tokens were
             # per deployment, which never refreshes the copy: both are named.
-            (401, 502, "is out of date (the bridge refreshes it within five minutes)"),
+            (401, 502, "refused this gateway's token"),
             (404, 400, "no such agent"),
             (429, 429, "Agent claude: out of quota"),
             (504, 504, "Agent claude: timed out after 100 s"),
@@ -362,13 +295,11 @@ class TestBridgeConnections:
                 # A connection to the bridge's address waits in the shared pool.
                 await shared.json_get(f"{listener.url}/v1/agents")
 
-                analysis = await engines.call(
+                analysis = await engines.call_agent(
                     engines.AnalysisEngine("agent", "", agent="agent-a"),
                     "a sampled prompt",
                     system_prompt="s",
-                    max_tokens=1,
                     timeout_sec=5,
-                    interactive=True,
                     user_agent="ua",
                 )
                 assert analysis == "OK"

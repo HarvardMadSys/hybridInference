@@ -33,6 +33,7 @@ from serving.routing_runtime.snapshot import (
     PROVIDERS_SCOPE,
     ROUTEWISE_DEFAULTS_SCOPE,
 )
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -126,6 +127,9 @@ class RoutingSynchronizer:
 
     def _known_canonical_models(self) -> set[str]:
         reconciler = self.services.routing_reconciler
+        known_fn = getattr(reconciler, "known_canonical_models", None)
+        if callable(known_fn):
+            return set(known_fn())
         return set(reconciler.live_table.all_bundles()) | set(reconciler.catalog_seeds)
 
     def _scope(self, observed: dict[str, int]) -> set[str]:
@@ -148,9 +152,24 @@ class RoutingSynchronizer:
             # by the restore is retired too.
             scope |= observed.keys() | self.applied.keys() | {PROVIDERS}
             scope |= self._known_canonical_models()
-            routes = getattr(getattr(self.services, "router", None), "routes", None)
-            if isinstance(routes, dict):
-                scope |= set(routes)
+            reconciler = getattr(self.services, "routing_reconciler", None)
+            live_table = getattr(reconciler, "live_table", None)
+            has_any_bundle = getattr(live_table, "has_any_bundle", None)
+            live_active = resolve_active_live_routing_table(self.services) is not None or (
+                live_table is not None
+                and (
+                    bool(getattr(reconciler, "_initial_seed_completed", False))
+                    or bool(getattr(live_table, "has_published_history", False))
+                    or bool(callable(has_any_bundle) and has_any_bundle())
+                )
+            )
+            if not live_active:
+                routes = getattr(getattr(self.services, "router", None), "routes", None)
+                if isinstance(routes, dict):
+                    is_retired = getattr(live_table, "is_model_retired", None)
+                    scope |= {
+                        mid for mid in routes if not (callable(is_retired) and is_retired(mid))
+                    }
         else:
             if PROVIDERS in scope:
                 # A key or provider change can make a route that could not be

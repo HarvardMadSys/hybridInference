@@ -37,6 +37,10 @@ from serving.config.offload_routes import (
     encode_offload_policy,
     offload_route_setting_key,
 )
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.schemas_admin import (
     ListOffloadRoutesResponse,
     ModelOffloadRouteResponse,
@@ -65,6 +69,17 @@ router = APIRouter(prefix="/admin")
 
 
 def _canonical_route(services: Any, model_id: str) -> Any | None:
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or bundle.model_id != model_id
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.route
     route = services.router.routes.get(model_id)
     if route is None or not is_canonical_model(model_id, route):
         return None
@@ -98,6 +113,19 @@ def _router_blocker(services: Any, model_id: str) -> str | None:
     candidates, and the opt-in hybrid composition drives the fixed router one
     planned attempt at a time, so neither walks on to an offload route.
     """
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        view = resolve_readonly_model_view(services, model_id, live_table=active_table)
+        if view is None or view.model_type == "embedding":
+            return None
+        if view.strategy != "fixed":
+            return (
+                f"The model uses the {view.strategy} routing policy; "
+                "offload routes need fixed routing"
+            )
+        if view.uses_hybrid_composition:
+            return "The model uses hybrid composition, which does not apply offload routes"
+        return None
     registry = getattr(services, "model_router_registry", None)
     if registry is None:
         return None

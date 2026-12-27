@@ -119,14 +119,14 @@ class PricingSchedule:
 
     def resolve(
         self,
-        base: dict[str, str],
+        base: Mapping[str, str],
         *,
         at: dt.datetime | None = None,
     ) -> dict[str, str]:
         """Return the effective pricing dictionary at ``at``."""
         instant = pricing_time(at)
         if instant < self.effective_at:
-            return base
+            return base if isinstance(base, dict) else dict(base)
 
         minute = instant.hour * 60 + instant.minute
         override = self.default
@@ -264,15 +264,16 @@ def effective_pricing(
             raise PricingUnavailableError()
         return snapshot.resolve(str(source.get("model", "")), at=pricing_time(at))
     base = getattr(config, "pricing", None)
-    if not isinstance(base, dict):
+    if not isinstance(base, Mapping):
         return None
+    base_dict = base if isinstance(base, dict) else dict(base)
     schedule = getattr(config, "pricing_schedule", None)
     if not isinstance(schedule, (PricingSchedule, Mapping)):
-        return normalize_pricing_currency(base, getattr(config, "pricing_currency", "USD"))
+        return normalize_pricing_currency(base_dict, getattr(config, "pricing_currency", "USD"))
     if isinstance(schedule, Mapping):
         schedule = PricingSchedule.from_raw(schedule)
     return normalize_pricing_currency(
-        schedule.resolve(base, at=at), getattr(config, "pricing_currency", "USD")
+        schedule.resolve(base_dict, at=at), getattr(config, "pricing_currency", "USD")
     )
 
 

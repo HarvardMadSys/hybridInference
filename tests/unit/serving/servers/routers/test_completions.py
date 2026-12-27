@@ -1981,3 +1981,74 @@ async def test_a_request_refused_for_its_media_also_logs_the_model_behind_an_ali
     db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
     assert db_kwargs is not None
     assert (db_kwargs["model_id"], db_kwargs["served_model_id"]) == ("latest", "gpt-4")
+
+
+def test_accepts_routing_options_caches_per_class_and_supports_instance_doubles(monkeypatch):
+    """Class-level signature reflection is cached while instance-bound test doubles still work."""
+    import inspect as _inspect
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    class _ModernRouter:
+        async def chat_completion(
+            self, model: str, messages: list[dict[str, Any]], *, routing_options: Any = None
+        ) -> dict[str, Any]:
+            return {}
+
+    class _LegacyRouter:
+        async def chat_completion(
+            self, model: str, messages: list[dict[str, Any]], **params: Any
+        ) -> dict[str, Any]:
+            return {}
+
+    real_signature = _inspect.signature
+    sig_calls: list[Any] = []
+
+    def counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        sig_calls.append(obj)
+        return real_signature(obj, *args, **kwargs)
+
+    completions._class_accepts_routing_options.cache_clear()
+    monkeypatch.setattr(completions.inspect, "signature", counting_signature)
+
+    # Repeated checks across distinct instances of the same class inspect only once.
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert len(sig_calls) == 1
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert len(sig_calls) == 1
+
+    # Legacy classes are also cached after their first inspection.
+    sig_calls.clear()
+    assert completions._accepts_routing_options(_LegacyRouter()) is False
+    first_legacy_calls = len(sig_calls)
+    assert first_legacy_calls >= 1
+    assert completions._accepts_routing_options(_LegacyRouter()) is False
+    assert len(sig_calls) == first_legacy_calls
+
+    # Instance-bound test doubles bypass class cache and inspect the bound callables.
+    def _with_options(model: str, messages: list[dict[str, Any]], routing_options: Any = None):
+        return {}
+
+    def _without_options(model: str, messages: list[dict[str, Any]], **params: Any):
+        return {}
+
+    assert completions._accepts_routing_options(SimpleNamespace(chat_completion=_with_options))
+    assert not completions._accepts_routing_options(
+        SimpleNamespace(chat_completion=_without_options)
+    )
+
+    mock_with = MagicMock()
+    mock_with.chat_completion = _with_options
+    assert completions._accepts_routing_options(mock_with) is True
+
+    mock_without = MagicMock()
+    mock_without.chat_completion = _without_options
+    assert completions._accepts_routing_options(mock_without) is False
+
+    autospec_modern = create_autospec(_ModernRouter, instance=True)
+    assert completions._accepts_routing_options(autospec_modern) is True
+
+    overridden_legacy = _LegacyRouter()
+    overridden_legacy.chat_completion = _with_options  # type: ignore[method-assign]
+    assert completions._accepts_routing_options(overridden_legacy) is True

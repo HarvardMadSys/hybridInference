@@ -19,9 +19,14 @@ routing layer and the admin endpoints can use it without an import cycle.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
 
 logger = get_logger(__name__)
 
@@ -82,19 +87,25 @@ def display_names_from_router(router_obj: Any) -> dict[str, str]:
     stashed in ``route_metadata``. When several routes claim the same label,
     the first one encountered wins so the result is stable across calls.
     """
+    return _display_names_from_configs(
+        getattr(adapter, "config", None)
+        for route in getattr(router_obj, "routes", {}).values()
+        for adapter, _weight in getattr(route, "adapters", [])
+    )
+
+
+def _display_names_from_configs(configs: Iterable[Any]) -> dict[str, str]:
     names: dict[str, str] = {}
-    for route in getattr(router_obj, "routes", {}).values():
-        for adapter, _weight in getattr(route, "adapters", []):
-            config = getattr(adapter, "config", None)
-            provider = getattr(config, "provider", None)
-            if not isinstance(provider, str) or not provider:
-                continue
-            if provider in names:
-                continue
-            metadata = getattr(config, "route_metadata", None) or {}
-            display_name = metadata.get(DISPLAY_NAME_METADATA_KEY)
-            if isinstance(display_name, str) and display_name.strip():
-                names[provider] = display_name.strip()
+    for config in configs:
+        provider = getattr(config, "provider", None)
+        if not isinstance(provider, str) or not provider:
+            continue
+        if provider in names:
+            continue
+        metadata = getattr(config, "route_metadata", None) or {}
+        display_name = metadata.get(DISPLAY_NAME_METADATA_KEY)
+        if isinstance(display_name, str) and display_name.strip():
+            names[provider] = display_name.strip()
     return names
 
 
@@ -166,9 +177,31 @@ async def built_in_display_name_overrides(op_store: Any) -> dict[str, str]:
     return names
 
 
-async def provider_display_names(services: Any) -> dict[str, str]:
+async def provider_display_names(
+    services: Any, *, snapshot: ReadOnlyRoutingSnapshot | None = None
+) -> dict[str, str]:
     """Return :func:`resolve_display_names` with administrator-given names on top."""
-    names = resolve_display_names(getattr(services, "router", None))
+    if snapshot is None and services is not None:
+        from serving.routing_runtime.view import (
+            resolve_active_live_routing_table,
+            resolve_readonly_routing_snapshot,
+        )
+
+        router_obj = getattr(services, "router", None)
+        if resolve_active_live_routing_table(services, router_obj) is not None:
+            snapshot = resolve_readonly_routing_snapshot(services, router_obj)
+    if snapshot is None:
+        names = resolve_display_names(getattr(services, "router", None))
+    else:
+        names = resolve_display_names(None)
+        names.update(
+            _display_names_from_configs(
+                endpoint.config
+                for model in snapshot.models.values()
+                if model.model_type != "embedding"
+                for endpoint in model.active_endpoints
+            )
+        )
     names.update(
         await built_in_display_name_overrides(getattr(services, "operational_store", None))
     )

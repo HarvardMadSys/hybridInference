@@ -25,12 +25,13 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel, Field
 
 from serving import grants, organizations
 from serving.model_access import disabled_models_of
 from serving.model_catalog import agent_visible_models
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.deps import (
     get_log_store,
     get_model_visibility_resolver,
@@ -114,6 +115,7 @@ async def _active_user(store: Any, user_id: str) -> dict[str, Any]:
 
 @router.post("")
 async def mint_grant(
+    request: Request,
     body: MintGrantRequest,
     store=Depends(get_operational_store),
     router_exec=Depends(get_router),
@@ -122,6 +124,7 @@ async def mint_grant(
     """Mint (or return) the grant for one attempt.
 
     Args:
+        request: Incoming FastAPI request for accessing application services.
         body: The requested subject, scope and lifetime.
         store: Operational store.
         router_exec: Model registry, for the role clamp.
@@ -137,6 +140,11 @@ async def mint_grant(
     """
     store = _require_store(store)
     user = await _active_user(store, body.user_id)
+
+    snapshot = resolve_readonly_routing_snapshot(
+        getattr(request.app.state, "services", None), router_exec
+    )
+    snapshot_kwargs = {"routing_snapshot": snapshot} if snapshot is not None else {}
 
     # Models are clamped: a narrower list still runs. The user context mirrors
     # what the inference path builds, so the answer here and there agree.
@@ -159,6 +167,7 @@ async def mint_grant(
                 else {}
             ),
         },
+        **snapshot_kwargs,
     )
     effective_models = grants.clamp_models(body.allowed_models, visible=visible)
 

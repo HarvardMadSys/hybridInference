@@ -234,7 +234,6 @@ describe('the organization overview', () => {
       spent_today_usd: 0,
       spent_7d_usd: 0,
       spent_alltime_usd: 0,
-      spend_days: [],
     });
     answer({ ...WEEK, top_members: [member('Lei', 24.46, 982), member('An', 9.5, 120)] });
 

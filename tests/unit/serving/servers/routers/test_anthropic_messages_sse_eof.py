@@ -159,7 +159,9 @@ async def test_truncated_residue_is_neither_credited_nor_terminated(
     """
     registry = anthropic_compat_router.endpoint_health_registry
     calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+    monkeypatch.setattr(
+        registry, "record_success", lambda endpoint_id, **_kw: calls.append(endpoint_id)
+    )
     # Cut mid-JSON, after the delta that would otherwise have credited success.
     body_bytes = _MESSAGE_START + b'event: content_block_delta\ndata: {"type":"content_bl'
 
@@ -185,7 +187,9 @@ async def test_properly_terminated_stream_records_success_once(
     """The drain must not double-count a stream that ended correctly."""
     registry = anthropic_compat_router.endpoint_health_registry
     calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+    monkeypatch.setattr(
+        registry, "record_success", lambda endpoint_id, **_kw: calls.append(endpoint_id)
+    )
 
     async def _iter():
         yield _MESSAGE_START + _TEXT_DELTA + _UNTERMINATED_MESSAGE_DELTA + b"\n"
@@ -208,7 +212,9 @@ async def test_large_split_tool_call_past_64kb_is_accounted_and_credits_success(
     """A >64 KiB tool-call delta split across reads survives into logs and health credit."""
     registry = anthropic_compat_router.endpoint_health_registry
     calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+    monkeypatch.setattr(
+        registry, "record_success", lambda endpoint_id, **_kw: calls.append(endpoint_id)
+    )
 
     large_args = json.dumps({"blob": "a" * (100 * 1024)})
     body_bytes = (
@@ -324,7 +330,9 @@ async def test_truncated_utf8_at_eof_is_neither_credited_nor_terminated(
     """Valid JSON followed by incomplete UTF-8 bytes at EOF is truncated on the wire."""
     registry = anthropic_compat_router.endpoint_health_registry
     calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+    monkeypatch.setattr(
+        registry, "record_success", lambda endpoint_id, **_kw: calls.append(endpoint_id)
+    )
 
     body_bytes = _MESSAGE_START + _TEXT_DELTA.rstrip(b"\n") + b"\xe2\x82"
 
@@ -405,7 +413,9 @@ def outcomes(anthropic_compat_router, monkeypatch) -> list[str]:
     """What the endpoint's health record is told, in order."""
     registry = anthropic_compat_router.endpoint_health_registry
     told: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda _endpoint_id: told.append("success"))
+    monkeypatch.setattr(
+        registry, "record_success", lambda _endpoint_id, **_kw: told.append("success")
+    )
     monkeypatch.setattr(registry, "record_failure", lambda _endpoint_id, **_kw: told.append("fail"))
     return told
 

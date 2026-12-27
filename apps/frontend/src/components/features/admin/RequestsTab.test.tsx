@@ -1428,12 +1428,18 @@ describe('RequestsTab research export', () => {
     cleanup();
   });
 
-  function renderTab(researchConsent: boolean): void {
+  function renderTab(researchConsent: boolean, exportEnabled = researchConsent): void {
     render(
       <SiteConfigProvider
         initialConfig={{
           ...buildTimeSiteConfig,
           features: { ...buildTimeSiteConfig.features, researchConsent },
+          reportPanels: exportEnabled
+            ? {
+                research_export: 'Research consent only',
+                content_export: 'Include prompts and responses',
+              }
+            : {},
         }}
       >
         <RequestsTab />
@@ -1441,7 +1447,7 @@ describe('RequestsTab research export', () => {
     );
   }
 
-  it('offers an export of consented requests only where the deployment asks for consent', async () => {
+  it('offers the research export when its policy is installed', async () => {
     renderTab(true);
 
     await screen.findByText('gpt-4o-mini');
@@ -1457,18 +1463,22 @@ describe('RequestsTab research export', () => {
     );
   });
 
-  it('offers no research export where the deployment does not ask for consent', async () => {
-    renderTab(false);
+  it.each([true, false])(
+    'hides raw and research exports without their policies (consent %s)',
+    async (consent) => {
+      renderTab(consent, false);
 
-    await screen.findByText('gpt-4o-mini');
-    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
-    expect(screen.queryByRole('checkbox', { name: 'Research consent only' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+      await screen.findByText('gpt-4o-mini');
+      fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+      fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+      expect(screen.queryByRole('checkbox', { name: 'Research consent only' })).toBeNull();
+      expect(screen.queryByRole('checkbox', { name: 'Include prompts and responses' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
-    await waitFor(() => expect(exportRequests).toHaveBeenCalledOnce());
-    expect(vi.mocked(exportRequests).mock.calls[0][0].researchConsent).toBeUndefined();
-  });
+      await waitFor(() => expect(exportRequests).toHaveBeenCalledOnce());
+      expect(vi.mocked(exportRequests).mock.calls[0][0].researchConsent).toBeUndefined();
+    },
+  );
 });
 
 describe('formatRequestWindow', () => {

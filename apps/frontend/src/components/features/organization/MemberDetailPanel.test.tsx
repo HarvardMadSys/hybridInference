@@ -55,7 +55,6 @@ const LEI: OrganizationMember = {
   monthly_limit_usd: 130,
   monthly_limit_source: 'member',
   protected: false,
-  spend_days: [],
 };
 
 const DETAIL: MemberDetail = {

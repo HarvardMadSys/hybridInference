@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
-from serving.stream import StreamChunk, make_stream_chunk
+from serving.stream import StreamChunk, make_stream_chunk, new_completion_id
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -228,6 +228,9 @@ class ModelConfig:
     # upstream as its value, whatever ``supported_params`` / ``reasoning_efforts``
     # say. Only adapters that forward the parameter may carry one.
     reasoning_effort_map: dict[str, str] = field(default_factory=dict)
+    strict_reasoning: bool = False
+    default_reasoning_effort: str | None = None
+    reasoning_off_mode: str = "effort_none"
     # Derived when the adapter is built. Never written into catalog documents
     # or capability overrides, and recomputed whenever the target changes.
     reasoning_effort_preset_label: str | None = None
@@ -697,10 +700,16 @@ class BaseAdapter(ABC):
             completion_id=completion_id,
         )
 
-    def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> dict[str, Any]:
+    def format_tool_chunk(
+        self,
+        tool_calls: list[dict[str, Any]],
+        model: str,
+        *,
+        completion_id: str | None = None,
+    ) -> dict[str, Any]:
         """Build a structured streaming chunk containing tool_calls in delta."""
         return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+            "id": completion_id or new_completion_id(),
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": model,

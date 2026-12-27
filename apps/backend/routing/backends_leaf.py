@@ -22,7 +22,7 @@ from routing.dispatch import (
     ExecuteEndpoint,
 )
 from routing.endpoints import endpoint_id_for_adapter
-from serving.utils import context as req_ctx
+from serving.adapters import attempt_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -56,7 +56,7 @@ class _SendCheck:
         self._leaf: LeafBackend | None = leaf
         self._messages = messages
         self._params = params
-        self._outer = req_ctx.get().get(req_ctx.UPSTREAM_SEND_VALIDATOR)
+        self._outer = attempt_context.get_attempt_state().send_validator
 
     def __call__(self, adapter: Any, selected_api_key: str | None = None) -> None:
         if self._leaf is None:
@@ -105,7 +105,7 @@ class _GuardedStreamIterator:
                 self._messages, **self._params
             ).__aiter__()
         try:
-            with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: self._validator}):
+            with attempt_context.push_attempt_state(send_validator=self._validator):
                 return await self._inner.__anext__()
         except BaseException:
             # Over, whichever way: exhausted, failed or cancelled.
@@ -302,7 +302,7 @@ class LeafBackend:
             return await self._adapter.chat_completion(messages, **params)
         validator = _SendCheck(self, messages, params)
         try:
-            with req_ctx.push(**{req_ctx.UPSTREAM_SEND_VALIDATOR: validator}):
+            with attempt_context.push_attempt_state(send_validator=validator):
                 return await self._adapter.chat_completion(messages, **params)
         finally:
             validator.end()

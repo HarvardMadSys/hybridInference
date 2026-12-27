@@ -158,6 +158,7 @@ class FixedPolicy:
             ),
             endpoint_scope=options.endpoint_scope if options is not None else None,
             use_affinity=options.affinity if options is not None else True,
+            affinity_key=options.affinity_key if options is not None else None,
         )
         if adapter is None:
             # No draw is possible; name the domain the model is configured for

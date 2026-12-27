@@ -164,7 +164,9 @@ async def gateway():
 
 
 def _served_url(services, model_id: str) -> str:
-    [(adapter, _weight, _endpoint_id)] = services.router.routes[model_id].raw_adapters
+    bundle = services.live_routing_table.resolve(model_id)
+    assert bundle is not None and bundle.route is not None
+    [(adapter, _weight, _endpoint_id)] = bundle.route.raw_adapters
     return str(adapter.config.base_url)
 
 

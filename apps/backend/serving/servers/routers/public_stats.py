@@ -4,7 +4,7 @@
 :mod:`serving.analytics.public_stats` (tokens served, countries, languages and
 agent clients). It holds aggregates only and is intentionally unauthenticated,
 but a deployment must opt in with ``features.public_stats: true`` in its
-distribution manifest; otherwise the endpoint answers 404 as if it did not exist.
+distribution manifest and install a publication policy; otherwise the endpoint answers 404 as if it did not exist.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
 
 from serving.analytics.public_stats import LATEST_SNAPSHOT_SQL
+from serving.analytics.site_reports import site_reports
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.servers.deps import get_db_pool
 from serving.utils.single_flight import SingleFlightCache
@@ -44,7 +45,11 @@ def public_stats_enabled() -> bool:
         distribution = get_active_distribution_config()
     except DistributionConfigError:
         return False
-    return distribution is not None and distribution.features.public_stats is True
+    return (
+        distribution is not None
+        and distribution.features.public_stats is True
+        and site_reports().public_stats is not None
+    )
 
 
 @router.get("/public-stats")
@@ -77,4 +82,6 @@ async def _read_snapshot(pool: Any) -> bytes | None:
     payload: Any = row["payload"]
     if isinstance(payload, str):
         payload = json.loads(payload)
-    return JSONResponse(payload).body
+    policy = site_reports().public_stats
+    document = policy.project(payload) if policy is not None else None
+    return JSONResponse(document).body if document is not None else None

@@ -282,7 +282,12 @@ def is_completion_model(configs: Iterable[Any]) -> bool:
 
 
 def completion_model(route: Any) -> bool:
-    """Whether a routed model (a ``RouteConfig``) is a completion model."""
+    """Whether a routed model (``RouteConfig`` or ``PublishedModelView``) is a completion model."""
+    active_endpoints = getattr(route, "active_endpoints", None)
+    if active_endpoints is not None:
+        return getattr(route, "model_type", None) == COMPLETION_MODEL_TYPE or is_completion_model(
+            getattr(ep, "config", None) for ep in active_endpoints
+        )
     return is_completion_model(
         getattr(adapter, "config", None) for adapter, _ in getattr(route, "adapters", None) or ()
     )

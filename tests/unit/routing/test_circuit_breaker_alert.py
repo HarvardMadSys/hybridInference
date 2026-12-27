@@ -15,6 +15,7 @@ from routing.endpoint_health import (
     _CircuitState,
 )
 from serving.observability.alerts import AlertSeverity, _format_message, reset_transition_state
+from tests.fixtures.routing_observability import RecordingHealthAlertSink
 
 
 @pytest.fixture(autouse=True)
@@ -78,25 +79,21 @@ async def test_circuit_open_alert_survives_breaker_gc(monkeypatch):
     the task to a module-level ``_ALERT_TASKS`` set with ``add_done_callback``
     so it stays alive independently.
     """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.7")
-    from serving.observability.alerts import reset_dedupe_state
 
-    reset_dedupe_state()
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        cb = _CircuitBreaker(provider="openai")
-        cb.on_failure(reason="upstream_500")
-        cb.on_failure(reason="upstream_500")
-        assert cb.state == _CircuitState.OPEN
-        # Drop all local references to the breaker and force collection.
-        del cb
-        gc.collect()
-        # Yield to the loop so the scheduled alert task runs to completion.
-        await asyncio.sleep(0.1)
-        mock_alert.assert_awaited_once()
+    sink = RecordingHealthAlertSink()
+    cb = _CircuitBreaker(provider="openai", alert_sink=sink)
+    cb.on_failure(reason="upstream_500")
+    cb.on_failure(reason="upstream_500")
+    assert cb.state == _CircuitState.OPEN
+    # Drop all local references to the breaker and force collection.
+    del cb
+    gc.collect()
+    # Yield to the loop so the scheduled alert task runs to completion.
+    await asyncio.sleep(0.1)
+    assert len(sink.firing_transitions()) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -105,17 +102,21 @@ async def test_circuit_open_alert_survives_breaker_gc(monkeypatch):
 
 
 def test_caller_str_prefers_name_and_pins_id():
-    """``_caller_str`` reads identity from the request context."""
+    """``req_ctx.caller_label`` formats identity and ``_caller_str`` normalizes labels."""
     from serving.utils import context as req_ctx
 
     with req_ctx.push(user_id="01ABC", user_name="alice"):
-        assert _caller_str() == "alice (01ABC)"
+        assert req_ctx.caller_label() == "alice (01ABC)"
+        assert _caller_str(req_ctx.caller_label()) == "alice (01ABC)"
     with req_ctx.push(user_id="01ABC"):
-        assert _caller_str() == "01ABC"
+        assert req_ctx.caller_label() == "01ABC"
+        assert _caller_str(req_ctx.caller_label()) == "01ABC"
     with req_ctx.push(user_name="alice"):
-        assert _caller_str() == "alice"
+        assert req_ctx.caller_label() == "alice"
+        assert _caller_str(req_ctx.caller_label()) == "alice"
     # No identity in context (e.g. background task) → nobody to name.
-    assert _caller_str() is None
+    assert req_ctx.caller_label() is None
+    assert _caller_str(None) is None
 
 
 def test_caller_str_collapses_whitespace_in_display_name():
@@ -123,9 +124,10 @@ def test_caller_str_collapses_whitespace_in_display_name():
     from serving.utils import context as req_ctx
 
     with req_ctx.push(user_id="01ABC", user_name="ev il\nname\t!"):
-        rendered = _caller_str()
+        rendered = req_ctx.caller_label()
     assert rendered == "ev il name ! (01ABC)"
     assert "\n" not in rendered
+    assert _caller_str("ev il\nname\t! (01ABC)") == "ev il name ! (01ABC)"
 
 
 def test_affected_callers_are_escaped_in_the_rendered_alert():
@@ -179,25 +181,21 @@ async def test_upstream_fault_trip_does_not_label_its_victims_as_offenders(monke
     builds it as ``k.replace("_", " ").title()``; there is no label table), so the
     key *is* the label and this asserts on the rendered card, not just the dict.
     """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.7")
-    from serving.observability.alerts import reset_dedupe_state
 
-    reset_dedupe_state()
+    sink = RecordingHealthAlertSink()
+    cb = _CircuitBreaker(provider="staging:api.staging.internal:443", alert_sink=sink)
 
-    cb = _CircuitBreaker(provider="staging:api.staging.internal:443")
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        # A dropped stream carries no usage marker, so nothing here is
-        # attributable to what either caller sent.
-        cb.on_failure(reason="stream_exception", detail="peer closed connection", caller="alice")
-        cb.on_failure(reason="stream_exception", detail="peer closed connection", caller="bob")
-        assert cb.state == _CircuitState.OPEN
-        await asyncio.sleep(0)
-        mock_alert.assert_awaited_once()
-        context = mock_alert.await_args.args[2]
+    # A dropped stream carries no usage marker, so nothing here is
+    # attributable to what either caller sent.
+    cb.on_failure(reason="stream_exception", detail="peer closed connection", caller="alice")
+    cb.on_failure(reason="stream_exception", detail="peer closed connection", caller="bob")
+    assert cb.state == _CircuitState.OPEN
+    await asyncio.sleep(0)
+    assert len(sink.firing_transitions()) == 1
+    context = sink.firing_transitions()[0]["context"]
 
     # The blast radius is still reported — who was hit, and how often, is what
     # sizes the incident and is never dropped.

@@ -191,7 +191,9 @@ class TestRouteWiseExampleQuotaContract:
         provider = quota["quota_source"]["provider"]
         provider_quotas.reset_quota_fetchers()
         try:
-            store = ProviderQuotaSnapshotStore()
+            store = ProviderQuotaSnapshotStore(
+                resolver=provider_quotas.resolve_serving_quota_fetcher
+            )
             assert store._fetcher_for(provider) is None, (
                 "the gateway ships no fetchers; only a backend extension supplies one"
             )

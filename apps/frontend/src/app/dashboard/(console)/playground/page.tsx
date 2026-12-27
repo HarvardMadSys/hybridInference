@@ -38,6 +38,8 @@ import {
   type ToolCallDelta,
 } from './api';
 import { CodeBlock } from './CodeBlock';
+import { CompareView, SendCost } from './CompareView';
+import { MAX_COLUMNS, MIN_COLUMNS, sendWhenSlotFrees, type Slots } from './compare';
 import { McpConnectDialog, type McpConnectRequest } from './McpConnectDialog';
 import {
   decodeRate,
@@ -71,6 +73,7 @@ const STREAM_IDLE_MS = 45_000;
 const NO_MESSAGES: Message[] = [];
 const NO_SERVERS: McpServer[] = [];
 const NO_TOOLS: ServerSelection[] = [];
+const NO_SESSIONS: PlaygroundSession[] = [];
 
 function isAbsoluteUrl(value: string): boolean {
   return /^https?:\/\//i.test(value);
@@ -91,6 +94,8 @@ interface PlaygroundSession {
   tools: ServerSelection[];
   messages: Message[];
   input: string;
+  /** Set on a comparison's columns: sessions with the same one share the message box. */
+  compareId?: string;
 }
 
 interface UndoAction {
@@ -131,6 +136,64 @@ function createSession(id: string, defaultModelId = ''): PlaygroundSession {
     messages: [],
     input: '',
   };
+}
+
+/** A new session with the settings of `source`; MCP servers stay behind. */
+function sessionLike(id: string, source: PlaygroundSession): PlaygroundSession {
+  return {
+    ...createSession(id, source.selectedModelId),
+    selectedProvider: source.selectedProvider,
+    systemPrompt: source.systemPrompt,
+    temperature: source.temperature,
+    maxTokens: source.maxTokens,
+    reasoningEffort: source.reasoningEffort,
+    api: source.api,
+  };
+}
+
+/** The session on another model, without the choices that model does not offer. */
+function withModel(
+  session: PlaygroundSession,
+  modelId: string,
+  models: PlaygroundModel[],
+): PlaygroundSession {
+  const efforts = models.find((model) => model.id === modelId)?.reasoning_efforts ?? [];
+  return {
+    ...session,
+    selectedModelId: modelId,
+    selectedProvider: null,
+    reasoningEffort:
+      session.reasoningEffort && efforts.includes(session.reasoningEffort)
+        ? session.reasoningEffort
+        : null,
+  };
+}
+
+/** `source`'s settings on the first model that `columns` do not compare yet. */
+function nextColumn(
+  id: string,
+  source: PlaygroundSession,
+  columns: PlaygroundSession[],
+  models: PlaygroundModel[],
+): PlaygroundSession {
+  const compared = new Set(columns.map((column) => column.selectedModelId));
+  const model = models.find((candidate) => !compared.has(candidate.id));
+  const column = sessionLike(id, source);
+  return model ? withModel(column, model.id, models) : column;
+}
+
+/** The session with those it is compared with, or on its own. */
+function sessionGroup(
+  sessions: PlaygroundSession[],
+  session: PlaygroundSession,
+): PlaygroundSession[] {
+  return session.compareId
+    ? sessions.filter((candidate) => candidate.compareId === session.compareId)
+    : [session];
+}
+
+function effortLabel(effort: string) {
+  return effort === 'none' ? 'Off' : effort;
 }
 
 function getSessionTitle(session: PlaygroundSession): string {
@@ -182,7 +245,14 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
             name: delta.nameMode === 'append' ? (existing?.name ?? '') + delta.name : delta.name,
           }
         : {}),
-      ...(delta.arguments ? { arguments: (existing?.arguments ?? '') + delta.arguments } : {}),
+      ...(delta.arguments
+        ? {
+            arguments:
+              delta.argumentsMode === 'replace'
+                ? delta.arguments
+                : (existing?.arguments ?? '') + delta.arguments,
+          }
+        : {}),
     };
     if (position >= 0) calls[position] = merged;
     else calls.push(merged);
@@ -297,7 +367,10 @@ export default function PlaygroundPage() {
   // the window widens, and a collapsed panel stays away after it narrows.
   const widePanel = useSyncExternalStore(subscribeToPanelQuery, panelQueryMatches, () => false);
   const [configChoice, setConfigChoice] = useState<boolean | null>(null);
-  const configShown = configChoice ?? widePanel;
+  // A comparison needs the width for its columns, so there it opens on request.
+  const [columnConfigOpen, setColumnConfigOpen] = useState(false);
+  const comparing = sessions.some((s) => s.id === activeSessionId && s.compareId);
+  const configShown = comparing ? columnConfigOpen : (configChoice ?? widePanel);
   const configDrawerOpen = configShown && !widePanel;
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
@@ -315,6 +388,7 @@ export default function PlaygroundPage() {
   const chatRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const slotsRef = useRef<Slots>({ held: new Set(), freed: 0 });
   const counterRef = useRef(2);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
@@ -328,12 +402,17 @@ export default function PlaygroundPage() {
   }, [activeSessionId]);
 
   const setConfigShown = useCallback(
-    (shown: boolean) => setConfigChoice(shown === widePanel ? null : shown),
-    [widePanel],
+    (shown: boolean) => {
+      if (comparing) setColumnConfigOpen(shown);
+      else setConfigChoice(shown === widePanel ? null : shown);
+    },
+    [comparing, widePanel],
   );
   /** Put the drawer away; a panel beside the conversation stays where it is. */
   const closeConfigDrawer = useCallback(() => {
-    if (!widePanel) setConfigChoice(null);
+    if (widePanel) return;
+    setConfigChoice(null);
+    setColumnConfigOpen(false);
   }, [widePanel]);
   const closeHistory = useCallback(() => {
     setHistoryOpen(false);
@@ -344,7 +423,7 @@ export default function PlaygroundPage() {
     if (configDrawerOpen) settingsCloseRef.current?.focus();
   }, [configDrawerOpen]);
   useOverlayKeys(configDrawerOpen, settingsRef, () => {
-    setConfigChoice(null);
+    closeConfigDrawer();
     settingsButtonRef.current?.focus();
   });
 
@@ -381,16 +460,22 @@ export default function PlaygroundPage() {
   }, []);
 
   const session = sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  // What the message box sends to: a comparison's columns, else the session.
+  const shown = useMemo(
+    () => (session ? sessionGroup(sessions, session) : NO_SESSIONS),
+    [sessions, session],
+  );
   const sessionApi = session?.api ?? 'chat';
   const modelId = session?.selectedModelId || '';
   const sysPrompt = session?.systemPrompt || '';
   const temp = session?.temperature ?? 0.7;
   const maxTok = session?.maxTokens ?? 4096;
   const reasoningEffort = session?.reasoningEffort ?? null;
-  const reasoningEfforts = models.find((model) => model.id === modelId)?.reasoning_efforts ?? [];
   const msgs = session?.messages ?? NO_MESSAGES;
   const input = session?.input || '';
   const model = models.find((m) => m.id === modelId) ?? null;
+  const reasoningEfforts = model?.reasoning_efforts ?? [];
+  const defaultEffort = model?.default_effort;
   const selectedProvider = session?.selectedProvider ?? null;
   const modelProviders = model?.providers ?? [];
   const sessionServers = session?.servers ?? NO_SERVERS;
@@ -401,6 +486,7 @@ export default function PlaygroundPage() {
   );
 
   const activeStreaming = streamingIds.has(session?.id ?? '');
+  const anyShownStreaming = shown.some((s) => streamingIds.has(s.id));
 
   const patchSession = useCallback(
     (sessionId: string, fn: (s: PlaygroundSession) => PlaygroundSession) => {
@@ -673,9 +759,10 @@ export default function PlaygroundPage() {
 
   const handleInputChange = useCallback(
     (e: ChangeEvent<HTMLTextAreaElement>) => {
-      patch((s) => ({ ...s, input: e.target.value }));
+      const input = e.target.value;
+      for (const s of shown) patchSession(s.id, (current) => ({ ...current, input }));
     },
-    [patch],
+    [shown, patchSession],
   );
 
   /**
@@ -721,44 +808,105 @@ export default function PlaygroundPage() {
   }, [session, streamingIds, patchSession, restoreMessages]);
 
   const newSession = useCallback(() => {
+    if (!session) return;
     const id = `s-${counterRef.current++}`;
     // Carry the current settings over, so comparing runs doesn't mean redoing them.
-    const ns: PlaygroundSession = {
-      ...createSession(id, modelId || models[0]?.id || ''),
-      selectedProvider,
-      systemPrompt: sysPrompt,
-      temperature: temp,
-      maxTokens: maxTok,
-      reasoningEffort,
-      api: sessionApi,
-    };
+    const ns = sessionLike(id, session);
+    if (!ns.selectedModelId) ns.selectedModelId = models[0]?.id ?? '';
     setSessions((p) => [ns, ...p]);
     setActiveSessionId(id);
-  }, [models, modelId, selectedProvider, sysPrompt, temp, maxTok, reasoningEffort, sessionApi]);
+  }, [models, session]);
 
-  const deleteSession = useCallback(
-    (id: string) => {
+  /**
+   * Open a comparison, with the draft in its message box: of the session's model
+   * and the next one, or of the same columns again from inside a comparison.
+   */
+  const startComparison = useCallback(() => {
+    if (!session) return;
+    const compareId = `c-${counterRef.current++}`;
+    const newId = () => `s-${counterRef.current++}`;
+    const columns = shown.map((source) => sessionLike(newId(), source));
+    while (columns.length < MIN_COLUMNS) {
+      columns.push(nextColumn(newId(), session, columns, models));
+    }
+    setSessions((prev) => [
+      ...columns.map((column) => ({
+        ...column,
+        compareId,
+        title: 'New comparison',
+        input: session.input,
+      })),
+      ...prev,
+    ]);
+    setActiveSessionId(columns[0].id);
+    setColumnConfigOpen(false);
+  }, [models, session, shown]);
+
+  /** Add a column that has the last question to answer, when one was asked. */
+  const addColumn = useCallback(() => {
+    if (!session?.compareId || shown.length >= MAX_COLUMNS) return;
+    const source = shown[shown.length - 1];
+    const id = `s-${counterRef.current++}`;
+    const question = source.messages.filter((m) => m.role === 'user').pop();
+    const column: PlaygroundSession = {
+      ...nextColumn(id, source, shown, models),
+      compareId: session.compareId,
+      title: source.title,
+      input: source.input,
+      messages: question ? [{ ...question, id: messageId() }] : [],
+    };
+    // Undoing an earlier removal now could make one column too many.
+    setUndo(null);
+    setSessions((prev) => prev.flatMap((s) => (s.id === source.id ? [s, column] : [s])));
+    setActiveSessionId(id);
+  }, [models, session, shown]);
+
+  /** Carry one column on as a chat of its own; the comparison stays in History. */
+  const continueColumn = useCallback(
+    (columnId: string) => {
+      const column = sessions.find((s) => s.id === columnId);
+      if (!column) return;
+      const id = `s-${counterRef.current++}`;
+      const chat: PlaygroundSession = {
+        ...sessionLike(id, column),
+        title: column.title,
+        messages: column.messages,
+      };
+      setSessions((prev) => [chat, ...prev]);
+      setActiveSessionId(id);
+      textareaRef.current?.focus();
+    },
+    [sessions],
+  );
+
+  /** Delete a session, or a comparison's columns together, or one column of it. */
+  const deleteSessions = useCallback(
+    (removed: PlaygroundSession[], label: string) => {
+      const ids = new Set(removed.map((s) => s.id));
+      const remaining = sessions.filter((s) => !ids.has(s.id));
       // The session a turn is streaming into cannot be deleted out from under
       // it; every other session deletes freely, even while something streams.
-      if (streamingIds.has(id) || sessions.length <= 1) return;
-      const index = sessions.findIndex((s) => s.id === id);
-      if (index < 0) return;
-      const removed = sessions[index];
-      const remaining = sessions.filter((s) => s.id !== id);
+      if (removed.some((s) => streamingIds.has(s.id)) || remaining.length === 0) return;
+      const index = sessions.findIndex((s) => ids.has(s.id));
       setSessions(remaining);
-      if (id === activeSessionId) {
-        setActiveSessionId(remaining[Math.min(index, remaining.length - 1)].id);
+      if (ids.has(activeSessionId)) {
+        const sibling = remaining.find((s) => s.compareId && s.compareId === removed[0].compareId);
+        setActiveSessionId((sibling ?? remaining[Math.min(index, remaining.length - 1)]).id);
       }
       setUndo({
-        label: `Deleted "${getSessionTitle(removed)}"`,
-        sessionId: id,
+        label,
+        sessionId: removed[0].id,
         restore: () => {
-          setSessions((prev) =>
-            prev.some((s) => s.id === id)
-              ? prev
-              : [...prev.slice(0, index), removed, ...prev.slice(index)],
-          );
-          setActiveSessionId(id);
+          setSessions((prev) => {
+            if (prev.some((s) => ids.has(s.id))) return prev;
+            // Sessions opened since went in at the front.
+            const at = index + prev.length - remaining.length;
+            // A column rejoins the message box with what was typed there since.
+            const sibling = prev.find((s) => s.compareId && s.compareId === removed[0].compareId);
+            const back = sibling ? removed.map((s) => ({ ...s, input: sibling.input })) : removed;
+            return [...prev.slice(0, at), ...back, ...prev.slice(at)];
+          });
+          setActiveSessionId(removed[0].id);
         },
       });
     },
@@ -794,17 +942,17 @@ export default function PlaygroundPage() {
   };
 
   /**
-   * Stream a reply to `base`, which ends with the user message being answered.
+   * Stream `target`'s reply to `base`, which ends with the user message being answered.
    * A new turn retires any pending Undo; `undo` replaces it when the turn
    * itself is the undoable action. Everything the turn mutates — its buffered
    * deltas, raf handle, timing, abort controller — is a local, so turns run
    * per session and cannot overwrite each other's state.
    */
   const startTurn = useCallback(
-    async (base: Message[], undo: UndoAction | null = null) => {
-      const turnSessionId = activeSessionId;
+    async (target: PlaygroundSession, base: Message[], undo: UndoAction | null = null) => {
+      const { id: turnSessionId, api, selectedModelId: modelId } = target;
       if (streamingIds.has(turnSessionId) || !modelId) return;
-      const api = session?.api ?? 'chat';
+      const tools = pickTools(target.servers, target.tools);
       const turn: TurnDeltas = {
         content: '',
         reasoning: '',
@@ -820,6 +968,8 @@ export default function PlaygroundPage() {
         firstToken: 0,
         contentStart: 0,
         tokens: 0,
+        promptTokens: undefined as number | undefined,
+        cost: undefined as Message['cost'],
         finishReason: undefined as string | undefined,
       };
 
@@ -836,12 +986,18 @@ export default function PlaygroundPage() {
             content: '',
             reasoningContent: '',
             modelId,
-            modelName: model?.name,
+            modelName: models.find((m) => m.id === modelId)?.name,
           },
         ],
       }));
       setStreamingIds((prev) => new Set(prev).add(turnSessionId));
-      timing.start = performance.now();
+      const slots = slotsRef.current;
+      const setWaiting = (waiting: boolean) =>
+        patchSession(turnSessionId, (s) => {
+          const last = s.messages[s.messages.length - 1];
+          if (last?.role !== 'assistant' || Boolean(last.waiting) === waiting) return s;
+          return { ...s, messages: [...s.messages.slice(0, -1), { ...last, waiting }] };
+        });
       let failure: { status: 'error' | 'aborted'; error?: string } | null = null;
 
       const ctrl = new AbortController();
@@ -859,9 +1015,10 @@ export default function PlaygroundPage() {
           ctrl.abort();
         }, STREAM_IDLE_MS);
       };
-      resetIdle();
-
-      try {
+      const request = async () => {
+        setWaiting(false);
+        resetIdle();
+        timing.start = performance.now();
         const resp = await fetchWithAuth(API_BASE, endpointFor(api), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -869,12 +1026,12 @@ export default function PlaygroundPage() {
             buildRequest(api, {
               model: modelId,
               history: requestHistory(base),
-              systemPrompt: sysPrompt,
-              temperature: temp,
-              maxTokens: maxTok,
-              reasoningEffort,
-              provider: selectedProvider,
-              tools: toolDefs,
+              systemPrompt: target.systemPrompt,
+              temperature: target.temperature,
+              maxTokens: target.maxTokens,
+              reasoningEffort: target.reasoningEffort,
+              provider: target.selectedProvider,
+              tools,
             }),
           ),
           signal: ctrl.signal,
@@ -882,6 +1039,22 @@ export default function PlaygroundPage() {
 
         // Throws with the backend's own message rather than its raw JSON body.
         if (!resp.ok) await jsonOrThrow(resp);
+        return resp;
+      };
+
+      try {
+        // One prompt to several models can pass the account's cap on requests at
+        // once: a column it refuses starts when a slot frees up.
+        let resp: Response;
+        if (target.compareId) {
+          resp = await sendWhenSlotFrees(slots, turnSessionId, ctrl.signal, request, () => {
+            clearTimeout(idleTimer);
+            setWaiting(true);
+          });
+        } else {
+          slots.held.add(turnSessionId);
+          resp = await request();
+        }
 
         const reader = resp.body?.getReader();
         if (!reader) throw new Error('The response had no body.');
@@ -913,6 +1086,8 @@ export default function PlaygroundPage() {
               const event = parseStreamEvent(api, JSON.parse(payload));
               if (!event) continue;
               if (event.tokens) timing.tokens = event.tokens;
+              if (event.promptTokens) timing.promptTokens = event.promptTokens;
+              if (event.cost) timing.cost = event.cost;
               if (event.error) failure = { status: 'error', error: event.error };
               if (event.finishReason) timing.finishReason = event.finishReason;
               // The router announces one routing frame per attempt, so a
@@ -963,6 +1138,7 @@ export default function PlaygroundPage() {
         }
       } finally {
         clearTimeout(idleTimer);
+        if (slots.held.delete(turnSessionId)) slots.freed += 1;
         if (turn.raf !== null) {
           cancelAnimationFrame(turn.raf);
           turn.raf = null;
@@ -984,7 +1160,7 @@ export default function PlaygroundPage() {
             .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
             .map((call, position) => {
               const withId = call.id ? call : { ...call, id: `${last.id}-call-${position}` };
-              return resolveToolCall({ ...withId, complete: !outcome }, toolDefs);
+              return resolveToolCall({ ...withId, complete: !outcome }, tools);
             });
           const cleaned: Message = {
             ...last,
@@ -992,6 +1168,9 @@ export default function PlaygroundPage() {
             durationMs: Math.round(end - start),
             ttftMs: firstToken ? Math.round(firstToken - start) : undefined,
             completionTokens: tokens,
+            promptTokens: timing.promptTokens,
+            cost: timing.cost,
+            waiting: false,
             ...(finishReason ? { finishReason } : {}),
             ...(outcome ?? {}),
           };
@@ -1010,35 +1189,23 @@ export default function PlaygroundPage() {
         });
       }
     },
-    [
-      activeSessionId,
-      streamingIds,
-      modelId,
-      model?.name,
-      sysPrompt,
-      temp,
-      maxTok,
-      reasoningEffort,
-      session,
-      selectedProvider,
-      toolDefs,
-      patchSession,
-      flushDelta,
-      scheduleFlush,
-    ],
+    [streamingIds, models, patchSession, flushDelta, scheduleFlush],
   );
 
+  const canSend = !anyShownStreaming && shown.every((s) => s.selectedModelId);
   const send = useCallback(() => {
     const text = input.trim();
-    if (!text || activeStreaming || !modelId) return;
-    patch((s) => ({ ...s, input: '' }));
-    void startTurn([...msgs, { id: messageId(), role: 'user', content: text }]);
-  }, [input, activeStreaming, modelId, msgs, patch, startTurn]);
+    if (!text || !canSend) return;
+    for (const s of shown) {
+      patchSession(s.id, (current) => ({ ...current, input: '' }));
+      void startTurn(s, [...s.messages, { id: messageId(), role: 'user', content: text }]);
+    }
+  }, [input, canSend, shown, patchSession, startTurn]);
 
   /** Let the model answer now that the tool results are in the transcript. */
   const continueWithResults = useCallback(() => {
     if (activeStreaming || !session || !modelId) return;
-    void startTurn([...msgs]);
+    void startTurn(session, [...msgs]);
   }, [activeStreaming, session, modelId, msgs, startTurn]);
 
   /** Re-run the last reply: a retry after a failure, a fresh sample otherwise. */
@@ -1048,6 +1215,7 @@ export default function PlaygroundPage() {
     const sessionId = session.id;
     const snapshot = msgs;
     void startTurn(
+      session,
       msgs.slice(0, -1),
       isUsableReply(last)
         ? {
@@ -1058,6 +1226,25 @@ export default function PlaygroundPage() {
         : null,
     );
   }, [msgs, activeStreaming, session, restoreMessages, startTurn]);
+
+  /** Have one column answer its last question, in place of a failed reply if it has one. */
+  const answerColumn = (id: string) => {
+    const column = shown.find((s) => s.id === id);
+    if (!column) return;
+    const snapshot = column.messages;
+    const last = snapshot[snapshot.length - 1];
+    void startTurn(
+      column,
+      last?.role === 'assistant' ? snapshot.slice(0, -1) : snapshot,
+      isUsableReply(last)
+        ? {
+            label: 'Replaced the last reply',
+            sessionId: id,
+            restore: () => restoreMessages(id, snapshot, ''),
+          }
+        : null,
+    );
+  };
 
   /** Move the last question back into the editor, dropping its reply. */
   const editLast = useCallback(() => {
@@ -1122,10 +1309,24 @@ export default function PlaygroundPage() {
 
   const lastUserIndex = msgs.map((m) => m.role).lastIndexOf('user');
   const query = historySearch.trim().toLowerCase();
-  const filteredSessions = sessions.filter((item) =>
-    `${getSessionTitle(item)} ${getSessionModelId(item)}`.toLowerCase().includes(query),
+  // A comparison is one entry in History, whatever the number of its columns.
+  const historyEntries = sessions
+    .map((item) => sessionGroup(sessions, item))
+    .filter((group, index) => group[0] === sessions[index])
+    .map((group) => ({
+      group,
+      first: group[0],
+      title: getSessionTitle(group[0]),
+      modelIds: group.map(getSessionModelId).filter(Boolean).join(', '),
+      active: group.some((item) => item.id === activeSessionId),
+      streaming: group.some((item) => streamingIds.has(item.id)),
+    }));
+  const filteredEntries = historyEntries.filter(({ title, modelIds }) =>
+    `${title} ${modelIds}`.toLowerCase().includes(query),
   );
-  const backgroundStreams = [...streamingIds].filter((id) => id !== activeSessionId).length;
+  const backgroundStreams = historyEntries.filter(
+    (entry) => entry.streaming && !entry.active,
+  ).length;
 
   const toolButton =
     'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-gray-600 transition hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400';
@@ -1141,7 +1342,8 @@ export default function PlaygroundPage() {
   const pageOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const codeBase =
     branding.exampleApiBase || (isAbsoluteUrl(config.apiBase) ? config.apiBase : pageOrigin);
-  const showCode = !branding.exampleHidden;
+  // The code is one session's request, so a comparison has none to show.
+  const showCode = !branding.exampleHidden && !comparing;
   // Built only while the dialog shows it: it serialises the whole conversation.
   const buildCodeView = () => {
     const typedHistory = input.trim()
@@ -1238,6 +1440,32 @@ export default function PlaygroundPage() {
               <span className="hidden sm:inline">New chat</span>
             </button>
             <button
+              type="button"
+              aria-label={comparing ? 'New comparison' : 'Compare'}
+              title="Send one message to several models side by side"
+              disabled={models.length === 0}
+              onClick={() => {
+                startComparison();
+                setHistoryOpen(false);
+                closeConfigDrawer();
+                textareaRef.current?.focus();
+              }}
+              className={`${toolButton} disabled:opacity-40`}
+            >
+              <svg
+                aria-hidden="true"
+                className="h-4 w-4"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={1.5}
+                strokeLinejoin="round"
+              >
+                <path d="M4 5h6v14H4zM14 5h6v14h-6z" />
+              </svg>
+              <span className="hidden sm:inline">{comparing ? 'New comparison' : 'Compare'}</span>
+            </button>
+            <button
               ref={historyButtonRef}
               type="button"
               aria-label="History"
@@ -1313,7 +1541,7 @@ export default function PlaygroundPage() {
           {configDrawerOpen && (
             <div
               aria-hidden="true"
-              onClick={() => setConfigChoice(null)}
+              onClick={closeConfigDrawer}
               className="fixed inset-0 !m-0 z-30 bg-black/40"
             />
           )}
@@ -1338,7 +1566,7 @@ export default function PlaygroundPage() {
                   ref={settingsCloseRef}
                   type="button"
                   onClick={() => {
-                    setConfigChoice(null);
+                    closeConfigDrawer();
                     settingsButtonRef.current?.focus();
                   }}
                   aria-label="Close configuration"
@@ -1359,6 +1587,11 @@ export default function PlaygroundPage() {
               </div>
             )}
             <div className="min-h-0 flex-1 overflow-y-auto pb-6">
+              {comparing && (
+                <p className="border-b border-gray-100 px-4 py-3 text-xs text-gray-500">
+                  {`For column ${shown.findIndex((s) => s.id === activeSessionId) + 1} only.`}
+                </p>
+              )}
               <section className={railBlock}>
                 <label htmlFor="playground-system" className={railLabel}>
                   System prompt
@@ -1383,19 +1616,7 @@ export default function PlaygroundPage() {
                     id="playground-model"
                     models={models}
                     value={modelId}
-                    onChange={(newId) => {
-                      const next = models.find((model) => model.id === newId);
-                      patch((s) => ({
-                        ...s,
-                        selectedModelId: newId,
-                        selectedProvider: null,
-                        reasoningEffort:
-                          s.reasoningEffort &&
-                          (next?.reasoning_efforts ?? []).includes(s.reasoningEffort)
-                            ? s.reasoningEffort
-                            : null,
-                      }));
-                    }}
+                    onChange={(newId) => patch((s) => withModel(s, newId, models))}
                     disabled={activeStreaming}
                     loading={modelsLoading}
                     emptyLabel={modelsError ? 'Models unavailable' : undefined}
@@ -1460,83 +1681,85 @@ export default function PlaygroundPage() {
                 )}
               </section>
 
-              <section className={railBlock}>
-                <span className={railLabel}>Tools (MCP)</span>
-                {sessionServers.map((server) => (
-                  <div key={server.id} className="mt-2 rounded-lg border border-gray-200 p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="min-w-0">
-                        <span
-                          className="block truncate text-[11px] text-gray-600"
-                          title={server.url}
-                        >
-                          {server.url}
-                        </span>
-                        {server.description && (
-                          <span className="block break-words text-[11px] leading-4 text-gray-500">
-                            {server.description}
+              {!comparing && (
+                <section className={railBlock}>
+                  <span className={railLabel}>Tools (MCP)</span>
+                  {sessionServers.map((server) => (
+                    <div key={server.id} className="mt-2 rounded-lg border border-gray-200 p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0">
+                          <span
+                            className="block truncate text-[11px] text-gray-600"
+                            title={server.url}
+                          >
+                            {server.url}
                           </span>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => removeMcpServer(server.id)}
-                        disabled={activeStreaming}
-                        aria-label={`Remove ${server.url}`}
-                        className="shrink-0 text-gray-400 transition hover:text-gray-800 disabled:opacity-40"
-                      >
-                        ×
-                      </button>
+                          {server.description && (
+                            <span className="block break-words text-[11px] leading-4 text-gray-500">
+                              {server.description}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeMcpServer(server.id)}
+                          disabled={activeStreaming}
+                          aria-label={`Remove ${server.url}`}
+                          className="shrink-0 text-gray-400 transition hover:text-gray-800 disabled:opacity-40"
+                        >
+                          ×
+                        </button>
+                      </div>
+                      {server.tools.length === 0 ? (
+                        <p className="mt-1 text-[11px] text-gray-500">No tools published.</p>
+                      ) : (
+                        <ul className="mt-1.5 space-y-1">
+                          {server.tools.map((tool) => {
+                            const picked = sessionTools.some(
+                              (pick) => pick.serverId === server.id && pick.name === tool.name,
+                            );
+                            return (
+                              <li key={tool.name}>
+                                <label className="flex items-start gap-2 text-[12px] text-gray-700">
+                                  <input
+                                    type="checkbox"
+                                    checked={picked}
+                                    onChange={() => toggleMcpTool(server.id, tool.name)}
+                                    disabled={activeStreaming}
+                                    className="mt-0.5 accent-crimson"
+                                  />
+                                  <span className="min-w-0">
+                                    <span className="font-medium">{tool.name}</span>
+                                    {tool.description && (
+                                      <span className="block break-words text-[11px] leading-4 text-gray-500">
+                                        {tool.description}
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </div>
-                    {server.tools.length === 0 ? (
-                      <p className="mt-1 text-[11px] text-gray-500">No tools published.</p>
-                    ) : (
-                      <ul className="mt-1.5 space-y-1">
-                        {server.tools.map((tool) => {
-                          const picked = sessionTools.some(
-                            (pick) => pick.serverId === server.id && pick.name === tool.name,
-                          );
-                          return (
-                            <li key={tool.name}>
-                              <label className="flex items-start gap-2 text-[12px] text-gray-700">
-                                <input
-                                  type="checkbox"
-                                  checked={picked}
-                                  onChange={() => toggleMcpTool(server.id, tool.name)}
-                                  disabled={activeStreaming}
-                                  className="mt-0.5 accent-crimson"
-                                />
-                                <span className="min-w-0">
-                                  <span className="font-medium">{tool.name}</span>
-                                  {tool.description && (
-                                    <span className="block break-words text-[11px] leading-4 text-gray-500">
-                                      {tool.description}
-                                    </span>
-                                  )}
-                                </span>
-                              </label>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                ))}
-                <button
-                  ref={mcpAddRef}
-                  type="button"
-                  onClick={() => setMcpDialogOpen(true)}
-                  disabled={activeStreaming}
-                  aria-haspopup="dialog"
-                  className="mt-2 w-full rounded-lg border border-dashed border-gray-300 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
-                >
-                  + Add MCP server
-                </button>
-                <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
-                  Selected tools are sent with each turn. Run a tool call in the transcript to add
-                  its result.
-                </p>
-              </section>
+                  ))}
+                  <button
+                    ref={mcpAddRef}
+                    type="button"
+                    onClick={() => setMcpDialogOpen(true)}
+                    disabled={activeStreaming}
+                    aria-haspopup="dialog"
+                    className="mt-2 w-full rounded-lg border border-dashed border-gray-300 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
+                  >
+                    + Add MCP server
+                  </button>
+                  <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
+                    Selected tools are sent with each turn. Run a tool call in the transcript to add
+                    its result.
+                  </p>
+                </section>
+              )}
 
               <section className={railBlock}>
                 <span className={railLabel}>Parameters</span>
@@ -1588,7 +1811,7 @@ export default function PlaygroundPage() {
                   />
                 </div>
 
-                {reasoningEfforts.length > 0 && (
+                {(reasoningEfforts.length > 0 || defaultEffort) && (
                   <div className="mt-4">
                     <label htmlFor="playground-reasoning-effort" className={fieldLabel}>
                       Reasoning effort
@@ -1603,411 +1826,461 @@ export default function PlaygroundPage() {
                       }
                       disabled={activeStreaming}
                       options={[
-                        { value: '', label: 'Default' },
-                        ...reasoningEfforts.map((effort) => ({ value: effort, label: effort })),
+                        {
+                          value: '',
+                          label: defaultEffort ? `Auto (${effortLabel(defaultEffort)})` : 'Auto',
+                        },
+                        ...reasoningEfforts.map((effort) => ({
+                          value: effort,
+                          label: effortLabel(effort),
+                        })),
                       ]}
                     />
+                    {!reasoningEffort &&
+                      defaultEffort &&
+                      !reasoningEfforts.includes(defaultEffort) && (
+                        <p role="status" className="mt-1.5 text-xs text-amber-700">
+                          The default is temporarily unavailable.{' '}
+                          {reasoningEfforts.length
+                            ? 'Choose another level or retry later.'
+                            : 'Retry later.'}
+                        </p>
+                      )}
                   </div>
                 )}
               </section>
             </div>
 
-            <div className="border-t border-gray-100 p-3">
-              <button
-                type="button"
-                onClick={resetSession}
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-300 hover:text-gray-900"
-              >
-                Clear conversation
-              </button>
-            </div>
+            {!comparing && (
+              <div className="border-t border-gray-100 p-3">
+                <button
+                  type="button"
+                  onClick={resetSession}
+                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-300 hover:text-gray-900"
+                >
+                  Clear conversation
+                </button>
+              </div>
+            )}
           </aside>
 
           <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white">
-            <section
-              ref={chatRef}
-              onScroll={onChatScroll}
-              aria-label="Conversation"
-              className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-8"
-            >
-              {msgs.length === 0 ? (
-                <div className="flex h-full items-center justify-center">
-                  <div className="max-w-md text-center">
-                    <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-gray-200 bg-gray-50">
-                      <svg
-                        aria-hidden="true"
-                        className="h-6 w-6 text-gray-400"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={1.5}
-                          d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
-                        />
-                      </svg>
-                    </div>
-                    <h2 className="text-lg font-semibold tracking-tight text-gray-900">
-                      Start a conversation
-                    </h2>
-                    <p className="mx-auto mt-1.5 max-w-xs text-sm leading-6 text-gray-500">
-                      {model
-                        ? `You are talking to ${model.name}. Type a message below to begin.`
-                        : 'Choose a model in Configuration, then type a message below.'}
-                    </p>
-                    {!configShown && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setHistoryOpen(false);
-                          setConfigShown(true);
-                        }}
-                        className="mt-4 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900"
-                      >
-                        Open configuration
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div className="mx-auto max-w-3xl space-y-7">
-                  {msgs.map((msg, i) => {
-                    const isUser = msg.role === 'user';
-                    const isLast = i === msgs.length - 1;
-                    const isStreamingThis = activeStreaming && isLast && !isUser;
-                    const isWaiting =
-                      isStreamingThis &&
-                      !msg.content &&
-                      !msg.reasoningContent &&
-                      !msg.toolCalls?.length &&
-                      !msg.status;
-                    const copied = copyState?.id === msg.id ? copyState : null;
-                    const hasReasoning = !!msg.reasoningContent;
-                    const isThinkingExpanded = expandedThinking.has(msg.id);
-                    const isRoutingExpanded = expandedRouting.has(msg.id);
-                    const rate = decodeRate(msg);
-                    const note = finishNote(msg);
-                    const canRetry = !isUser && isLast && !activeStreaming;
-                    const canEdit = isUser && i === lastUserIndex && !activeStreaming;
-
-                    return (
-                      <div key={msg.id} className="group">
-                        <div
-                          className={`mb-1.5 flex items-center gap-3 ${isUser ? 'justify-end' : 'justify-between'}`}
+            {comparing ? (
+              <CompareView
+                key={session.compareId}
+                columns={shown}
+                models={models}
+                streamingIds={streamingIds}
+                activeId={activeSessionId}
+                settingsShown={configShown}
+                onSelect={setActiveSessionId}
+                onModelChange={(id, newId) => patchSession(id, (s) => withModel(s, newId, models))}
+                onSettings={(id) => {
+                  setHistoryOpen(false);
+                  setColumnConfigOpen(!(configShown && id === activeSessionId));
+                  setActiveSessionId(id);
+                }}
+                onStop={(id) => abortControllersRef.current.get(id)?.abort()}
+                onAnswer={answerColumn}
+                onContinue={continueColumn}
+                onRemove={(id) =>
+                  deleteSessions(
+                    shown.filter((s) => s.id === id),
+                    'Removed a column',
+                  )
+                }
+                onAdd={addColumn}
+              />
+            ) : (
+              <section
+                ref={chatRef}
+                onScroll={onChatScroll}
+                aria-label="Conversation"
+                className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8 sm:py-8"
+              >
+                {msgs.length === 0 ? (
+                  <div className="flex h-full items-center justify-center">
+                    <div className="max-w-md text-center">
+                      <div className="mx-auto mb-5 flex h-14 w-14 items-center justify-center rounded-2xl border border-gray-200 bg-gray-50">
+                        <svg
+                          aria-hidden="true"
+                          className="h-6 w-6 text-gray-400"
+                          fill="none"
+                          viewBox="0 0 24 24"
+                          stroke="currentColor"
                         >
-                          <div className="flex min-w-0 items-center gap-2">
-                            {!isUser && (
-                              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gray-900 text-[10px] font-semibold text-white">
-                                AI
+                          <path
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeWidth={1.5}
+                            d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
+                          />
+                        </svg>
+                      </div>
+                      <h2 className="text-lg font-semibold tracking-tight text-gray-900">
+                        Start a conversation
+                      </h2>
+                      <p className="mx-auto mt-1.5 max-w-xs text-sm leading-6 text-gray-500">
+                        {model
+                          ? `You are talking to ${model.name}. Type a message below to begin.`
+                          : 'Choose a model in Configuration, then type a message below.'}
+                      </p>
+                      {!configShown && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHistoryOpen(false);
+                            setConfigShown(true);
+                          }}
+                          className="mt-4 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900"
+                        >
+                          Open configuration
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mx-auto max-w-3xl space-y-7">
+                    {msgs.map((msg, i) => {
+                      const isUser = msg.role === 'user';
+                      const isLast = i === msgs.length - 1;
+                      const isStreamingThis = activeStreaming && isLast && !isUser;
+                      const isWaiting =
+                        isStreamingThis &&
+                        !msg.content &&
+                        !msg.reasoningContent &&
+                        !msg.toolCalls?.length &&
+                        !msg.status;
+                      const copied = copyState?.id === msg.id ? copyState : null;
+                      const hasReasoning = !!msg.reasoningContent;
+                      const isThinkingExpanded = expandedThinking.has(msg.id);
+                      const isRoutingExpanded = expandedRouting.has(msg.id);
+                      const rate = decodeRate(msg);
+                      const note = finishNote(msg);
+                      const canRetry = !isUser && isLast && !activeStreaming;
+                      const canEdit = isUser && i === lastUserIndex && !activeStreaming;
+
+                      return (
+                        <div key={msg.id} className="group">
+                          <div
+                            className={`mb-1.5 flex items-center gap-3 ${isUser ? 'justify-end' : 'justify-between'}`}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              {!isUser && (
+                                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-gray-900 text-[10px] font-semibold text-white">
+                                  AI
+                                </span>
+                              )}
+                              <span
+                                className="truncate text-[13px] font-medium text-gray-700"
+                                title={isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
+                              >
+                                {isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
                               </span>
+                              {!isUser && msg.routing && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleIn(setExpandedRouting, msg.id)}
+                                  aria-expanded={isRoutingExpanded}
+                                  className={`truncate rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
+                                    msg.routing.fallback
+                                      ? 'bg-amber-50 text-amber-700'
+                                      : 'bg-gray-100 text-gray-500 hover:text-gray-700'
+                                  }`}
+                                  title={routingLines(msg.routing).join('\n')}
+                                >
+                                  {msg.routing.fallback ? '↳ ' : ''}
+                                  {msg.routing.endpointId}
+                                </button>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {!isUser && msg.durationMs != null && !isStreamingThis && (
+                                <span className="hidden text-[11px] tabular-nums text-gray-500 sm:inline">
+                                  {msg.ttftMs != null && `${msg.ttftMs}ms TTFT · `}
+                                  {rate != null && `${rate.toFixed(1)} tok/s · `}
+                                  {formatDuration(msg.durationMs)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          {!isUser && msg.routing && isRoutingExpanded && (
+                            <ul className="mb-2 space-y-0.5 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 font-mono text-[11px] leading-5 text-gray-600">
+                              {routingLines(msg.routing).map((line) => (
+                                <li key={line} className="break-all">
+                                  {line}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          <div
+                            className={
+                              isUser
+                                ? 'ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-md bg-gray-100 px-4 py-2.5 text-sm leading-7 text-gray-800'
+                                : 'text-sm leading-7 text-gray-800'
+                            }
+                          >
+                            {isWaiting ? (
+                              <div className="flex items-center gap-2.5 text-gray-500">
+                                <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+                                <span className="text-xs">Waiting for the first token...</span>
+                              </div>
+                            ) : (
+                              <>
+                                {hasReasoning && (
+                                  <div className="mb-3">
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleIn(setExpandedThinking, msg.id)}
+                                      aria-expanded={isThinkingExpanded}
+                                      className="flex items-center gap-1.5 text-xs text-gray-500 transition hover:text-gray-800"
+                                    >
+                                      <svg
+                                        aria-hidden="true"
+                                        className={`h-3 w-3 transition-transform ${isThinkingExpanded ? 'rotate-90' : ''}`}
+                                        fill="none"
+                                        viewBox="0 0 24 24"
+                                        stroke="currentColor"
+                                      >
+                                        <path
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                          strokeWidth={2}
+                                          d="M9 5l7 7-7 7"
+                                        />
+                                      </svg>
+                                      <span>
+                                        {isStreamingThis && !msg.content
+                                          ? 'Thinking...'
+                                          : msg.reasoningMs != null
+                                            ? `Thought for ${formatDuration(msg.reasoningMs)}`
+                                            : 'Reasoning'}
+                                      </span>
+                                    </button>
+                                    {isThinkingExpanded && (
+                                      <div className="mt-2 rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-xs leading-6 text-gray-600 whitespace-pre-wrap">
+                                        {msg.reasoningContent}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                                {isUser ? (
+                                  <div className="whitespace-pre-wrap">{msg.content}</div>
+                                ) : (
+                                  msg.content && <Markdown text={msg.content} />
+                                )}
+                                {!isUser && msg.toolCalls?.length ? (
+                                  <div className="mt-3 space-y-2">
+                                    {msg.toolCalls.map((call, callIndex) => (
+                                      <div
+                                        key={`${msg.id}-${callIndex}`}
+                                        className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2"
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <span className="font-mono text-[12px] font-medium text-gray-800">
+                                            {call.name || 'tool call'}
+                                          </span>
+                                          {call.status === 'done' ? (
+                                            <span className="text-[11px] text-emerald-600">
+                                              Result
+                                            </span>
+                                          ) : call.status === 'error' ? (
+                                            <span className="flex items-center gap-2">
+                                              <span className="text-[11px] text-red-600">
+                                                Failed
+                                              </span>
+                                              {call.complete && call.serverUrl && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    void runToolCall(msg.id, callIndex)
+                                                  }
+                                                  disabled={activeStreaming}
+                                                  className="rounded border border-gray-300 px-2 py-0.5 text-[11px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
+                                                >
+                                                  Retry
+                                                </button>
+                                              )}
+                                            </span>
+                                          ) : call.status === 'running' ? (
+                                            <span className="text-[11px] text-gray-500">
+                                              Running...
+                                            </span>
+                                          ) : call.complete && call.serverUrl ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => void runToolCall(msg.id, callIndex)}
+                                              disabled={activeStreaming}
+                                              className="rounded border border-gray-300 px-2 py-0.5 text-[11px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
+                                            >
+                                              Run
+                                            </button>
+                                          ) : call.serverUrl ? (
+                                            <span className="text-[11px] text-gray-500">
+                                              Incomplete
+                                            </span>
+                                          ) : (
+                                            <span className="text-[11px] text-gray-500">
+                                              No matching MCP server
+                                            </span>
+                                          )}
+                                        </div>
+                                        <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-5 text-gray-700">
+                                          {call.arguments || '{}'}
+                                        </pre>
+                                        {call.status === 'done' && call.result !== undefined && (
+                                          <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words rounded border border-gray-200 bg-white px-2 py-1.5 font-mono text-[11px] leading-5 text-gray-700">
+                                            {call.result}
+                                          </pre>
+                                        )}
+                                        {call.error && call.status === 'error' && (
+                                          <p className="mt-1.5 break-words text-[11px] text-red-600">
+                                            {call.error}
+                                          </p>
+                                        )}
+                                      </div>
+                                    ))}
+                                    {isLast &&
+                                      !activeStreaming &&
+                                      msg.toolCalls.some(
+                                        (call) =>
+                                          (call.status === 'done' || call.status === 'error') &&
+                                          (call.result !== undefined || call.error !== undefined),
+                                      ) && (
+                                        <button
+                                          type="button"
+                                          onClick={continueWithResults}
+                                          className="rounded-lg border border-gray-200 px-3 py-1.5 text-[12px] font-medium text-gray-600 transition hover:border-gray-300 hover:text-gray-900"
+                                        >
+                                          Continue with results
+                                        </button>
+                                      )}
+                                  </div>
+                                ) : null}
+                                {msg.status === 'error' && (
+                                  <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs leading-5 text-red-700">
+                                    <p className="break-words">{`Error: ${msg.error}`}</p>
+                                    <p className="mt-0.5 text-red-600/70">
+                                      This turn is left out of the context for later messages.
+                                    </p>
+                                  </div>
+                                )}
+                                {msg.status === 'aborted' && (
+                                  <p className="mt-2 text-xs text-gray-500">
+                                    {msg.content
+                                      ? 'Stopped. The partial reply is kept as context.'
+                                      : 'Stopped before any output.'}
+                                  </p>
+                                )}
+                                {note && (
+                                  <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-700">
+                                    {note}
+                                  </div>
+                                )}
+                              </>
                             )}
-                            <span
-                              className="truncate text-[13px] font-medium text-gray-700"
-                              title={isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
-                            >
-                              {isUser ? 'You' : msg.modelName || model?.name || 'Assistant'}
-                            </span>
-                            {!isUser && msg.routing && (
+                          </div>
+                          <div
+                            className={`mt-1 flex items-center gap-1 ${isUser ? 'justify-end' : 'justify-start'}`}
+                          >
+                            {canEdit && (
                               <button
                                 type="button"
-                                onClick={() => toggleIn(setExpandedRouting, msg.id)}
-                                aria-expanded={isRoutingExpanded}
-                                className={`truncate rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
-                                  msg.routing.fallback
-                                    ? 'bg-amber-50 text-amber-700'
-                                    : 'bg-gray-100 text-gray-500 hover:text-gray-700'
-                                }`}
-                                title={routingLines(msg.routing).join('\n')}
+                                onClick={editLast}
+                                className={`inline-flex h-8 items-center rounded px-2 text-[11px] text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 ${REVEAL_ON_HOVER}`}
                               >
-                                {msg.routing.fallback ? '↳ ' : ''}
-                                {msg.routing.endpointId}
+                                Edit
+                              </button>
+                            )}
+                            {canRetry && (
+                              <button
+                                type="button"
+                                onClick={regenerate}
+                                disabled={!modelId}
+                                className={`inline-flex h-8 items-center rounded px-2 text-[11px] transition hover:bg-gray-100 disabled:opacity-40 ${
+                                  msg.status || note
+                                    ? 'text-gray-700 hover:text-gray-900'
+                                    : `text-gray-500 hover:text-gray-900 ${REVEAL_ON_HOVER}`
+                                }`}
+                              >
+                                {msg.status ? 'Retry' : 'Regenerate'}
+                              </button>
+                            )}
+                            {msg.content && !isStreamingThis && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy(msg.content, msg.id)}
+                                className={`inline-flex h-8 w-8 items-center justify-center rounded text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
+                                title={
+                                  copied
+                                    ? copied.ok
+                                      ? 'Copied'
+                                      : 'Copy failed'
+                                    : 'Copy to clipboard'
+                                }
+                                aria-label={
+                                  copied ? (copied.ok ? 'Copied' : 'Copy failed') : 'Copy message'
+                                }
+                              >
+                                {copied?.ok ? (
+                                  <svg
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 text-green-600"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                    stroke="currentColor"
+                                  >
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeWidth={2}
+                                      d="M5 13l4 4L19 7"
+                                    />
+                                  </svg>
+                                ) : copied ? (
+                                  <svg
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 text-red-500"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                    stroke="currentColor"
+                                  >
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeWidth={2}
+                                      d="M6 18L18 6M6 6l12 12"
+                                    />
+                                  </svg>
+                                ) : (
+                                  <svg
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5"
+                                    fill="none"
+                                    viewBox="0 0 24 24"
+                                    stroke="currentColor"
+                                  >
+                                    <path
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeWidth={2}
+                                      d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                                    />
+                                  </svg>
+                                )}
                               </button>
                             )}
                           </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {!isUser && msg.durationMs != null && !isStreamingThis && (
-                              <span className="hidden text-[11px] tabular-nums text-gray-500 sm:inline">
-                                {msg.ttftMs != null && `${msg.ttftMs}ms TTFT · `}
-                                {rate != null && `${rate.toFixed(1)} tok/s · `}
-                                {formatDuration(msg.durationMs)}
-                              </span>
-                            )}
-                          </div>
                         </div>
-                        {!isUser && msg.routing && isRoutingExpanded && (
-                          <ul className="mb-2 space-y-0.5 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 font-mono text-[11px] leading-5 text-gray-600">
-                            {routingLines(msg.routing).map((line) => (
-                              <li key={line} className="break-all">
-                                {line}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                        <div
-                          className={
-                            isUser
-                              ? 'ml-auto w-fit max-w-[85%] rounded-2xl rounded-tr-md bg-gray-100 px-4 py-2.5 text-sm leading-7 text-gray-800'
-                              : 'text-sm leading-7 text-gray-800'
-                          }
-                        >
-                          {isWaiting ? (
-                            <div className="flex items-center gap-2.5 text-gray-500">
-                              <span className="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
-                              <span className="text-xs">Waiting for the first token...</span>
-                            </div>
-                          ) : (
-                            <>
-                              {hasReasoning && (
-                                <div className="mb-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleIn(setExpandedThinking, msg.id)}
-                                    aria-expanded={isThinkingExpanded}
-                                    className="flex items-center gap-1.5 text-xs text-gray-500 transition hover:text-gray-800"
-                                  >
-                                    <svg
-                                      aria-hidden="true"
-                                      className={`h-3 w-3 transition-transform ${isThinkingExpanded ? 'rotate-90' : ''}`}
-                                      fill="none"
-                                      viewBox="0 0 24 24"
-                                      stroke="currentColor"
-                                    >
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        strokeWidth={2}
-                                        d="M9 5l7 7-7 7"
-                                      />
-                                    </svg>
-                                    <span>
-                                      {isStreamingThis && !msg.content
-                                        ? 'Thinking...'
-                                        : msg.reasoningMs != null
-                                          ? `Thought for ${formatDuration(msg.reasoningMs)}`
-                                          : 'Reasoning'}
-                                    </span>
-                                  </button>
-                                  {isThinkingExpanded && (
-                                    <div className="mt-2 rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-xs leading-6 text-gray-600 whitespace-pre-wrap">
-                                      {msg.reasoningContent}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                              {isUser ? (
-                                <div className="whitespace-pre-wrap">{msg.content}</div>
-                              ) : (
-                                msg.content && <Markdown text={msg.content} />
-                              )}
-                              {!isUser && msg.toolCalls?.length ? (
-                                <div className="mt-3 space-y-2">
-                                  {msg.toolCalls.map((call, callIndex) => (
-                                    <div
-                                      key={`${msg.id}-${callIndex}`}
-                                      className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2"
-                                    >
-                                      <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <span className="font-mono text-[12px] font-medium text-gray-800">
-                                          {call.name || 'tool call'}
-                                        </span>
-                                        {call.status === 'done' ? (
-                                          <span className="text-[11px] text-emerald-600">
-                                            Result
-                                          </span>
-                                        ) : call.status === 'error' ? (
-                                          <span className="flex items-center gap-2">
-                                            <span className="text-[11px] text-red-600">Failed</span>
-                                            {call.complete && call.serverUrl && (
-                                              <button
-                                                type="button"
-                                                onClick={() => void runToolCall(msg.id, callIndex)}
-                                                disabled={activeStreaming}
-                                                className="rounded border border-gray-300 px-2 py-0.5 text-[11px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
-                                              >
-                                                Retry
-                                              </button>
-                                            )}
-                                          </span>
-                                        ) : call.status === 'running' ? (
-                                          <span className="text-[11px] text-gray-500">
-                                            Running...
-                                          </span>
-                                        ) : call.complete && call.serverUrl ? (
-                                          <button
-                                            type="button"
-                                            onClick={() => void runToolCall(msg.id, callIndex)}
-                                            disabled={activeStreaming}
-                                            className="rounded border border-gray-300 px-2 py-0.5 text-[11px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
-                                          >
-                                            Run
-                                          </button>
-                                        ) : call.serverUrl ? (
-                                          <span className="text-[11px] text-gray-500">
-                                            Incomplete
-                                          </span>
-                                        ) : (
-                                          <span className="text-[11px] text-gray-500">
-                                            No matching MCP server
-                                          </span>
-                                        )}
-                                      </div>
-                                      <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-5 text-gray-700">
-                                        {call.arguments || '{}'}
-                                      </pre>
-                                      {call.status === 'done' && call.result !== undefined && (
-                                        <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words rounded border border-gray-200 bg-white px-2 py-1.5 font-mono text-[11px] leading-5 text-gray-700">
-                                          {call.result}
-                                        </pre>
-                                      )}
-                                      {call.error && call.status === 'error' && (
-                                        <p className="mt-1.5 break-words text-[11px] text-red-600">
-                                          {call.error}
-                                        </p>
-                                      )}
-                                    </div>
-                                  ))}
-                                  {isLast &&
-                                    !activeStreaming &&
-                                    msg.toolCalls.some(
-                                      (call) =>
-                                        (call.status === 'done' || call.status === 'error') &&
-                                        (call.result !== undefined || call.error !== undefined),
-                                    ) && (
-                                      <button
-                                        type="button"
-                                        onClick={continueWithResults}
-                                        className="rounded-lg border border-gray-200 px-3 py-1.5 text-[12px] font-medium text-gray-600 transition hover:border-gray-300 hover:text-gray-900"
-                                      >
-                                        Continue with results
-                                      </button>
-                                    )}
-                                </div>
-                              ) : null}
-                              {msg.status === 'error' && (
-                                <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs leading-5 text-red-700">
-                                  <p className="break-words">{`Error: ${msg.error}`}</p>
-                                  <p className="mt-0.5 text-red-600/70">
-                                    This turn is left out of the context for later messages.
-                                  </p>
-                                </div>
-                              )}
-                              {msg.status === 'aborted' && (
-                                <p className="mt-2 text-xs text-gray-500">
-                                  {msg.content
-                                    ? 'Stopped. The partial reply is kept as context.'
-                                    : 'Stopped before any output.'}
-                                </p>
-                              )}
-                              {note && (
-                                <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-700">
-                                  {note}
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </div>
-                        <div
-                          className={`mt-1 flex items-center gap-1 ${isUser ? 'justify-end' : 'justify-start'}`}
-                        >
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={editLast}
-                              className={`inline-flex h-8 items-center rounded px-2 text-[11px] text-gray-500 transition hover:bg-gray-100 hover:text-gray-900 ${REVEAL_ON_HOVER}`}
-                            >
-                              Edit
-                            </button>
-                          )}
-                          {canRetry && (
-                            <button
-                              type="button"
-                              onClick={regenerate}
-                              disabled={!modelId}
-                              className={`inline-flex h-8 items-center rounded px-2 text-[11px] transition hover:bg-gray-100 disabled:opacity-40 ${
-                                msg.status || note
-                                  ? 'text-gray-700 hover:text-gray-900'
-                                  : `text-gray-500 hover:text-gray-900 ${REVEAL_ON_HOVER}`
-                              }`}
-                            >
-                              {msg.status ? 'Retry' : 'Regenerate'}
-                            </button>
-                          )}
-                          {msg.content && !isStreamingThis && (
-                            <button
-                              type="button"
-                              onClick={() => void handleCopy(msg.content, msg.id)}
-                              className={`inline-flex h-8 w-8 items-center justify-center rounded text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
-                              title={
-                                copied
-                                  ? copied.ok
-                                    ? 'Copied'
-                                    : 'Copy failed'
-                                  : 'Copy to clipboard'
-                              }
-                              aria-label={
-                                copied ? (copied.ok ? 'Copied' : 'Copy failed') : 'Copy message'
-                              }
-                            >
-                              {copied?.ok ? (
-                                <svg
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5 text-green-600"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    strokeWidth={2}
-                                    d="M5 13l4 4L19 7"
-                                  />
-                                </svg>
-                              ) : copied ? (
-                                <svg
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5 text-red-500"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    strokeWidth={2}
-                                    d="M6 18L18 6M6 6l12 12"
-                                  />
-                                </svg>
-                              ) : (
-                                <svg
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                >
-                                  <path
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                    strokeWidth={2}
-                                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                                  />
-                                </svg>
-                              )}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
 
             <div className="relative shrink-0 px-4 pb-4 sm:px-6">
-              {showJump && msgs.length > 0 && (
+              {showJump && msgs.length > 0 && !comparing && (
                 <button
                   type="button"
                   onClick={() => scrollDown('smooth', true)}
@@ -2059,43 +2332,49 @@ export default function PlaygroundPage() {
                   />
                   <div className="flex items-center justify-between gap-3 px-1.5 pb-0.5 pt-1">
                     <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-                      <span className="max-w-[10rem] truncate rounded-md bg-gray-100 px-2 py-0.5 text-[11px] font-medium text-gray-600">
-                        {model ? model.name : modelsLoading ? 'Loading...' : 'No model'}
-                      </span>
-                      {selectedProvider && sessionApi === 'chat' && (
-                        <span className="hidden max-w-[8rem] truncate rounded-md bg-gray-100 px-2 py-0.5 text-[11px] text-gray-500 sm:inline">
-                          {selectedProvider}
-                        </span>
-                      )}
-                      <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] tabular-nums text-gray-500 sm:inline">
-                        temp {temp.toFixed(1)}
-                      </span>
-                      <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] tabular-nums text-gray-500 md:inline">
-                        max {maxTok}
-                      </span>
-                      {sysPrompt.trim() && (
-                        <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] text-gray-500 md:inline">
-                          instructions
-                        </span>
+                      {comparing ? (
+                        <SendCost columns={shown} />
+                      ) : (
+                        <>
+                          <span className="max-w-[10rem] truncate rounded-md bg-gray-100 px-2 py-0.5 text-[11px] font-medium text-gray-600">
+                            {model ? model.name : modelsLoading ? 'Loading...' : 'No model'}
+                          </span>
+                          {selectedProvider && sessionApi === 'chat' && (
+                            <span className="hidden max-w-[8rem] truncate rounded-md bg-gray-100 px-2 py-0.5 text-[11px] text-gray-500 sm:inline">
+                              {selectedProvider}
+                            </span>
+                          )}
+                          <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] tabular-nums text-gray-500 sm:inline">
+                            temp {temp.toFixed(1)}
+                          </span>
+                          <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] tabular-nums text-gray-500 md:inline">
+                            max {maxTok}
+                          </span>
+                          {sysPrompt.trim() && (
+                            <span className="hidden rounded-md bg-gray-100 px-2 py-0.5 text-[11px] text-gray-500 md:inline">
+                              instructions
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {activeStreaming && (
+                      {anyShownStreaming && (
                         <button
                           type="button"
                           onClick={() => {
-                            if (session) abortControllersRef.current.get(session.id)?.abort();
+                            for (const s of shown) abortControllersRef.current.get(s.id)?.abort();
                           }}
                           className="rounded-full border border-gray-300 px-3 py-1.5 text-[11px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900"
                         >
-                          Stop
+                          {comparing ? 'Stop all' : 'Stop'}
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={send}
-                        disabled={activeStreaming || !input.trim() || !modelId}
-                        aria-label={activeStreaming ? 'Sending...' : 'Send'}
+                        disabled={!canSend || !input.trim()}
+                        aria-label={anyShownStreaming ? 'Sending...' : 'Send'}
                         className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-gray-900 text-white transition hover:bg-black disabled:opacity-30"
                       >
                         <svg
@@ -2117,7 +2396,8 @@ export default function PlaygroundPage() {
                   </div>
                 </div>
                 <p className="mt-2 text-center text-[11px] text-gray-500">
-                  Responses are generated by the selected model and may be inaccurate.
+                  Responses are generated by the selected {comparing ? 'models' : 'model'} and may
+                  be inaccurate.
                 </p>
               </div>
             </div>
@@ -2171,13 +2451,11 @@ export default function PlaygroundPage() {
                   />
                 </div>
                 <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-3 pb-3">
-                  {filteredSessions.length === 0 && (
+                  {filteredEntries.length === 0 && (
                     <p className="px-2.5 py-4 text-xs text-gray-500">No matching sessions.</p>
                   )}
-                  {filteredSessions.map((s) => {
-                    const active = s.id === activeSessionId;
-                    const sessionModelId = getSessionModelId(s);
-                    return (
+                  {filteredEntries.map(
+                    ({ group, first: s, title, modelIds, active, streaming }) => (
                       <div
                         key={s.id}
                         className={`group relative rounded-lg transition ${
@@ -2189,7 +2467,7 @@ export default function PlaygroundPage() {
                         <button
                           type="button"
                           onClick={() => {
-                            switchSession(s.id);
+                            if (!active) switchSession(s.id);
                             setHistoryOpen(false);
                             textareaRef.current?.focus();
                           }}
@@ -2198,9 +2476,9 @@ export default function PlaygroundPage() {
                         >
                           <div className="flex items-center gap-2">
                             <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
-                              {getSessionTitle(s)}
+                              {title}
                             </span>
-                            {streamingIds.has(s.id) && (
+                            {streaming && (
                               <span className="flex shrink-0 items-center">
                                 <span
                                   aria-hidden="true"
@@ -2211,22 +2489,22 @@ export default function PlaygroundPage() {
                             )}
                           </div>
                           <div className="mt-0.5 truncate text-[11px] text-gray-500">
-                            {getMessageCount(s.messages)}
-                            {sessionModelId ? ` · ${sessionModelId}` : ''}
+                            {s.compareId ? 'Comparison' : getMessageCount(s.messages)}
+                            {modelIds ? ` · ${modelIds}` : ''}
                           </div>
                         </button>
-                        {sessions.length > 1 && !streamingIds.has(s.id) && (
+                        {historyEntries.length > 1 && !streaming && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              deleteSession(s.id);
+                              deleteSessions(group, `Deleted "${title}"`);
                               // Undo is offered above the composer, under this panel.
                               closeHistory();
                             }}
                             className={`absolute right-1 top-1 inline-flex h-8 w-8 items-center justify-center rounded text-gray-500 transition hover:bg-gray-200 hover:text-gray-700 ${REVEAL_ON_HOVER}`}
                             title="Delete session"
-                            aria-label={`Delete session ${getSessionTitle(s)}`}
+                            aria-label={`Delete session ${title}`}
                           >
                             <svg
                               aria-hidden="true"
@@ -2245,8 +2523,8 @@ export default function PlaygroundPage() {
                           </button>
                         )}
                       </div>
-                    );
-                  })}
+                    ),
+                  )}
                 </div>
                 <p className="shrink-0 border-t border-gray-100 px-4 py-3 text-[11px] leading-5 text-gray-500">
                   Each session keeps its own configuration. Sessions last until you leave or reload

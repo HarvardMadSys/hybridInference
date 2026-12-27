@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from serving.adapters import attempt_context
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -70,9 +71,17 @@ def _header_text(value: object) -> str | None:
     return text
 
 
+def _current_admission_terms() -> Any:
+    """Return the active attempt's admission terms, falling back to ``req_ctx``."""
+    return attempt_context.resolve_attempt_field(
+        "admission_terms",
+        lambda: req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION),
+    )
+
+
 def admission_session() -> str | None:
     """Send the same session ID to SGLang and Nimbus."""
-    terms = req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION)
+    terms = _current_admission_terms()
     return _header_text(terms.session_id) if isinstance(terms, AdmissionTerms) else None
 
 
@@ -91,7 +100,7 @@ def admission_lease_fields(*, now: float | None = None) -> dict[str, Any]:
         sent = time.monotonic() if now is None else now
         fields["elapsed_ms"] = max(0.0, (sent - received) * 1000.0)
 
-    terms = context.get(req_ctx.UPSTREAM_ADMISSION)
+    terms = _current_admission_terms()
     if not isinstance(terms, AdmissionTerms):
         # A pinned dispatch has no cloud fallback and therefore no cutoff.
         terms = AdmissionTerms(remote_ttft_ms=math.inf)
