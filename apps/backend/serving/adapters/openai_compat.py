@@ -92,6 +92,7 @@ from .upstream_limiter import (
     acquire_upstream_slot,
     outcome_status,
     refusal_status,
+    refusal_text,
     try_acquire_upstream_slot,
 )
 
@@ -157,12 +158,14 @@ class UpstreamStreamError(aiohttp.ClientError):
     the upstream's own text so the caller reads the real reason instead of a
     framing complaint. ``ClientError`` is the base so the existing mid-stream
     ``except aiohttp.ClientError`` handling (key release, propagation) is
-    unchanged.
+    unchanged. ``refusal`` is what the outbound limiter reads: the frame's
+    message with its code and type (``upstream_limiter.refusal_text``).
     """
 
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(self, message: str, status: int, refusal: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.refusal = refusal or message
 
 
 # vLLM ends a request it aborted -- its engine shutting down under it, say --
@@ -2402,7 +2405,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # never mute either.
         stream_error = False
         stream_error_status: int | None = None
-        stream_error_text = ""
+        stream_refusal = ""
         # The stream was abandoned before it finished: the client went away, or
         # the router cancelled the attempt -- an engine that never started
         # answering is cancelled by the router's first-token wait. Released
@@ -2465,6 +2468,7 @@ class OpenAICompatAdapter(BaseAdapter):
                             raise UpstreamStreamError(
                                 without_key(_stream_error_message(error)),
                                 _stream_error_status(error),
+                                refusal_text(error),
                             )
                         if isinstance(raw_choices, list) and any(
                             isinstance(choice, dict) and bool(choice.get("finish_reason"))
@@ -2578,7 +2582,7 @@ class OpenAICompatAdapter(BaseAdapter):
             # is how an error frame reaches this handler at all.
             if isinstance(exc, UpstreamStreamError):
                 stream_error_status = exc.status
-                stream_error_text = str(exc)
+                stream_refusal = exc.refusal
             raise
         except (asyncio.CancelledError, GeneratorExit):
             abandoned = True
@@ -2597,7 +2601,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 # An error frame's own status, so a 429 one shrinks the AIMD
                 # limit as a 429 response would; 0 for everything statusless.
                 release_status = stream_error_status if stream_error_status else 0
-                slot_status = refusal_status(release_status, stream_error_text)
+                slot_status = refusal_status(release_status, stream_refusal)
             else:
                 slot_status = release_status = 200
             if active_slot is not None:

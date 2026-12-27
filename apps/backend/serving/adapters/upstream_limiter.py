@@ -111,6 +111,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
 from collections import OrderedDict
@@ -1172,25 +1173,54 @@ def try_acquire_upstream_slot(
 
 
 #: A provider's wording for "too many requests in flight on this account".
-#: Matched on the message, because the providers that send it as a 403 give it
+#: Matched on the words, because the providers that send it as a 403 give it
 #: the error type they also use for a terminated account.
 _CONCURRENCY_REFUSAL_RE = re.compile(
-    r"concurren(?:t|cy)(?:[ _-][a-z]+)?[ _-]limit"
-    r"|too[ _-]many[ _-]concurrent"
-    r"|(?:max|limit)[a-z0-9 _-]{0,30}concurrent[ _-]request",
+    r"concurren(?:t|cy)(?:[ _-]?[a-z]{1,12}){0,2}[ _-]?(?<!un)limit(?!ed|less)"
+    r"|too[ _-]?many[ _-]?concurrent"
+    r"|concurrent[ _-]requests?[ _-]exceed"
+    r"|(?<![a-z])max(?:imum)?[ _-]concurrency"
+    r"|(?<![a-z])(?:max|maximum|limit)(?![a-z])[a-z0-9 _-]{0,30}concurrent[ _-]request",
     re.IGNORECASE,
 )
+_URL_RE = re.compile(r"https?://\S+")
 
 
-def refusal_status(status: int, *texts: str | None) -> int:
+def refusal_text(answer: Any) -> str:
+    """Return what an upstream's error says in its own words: message, code and type.
+
+    *answer* is an error response's body, or an error frame's ``error``. Its
+    other fields are left out: a moderation refusal can quote the prompt in
+    one, and a prompt may be about concurrency limits. A body that is not JSON
+    is its own text.
+    """
+    if isinstance(answer, str):
+        try:
+            answer = json.loads(answer)
+        except (ValueError, RecursionError):
+            return answer
+    if isinstance(answer, list) and answer:
+        answer = answer[0]  # Gemini can wrap its error in a list.
+    if isinstance(answer, str):
+        return answer
+    if not isinstance(answer, dict):
+        return ""
+    error = answer.get("error")
+    if isinstance(error, str):
+        fields = [error, answer.get("message"), answer.get("code"), answer.get("type")]
+    else:
+        said = error if isinstance(error, dict) else answer
+        fields = [said.get("message"), said.get("code"), said.get("type"), said.get("detail")]
+    return "\n".join(field for field in fields if isinstance(field, str))
+
+
+def refusal_status(status: int, text: str) -> int:
     """Return the status the AIMD controller should see for an upstream's refusal.
 
-    The upstream's own *status*, except that a 403 whose *texts* (its body or
-    message) name a concurrency limit is 429. For an error frame inside a
-    stream, whose exception :func:`outcome_status` cannot read; every other
-    failure goes through that function.
+    The upstream's own *status*, except that a 403 whose *text*
+    (:func:`refusal_text`) names a concurrency limit is 429.
     """
-    if status == 403 and any(text and _CONCURRENCY_REFUSAL_RE.search(text) for text in texts):
+    if status == 403 and _CONCURRENCY_REFUSAL_RE.search(_URL_RE.sub("", text)):
         return 429
     return status
 
@@ -1205,7 +1235,9 @@ def outcome_status(exc: BaseException | None) -> int | None:
       limit is that same refusal and reports 429
       (:data:`_CONCURRENCY_REFUSAL_RE`).
     - Any other ``Exception`` is a non-HTTP failure: 0, the same sentinel
-      ``KeyPool`` uses.
+      ``KeyPool`` uses. That includes an error frame inside a stream
+      (``UpstreamStreamError``); an adapter whose limit should follow the
+      frame's status reads it with :func:`refusal_status` instead.
     - A ``BaseException`` that is not an ``Exception`` (cancellation, generator
       close) releases neutrally with ``None``.
 
@@ -1219,7 +1251,7 @@ def outcome_status(exc: BaseException | None) -> int | None:
         # ``serving.http`` keeps the upstream's answer in ``error_body``; the
         # message is all there is when the answer had no readable body.
         body = getattr(exc, "error_body", None)
-        return refusal_status(exc.status, body if isinstance(body, str) else None, exc.message)
+        return refusal_status(exc.status, refusal_text(body) if body else exc.message or "")
     if isinstance(exc, Exception):
         return 0
     return None

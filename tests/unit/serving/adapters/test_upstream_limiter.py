@@ -639,6 +639,12 @@ _TERMINATED_403 = (
     '{"error":{"message":"Your account has been terminated.","type":"access_terminated_error"}}'
 )
 
+# A moderation refusal that quotes the prompt it refused.
+_FLAGGED_403 = (
+    '{"error":{"code":403,"message":"Your input was flagged",'
+    '"metadata":{"flagged_input":"test a limit of 5000 concurrent requests"}}}'
+)
+
 
 def _refusal(status: int, body: str | None, message: str = "Forbidden"):
     error = aiohttp.ClientResponseError(
@@ -659,6 +665,9 @@ def _refusal(status: int, body: str | None, message: str = "Forbidden"):
         (_refusal(403, '{"error": {"code": "account_concurrency_limit_exceeded"}}'), 429),
         (_refusal(403, "Maximum number of concurrent requests reached"), 429),
         (_refusal(403, "You are over your limit of 5 concurrent requests"), 429),
+        (_refusal(403, "The number of concurrent requests exceeds your plan's limit"), 429),
+        (_refusal(403, '{"error": {"type": "ConcurrencyLimitExceeded"}}'), 429),
+        (_refusal(403, '{"error": "Maximum concurrency exceeded"}'), 429),
         # An answer with no readable body still has its message.
         (_refusal(403, None, message=_CONCURRENCY_403), 429),
         # Every other 403 says nothing about concurrency.
@@ -667,6 +676,11 @@ def _refusal(status: int, body: str | None, message: str = "Forbidden"):
         (_refusal(403, '{"error": {"message": "Your spending limit was reached"}}'), 403),
         (_refusal(403, '{"error": {"message": "Rate limit reached: 60 requests/minute"}}'), 403),
         (_refusal(403, '{"error": {"message": "You may not use this model"}}'), 403),
+        (_refusal(403, "This model is limited to plans with concurrent requests"), 403),
+        # Words about concurrency that are not the refusal's own.
+        (_refusal(403, _FLAGGED_403), 403),
+        (_refusal(403, "Invalid key. See https://example.com/concurrency-limits"), 403),
+        (_refusal(403, '{"max_concurrent_requests": 5, "error": "Account suspended"}'), 403),
         # The type the concurrency refusal above came with, for a closed account.
         (_refusal(403, _TERMINATED_403), 403),
         (_refusal(403, None), 403),
@@ -680,22 +694,24 @@ def test_a_403_naming_a_concurrency_limit_is_a_429_to_the_limiter(error, expecte
 
 
 @pytest.mark.parametrize(
-    ("message", "limit"),
+    ("error", "limit"),
     [
-        ("You've reached your concurrent request limit", 1),
-        ("Blocked by our content policy", 2),
+        ({"message": "You've reached your concurrent request limit"}, 1),
+        ({"message": "Forbidden", "type": "concurrency_limit_exceeded"}, 1),
+        ({"message": "Blocked by our content policy"}, 2),
     ],
 )
 async def test_a_concurrency_403_frame_inside_a_stream_shrinks_the_limit(
-    monkeypatch, installed_limiter, message, limit
+    monkeypatch, installed_limiter, error, limit
 ):
     limiter = _limiter()
     reset_upstream_limiter(limiter)
-    adapter = _adapter()
+    adapter = _adapter(api_keys=[KEY_A])
+    told = _statuses_told_to_the_key_pool(monkeypatch, adapter)
 
     async def answer_then_refuse(**_kwargs):
         yield _chunk({"content": "partial"})
-        yield f"data: {json.dumps({'error': {'message': message, 'code': 403}})}\n\n"
+        yield f"data: {json.dumps({'error': {**error, 'code': 403}})}\n\n"
 
     monkeypatch.setattr(adapter.http, "stream_post", answer_then_refuse)
     with pytest.raises(aiohttp.ClientError) as caught:
@@ -705,6 +721,19 @@ async def test_a_concurrency_403_frame_inside_a_stream_shrinks_the_limit(
     assert caught.value.status == 403
     assert _state(limiter)["in_flight"] == 0
     assert _state(limiter)["limit"] == limit
+    assert told == [403]
+
+
+def _statuses_told_to_the_key_pool(monkeypatch, adapter: OpenAICompatAdapter) -> list[int | None]:
+    told: list[int | None] = []
+    release = adapter._key_pool.release
+
+    def record(lease, *, status_code, **kwargs):
+        told.append(status_code)
+        return release(lease, status_code=status_code, **kwargs)
+
+    monkeypatch.setattr(adapter._key_pool, "release", record)
+    return told
 
 
 @asynccontextmanager
@@ -782,7 +811,7 @@ async def test_only_a_403_naming_concurrency_shrinks_the_limit_over_http(
 @pytest.mark.parametrize("refusal", [(429, "{}"), (403, _CONCURRENCY_403)])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_a_concurrency_403_moves_the_request_to_another_key_as_a_429_does(
-    installed_limiter, stream, refusal
+    monkeypatch, installed_limiter, stream, refusal
 ):
     limiter = _limiter()
     reset_upstream_limiter(limiter)
@@ -793,6 +822,7 @@ async def test_a_concurrency_403_moves_the_request_to_another_key_as_a_429_does(
     async with _provider_answering({KEY_A: refusal, KEY_B: (200, served)}) as (base_url, asked):
         adapter = _adapter(api_keys=[KEY_A, KEY_B], deployment_type="provider_api")
         adapter.config.base_url = base_url
+        told = _statuses_told_to_the_key_pool(monkeypatch, adapter)
         messages = [{"role": "user", "content": "x"}]
         # Two requests, so that one of them starts on the key that refuses.
         for _ in range(2):
@@ -803,6 +833,8 @@ async def test_a_concurrency_403_moves_the_request_to_another_key_as_a_429_does(
         await adapter.http.close()
 
     assert asked.count(KEY_A) >= 1
+    # The pool hears what the provider said, not what the limiter makes of it.
+    assert set(told) == {refusal[0], 200}
     assert asked.count(KEY_B) == 2
     assert _state(limiter, KEY_A)["limit"] == 2 - asked.count(KEY_A)
     assert _state(limiter, KEY_B)["limit"] == 2
