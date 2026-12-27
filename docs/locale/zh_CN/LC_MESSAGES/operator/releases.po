@@ -74,8 +74,8 @@ msgstr ""
 "别名发布（较早的镜像用 `dev-<full-sha>`）。未发布的 `dev` 提交请从源码构建。`pyproject.toml` 和 "
 "`apps/frontend/package.json` 里的 `0.1.0` 不标识任何构建。"
 
-msgid "The release images are `hybridinference-gateway` and `hybridinference-console` under `ghcr.io/harvardmadsys/`. Existing updaters can still use `hybridinference-backend`, which receives the same signed image digest. Use that name for releases that predate the rename."
-msgstr "发布镜像为 `ghcr.io/harvardmadsys/` 下的 `hybridinference-gateway` 和 `hybridinference-console`。现有升级工具可以继续使用 `hybridinference-backend`，两个网关镜像名对应相同的已签名摘要。改名前发布的版本请使用旧名称。"
+msgid "The release images are `hybridinference-gateway` and `hybridinference-console` under `ghcr.io/harvardmadsys/`. Update any tools that still pull `hybridinference-backend` to use `hybridinference-gateway` for new releases. For a release that predates the rename, build from its source tag if the old image is unavailable."
+msgstr "发布镜像为 `ghcr.io/harvardmadsys/` 下的 `hybridinference-gateway` 和 `hybridinference-console`。如果升级工具仍在拉取 `hybridinference-backend`，请改用 `hybridinference-gateway` 获取新版本。对于改名前发布的版本，若旧镜像已不可用，请从对应 Git 标签的源码构建。"
 
 msgid "The default Docker container is now `hybridinference-gateway`. Update scripts that address the container directly when you recreate it. The Compose service is still `backend`, so `make logs s=backend`, `http://backend:8080` and `BACKEND_IMAGE` keep working."
 msgstr "默认 Docker 容器名已改为 `hybridinference-gateway`。重新创建容器时，请同步更新直接引用容器名的脚本。Compose 服务名仍为 `backend`，`make logs s=backend`、`http://backend:8080` 和 `BACKEND_IMAGE` 均可继续使用。"

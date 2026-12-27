@@ -23,9 +23,10 @@ ones as `dev-<full-sha>`). Build an unreleased `dev` commit from source. The
 build.
 
 The release images are `hybridinference-gateway` and `hybridinference-console`
-under `ghcr.io/harvardmadsys/`. Existing updaters can still use
-`hybridinference-backend`, which receives the same signed image digest.
-Use that name for releases that predate the rename.
+under `ghcr.io/harvardmadsys/`. Update any tools that still pull
+`hybridinference-backend` to use `hybridinference-gateway` for new releases.
+For a release that predates the rename, build from its source tag if the
+old image is unavailable.
 
 The default Docker container is now `hybridinference-gateway`. Update scripts
 that address the container directly when you recreate it. The Compose service
