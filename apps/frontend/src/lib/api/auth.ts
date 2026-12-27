@@ -26,6 +26,8 @@ interface SignupRequest {
    */
   research_consent?: boolean;
   turnstileToken?: string;
+  /** A class or workshop's code: the account needs no approval. */
+  join_code?: string;
 }
 
 export interface SignupResponse {

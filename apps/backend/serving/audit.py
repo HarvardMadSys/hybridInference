@@ -57,6 +57,7 @@ TargetType = Literal[
     "broadcast",
     "organization",
     "user_tag",
+    "join_code",
     "experiment",
 ]
 

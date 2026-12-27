@@ -138,6 +138,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/automation-score
    operator/user-portraits
    operator/user-tags
+   operator/join-codes
    operator/duplicate-accounts
 
 .. toctree::

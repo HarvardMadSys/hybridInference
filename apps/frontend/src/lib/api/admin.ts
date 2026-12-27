@@ -2576,6 +2576,75 @@ export async function runUserTagRule(name: string): Promise<{ added: string[] }>
 }
 
 // ========================================
+// Join codes
+// ========================================
+
+/** A code that lets a class sign up without approval; the code itself is never read back. */
+export interface JoinCode {
+  id: string;
+  label: string;
+  /** The tag each account gets; `null` once it was deleted, which ends the code. */
+  tag: string | null;
+  /** `example.edu`, or `*.example.edu` for the domains below it; `null` takes any address. */
+  email_domain: string | null;
+  max_uses: number;
+  uses: number;
+  expires_at: string;
+  created_at: string;
+  created_by: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  status: 'live' | 'revoked' | 'tag_deleted' | 'expired' | 'used_up';
+}
+
+export interface JoinCodeAccount {
+  user_id: string;
+  redeemed_at: string;
+  email: string | null;
+  user_name: string | null;
+  status: string;
+  email_verified: boolean;
+}
+
+export async function listJoinCodes(): Promise<JoinCode[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/join-codes');
+  return (await readJson<{ join_codes: JoinCode[] }>(resp)).join_codes;
+}
+
+/**
+ * Make a join code. The answer holds the code, which is shown only then. It
+ * decides who needs no approval, so it is confirmed as an allowlist change is.
+ */
+export async function createJoinCode(data: {
+  label: string;
+  tag: string;
+  max_uses: number;
+  expires_at: string;
+  email_domain?: string;
+  password?: string;
+}): Promise<JoinCode & { code: string }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/join-codes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return readJson(resp);
+}
+
+const joinCodePath = (id: string) => `/admin/join-codes/${encodeURIComponent(id)}`;
+
+/** Stop a join code at once; the accounts it made stay. */
+export async function revokeJoinCode(id: string): Promise<JoinCode> {
+  const resp = await fetchWithAuth(API_BASE, `${joinCodePath(id)}/revoke`, { method: 'POST' });
+  return readJson(resp);
+}
+
+export async function listJoinCodeAccounts(id: string): Promise<JoinCodeAccount[]> {
+  const resp = await fetchWithAuth(API_BASE, `${joinCodePath(id)}/accounts`);
+  return (await readJson<{ accounts: JoinCodeAccount[] }>(resp)).accounts;
+}
+
+// ========================================
 // Per-Role Daily Quota
 // ========================================
 

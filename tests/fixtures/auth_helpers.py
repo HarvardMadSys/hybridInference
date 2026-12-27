@@ -72,6 +72,7 @@ async def cleanup_auth_tables(pool) -> None:
             await conn.execute("DELETE FROM browser_sessions")
             await conn.execute("DELETE FROM api_keys WHERE account_id IS NOT NULL")
             await conn.execute("DELETE FROM signup_allowed_domains")
+            await conn.execute("DELETE FROM join_codes")
             await conn.execute("DELETE FROM users")
 
 
