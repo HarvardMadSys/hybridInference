@@ -429,6 +429,10 @@ class UserInfo(BaseModel):
     #: excepted) until the account accepts (``POST /user/research-consent``)
     #: or signs out. Always false while the deployment does not ask.
     research_consent_required: bool = False
+    #: Whether the account's role may use the Playground
+    #: (``playground_min_role``): the console offers Chat by it. None in a
+    #: sign-in's answer, after which the console reads ``/user/me``.
+    playground_access: bool | None = None
 
 
 class ResearchConsentResponse(BaseModel):

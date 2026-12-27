@@ -217,7 +217,15 @@ class ExecutionContext:
     timeout_probe: Callable[[], bool] | None
     #: The experiment whose shadow this is; None for every request a client made.
     shadow: ShadowRun | None = None
+    #: Whether it is a turn of the console Playground, on a session and not an API key.
+    playground: bool = False
 
-    def batch_log_metadata(self) -> dict[str, Any]:
-        """The batch attribution for a log row, or nothing outside a batch."""
+    def source_log_metadata(self) -> dict[str, Any]:
+        """What a log row says of where the request came from; nothing for an API call.
+
+        ``playground`` for a turn of the console Playground, whose row is
+        otherwise an API call's with no key, and the attribution of a batch.
+        """
+        if self.playground:
+            return {"playground": True}
         return self.batch.log_metadata() if self.batch is not None else {}

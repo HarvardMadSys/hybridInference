@@ -93,6 +93,11 @@ export interface AuthUser {
    * excepted, until it agrees or signs out.
    */
   research_consent_required?: boolean;
+  /**
+   * Whether the gateway lets this account use the Playground (its
+   * `playground_min_role` setting). Read it through `mayUsePlayground`.
+   */
+  playground_access?: boolean | null;
   /** When the account was created (ISO 8601), as `/user/me` says. */
   created_at?: string;
 }
@@ -159,6 +164,14 @@ const ROLE_RANK: Record<string, number> = {
 export function hasRole(userRole: string | undefined, required: string): boolean {
   if (!(required in ROLE_RANK)) return false;
   return (ROLE_RANK[userRole ?? 'free'] ?? 0) >= ROLE_RANK[required];
+}
+
+/**
+ * Whether to offer the Playground to `user`: what the gateway says, or the
+ * internal role for a gateway that does not say (an older one).
+ */
+export function mayUsePlayground(user: AuthUser | null | undefined): boolean {
+  return user?.playground_access ?? hasRole(user?.role, 'internal');
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -247,6 +260,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           organization: me.organization,
           sso_only: me.sso_only,
           research_consent_required: me.research_consent_required,
+          playground_access: me.playground_access,
           created_at: me.created_at,
         },
       });

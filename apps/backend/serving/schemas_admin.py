@@ -1612,6 +1612,8 @@ class RuntimeSettingItem(NativeOnlyFields):
     description: str
     min: float | None = None
     max: float | None = None
+    #: The values it takes, for a setting that takes only some; None for the others.
+    choices: list[str] | None = None
     #: Changing it needs the signed-in administrator's confirmation: a recent
     #: authenticator code, the account's password, or a fresh single sign-on.
     security_relevant: bool = False

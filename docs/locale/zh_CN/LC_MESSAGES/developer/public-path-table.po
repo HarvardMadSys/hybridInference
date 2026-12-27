@@ -532,8 +532,8 @@ msgid "`src/app/internal/playground/[[...path]]/route.ts`"
 msgstr "`src/app/internal/playground/[[...path]]/route.ts`"
 
 #: ../developer/public-path-table.md
-msgid "the admin-only model playground the console's dashboard calls"
-msgstr "仅限管理员的模型 playground，由控制台仪表盘调用"
+msgid "the model playground the console's dashboard calls"
+msgstr "模型 playground，由控制台仪表盘调用"
 
 #: ../developer/public-path-table.md
 msgid "`/internal/verify-admin`"

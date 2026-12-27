@@ -16,6 +16,8 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/internal/playground/mcp", tags=["Playground"])
 
+# The internal role, whatever ``playground_min_role`` says: these calls leave
+# from the gateway's own address, to a server the caller names.
 _require_internal = require_role("internal")
 
 

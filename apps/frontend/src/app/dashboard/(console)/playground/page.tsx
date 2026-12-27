@@ -15,7 +15,7 @@ import {
 } from 'react';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { useAuth } from '@/components/providers';
-import { hasRole } from '@/components/providers/AuthProvider';
+import { hasRole, mayUsePlayground } from '@/components/providers/AuthProvider';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { adapterLabel } from '@/lib/utils/adapterLabel';
 import { Markdown } from '@/components/ui/Markdown';
@@ -281,6 +281,7 @@ const REVEAL_ON_HOVER =
 
 export default function PlaygroundPage() {
   const { state } = useAuth();
+  const allowed = mayUsePlayground(state.user);
   const branding = useBranding();
   const [models, setModels] = useState<PlaygroundModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -565,9 +566,9 @@ export default function PlaygroundPage() {
   }, []);
 
   useEffect(() => {
-    if (!hasRole(state.user?.role, 'internal')) return;
+    if (!allowed) return;
     loadModels();
-  }, [state.user?.role, loadModels]);
+  }, [allowed, loadModels]);
 
   // The countdown waits for *its* session's stream to finish: Undo is
   // disabled until then. Scoped to the Undo's own session, so a stream in
@@ -1115,12 +1116,12 @@ export default function PlaygroundPage() {
     );
   }
 
-  if (!hasRole(state.user?.role, 'internal')) {
+  if (!allowed) {
     return (
       <ProtectedRoute>
         <div className="flex h-full flex-col items-center justify-center gap-4 text-gray-900">
           <h1 className="text-2xl font-semibold">Access Required</h1>
-          <p className="text-sm text-gray-500">Chat is only available to internal users.</p>
+          <p className="text-sm text-gray-500">Your account does not have access to Chat.</p>
           <Link
             href="/dashboard"
             className="inline-flex h-9 items-center rounded-md bg-white px-3.5 text-sm font-medium text-gray-700 shadow-sm ring-1 ring-inset ring-gray-300 transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
@@ -1472,83 +1473,86 @@ export default function PlaygroundPage() {
                 )}
               </section>
 
-              <section className={railBlock}>
-                <span className={railLabel}>Tools (MCP)</span>
-                {sessionServers.map((server) => (
-                  <div key={server.id} className="mt-2 rounded-lg border border-gray-200 p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="min-w-0">
-                        <span
-                          className="block truncate text-[11px] text-gray-600"
-                          title={server.url}
-                        >
-                          {server.url}
-                        </span>
-                        {server.description && (
-                          <span className="block break-words text-[11px] leading-4 text-gray-500">
-                            {server.description}
+              {/* The gateway calls MCP servers for internal users only. */}
+              {hasRole(state.user?.role, 'internal') && (
+                <section className={railBlock}>
+                  <span className={railLabel}>Tools (MCP)</span>
+                  {sessionServers.map((server) => (
+                    <div key={server.id} className="mt-2 rounded-lg border border-gray-200 p-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="min-w-0">
+                          <span
+                            className="block truncate text-[11px] text-gray-600"
+                            title={server.url}
+                          >
+                            {server.url}
                           </span>
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => removeMcpServer(server.id)}
-                        disabled={activeStreaming}
-                        aria-label={`Remove ${server.url}`}
-                        className="shrink-0 text-gray-400 transition hover:text-gray-800 disabled:opacity-40"
-                      >
-                        ×
-                      </button>
+                          {server.description && (
+                            <span className="block break-words text-[11px] leading-4 text-gray-500">
+                              {server.description}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeMcpServer(server.id)}
+                          disabled={activeStreaming}
+                          aria-label={`Remove ${server.url}`}
+                          className="shrink-0 text-gray-400 transition hover:text-gray-800 disabled:opacity-40"
+                        >
+                          ×
+                        </button>
+                      </div>
+                      {server.tools.length === 0 ? (
+                        <p className="mt-1 text-[11px] text-gray-500">No tools published.</p>
+                      ) : (
+                        <ul className="mt-1.5 space-y-1">
+                          {server.tools.map((tool) => {
+                            const picked = sessionTools.some(
+                              (pick) => pick.serverId === server.id && pick.name === tool.name,
+                            );
+                            return (
+                              <li key={tool.name}>
+                                <label className="flex items-start gap-2 text-[12px] text-gray-700">
+                                  <input
+                                    type="checkbox"
+                                    checked={picked}
+                                    onChange={() => toggleMcpTool(server.id, tool.name)}
+                                    disabled={activeStreaming}
+                                    className="mt-0.5 accent-crimson"
+                                  />
+                                  <span className="min-w-0">
+                                    <span className="font-medium">{tool.name}</span>
+                                    {tool.description && (
+                                      <span className="block break-words text-[11px] leading-4 text-gray-500">
+                                        {tool.description}
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </div>
-                    {server.tools.length === 0 ? (
-                      <p className="mt-1 text-[11px] text-gray-500">No tools published.</p>
-                    ) : (
-                      <ul className="mt-1.5 space-y-1">
-                        {server.tools.map((tool) => {
-                          const picked = sessionTools.some(
-                            (pick) => pick.serverId === server.id && pick.name === tool.name,
-                          );
-                          return (
-                            <li key={tool.name}>
-                              <label className="flex items-start gap-2 text-[12px] text-gray-700">
-                                <input
-                                  type="checkbox"
-                                  checked={picked}
-                                  onChange={() => toggleMcpTool(server.id, tool.name)}
-                                  disabled={activeStreaming}
-                                  className="mt-0.5 accent-crimson"
-                                />
-                                <span className="min-w-0">
-                                  <span className="font-medium">{tool.name}</span>
-                                  {tool.description && (
-                                    <span className="block break-words text-[11px] leading-4 text-gray-500">
-                                      {tool.description}
-                                    </span>
-                                  )}
-                                </span>
-                              </label>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </div>
-                ))}
-                <button
-                  ref={mcpAddRef}
-                  type="button"
-                  onClick={() => setMcpDialogOpen(true)}
-                  disabled={activeStreaming}
-                  aria-haspopup="dialog"
-                  className="mt-2 w-full rounded-lg border border-dashed border-gray-300 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
-                >
-                  + Add MCP server
-                </button>
-                <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
-                  Selected tools are sent with each turn. Run a tool call in the transcript to add
-                  its result.
-                </p>
-              </section>
+                  ))}
+                  <button
+                    ref={mcpAddRef}
+                    type="button"
+                    onClick={() => setMcpDialogOpen(true)}
+                    disabled={activeStreaming}
+                    aria-haspopup="dialog"
+                    className="mt-2 w-full rounded-lg border border-dashed border-gray-300 px-3 py-2 text-[13px] font-medium text-gray-600 transition hover:border-gray-400 hover:text-gray-900 disabled:opacity-40"
+                  >
+                    + Add MCP server
+                  </button>
+                  <p className="mt-1.5 text-[11px] leading-4 text-gray-500">
+                    Selected tools are sent with each turn. Run a tool call in the transcript to add
+                    its result.
+                  </p>
+                </section>
+              )}
 
               <section className={railBlock}>
                 <span className={railLabel}>Parameters</span>

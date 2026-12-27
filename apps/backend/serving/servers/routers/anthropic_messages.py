@@ -4248,8 +4248,9 @@ async def _execute_messages_bound(
         metadata["api_key_id"] = user_ctx["api_key_id"]
     if user_ctx.get("project_id"):
         metadata["project_id"] = user_ctx["project_id"]
-    # Batch attribution (serving/batch/dispatch.py); nothing for other traffic.
-    metadata.update(ctx.batch_log_metadata())
+    # Batch attribution (serving/batch/dispatch.py), or that it is a turn of the
+    # console Playground; nothing for other traffic.
+    metadata.update(ctx.source_log_metadata())
     # The usage window query needs the grant itself and the real start time;
     # ``ledger_attribution`` says why the insert timestamp is not enough.
     metadata.update(ledger_attribution(user_ctx, started_at=start))

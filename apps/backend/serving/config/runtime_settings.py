@@ -37,11 +37,11 @@ logger = get_logger(__name__)
 #: worker reaches the others.
 REFRESH_INTERVAL_SECONDS = 10.0
 
-#: An entry marked ``"security_relevant": True`` decides who may sign in or
-#: register, whether inference needs a key, what is logged of a request, or how
-#: much each account may spend and run at once. A stolen console session or
-#: ``ADMIN_TOKEN`` must not change one on its own: ``PATCH /admin/settings``
-#: asks the signed-in administrator to confirm it first
+#: An entry marked ``"security_relevant": True`` decides who may sign in,
+#: register or use the Playground, whether inference needs a key, what is logged
+#: of a request, or how much each account may spend and run at once. A stolen
+#: console session or ``ADMIN_TOKEN`` must not change one on its own:
+#: ``PATCH /admin/settings`` asks the signed-in administrator to confirm it first
 #: (:func:`serving.servers.routers.admin.reauthentication.confirm_administrator`).
 #: The rest -- analytics sections, routing behaviour -- change as they always
 #: have.
@@ -71,6 +71,19 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "security_relevant": True,
         "default": True,
         "description": "Require user API keys for inference requests (does not disable account login)",
+    },
+    # Read through ``get_choice``. The Playground's MCP proxy does not read it:
+    # that stays with the internal role (servers/routers/playground_mcp.py).
+    "playground_min_role": {
+        "type": "str",
+        "security_relevant": True,
+        "default": "internal",
+        "choices": ("free", "pro", "internal"),
+        "description": (
+            "Lowest role that may use the Playground (Chat in the console). With free, "
+            "every active account may: with the models it may already call, within its "
+            "own quota and concurrency limit. MCP tools stay with internal users."
+        ),
     },
     "signup_enabled": {
         "type": "bool",
@@ -322,6 +335,9 @@ def check_setting(key: str, value: Any) -> None:
     # ``"True"``, which then fails to read back as a number.
     if not isinstance(value, allowed) or (isinstance(value, bool) and allowed is not bool):
         raise ValueError(f"Setting '{key}' expects {words} value")
+    choices = entry.get("choices")
+    if choices is not None and value not in choices:
+        raise ValueError(f"Setting '{key}' expects one of: {', '.join(choices)}")
     if entry["type"] not in ("int", "float"):
         return
     try:
@@ -405,6 +421,12 @@ class RuntimeSettings:
         """Return the setting value as a float."""
         val = await self._get(key)
         return float(val) if val is not None else 0.0
+
+    async def get_choice(self, key: str) -> str:
+        """Return the setting value, or its default when the stored one is no choice of it."""
+        entry = RUNTIME_SETTINGS_REGISTRY[key]
+        val = await self._get(key)
+        return val if val in entry["choices"] else entry["default"]
 
     async def _get(self, key: str) -> Any:
         entry = RUNTIME_SETTINGS_REGISTRY.get(key)
@@ -528,6 +550,7 @@ class RuntimeSettings:
                     "description": entry["description"],
                     "min": entry.get("min"),
                     "max": entry.get("max"),
+                    "choices": entry.get("choices"),
                     "security_relevant": bool(entry.get("security_relevant")),
                 }
             )
