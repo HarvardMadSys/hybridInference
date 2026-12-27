@@ -9,7 +9,7 @@ import {
   within,
 } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
@@ -20,7 +20,8 @@ import {
   saveNimbusModel,
   type NimbusInstances,
 } from '@/lib/api/nimbus';
-import { ProviderRoutesTab } from './ProviderRoutesTab';
+import { ProviderRoutesTab, preloadRouteDialogs } from './ProviderRoutesTab';
+import * as providerRouteHelpersModule from './providerRouteHelpers';
 import * as leaveGuardModule from './useLeaveGuard';
 
 vi.mock('recharts', () => ({
@@ -58,6 +59,10 @@ const emptyNimbus: NimbusInstances = {
     engines: [],
   },
 };
+beforeAll(async () => {
+  await preloadRouteDialogs();
+});
+
 beforeEach(() => {
   vi.mocked(getNimbusModel).mockResolvedValue(emptyNimbus);
 });
@@ -5244,5 +5249,192 @@ describe('route dialog state colocation and async guards', () => {
     expect(
       addOptions.queryByRole('option', { name: 'Provider: Closed Dialog Provider' }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe('ProviderRouteRow memoization and parallel dialog key prefetch', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  const makeRowRoute = (index: number, overrides: Partial<ProviderRoute> = {}): ProviderRoute => ({
+    ...route,
+    strategy: 'fixed',
+    route_id: `minimax-fast:featherless-api-${index}`,
+    endpoint_id: `minimax-fast:featherless-api-${index}`,
+    provider_model_id: `MiniMaxAI/MiniMax-M2.5-${index}`,
+    yaml_weight: 1,
+    effective_weight: 1,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listRouteWeights).mockResolvedValue([]);
+    vi.mocked(listOffloadRoutes).mockResolvedValue({
+      queue_enabled: true,
+      max_wait_seconds: 30,
+      offload_routes: [],
+    });
+    vi.mocked(listRoutewiseProbeSamples).mockResolvedValue({ samples: [] });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
+      providerKeysResponse(provider),
+    );
+    vi.mocked(previewRouteEffortPreset).mockResolvedValue(null);
+    vi.mocked(listOpenRouterProviderOptions).mockResolvedValue({
+      provider_model_id: 'minimax/minimax-m2.5',
+      providers: discoveredOpenRouterProviderOptions,
+    });
+  });
+
+  it('re-renders only the edited row when typing in a weight input or toggling Edit on a multi-row model', async () => {
+    const routes = [makeRowRoute(1), makeRowRoute(2), makeRowRoute(3), makeRowRoute(4)];
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes,
+    });
+
+    const rowRenderSpy = vi.spyOn(providerRouteHelpersModule, 'keyLabel');
+    render(<ProviderRoutesTab />);
+
+    const row1Weight = await screen.findByLabelText(`Runtime weight for ${routes[0].endpoint_id}`);
+    expect(screen.getByLabelText(`Runtime weight for ${routes[3].endpoint_id}`)).toBeVisible();
+
+    rowRenderSpy.mockClear();
+
+    fireEvent.change(row1Weight, { target: { value: '2' } });
+    fireEvent.change(row1Weight, { target: { value: '25' } });
+    fireEvent.change(row1Weight, { target: { value: '250' } });
+    fireEvent.change(row1Weight, { target: { value: '1' } });
+
+    const renderedEndpointsOnWeightTyping = rowRenderSpy.mock.calls.map(
+      ([item]) => item.endpoint_id,
+    );
+    expect(renderedEndpointsOnWeightTyping).toEqual([
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+    ]);
+
+    // Opening and closing Edit on Row 1 only toggles Row 1's isEditing highlight.
+    rowRenderSpy.mockClear();
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+    fireEvent.click(editButtons[0]);
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('featherless'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+
+    const renderedEndpointsOnEditToggle = rowRenderSpy.mock.calls.map(([item]) => item.endpoint_id);
+    expect(renderedEndpointsOnEditToggle).toEqual([routes[0].endpoint_id, routes[0].endpoint_id]);
+  });
+
+  it('re-renders only the edited row when typing in a concurrency limit input on a RouteWise model', async () => {
+    const concurrencyRoutes = [
+      makeRowRoute(1, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'deepinfra',
+        key_provider: 'openrouter',
+        concurrency_limit: 4,
+      }),
+      makeRowRoute(2, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'together',
+        key_provider: 'openrouter',
+        concurrency_limit: 8,
+      }),
+      makeRowRoute(3, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'novita',
+        key_provider: 'openrouter',
+        concurrency_limit: 12,
+      }),
+    ];
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: concurrencyRoutes,
+    });
+
+    const rowRenderSpy = vi.spyOn(providerRouteHelpersModule, 'keyLabel');
+    render(<ProviderRoutesTab />);
+
+    const row1Limit = await screen.findByLabelText(
+      `Concurrency limit for ${concurrencyRoutes[0].endpoint_id}`,
+    );
+    expect(
+      screen.getByLabelText(`Concurrency limit for ${concurrencyRoutes[2].endpoint_id}`),
+    ).toBeVisible();
+
+    rowRenderSpy.mockClear();
+
+    fireEvent.change(row1Limit, { target: { value: '10' } });
+    fireEvent.change(row1Limit, { target: { value: '12' } });
+
+    expect(rowRenderSpy.mock.calls.map(([item]) => item.endpoint_id)).toEqual([
+      concurrencyRoutes[0].endpoint_id,
+      concurrencyRoutes[0].endpoint_id,
+    ]);
+  });
+
+  it('prefetches provider keys in parallel on dialog open without duplicate fetches, and refetches on provider changes', async () => {
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [route],
+    });
+    render(<ProviderRoutesTab />);
+
+    const editButton = await screen.findByRole('button', { name: 'Edit' });
+    fireEvent.click(editButton);
+
+    // Prefetched synchronously in the click handler, and reused once by EditProviderRouteDialog.
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    expect(listProviderKeys).toHaveBeenLastCalledWith('featherless');
+
+    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+
+    // Switching away and back triggers fresh fetches for each provider change.
+    chooseValue(within(editDialog).getByLabelText('Override provider'), 'openrouter');
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('openrouter'));
+    expect(listProviderKeys).toHaveBeenCalledTimes(2);
+
+    chooseValue(within(editDialog).getByLabelText('Override provider'), 'featherless');
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledTimes(3));
+    expect(listProviderKeys).toHaveBeenLastCalledWith('featherless');
+
+    fireEvent.click(within(editDialog).getByRole('button', { name: 'Close' }));
+
+    // Add provider and Create model also prefetch once without duplicating the initial fetch.
+    vi.mocked(listProviderKeys).mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
+    await waitFor(() => expect(within(addDialog).getByLabelText('API key')).toBeEnabled());
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(addDialog).getByRole('button', { name: 'Close' }));
+
+    vi.mocked(listProviderKeys).mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Create model' }));
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    const createDialog = screen.getByRole('dialog', { name: 'Create model' });
+    await waitFor(() => expect(within(createDialog).getByLabelText('API key')).toBeEnabled());
+    expect(listProviderKeys).toHaveBeenCalledTimes(1);
   });
 });

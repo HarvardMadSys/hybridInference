@@ -2,7 +2,7 @@
 
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -17,6 +17,7 @@ import {
   deleteProviderRouteCandidate,
   listModelProviderRoutes,
   listOffloadRoutes,
+  listProviderKeys,
   listProviderRoutes,
   listRouteWeights,
   removeProviderRoute,
@@ -37,9 +38,13 @@ import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { Select } from '@/components/ui/Select';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
 
-import { CreateProviderRouteDialog, type PerformRouteSave } from './CreateProviderRouteDialog';
+import type {
+  CreateProviderRouteDialogProps,
+  PerformRouteSave,
+  PrefetchedProviderKeys,
+} from './CreateProviderRouteDialog';
+import type { EditProviderRouteDialogProps } from './EditProviderRouteDialog';
 import { DecisionDisclosure } from './DecisionTimeline';
-import { EditProviderRouteDialog } from './EditProviderRouteDialog';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -48,45 +53,29 @@ import {
   type RemoteDraft,
 } from './NimbusRemoteSettings';
 import { OffloadRoutePanel, type OffloadQueueInfo } from './OffloadRoutePanel';
-import { capabilityDefaultsLabel, describeCapabilities } from './RouteCapabilityFields';
+import { ProviderRouteRow, parseConcurrencyDraft } from './ProviderRouteRow';
 import {
   EMPTY_PROVIDER_ROUTES,
   HELD_FOR_DRAFTS,
   STRATEGY_LABELS,
   asksForConfirmation,
-  batchTitle,
   canEditConcurrencyLimit,
   catalogRouterHeld,
   catalogRouterNote,
-  formatRouteQuotaValue,
+  createProviderOptionsFor,
   formatWeight,
-  inactiveRouteTitle,
   isSwitchableRouteStrategy,
-  keyLabel,
   openRouterProviderOptionsFor,
-  overrideNotApplied,
+  optionFor,
   parseWeightDraft,
   primaryProviderOptions,
   routeErrorMessage,
   routeKey,
-  routeLimitLabel,
-  routeQuotaCurrentLimit,
-  routeQuotaResetLabel,
-  routeQuotaUsedPercent,
-  routeTypeLabel,
   routeWeightKey,
-  sourceLabel,
   usesNimbusAdmission,
   withModelLevels,
 } from './providerRouteHelpers';
-import {
-  openRouterProviderLabel,
-  providerLabel,
-  routeOpenRouterProvider,
-  routePrimaryProvider,
-  routePrimaryUpstreamProvider,
-  routeTargetLabel,
-} from './routeTargetLabel';
+import { routePrimaryUpstreamProvider, routeTargetLabel } from './routeTargetLabel';
 import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
@@ -99,48 +88,75 @@ const RoutewiseDecisionsPanel = dynamic(
   { ssr: false, loading: () => <DecisionsLoading /> },
 );
 
-function DecisionsLoading() {
-  return <div className="h-[280px] animate-pulse rounded-lg bg-gray-50" />;
+// Route dialogs pull in RouteCapabilityFields, RouteDeploymentField and validation
+// code that the table does not need until an administrator opens one. Load them via
+// direct dynamic import() with a module-level cache rather than React.lazy/Suspense
+// (next/dynamic) so the first open avoids React 18's 300ms Suspense fallback throttle
+// while keeping the dialogs code-split out of the initial /dashboard/admin/routing chunk.
+let cachedCreateDialog: ComponentType<CreateProviderRouteDialogProps> | null = null;
+let createDialogPromise: Promise<ComponentType<CreateProviderRouteDialogProps>> | null = null;
+let cachedEditDialog: ComponentType<EditProviderRouteDialogProps> | null = null;
+let editDialogPromise: Promise<ComponentType<EditProviderRouteDialogProps>> | null = null;
+
+function loadCreateProviderRouteDialog(): Promise<ComponentType<CreateProviderRouteDialogProps>> {
+  if (cachedCreateDialog) return Promise.resolve(cachedCreateDialog);
+  createDialogPromise ??= import('./CreateProviderRouteDialog')
+    .then((m) => {
+      cachedCreateDialog = m.CreateProviderRouteDialog;
+      return cachedCreateDialog;
+    })
+    .catch((err) => {
+      createDialogPromise = null;
+      throw err;
+    });
+  return createDialogPromise;
 }
 
-function RouteQuotaCell({ route }: { route: ProviderRoute }) {
-  const limit = routeQuotaCurrentLimit(route);
-  const usedPct = routeQuotaUsedPercent(route);
-  const resetLabel = routeQuotaResetLabel(route);
-  if (route.quota_remaining == null || limit == null) {
-    return (
-      <div>
-        <div>{routeLimitLabel(route)}</div>
-        <div className="mt-1 text-[11px] leading-4 text-gray-500">Snapshot pending</div>
-      </div>
-    );
-  }
+function loadEditProviderRouteDialog(): Promise<ComponentType<EditProviderRouteDialogProps>> {
+  if (cachedEditDialog) return Promise.resolve(cachedEditDialog);
+  editDialogPromise ??= import('./EditProviderRouteDialog')
+    .then((m) => {
+      cachedEditDialog = m.EditProviderRouteDialog;
+      return cachedEditDialog;
+    })
+    .catch((err) => {
+      editDialogPromise = null;
+      throw err;
+    });
+  return editDialogPromise;
+}
 
-  return (
-    <div className="space-y-1">
-      <div className="tabular-nums text-gray-900">
-        {formatRouteQuotaValue(route.quota_remaining)} left
-      </div>
-      <div className="text-[11px] leading-4 text-gray-500">
-        of {formatRouteQuotaValue(limit)} today
-      </div>
-      {usedPct != null && (
-        <div className="h-1 overflow-hidden rounded-full bg-gray-100">
-          <div
-            className={
-              route.quota_remaining === 0
-                ? 'h-full bg-red-400'
-                : usedPct >= 80
-                  ? 'h-full bg-amber-400'
-                  : 'h-full bg-emerald-500'
-            }
-            style={{ width: `${usedPct}%` }}
-          />
-        </div>
-      )}
-      {resetLabel && <div className="text-[11px] leading-4 text-gray-500">Resets {resetLabel}</div>}
-    </div>
-  );
+function preloadCreateDialogQuiet() {
+  void loadCreateProviderRouteDialog().catch(() => undefined);
+}
+
+function preloadEditDialogQuiet() {
+  void loadEditProviderRouteDialog().catch(() => undefined);
+}
+
+/** Preload the lazy route dialog chunks (used by tests to avoid async first-open waits). */
+export function preloadRouteDialogs() {
+  return Promise.all([loadCreateProviderRouteDialog(), loadEditProviderRouteDialog()]);
+}
+
+const SWITCHABLE_STRATEGY_OPTIONS = [
+  { value: 'nimbus', label: 'Nimbus' },
+  { value: 'routewise', label: STRATEGY_LABELS.routewise },
+  { value: 'fixed', label: STRATEGY_LABELS.fixed },
+];
+
+function prefetchProviderKeys(provider: string): PrefetchedProviderKeys | null {
+  if (!provider) return null;
+  const promise = listProviderKeys(provider);
+  // Prevent unhandled rejections if the dialog closes before consuming the prefetch.
+  void promise.catch(() => undefined);
+  return { provider, promise };
+}
+
+const MemoOffloadRoutePanel = memo(OffloadRoutePanel);
+
+function DecisionsLoading() {
+  return <div className="h-[280px] animate-pulse rounded-lg bg-gray-50" />;
 }
 
 /**
@@ -169,8 +185,21 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [unlistedModel, setUnlistedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
+  const [editKeysPrefetch, setEditKeysPrefetch] = useState<PrefetchedProviderKeys | null>(null);
   const [addingRoute, setAddingRoute] = useState(false);
   const [creatingModel, setCreatingModel] = useState(false);
+  const [createKeysPrefetch, setCreateKeysPrefetch] = useState<PrefetchedProviderKeys | null>(null);
+  const [CreateDialogComponent, setCreateDialogComponent] =
+    useState<ComponentType<CreateProviderRouteDialogProps> | null>(() => cachedCreateDialog);
+  const [EditDialogComponent, setEditDialogComponent] =
+    useState<ComponentType<EditProviderRouteDialogProps> | null>(() => cachedEditDialog);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const confirmation = useConfirmAction();
   const { perform: confirmPerform, request: confirmRequest } = confirmation;
   // A save that sends a provider's keys to a new host is confirmed in a
@@ -254,17 +283,23 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     () => Array.from(new Set(routes.map((route) => route.model_id))).sort(),
     [routes],
   );
+  const modelSelectOptions = useMemo(
+    () => models.map((model) => ({ value: model, label: model })),
+    [models],
+  );
   // Dynamic Nimbus routes are managed as engine rows, even when inactive.
   // Hide their active routing projection from generic route actions.
-  const modelRoutes = useMemo(
-    () =>
-      routes.filter(
-        (route) =>
-          route.model_id === selectedModel &&
-          !nimbus.data?.model.engines.some((engine) => engine.route_id === route.route_id),
-      ),
-    [routes, selectedModel, nimbus.data?.model.engines],
-  );
+  // Key by the sorted/joined IDs so empty-engine Nimbus polls never churn modelRoutes.
+  const nimbusEngineRouteIdsKey =
+    nimbus.data?.model.engines.map((engine) => engine.route_id).join('\u0000') ?? '';
+  const modelRoutes = useMemo(() => {
+    const hidden = nimbusEngineRouteIdsKey
+      ? new Set(nimbusEngineRouteIdsKey.split('\u0000'))
+      : null;
+    return routes.filter(
+      (route) => route.model_id === selectedModel && (!hidden || !hidden.has(route.route_id)),
+    );
+  }, [routes, selectedModel, nimbusEngineRouteIdsKey]);
   // Removed catalog routes still reserve their IDs and identify catalog models.
   // Keep them for creation and deletion checks, not in the routing controls.
   const selectedRoutes = useMemo(
@@ -295,6 +330,13 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const openRouterSelectOptions = useMemo(
     () => openRouterProviderOptionsFor(providerOptions, openRouterProviderOptions),
     [openRouterProviderOptions, providerOptions],
+  );
+  const offloadRouteLabel = useCallback(
+    (route: ProviderRoute) =>
+      `${routeTargetLabel(route, providerSelectBaseOptions, openRouterSelectOptions)} (${
+        route.endpoint_id
+      })`,
+    [openRouterSelectOptions, providerSelectBaseOptions],
   );
   // The scoped snapshot can be newer than the route list, particularly when
   // another administrator changes policy while a process is being polled.
@@ -413,27 +455,102 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     void loadOffloadRoutes();
   }, [loadOffloadRoutes]);
 
-  const openAddForm = () => {
+  const ensureCreateDialogLoaded = useCallback(
+    (keysPrefetch: PrefetchedProviderKeys | null) => {
+      if (cachedCreateDialog) {
+        setCreateDialogComponent(() => cachedCreateDialog);
+        return;
+      }
+      void loadCreateProviderRouteDialog()
+        .then((Loaded) => {
+          if (mountedRef.current) setCreateDialogComponent(() => Loaded);
+        })
+        .catch((err) => {
+          if (!mountedRef.current) return;
+          setAddingRoute(false);
+          setCreatingModel(false);
+          setCreateKeysPrefetch((current) => (current === keysPrefetch ? null : current));
+          toast.error(`Failed to load route dialog: ${routeErrorMessage(err)}`);
+        });
+    },
+    [toast],
+  );
+
+  const openAddForm = useCallback(() => {
+    const firstProvider = createProviderOptionsFor(
+      providerSelectBaseOptions,
+      'on_demand',
+      modelRoutes,
+    )[0];
+    const keyProvider = firstProvider ? (firstProvider.key_provider ?? firstProvider.provider) : '';
+    const keysPrefetch = prefetchProviderKeys(keyProvider);
+    setCreateKeysPrefetch(keysPrefetch);
     setAddingRoute(true);
     setCreatingModel(false);
     setEditingRoute(null);
-  };
+    setEditKeysPrefetch(null);
+    ensureCreateDialogLoaded(keysPrefetch);
+  }, [ensureCreateDialogLoaded, modelRoutes, providerSelectBaseOptions]);
 
-  const openCreateModelForm = () => {
+  const openCreateModelForm = useCallback(() => {
+    const firstProvider = createProviderOptionsFor(
+      providerSelectBaseOptions,
+      'on_demand',
+      EMPTY_PROVIDER_ROUTES,
+    )[0];
+    const keyProvider = firstProvider ? (firstProvider.key_provider ?? firstProvider.provider) : '';
+    const keysPrefetch = prefetchProviderKeys(keyProvider);
+    setCreateKeysPrefetch(keysPrefetch);
     setCreatingModel(true);
     setAddingRoute(false);
     setEditingRoute(null);
-  };
+    setEditKeysPrefetch(null);
+    ensureCreateDialogLoaded(keysPrefetch);
+  }, [ensureCreateDialogLoaded, providerSelectBaseOptions]);
+
+  const handleEditRoute = useCallback(
+    (route: ProviderRoute) => {
+      const targetKey = routeKey(route);
+      const upstreamProvider = routePrimaryUpstreamProvider(route);
+      const keyProvider =
+        optionFor(providerSelectBaseOptions, upstreamProvider)?.key_provider ?? upstreamProvider;
+      const keysPrefetch = prefetchProviderKeys(keyProvider);
+      setEditKeysPrefetch(keysPrefetch);
+      setEditingRoute(route);
+      setAddingRoute(false);
+      setCreatingModel(false);
+      setCreateKeysPrefetch(null);
+      if (cachedEditDialog) {
+        setEditDialogComponent(() => cachedEditDialog);
+      } else {
+        void loadEditProviderRouteDialog()
+          .then((Loaded) => {
+            if (mountedRef.current) setEditDialogComponent(() => Loaded);
+          })
+          .catch((err) => {
+            if (!mountedRef.current) return;
+            setEditingRoute((current) =>
+              current && routeKey(current) === targetKey ? null : current,
+            );
+            setEditKeysPrefetch((current) => (current === keysPrefetch ? null : current));
+            toast.error(`Failed to load route editor: ${routeErrorMessage(err)}`);
+          });
+      }
+    },
+    [providerSelectBaseOptions, toast],
+  );
 
   const closeRouteEdit = useCallback(() => {
     if (confirmation.busy) return;
     setEditingRoute(null);
+    setEditKeysPrefetch(null);
   }, [confirmation.busy]);
 
   const closeCreateForm = useCallback(() => {
     if (confirmation.busy) return;
     setAddingRoute(false);
     setCreatingModel(false);
+    setCreateKeysPrefetch(null);
   }, [confirmation.busy]);
 
   // Both route dialogs stay open on a backdrop click, but Escape dismisses them
@@ -527,6 +644,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       dropConcurrencyDraft(routeKey(target));
       dropConcurrencyDraft(routeKey(updated));
       setEditingRoute(null);
+      setEditKeysPrefetch(null);
       toast.success('Provider route updated');
     },
     [dropConcurrencyDraft, refreshAfterRouteChange, toast, updateRoute],
@@ -543,64 +661,124 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       }
       setAddingRoute(false);
       setCreatingModel(false);
+      setCreateKeysPrefetch(null);
       toast.success(isNewModel ? 'Model created' : 'Provider route added');
     },
     [resetInlineDrafts, router, toast],
   );
 
-  const routeTarget = (route: ProviderRoute) => `${route.model_id} / ${route.provider}`;
   const weightKeyFor = (route: ProviderRoute) =>
     routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id });
   const effectiveWeightFor = (route: ProviderRoute) =>
     routeWeightByKey.get(weightKeyFor(route))?.effective_weight ?? route.effective_weight;
-  const dropWeightDraft = (key: string) =>
+  const dropWeightDraft = useCallback((key: string) => {
     setDraftWeights((current) => {
+      if (!(key in current)) return current;
       const next = { ...current };
       delete next[key];
       return next;
     });
+  }, []);
+
+  const handleDraftWeightChange = useCallback(
+    (weightKey: string, effectiveWeight: number, value: string) => {
+      // Typed back to the effective weight, it is no draft: a refresh (a Reset, say) shows through.
+      setDraftWeights((current) => {
+        if (value === formatWeight(effectiveWeight)) {
+          if (!(weightKey in current)) return current;
+          const next = { ...current };
+          delete next[weightKey];
+          return next;
+        }
+        if (current[weightKey] === value) return current;
+        return { ...current, [weightKey]: value };
+      });
+    },
+    [],
+  );
+
+  const handleDraftConcurrencyChange = useCallback(
+    (key: string, savedLimit: number | null | undefined, value: string) => {
+      // Typed back to what is saved, it is no draft: a refresh of the saved limit shows through.
+      setDraftConcurrencyLimits((current) => {
+        if (value === String(savedLimit ?? '')) {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        }
+        if (current[key] === value) return current;
+        return { ...current, [key]: value };
+      });
+    },
+    [],
+  );
 
   // Both weighted Nimbus pools share one draft. An invalid draft counts as a
   // change so Save can say what to fix.
-  const weightEditableRoutes = isRoutewise
-    ? EMPTY_PROVIDER_ROUTES
-    : isNimbus
-      ? [
-          ...(nimbusShowLocalWeights ? nimbusLocalRoutes : []),
-          ...(nimbusUsesRoutewise ? [] : nimbusRemoteRoutes),
-        ]
-      : selectedRoutes;
-  const weightChanges = weightEditableRoutes.flatMap((route) => {
-    const key = weightKeyFor(route);
-    const draft = draftWeights[key];
-    if (draft === undefined) return [];
-    const before = effectiveWeightFor(route);
-    const parsed = parseWeightDraft(draft);
-    if (parsed !== null && parsed === before) return [];
-    return [{ route, key, before, parsed }];
-  });
+  const weightEditableRoutes = useMemo(
+    () =>
+      isRoutewise
+        ? EMPTY_PROVIDER_ROUTES
+        : isNimbus
+          ? [
+              ...(nimbusShowLocalWeights ? nimbusLocalRoutes : []),
+              ...(nimbusUsesRoutewise ? [] : nimbusRemoteRoutes),
+            ]
+          : selectedRoutes,
+    [
+      isNimbus,
+      isRoutewise,
+      nimbusLocalRoutes,
+      nimbusRemoteRoutes,
+      nimbusShowLocalWeights,
+      nimbusUsesRoutewise,
+      selectedRoutes,
+    ],
+  );
+  const weightChanges = useMemo(
+    () =>
+      weightEditableRoutes.flatMap((route) => {
+        const key = routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id });
+        const draft = draftWeights[key];
+        if (draft === undefined) return [];
+        const before = routeWeightByKey.get(key)?.effective_weight ?? route.effective_weight;
+        const parsed = parseWeightDraft(draft);
+        if (parsed !== null && parsed === before) return [];
+        return [{ route, key, before, parsed }];
+      }),
+    [draftWeights, routeWeightByKey, weightEditableRoutes],
+  );
+  const changedWeightKeys: ReadonlySet<string> = useMemo(
+    () => new Set(weightChanges.map((change) => change.key)),
+    [weightChanges],
+  );
 
   // A runtime OpenRouter concurrency limit, edited in its own row.
-  const concurrencyDraftFor = (route: ProviderRoute) => {
-    const draft = draftConcurrencyLimits[routeKey(route)];
-    if (draft === undefined) return { changed: false, parsed: route.concurrency_limit };
-    const trimmed = draft.trim();
-    if (trimmed === '' && route.concurrency_limit == null) return { changed: false, parsed: null };
-    const parsed = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : null;
-    return { changed: parsed === null || parsed !== route.concurrency_limit, parsed };
-  };
-  const limitsChanged =
-    usesRoutewise &&
-    selectedRoutes.some(
-      (route) => canEditConcurrencyLimit(route) && concurrencyDraftFor(route).changed,
-    );
+  const limitsChanged = useMemo(
+    () =>
+      usesRoutewise &&
+      selectedRoutes.some(
+        (route) =>
+          canEditConcurrencyLimit(route) &&
+          parseConcurrencyDraft(route.concurrency_limit, draftConcurrencyLimits[routeKey(route)])
+            .changed,
+      ),
+    [draftConcurrencyLimits, selectedRoutes, usesRoutewise],
+  );
 
   const weightsChanged = weightChanges.length > 0;
-  const nimbusLocalChanged =
-    isNimbus && weightChanges.some(({ route }) => usesNimbusAdmission(route));
-  const nimbusRemoteChanged = nimbusUsesRoutewise
-    ? limitsChanged
-    : isNimbus && weightChanges.some(({ route }) => !usesNimbusAdmission(route));
+  const nimbusLocalChanged = useMemo(
+    () => isNimbus && weightChanges.some(({ route }) => usesNimbusAdmission(route)),
+    [isNimbus, weightChanges],
+  );
+  const nimbusRemoteChanged = useMemo(
+    () =>
+      nimbusUsesRoutewise
+        ? limitsChanged
+        : isNimbus && weightChanges.some(({ route }) => !usesNimbusAdmission(route)),
+    [isNimbus, limitsChanged, nimbusUsesRoutewise, weightChanges],
+  );
   const strategyChanged =
     (draftStrategy !== null && draftStrategy !== strategy) || cloudDraft !== null;
   const inlineChanged = weightsChanged || strategyChanged || limitsChanged;
@@ -635,236 +813,284 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   // Reset config and Delete discard what the route had, so they ask first. Each
   // `run` throws on failure, so the confirmation stays open with the error and
   // the same action can be retried.
-  const confirmResetYaml = (route: ProviderRoute) =>
-    confirmation.request({
-      title: `Reset ${routeTarget(route)}?`,
-      body: (
-        <p>
-          The changes made in the console are removed, and the route goes back to the values in the
-          model catalog.
-        </p>
-      ),
-      confirmLabel: 'Reset',
-      busyLabel: 'Resetting…',
-      tone: 'danger',
-      run: async () => {
-        const key = routeKey(route);
-        setResettingKey(key);
-        try {
-          const updated = await deleteProviderRoute(route.model_id, route.route_id);
-          updateRoute(updated);
-          setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
-          toast.success('Reset route to config');
-        } finally {
-          setResettingKey(null);
-        }
-      },
-    });
+  const confirmResetYaml = useCallback(
+    (route: ProviderRoute) =>
+      confirmRequest({
+        title: `Reset ${route.model_id} / ${route.provider}?`,
+        body: (
+          <p>
+            The changes made in the console are removed, and the route goes back to the values in
+            the model catalog.
+          </p>
+        ),
+        confirmLabel: 'Reset',
+        busyLabel: 'Resetting…',
+        tone: 'danger',
+        run: async () => {
+          const key = routeKey(route);
+          setResettingKey(key);
+          try {
+            const updated = await deleteProviderRoute(route.model_id, route.route_id);
+            updateRoute(updated);
+            setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
+            toast.success('Reset route to config');
+          } finally {
+            setResettingKey(null);
+          }
+        },
+      }),
+    [confirmRequest, toast, updateRoute],
+  );
 
   // Weight writes return a weight row without the updated reasoning coverage.
   // Refresh only this model, including after a partially successful bulk save.
-  const refreshCoverage = async (model: string) => {
-    try {
-      const { routes } = await listModelProviderRoutes(model);
-      replaceModelRoutes(model, routes);
-    } catch {
-      toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
-    }
-  };
+  const refreshCoverage = useCallback(
+    async (model: string) => {
+      try {
+        const { routes } = await listModelProviderRoutes(model);
+        replaceModelRoutes(model, routes);
+      } catch {
+        toast.error('Could not refresh reasoning coverage. Reload before editing mappings.');
+      }
+    },
+    [replaceModelRoutes, toast],
+  );
 
-  const confirmDeleteRoute = (route: ProviderRoute) => {
-    if (selectedOffload?.route_id === route.route_id) {
-      toast.error(
-        `${route.route_id} is this model's offload route. Clear the offload route first, then delete it.`,
-      );
-      return;
-    }
-    const runtime = route.source === 'runtime';
-    const lastRoute = selectedRoutes.length === 1;
-    if (lastRoute && dynamicEngineCount > 0) {
-      toast.error(
-        'Remove the local Nimbus engines before deleting this model. Stop managed processes first.',
-      );
-      return;
-    }
-    if (lastRoute && (editingEngine || cloudDraft)) {
-      toast.error('Save or discard the Nimbus changes before deleting this model.');
-      return;
-    }
-    // Deleting a catalog model's last route removes the model and its access
-    // rules, even if the only remaining route was added at runtime.
-    const removesModel =
-      (lastRoute && modelRoutes.some((item) => item.source !== 'runtime')) ||
-      catalogRemovalAsked.current.has(route.model_id);
-    deletePassword.current = '';
-    confirmation.request({
-      title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
-      body: (
-        <div className="space-y-2">
-          <p>
-            {removesModel
-              ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
-              : runtime
-                ? lastRoute
-                  ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
-                  : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-                : 'This route stops serving now and stays deleted after restarts. You cannot undo this here. To pause traffic temporarily, use Disable instead.'}
-            {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
-          </p>
-          {removesModel ? <ReauthPassword valueRef={deletePassword} label="Your password" /> : null}
-        </div>
-      ),
-      confirmLabel: 'Delete',
-      busyLabel: 'Deleting…',
-      tone: 'danger',
-      run: async () => {
-        const given = deletePassword.current;
-        if (removesModel && !given && !confirmsWithoutPassword) {
-          throw new Error('Enter your password to remove this model.');
-        }
-        // An empty password: a code or a fresh single sign-on confirms instead.
-        const password = removesModel ? given : undefined;
-        const remove = () =>
-          runtime
-            ? deleteProviderRouteCandidate(route.model_id, route.route_id, password)
-            : removeProviderRoute(route.model_id, route.route_id, password);
-        const key = routeKey(route);
-        setDeletingKey(key);
-        try {
-          const updated = removesModel ? await spendSso(remove) : await remove();
-          deletePassword.current = '';
-          catalogRemovalAsked.current.delete(route.model_id);
-          replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
-          if (!updated.routes.length) {
-            // Stop polling and drop the deleted model's controls immediately.
-            setSelectedModel(models.find((model) => model !== route.model_id) ?? '');
-            resetInlineDrafts();
+  const confirmDeleteRoute = useCallback(
+    (route: ProviderRoute) => {
+      if (selectedOffload?.route_id === route.route_id) {
+        toast.error(
+          `${route.route_id} is this model's offload route. Clear the offload route first, then delete it.`,
+        );
+        return;
+      }
+      const runtime = route.source === 'runtime';
+      const lastRoute = selectedRoutes.length === 1;
+      if (lastRoute && dynamicEngineCount > 0) {
+        toast.error(
+          'Remove the local Nimbus engines before deleting this model. Stop managed processes first.',
+        );
+        return;
+      }
+      if (lastRoute && (editingEngine || cloudDraft)) {
+        toast.error('Save or discard the Nimbus changes before deleting this model.');
+        return;
+      }
+      // Deleting a catalog model's last route removes the model and its access
+      // rules, even if the only remaining route was added at runtime.
+      const removesModel =
+        (lastRoute && modelRoutes.some((item) => item.source !== 'runtime')) ||
+        catalogRemovalAsked.current.has(route.model_id);
+      deletePassword.current = '';
+      confirmRequest({
+        title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
+        body: (
+          <div className="space-y-2">
+            <p>
+              {removesModel
+                ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
+                : runtime
+                  ? lastRoute
+                    ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
+                    : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
+                  : 'This route stops serving now and stays deleted after restarts. You cannot undo this here. To pause traffic temporarily, use Disable instead.'}
+              {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
+            </p>
+            {removesModel ? (
+              <ReauthPassword valueRef={deletePassword} label="Your password" />
+            ) : null}
+          </div>
+        ),
+        confirmLabel: 'Delete',
+        busyLabel: 'Deleting…',
+        tone: 'danger',
+        run: async () => {
+          const given = deletePassword.current;
+          if (removesModel && !given && !confirmsWithoutPassword) {
+            throw new Error('Enter your password to remove this model.');
           }
-          setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
-          dropWeightDraft(weightKeyFor(route));
-          dropConcurrencyDraft(key);
-          toast.success(
-            // The gateway's answer, not the console's view, says whether the model went.
-            removesModel && updated.routes.length === 0
-              ? 'Model removed from the configuration'
-              : 'Provider route deleted',
-          );
-          refreshAfterRouteChange();
-        } catch (err) {
-          if (!removesModel && asksForConfirmation(err)) {
-            // The route was the catalog model's last after all, which the
-            // console's view did not show: the next delete asks.
-            catalogRemovalAsked.current.add(route.model_id);
-            throw new Error(
-              'Removing this model from the model catalog needs your password. Cancel, then delete the route again to confirm it.',
+          // An empty password: a code or a fresh single sign-on confirms instead.
+          const password = removesModel ? given : undefined;
+          const remove = () =>
+            runtime
+              ? deleteProviderRouteCandidate(route.model_id, route.route_id, password)
+              : removeProviderRoute(route.model_id, route.route_id, password);
+          const key = routeKey(route);
+          setDeletingKey(key);
+          try {
+            const updated = removesModel ? await spendSso(remove) : await remove();
+            deletePassword.current = '';
+            catalogRemovalAsked.current.delete(route.model_id);
+            replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
+            if (!updated.routes.length) {
+              // Stop polling and drop the deleted model's controls immediately.
+              setSelectedModel(models.find((model) => model !== route.model_id) ?? '');
+              resetInlineDrafts();
+            }
+            setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
+            dropWeightDraft(
+              routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id }),
             );
+            dropConcurrencyDraft(key);
+            toast.success(
+              // The gateway's answer, not the console's view, says whether the model went.
+              removesModel && updated.routes.length === 0
+                ? 'Model removed from the configuration'
+                : 'Provider route deleted',
+            );
+            refreshAfterRouteChange();
+          } catch (err) {
+            if (!removesModel && asksForConfirmation(err)) {
+              // The route was the catalog model's last after all, which the
+              // console's view did not show: the next delete asks.
+              catalogRemovalAsked.current.add(route.model_id);
+              throw new Error(
+                'Removing this model from the model catalog needs your password. Cancel, then delete the route again to confirm it.',
+              );
+            }
+            throw new Error(routeErrorMessage(err));
+          } finally {
+            setDeletingKey(null);
           }
-          throw new Error(routeErrorMessage(err));
-        } finally {
-          setDeletingKey(null);
-        }
-      },
-    });
-  };
+        },
+      });
+    },
+    [
+      cloudDraft,
+      confirmRequest,
+      confirmsWithoutPassword,
+      dropConcurrencyDraft,
+      dropWeightDraft,
+      dynamicEngineCount,
+      editingEngine,
+      modelRoutes,
+      models,
+      refreshAfterRouteChange,
+      replaceModelRoutes,
+      resetInlineDrafts,
+      selectedOffload,
+      selectedRoutes,
+      spendSso,
+      toast,
+    ],
+  );
 
   // Disable, Enable and a weight Reset act on the click: each is undone
   // from the same row. A failure shows in a toast.
-  const setRouteDisabled = async (route: ProviderRoute, disabled: boolean) => {
-    const failure = await confirmation.perform({
-      run: async () => {
-        setTogglingKey(routeKey(route));
-        try {
-          const updated = await updateProviderRouteState(route.model_id, route.route_id, {
-            disabled,
-          });
-          updateRoute(updated);
-          toast.success(`${disabled ? 'Disabled' : 'Enabled'} ${route.route_id}.`);
-          refreshAfterRouteChange();
-        } catch (err) {
-          throw new Error(routeErrorMessage(err));
-        } finally {
-          setTogglingKey(null);
-        }
-      },
-    });
-    if (failure) toast.error(`${disabled ? 'Disable' : 'Enable'} failed: ${failure}`);
-  };
+  const setRouteDisabled = useCallback(
+    async (route: ProviderRoute, disabled: boolean) => {
+      const failure = await confirmPerform({
+        run: async () => {
+          setTogglingKey(routeKey(route));
+          try {
+            const updated = await updateProviderRouteState(route.model_id, route.route_id, {
+              disabled,
+            });
+            updateRoute(updated);
+            toast.success(`${disabled ? 'Disabled' : 'Enabled'} ${route.route_id}.`);
+            refreshAfterRouteChange();
+          } catch (err) {
+            throw new Error(routeErrorMessage(err));
+          } finally {
+            setTogglingKey(null);
+          }
+        },
+      });
+      if (failure) toast.error(`${disabled ? 'Disable' : 'Enable'} failed: ${failure}`);
+    },
+    [confirmPerform, refreshAfterRouteChange, toast, updateRoute],
+  );
 
   // Allow or forbid batch work on a route, or let it follow its locality
   // (null). Acts on the click, as Disable does, unless it would leave the model
   // with no route batch work may use: its queued batch requests would then fail.
-  const setRouteBatch = (route: ProviderRoute, allowed: boolean | null) => {
-    const willAllow = allowed ?? route.batch_allowed_default;
-    const write = async () => {
-      setBatchKey(routeKey(route));
-      try {
-        const updated = await updateProviderRouteBatch(route.model_id, route.route_id, {
-          batch_allowed: allowed,
+  const setRouteBatch = useCallback(
+    (route: ProviderRoute, allowed: boolean | null) => {
+      const willAllow = allowed ?? route.batch_allowed_default;
+      const write = async () => {
+        setBatchKey(routeKey(route));
+        try {
+          const updated = await updateProviderRouteBatch(route.model_id, route.route_id, {
+            batch_allowed: allowed,
+          });
+          updateRoute(updated);
+          toast.success(
+            allowed === null
+              ? `${route.route_id} follows its default for batch work (${
+                  updated.batch_allowed ? 'allowed' : 'not allowed'
+                }).`
+              : `${allowed ? 'Allowed' : 'Stopped'} batch work on ${route.route_id}.`,
+          );
+        } catch (err) {
+          throw new Error(routeErrorMessage(err));
+        } finally {
+          setBatchKey(null);
+        }
+      };
+      const anotherBatchRoute = selectedRoutes.some(
+        (item) => routeKey(item) !== routeKey(route) && item.batch_allowed,
+      );
+      if (!willAllow && route.batch_allowed && !anotherBatchRoute) {
+        confirmRequest({
+          title: `Stop batch work on ${route.model_id}?`,
+          body: (
+            <p>
+              {route.route_id} is the only route of {route.model_id} batch work may use. Without it,
+              new batches for {route.model_id} are refused, and its queued batch requests fail when
+              their turn comes.
+            </p>
+          ),
+          confirmLabel: 'Stop batch work',
+          busyLabel: 'Stopping…',
+          tone: 'danger',
+          run: write,
         });
-        updateRoute(updated);
-        toast.success(
-          allowed === null
-            ? `${route.route_id} follows its default for batch work (${
-                updated.batch_allowed ? 'allowed' : 'not allowed'
-              }).`
-            : `${allowed ? 'Allowed' : 'Stopped'} batch work on ${route.route_id}.`,
-        );
-      } catch (err) {
-        throw new Error(routeErrorMessage(err));
-      } finally {
-        setBatchKey(null);
+        return;
       }
-    };
-    const anotherBatchRoute = selectedRoutes.some(
-      (item) => routeKey(item) !== routeKey(route) && item.batch_allowed,
-    );
-    if (!willAllow && route.batch_allowed && !anotherBatchRoute) {
-      confirmation.request({
-        title: `Stop batch work on ${route.model_id}?`,
-        body: (
-          <p>
-            {route.route_id} is the only route of {route.model_id} batch work may use. Without it,
-            new batches for {route.model_id} are refused, and its queued batch requests fail when
-            their turn comes.
-          </p>
-        ),
-        confirmLabel: 'Stop batch work',
-        busyLabel: 'Stopping…',
-        tone: 'danger',
-        run: write,
+      void confirmPerform({ run: write }).then((failure) => {
+        if (failure) toast.error(`Batch change failed: ${failure}`);
       });
-      return;
-    }
-    void confirmation.perform({ run: write }).then((failure) => {
-      if (failure) toast.error(`Batch change failed: ${failure}`);
-    });
-  };
+    },
+    [confirmPerform, confirmRequest, selectedRoutes, toast, updateRoute],
+  );
 
   // The runtime override goes, and the route is back on its configured weight.
-  const resetWeight = async (route: ProviderRoute) => {
-    const key = weightKeyFor(route);
-    const failure = await confirmation.perform({
-      run: async () => {
-        setSavingWeightKey(key);
-        try {
-          const updated = await clearRouteWeight(route.model_id, route.endpoint_id);
-          replaceRouteWeight(updated);
-          dropWeightDraft(key);
-          if (
-            route.model_reasoning_coverage &&
-            (effectiveWeightFor(route) === 0 || updated.effective_weight === 0)
-          ) {
-            await refreshCoverage(route.model_id);
+  const resetWeight = useCallback(
+    async (route: ProviderRoute) => {
+      const key = routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id });
+      const effectiveBefore = routeWeightByKey.get(key)?.effective_weight ?? route.effective_weight;
+      const failure = await confirmPerform({
+        run: async () => {
+          setSavingWeightKey(key);
+          try {
+            const updated = await clearRouteWeight(route.model_id, route.endpoint_id);
+            replaceRouteWeight(updated);
+            dropWeightDraft(key);
+            if (
+              route.model_reasoning_coverage &&
+              (effectiveBefore === 0 || updated.effective_weight === 0)
+            ) {
+              await refreshCoverage(route.model_id);
+            }
+            toast.success(`Cleared ${route.endpoint_id} weight override.`);
+            void loadOffloadRoutes();
+          } finally {
+            setSavingWeightKey(null);
           }
-          toast.success(`Cleared ${route.endpoint_id} weight override.`);
-          void loadOffloadRoutes();
-        } finally {
-          setSavingWeightKey(null);
-        }
-      },
-    });
-    if (failure) toast.error(`Weight reset failed: ${failure}`);
-  };
+        },
+      });
+      if (failure) toast.error(`Weight reset failed: ${failure}`);
+    },
+    [
+      confirmPerform,
+      dropWeightDraft,
+      loadOffloadRoutes,
+      refreshCoverage,
+      replaceRouteWeight,
+      routeWeightByKey,
+      toast,
+    ],
+  );
 
   // Preserve unsaved cloud inputs across this administrator's local engine edits.
   // Ordinary status polling must not move the version of an open draft.
@@ -997,400 +1223,95 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   // Each row's limit is saved, or discarded, on its own; another row's draft is
   // never touched.
-  const discardConcurrencyLimit = (route: ProviderRoute) => {
-    if (confirmation.busy) return;
-    dropConcurrencyDraft(routeKey(route));
-  };
+  const discardConcurrencyLimit = useCallback(
+    (route: ProviderRoute) => {
+      if (confirmation.busy) return;
+      dropConcurrencyDraft(routeKey(route));
+    },
+    [confirmation.busy, dropConcurrencyDraft],
+  );
 
-  const saveConcurrencyLimit = async (route: ProviderRoute) => {
-    const key = routeKey(route);
-    const { changed, parsed } = concurrencyDraftFor(route);
-    if (!changed) return;
-    if (parsed === null || parsed < 1) {
-      setConcurrencyErrors((current) => ({
-        ...current,
-        [key]: 'Concurrency limit must be a positive integer.',
-      }));
-      return;
-    }
-    setConcurrencyErrors((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
-    const failure = await confirmation.perform({
-      key: `${route.endpoint_id} concurrency limit`,
-      run: async () => {
-        const updated = await updateProviderRouteCandidate(route.model_id, route.route_id, {
-          concurrency_limit: parsed,
-        });
-        updateRoute(updated);
-        dropConcurrencyDraft(key);
-        toast.success('Concurrency limit updated');
-      },
-    });
-    if (failure) setConcurrencyErrors((current) => ({ ...current, [key]: failure }));
-  };
+  const saveConcurrencyLimit = useCallback(
+    async (route: ProviderRoute, draft: string | undefined) => {
+      const key = routeKey(route);
+      const { changed, parsed } = parseConcurrencyDraft(route.concurrency_limit, draft);
+      if (!changed) return;
+      if (parsed === null || parsed < 1) {
+        setConcurrencyErrors((current) => ({
+          ...current,
+          [key]: 'Concurrency limit must be a positive integer.',
+        }));
+        return;
+      }
+      setConcurrencyErrors((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      const failure = await confirmPerform({
+        key: `${route.endpoint_id} concurrency limit`,
+        run: async () => {
+          const updated = await updateProviderRouteCandidate(route.model_id, route.route_id, {
+            concurrency_limit: parsed,
+          });
+          updateRoute(updated);
+          dropConcurrencyDraft(key);
+          toast.success('Concurrency limit updated');
+        },
+      });
+      if (failure) setConcurrencyErrors((current) => ({ ...current, [key]: failure }));
+    },
+    [confirmPerform, dropConcurrencyDraft, toast, updateRoute],
+  );
+
+  const editingRouteKey = editingRoute ? routeKey(editingRoute) : null;
 
   const renderRouteRow = (
     route: ProviderRoute,
-    options: {
-      columns: string;
-      showCandidate: boolean;
-      metricColumn: 'none' | 'limit' | 'weight';
-    },
+    columns: string,
+    showCandidate: boolean,
+    metricColumn: 'none' | 'limit' | 'weight',
   ) => {
     const key = routeKey(route);
-    const isEditing = editingRoute ? routeKey(editingRoute) === key : false;
-    const targetProvider = routePrimaryProvider(route);
-    const targetUpstreamProvider = routePrimaryUpstreamProvider(route);
-    const targetOpenRouterProvider = routeOpenRouterProvider(route);
     const weightKey = routeWeightKey({
       model_id: route.model_id,
       endpoint_id: route.endpoint_id,
     });
-    const routeWeight = routeWeightByKey.get(weightKey);
-    const yamlWeight = routeWeight?.yaml_weight ?? route.yaml_weight;
-    const effectiveWeight = routeWeight?.effective_weight ?? route.effective_weight;
-    const draftWeight = draftWeights[weightKey] ?? formatWeight(effectiveWeight);
-    const draftWeightInvalid = parseWeightDraft(draftWeight) === null;
-    const weightChanged = weightChanges.some((change) => change.key === weightKey);
-    const isSavingWeight = savingWeightKey === weightKey;
-    const hasWeightOverride = routeWeight?.override_weight != null;
-    // Disabled by its flag, or by a weight of 0 (how Disable worked
-    // before the flag): either way routing sends it nothing.
-    const routeDisabled = route.disabled === true || effectiveWeight <= 0;
-    // A weight of 0 from the model catalog is not something Enable can undo.
-    const canEnableRoute = route.disabled === true || routeWeight?.override_weight === 0;
-    const isToggling = togglingKey === key;
-    const editableConcurrencyLimit = canEditConcurrencyLimit(route);
-    const draftConcurrencyLimit =
-      draftConcurrencyLimits[key] ?? String(route.concurrency_limit ?? '');
-    const concurrencyLimitChanged = concurrencyDraftFor(route).changed;
-    const isOffloadRoute = selectedOffload?.route_id === route.route_id;
-
     return (
-      <div
+      <ProviderRouteRow
         key={key}
-        className={`grid gap-3 px-4 py-4 md:grid-cols-2 ${options.columns} ${
-          isEditing ? 'bg-gray-50' : 'bg-white'
-        }`}
-      >
-        {options.showCandidate && (
-          <div className="min-w-0">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
-              Candidate
-            </div>
-            <div className="font-medium text-gray-900">{routeTypeLabel(route.route_type)}</div>
-            <div className="mt-1 break-all font-mono text-[11px] leading-5 text-gray-500">
-              {route.endpoint_id}
-            </div>
-          </div>
-        )}
-        <div className="min-w-0">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
-            Target
-          </div>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-medium text-gray-800">
-            <span>{providerLabel(providerSelectBaseOptions, targetProvider)}</span>
-            {targetProvider !== targetUpstreamProvider && (
-              <>
-                <span className="text-gray-300">→</span>
-                <span>{providerLabel(providerSelectBaseOptions, targetUpstreamProvider)}</span>
-              </>
-            )}
-          </div>
-          {!options.showCandidate && (
-            <div className="mt-0.5 break-all font-mono text-[11px] leading-5 text-gray-500">
-              {route.endpoint_id}
-            </div>
-          )}
-          {targetUpstreamProvider === 'openrouter' && targetOpenRouterProvider && (
-            <div className="mt-1 text-[11px] leading-5 text-gray-500">
-              OpenRouter provider:{' '}
-              {openRouterProviderLabel(openRouterSelectOptions, targetOpenRouterProvider)}
-            </div>
-          )}
-          {targetUpstreamProvider === 'openrouter' && !targetOpenRouterProvider && (
-            <div className="mt-1 text-[11px] leading-5 text-gray-500">
-              OpenRouter routing:{' '}
-              {route.openrouter_sort ? `Sort by ${route.openrouter_sort}` : 'Auto'}
-            </div>
-          )}
-          <div className="mt-1 break-all text-[11px] leading-5 text-gray-500">{route.base_url}</div>
-          <div className="mt-1 break-all font-mono text-[12px] leading-5 text-gray-600">
-            {route.provider_model_id ?? '—'}
-          </div>
-        </div>
-        <div className="min-w-0 text-gray-600">
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
-            API key
-          </div>
-          <div className="break-words leading-5">{keyLabel(route)}</div>
-        </div>
-        {options.metricColumn !== 'none' && (
-          <div className="text-gray-600">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
-              {options.metricColumn === 'limit' ? 'Limit' : 'Weight'}
-            </div>
-            {options.metricColumn === 'limit' ? (
-              editableConcurrencyLimit ? (
-                <div>
-                  <input
-                    aria-label={`Concurrency limit for ${route.endpoint_id}`}
-                    className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
-                      concurrencyLimitChanged ? 'border-amber-400' : 'border-gray-300'
-                    }`}
-                    disabled={confirmation.busy}
-                    min={1}
-                    step={1}
-                    type="number"
-                    value={draftConcurrencyLimit}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      // Typed back to what is saved, it is no draft: a
-                      // refresh of the saved limit shows through.
-                      setDraftConcurrencyLimits((current) => {
-                        const next = { ...current };
-                        if (value === String(route.concurrency_limit ?? '')) {
-                          delete next[key];
-                        } else next[key] = value;
-                        return next;
-                      });
-                    }}
-                  />
-                  <EditBar
-                    target={`${route.endpoint_id} concurrency limit`}
-                    changeCount={concurrencyLimitChanged ? 1 : 0}
-                    onCancel={() => discardConcurrencyLimit(route)}
-                    onSave={() => void saveConcurrencyLimit(route)}
-                    busy={confirmation.savingKey === `${route.endpoint_id} concurrency limit`}
-                    held={confirmation.busy}
-                    error={concurrencyErrors[key] ?? null}
-                    inPlace
-                  />
-                </div>
-              ) : route.route_type === 'quota' ? (
-                <RouteQuotaCell route={route} />
-              ) : (
-                <div>{routeLimitLabel(route)}</div>
-              )
-            ) : (
-              <div className="space-y-2">
-                <div className="text-[11px] leading-4 text-gray-500">
-                  Catalog {formatWeight(yamlWeight)} · Effective {formatWeight(effectiveWeight)}
-                </div>
-                <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      aria-label={`Runtime weight for ${route.endpoint_id}`}
-                      aria-invalid={draftWeightInvalid || undefined}
-                      className={`h-8 w-20 rounded-md border bg-white px-2 text-right text-[13px] tabular-nums text-gray-900 focus:border-gray-400 focus:outline-none ${
-                        draftWeightInvalid
-                          ? 'border-red-400'
-                          : weightChanged
-                            ? 'border-amber-400'
-                            : 'border-gray-300'
-                      }`}
-                      disabled={confirmation.busy}
-                      min={0}
-                      step={0.1}
-                      type="number"
-                      value={draftWeight}
-                      onChange={(event) => {
-                        const value = event.target.value;
-                        // Typed back to the effective weight, it is no
-                        // draft: a refresh (a Reset, say) shows through.
-                        setDraftWeights((current) => {
-                          const next = { ...current };
-                          if (value === formatWeight(effectiveWeight)) {
-                            delete next[weightKey];
-                          } else next[weightKey] = value;
-                          return next;
-                        });
-                      }}
-                    />
-                    {hasWeightOverride ? (
-                      // The reset replaces the weight this row's draft
-                      // was typed against, so it waits for the draft.
-                      <button
-                        aria-label={`Clear ${route.endpoint_id} weight override`}
-                        type="button"
-                        disabled={confirmation.busy || weightChanged}
-                        title={weightChanged ? HELD_FOR_DRAFTS : undefined}
-                        onClick={() => void resetWeight(route)}
-                        className="h-8 rounded-md border border-gray-300 px-2 text-[12px] font-medium text-gray-600 disabled:opacity-50"
-                      >
-                        {isSavingWeight ? 'Resetting…' : 'Reset'}
-                      </button>
-                    ) : null}
-                  </div>
-                  {draftWeightInvalid && (
-                    <p className="mt-1 text-[11px] text-red-600">Enter a non-negative number.</p>
-                  )}
-                </div>
-                {isOffloadRoute && (
-                  // The weight still decides whether routing may use the
-                  // route at all (0 turns the offload off), but not how
-                  // much ordinary traffic it gets: none.
-                  <div className="text-[11px] leading-4 text-violet-700">
-                    Offload route: gets no ordinary traffic
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-        <div>
-          <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 lg:hidden">
-            Status
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {routeDisabled && (
-              <span
-                className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600"
-                title={inactiveRouteTitle(route, options.metricColumn === 'weight')}
-              >
-                Disabled
-              </span>
-            )}
-            <span
-              className={
-                overrideNotApplied(route)
-                  ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
-                  : route.source === 'override'
-                    ? 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
-                    : route.source === 'runtime'
-                      ? 'inline-flex rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700'
-                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-              }
-              title={
-                overrideNotApplied(route)
-                  ? 'The saved override failed to apply at startup, so the config default shown here is serving. Edit the route or reset its config.'
-                  : undefined
-              }
-            >
-              {sourceLabel(route)}
-            </span>
-            {isOffloadRoute && selectedOffload && (
-              <span
-                className={
-                  selectedOffload.active
-                    ? 'inline-flex rounded bg-violet-50 px-1.5 py-0.5 text-[11px] font-medium text-violet-700'
-                    : 'inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700'
-                }
-                title={
-                  selectedOffload.active
-                    ? `Takes requests that waited ${selectedOffload.wait_seconds}s for a slot or a first token, and serves as the last resort`
-                    : (selectedOffload.inactive_reason ?? undefined)
-                }
-                data-testid={`offload-badge-${route.route_id}`}
-              >
-                Offload
-              </span>
-            )}
-            {(route.batch_allowed || route.batch_allowed_choice === false) && (
-              <span
-                className={
-                  route.batch_allowed
-                    ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
-                    : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                }
-                title={batchTitle(route)}
-                data-testid={`batch-badge-${route.route_id}`}
-              >
-                {route.batch_allowed ? 'Batch' : 'No batch'}
-              </span>
-            )}
-            {route.capabilities_overridden && route.capabilities_baseline && (
-              <span
-                className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
-                title={`Set in the console. ${capabilityDefaultsLabel(route)}: ${describeCapabilities(route.capabilities_baseline)}`}
-              >
-                Capabilities edited
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center justify-end gap-x-1 gap-y-1 justify-self-end lg:justify-self-stretch">
-          {route.source === 'override' && (
-            <button
-              type="button"
-              onClick={() => confirmResetYaml(route)}
-              disabled={confirmation.busy}
-              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-50"
-            >
-              {resettingKey === key ? 'Resetting...' : 'Reset config'}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setEditingRoute(route);
-              setAddingRoute(false);
-              setCreatingModel(false);
-            }}
-            disabled={confirmation.busy}
-            className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-          >
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={() => setRouteBatch(route, !route.batch_allowed)}
-            disabled={confirmation.busy}
-            title={batchTitle(route)}
-            aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-            className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-          >
-            {batchKey === key ? 'Saving…' : route.batch_allowed ? 'Stop batch' : 'Allow batch'}
-          </button>
-          {route.batch_allowed_choice != null && (
-            <button
-              type="button"
-              onClick={() => setRouteBatch(route, null)}
-              disabled={confirmation.busy}
-              title={`Follow the route's locality: ${
-                route.batch_allowed_default
-                  ? "it is one of the gateway's own servers, so batch work may use it"
-                  : "it is not one of the gateway's own servers, so batch work may not use it"
-              }.`}
-              aria-label={`Batch default for ${route.route_id}`}
-              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-500 hover:bg-gray-100 disabled:opacity-50"
-            >
-              Batch default
-            </button>
-          )}
-          {!routeDisabled && (
-            <button
-              type="button"
-              onClick={() => void setRouteDisabled(route, true)}
-              disabled={confirmation.busy}
-              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-            >
-              {isToggling ? 'Disabling...' : 'Disable'}
-            </button>
-          )}
-          {canEnableRoute && (
-            <button
-              type="button"
-              onClick={() => void setRouteDisabled(route, false)}
-              disabled={confirmation.busy}
-              className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-            >
-              {isToggling ? 'Enabling...' : 'Enable'}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => confirmDeleteRoute(route)}
-            disabled={confirmation.busy}
-            className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-          >
-            {deletingKey === key ? 'Deleting…' : 'Delete'}
-          </button>
-        </div>
-      </div>
+        route={route}
+        columns={columns}
+        showCandidate={showCandidate}
+        metricColumn={metricColumn}
+        providerSelectBaseOptions={providerSelectBaseOptions}
+        openRouterSelectOptions={openRouterSelectOptions}
+        routeWeight={routeWeightByKey.get(weightKey)}
+        draftWeightRaw={draftWeights[weightKey]}
+        weightChanged={changedWeightKeys.has(weightKey)}
+        draftConcurrencyRaw={draftConcurrencyLimits[key]}
+        concurrencyError={concurrencyErrors[key] ?? null}
+        isSavingConcurrency={confirmation.savingKey === `${route.endpoint_id} concurrency limit`}
+        isEditing={editingRouteKey === key}
+        isSavingWeight={savingWeightKey === weightKey}
+        isToggling={togglingKey === key}
+        isDeleting={deletingKey === key}
+        isResetting={resettingKey === key}
+        isBatchBusy={batchKey === key}
+        confirmationBusy={confirmation.busy}
+        offload={selectedOffload?.route_id === route.route_id ? selectedOffload : null}
+        onDraftWeightChange={handleDraftWeightChange}
+        onResetWeight={resetWeight}
+        onDraftConcurrencyChange={handleDraftConcurrencyChange}
+        onDiscardConcurrencyLimit={discardConcurrencyLimit}
+        onSaveConcurrencyLimit={saveConcurrencyLimit}
+        onEdit={handleEditRoute}
+        onEditPrefetch={preloadEditDialogQuiet}
+        onToggleState={setRouteDisabled}
+        onToggleBatch={setRouteBatch}
+        onResetYaml={confirmResetYaml}
+        onDelete={confirmDeleteRoute}
+      />
     );
   };
 
@@ -1409,10 +1330,12 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               setUnlistedModel(null);
               resetInlineDrafts();
               setEditingRoute(null);
+              setEditKeysPrefetch(null);
               setAddingRoute(false);
               setCreatingModel(false);
+              setCreateKeysPrefetch(null);
             }}
-            options={models.map((model) => ({ value: model, label: model }))}
+            options={modelSelectOptions}
             placeholder={models.length === 0 ? '(no models loaded)' : 'Choose a model'}
             searchable
             searchPlaceholder="Search models…"
@@ -1468,11 +1391,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               options={
                 catalogRouter
                   ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
-                  : [
-                      { value: 'nimbus', label: 'Nimbus' },
-                      { value: 'routewise', label: STRATEGY_LABELS.routewise },
-                      { value: 'fixed', label: STRATEGY_LABELS.fixed },
-                    ]
+                  : SWITCHABLE_STRATEGY_OPTIONS
               }
               size="lg"
               className={`${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
@@ -1484,6 +1403,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
             <button
               type="button"
               onClick={openAddForm}
+              onPointerEnter={preloadCreateDialogQuiet}
+              onFocus={preloadCreateDialogQuiet}
               disabled={addProviderDisabled}
               className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -1493,6 +1414,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           <button
             type="button"
             onClick={openCreateModelForm}
+            onPointerEnter={preloadCreateDialogQuiet}
+            onFocus={preloadCreateDialogQuiet}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
             className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -1533,18 +1456,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       ) : null}
 
       {showOffloadPanel && (
-        <OffloadRoutePanel
+        <MemoOffloadRoutePanel
           modelId={selectedModel}
           routes={selectedRoutes}
           offload={selectedOffload}
           queue={offloadQueue}
           editable={isFixed}
           loadError={offloadLoadError}
-          routeLabel={(route) =>
-            `${routeTargetLabel(route, providerSelectBaseOptions, openRouterSelectOptions)} (${
-              route.endpoint_id
-            })`
-          }
+          routeLabel={offloadRouteLabel}
           onChange={onOffloadChange}
           onEditingChange={onOffloadEditingChange}
         />
@@ -1603,11 +1522,12 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 </div>
                 <div className="divide-y divide-gray-100">
                   {nimbusLocalRoutes.map((route) =>
-                    renderRouteRow(route, {
-                      columns: nimbusLocalGridColumns,
-                      showCandidate: false,
-                      metricColumn: nimbusShowLocalWeights ? 'weight' : 'none',
-                    }),
+                    renderRouteRow(
+                      route,
+                      nimbusLocalGridColumns,
+                      false,
+                      nimbusShowLocalWeights ? 'weight' : 'none',
+                    ),
                   )}
                 </div>
               </>
@@ -1654,6 +1574,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               <button
                 type="button"
                 onClick={openAddForm}
+                onPointerEnter={preloadCreateDialogQuiet}
+                onFocus={preloadCreateDialogQuiet}
                 disabled={addProviderDisabled}
                 className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -1688,11 +1610,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 </div>
                 <div className="divide-y divide-gray-100">
                   {nimbusRemoteRoutes.map((route) =>
-                    renderRouteRow(route, {
-                      columns: gridColumns,
-                      showCandidate: true,
-                      metricColumn: usesRoutewise ? 'limit' : 'weight',
-                    }),
+                    renderRouteRow(route, gridColumns, true, usesRoutewise ? 'limit' : 'weight'),
                   )}
                 </div>
               </>
@@ -1730,11 +1648,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           </div>
           <div className="divide-y divide-gray-100">
             {selectedRoutes.map((route) =>
-              renderRouteRow(route, {
-                columns: gridColumns,
-                showCandidate: true,
-                metricColumn: isRoutewise ? 'limit' : 'weight',
-              }),
+              renderRouteRow(route, gridColumns, true, isRoutewise ? 'limit' : 'weight'),
             )}
           </div>
         </div>
@@ -1754,8 +1668,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
         />
       )}
 
-      {createFormOpen && (
-        <CreateProviderRouteDialog
+      {createFormOpen && CreateDialogComponent && (
+        <CreateDialogComponent
           key={creatingModel ? 'create-model' : `add-route:${selectedModel}`}
           mode={creatingModel ? 'model' : 'route'}
           selectedModel={selectedModel}
@@ -1770,14 +1684,15 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
+          initialKeysFetch={createKeysPrefetch}
           performRouteSave={performRouteSave}
           onClose={closeCreateForm}
           onCreated={handleRouteCreated}
         />
       )}
 
-      {editingRoute && (
-        <EditProviderRouteDialog
+      {editingRoute && EditDialogComponent && (
+        <EditDialogComponent
           key={routeKey(editingRoute)}
           route={editingRoute}
           selectedRoutes={selectedRoutes}
@@ -1785,6 +1700,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
+          initialKeysFetch={editKeysPrefetch}
           performRouteSave={performRouteSave}
           onClose={closeRouteEdit}
           onSaved={handleRouteSaved}
