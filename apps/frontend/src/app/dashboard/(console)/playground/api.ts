@@ -2,7 +2,7 @@
 
 import { branding as neutralBranding } from '@/config/branding';
 
-import type { HistoryMessage, RoutingInfo } from './turns';
+import type { HistoryMessage, RoutingInfo, UsageCost } from './turns';
 import {
   chatTools,
   formatHistory,
@@ -110,6 +110,8 @@ export interface StreamEvent {
   content?: string;
   reasoning?: string;
   tokens?: number;
+  promptTokens?: number;
+  cost?: UsageCost;
   finishReason?: string;
   error?: string;
   routing?: RoutingInfo;
@@ -159,6 +161,19 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/**
+ * The prompt's token count and the charge in a usage block. The gateway adds the
+ * charge to Chat Completions and Responses, not to Anthropic Messages.
+ */
+function usageFigures(usage: Record<string, unknown>, promptField: string): Partial<StreamEvent> {
+  const promptTokens = usage[promptField];
+  const { cost, cost_usd, currency } = usage as UsageCost;
+  return {
+    ...(typeof promptTokens === 'number' && promptTokens ? { promptTokens } : {}),
+    ...(cost != null || cost_usd != null ? { cost: { cost, cost_usd, currency } } : {}),
+  };
+}
+
 /** Why a reply stopped early, by the name Chat Completions gives it. */
 const CHAT_FINISH_REASONS = new Map([
   ['max_output_tokens', 'length'], // Responses
@@ -185,6 +200,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
     if (typeof usage.completion_tokens === 'number' && usage.completion_tokens) {
       result.tokens = usage.completion_tokens;
     }
+    Object.assign(result, usageFigures(usage, 'prompt_tokens'));
     const choices = Array.isArray(event.choices) ? event.choices : [];
     const choice = asRecord(choices[0]);
     if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
@@ -250,6 +266,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
       if (typeof usage.output_tokens === 'number' && usage.output_tokens) {
         result.tokens = usage.output_tokens;
       }
+      Object.assign(result, usageFigures(usage, 'input_tokens'));
       const { reason } = asRecord(response.incomplete_details);
       if (typeof reason === 'string' && reason) result.finishReason = chatFinishReason(reason);
       else if (typeof response.status === 'string') result.finishReason = response.status;
