@@ -17,6 +17,7 @@ import json
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from serving.utils.logging import get_logger
@@ -353,26 +354,35 @@ async def pump_stream(source: AsyncIterator[Any], queue: asyncio.Queue, *, end: 
     A cancellation *source* raises of its own accord, with nobody cancelling
     this task, ends the stream as its end does, as it always has.
     """
-    try:
+    lease_cm: Any = nullcontext()
+    if getattr(type(source), "_has_bundle_lease", False) is True:
+        lease = getattr(source, "bundle_lease", None)
+        if lease is not None:
+            from serving.adapters import attempt_context
+
+            if attempt_context.get_bundle_lease() is not lease:
+                lease_cm = attempt_context.push_bundle_lease(lease, bind_task=False)
+    with lease_cm:
         try:
-            async for item in source:
-                await queue.put(item)
-        except Exception as exc:
-            await queue.put(exc)
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
+            try:
+                async for item in source:
+                    await queue.put(item)
+            except Exception as exc:
+                await queue.put(exc)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                await queue.put(end)
                 raise
             await queue.put(end)
-            raise
-        await queue.put(end)
-    finally:
-        close = getattr(source, "aclose", None)
-        if close is not None:
-            try:
-                await close()
-            except Exception:
-                logger.warning("Closing a stream's upstream failed", exc_info=True)
+        finally:
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    logger.warning("Closing a stream's upstream failed", exc_info=True)
 
 
 def new_completion_id() -> str:

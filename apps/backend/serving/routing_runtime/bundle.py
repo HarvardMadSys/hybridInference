@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.routers import FixedRouter, ManagedRouter, RouteConfig
-from serving.adapters import dynamic_keys
+from serving.adapters import attempt_context, dynamic_keys
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -221,8 +221,24 @@ class _BundleLease:
         self.release()
 
 
+async def _stop_async_iteration() -> Any:
+    raise StopAsyncIteration
+
+
 class _BundleLeaseAsyncIterator:
     """Wrap an async iterator so each step runs with *lease* in its own ContextVar."""
+
+    _has_bundle_lease = True
+
+    __slots__ = (
+        "__weakref__",
+        "_aborted",
+        "_closed",
+        "_closing_task_ref",
+        "_inner",
+        "_lease",
+        "_reader_task_ref",
+    )
 
     def __init__(self, inner: Any, lease: Any) -> None:
         self._inner = inner.__aiter__()
@@ -234,6 +250,11 @@ class _BundleLeaseAsyncIterator:
         attach = getattr(lease, "attach_stream", None)
         if callable(attach):
             attach(self)
+
+    @property
+    def bundle_lease(self) -> Any:
+        """Return the leased bundle bound to this stream wrapper."""
+        return self._lease
 
     def abort_for_shutdown(self) -> None:
         """Signal this stream wrapper to stop advancing during graceful shutdown."""
@@ -269,17 +290,27 @@ class _BundleLeaseAsyncIterator:
     def __aiter__(self) -> _BundleLeaseAsyncIterator:
         return self
 
-    async def __anext__(self) -> Any:
+    def __anext__(self) -> Any:
         if self._aborted:
-            raise StopAsyncIteration
+            return _stop_async_iteration()
         try:
             task = asyncio.current_task()
         except RuntimeError:
             task = None
         if task is not None:
-            self._reader_task_ref = weakref.ref(task)
-        with req_ctx.push_bundle_lease(self._lease, bind_task=False):
+            ref = self._reader_task_ref
+            if ref is None or ref() is not task:
+                self._reader_task_ref = weakref.ref(task)
+        if attempt_context._bundle_lease.get() is self._lease:
+            return self._inner.__anext__()
+        return self._anext_with_lease()
+
+    async def _anext_with_lease(self) -> Any:
+        token = attempt_context._bundle_lease.set(self._lease)
+        try:
             return await self._inner.__anext__()
+        finally:
+            attempt_context._bundle_lease.reset(token)
 
     async def aclose(self) -> None:
         if self._closed:

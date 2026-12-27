@@ -677,3 +677,59 @@ async def test_responses_interrupted_stream_persists_before_bootstrap_shutdown_c
     assert len(saved_rows) == 1
     assert saved_rows[0]["status"] == "incomplete"
     assert saved_rows[0]["incomplete_details"] == {"reason": "interrupted"}
+
+
+@pytest.mark.asyncio
+async def test_bundle_lease_iterator_weakref_cache_context_scoping_and_abort() -> None:
+    """``_BundleLeaseAsyncIterator`` caches weakref per task, scopes ContextVar, and honors abort."""
+    from serving.adapters import attempt_context
+    from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
+    from serving.stream import StreamQueue, pump_stream
+
+    lease = object()
+    seen_leases: list[Any] = []
+
+    async def source() -> AsyncIterator[int]:
+        for i in range(4):
+            seen_leases.append(attempt_context.get_bundle_lease())
+            yield i
+
+    # Standalone iteration sets and resets ContextVar on every step and caches task weakref.
+    wrapped = wrap_stream_with_bundle_lease(source(), lease)
+    assert attempt_context.get_bundle_lease() is None
+    assert await wrapped.__anext__() == 0
+    assert attempt_context.get_bundle_lease() is None
+    first_ref = wrapped._reader_task_ref
+    assert first_ref is not None
+    assert await wrapped.__anext__() == 1
+    assert wrapped._reader_task_ref is first_ref
+    assert attempt_context.get_bundle_lease() is None
+
+    # Stepping from a different task updates the weakref rather than pinning the first task.
+    async def pull_one() -> int:
+        return await wrapped.__anext__()
+
+    other_task = asyncio.create_task(pull_one())
+    assert await other_task == 2
+    assert wrapped._reader_task_ref is not first_ref
+
+    # abort_for_shutdown stops advancement cleanly.
+    wrapped.abort_for_shutdown()
+    with pytest.raises(StopAsyncIteration):
+        await wrapped.__anext__()
+    assert seen_leases == [lease, lease, lease]
+
+    # Inside pump_stream, lease is bound once for the loop and reset on completion.
+    seen_leases.clear()
+    wrapped2 = wrap_stream_with_bundle_lease(source(), lease)
+    q: StreamQueue = StreamQueue()
+    end = object()
+    await pump_stream(wrapped2, q, end=end)
+    assert attempt_context.get_bundle_lease() is None
+    drained = []
+    while not q.empty():
+        item = q.get_nowait()
+        if item is not end:
+            drained.append(item)
+    assert drained == [0, 1, 2, 3]
+    assert seen_leases == [lease, lease, lease, lease]

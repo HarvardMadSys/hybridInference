@@ -25,7 +25,7 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters import attempt_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Mapping
 
     from routing.decisions import RoutingTarget
     from routing.protocols import OutboundDispatchGate
@@ -77,9 +77,25 @@ class _SendCheck:
 
 
 class _GuardedStreamIterator:
-    """Thin async-iterator wrapper enforcing ``dispatch_gate`` on first pull without an extra generator frame."""
+    """Thin async-iterator wrapper enforcing ``dispatch_gate`` on first pull without an extra generator frame.
 
-    __slots__ = ("_inner", "_leaf", "_messages", "_params", "_started", "_validator")
+    Every upstream adapter validates its send(s) (including key rotations and
+    stale-socket retries) strictly before yielding the first chunk. Once the
+    first chunk has returned, the validator is ended immediately (freeing the
+    prompt reference) and subsequent ``__anext__`` calls delegate directly to
+    ``self._inner.__anext__()`` without allocating a coroutine or pushing
+    ``AttemptDispatchState`` on every frame.
+    """
+
+    __slots__ = (
+        "_committed",
+        "_inner",
+        "_leaf",
+        "_messages",
+        "_params",
+        "_started",
+        "_validator",
+    )
 
     def __init__(
         self,
@@ -92,12 +108,18 @@ class _GuardedStreamIterator:
         self._params = params
         self._inner: Any = None
         self._started = False
+        self._committed = False
         self._validator = _SendCheck(leaf, messages, params)
 
     def __aiter__(self) -> _GuardedStreamIterator:
         return self
 
-    async def __anext__(self) -> Any:
+    def __anext__(self) -> Awaitable[Any]:
+        if self._committed:
+            return self._inner.__anext__()
+        return self._first_anext()
+
+    async def _first_anext(self) -> Any:
         if not self._started:
             self._leaf._check_dispatch(self._messages, self._params)
             self._started = True
@@ -106,14 +128,23 @@ class _GuardedStreamIterator:
             ).__aiter__()
         try:
             with attempt_context.push_attempt_state(send_validator=self._validator):
-                return await self._inner.__anext__()
+                item = await self._inner.__anext__()
         except BaseException:
             # Over, whichever way: exhausted, failed or cancelled.
             self._validator.end()
+            self._messages = []
+            self._params = {}
             raise
+        self._validator.end()
+        self._committed = True
+        self._messages = []
+        self._params = {}
+        return item
 
     async def aclose(self) -> None:
         self._validator.end()
+        self._messages = []
+        self._params = {}
         if self._inner is not None:
             close = getattr(self._inner, "aclose", None)
             if callable(close):

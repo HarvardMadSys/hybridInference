@@ -134,3 +134,44 @@ async def test_each_send_of_an_attempt_is_checked_with_its_prompt(streaming: boo
         await leaf.chat_completion(prompt, max_tokens=5)
 
     assert gate.sends == [(key, prompt, {"max_tokens": 5}) for key in ("first", "second")]
+
+
+@pytest.mark.asyncio
+async def test_guarded_stream_skips_attempt_state_push_after_first_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After chunk 1 commits, ``_GuardedStreamIterator`` delegates directly without re-pushing."""
+    from serving.adapters import attempt_context
+
+    push_calls = 0
+    orig_push = attempt_context.push_attempt_state
+
+    def counting_push(**kwargs: Any) -> Any:
+        nonlocal push_calls
+        push_calls += 1
+        return orig_push(**kwargs)
+
+    monkeypatch.setattr(attempt_context, "push_attempt_state", counting_push)
+
+    class _ManyChunks(_Opens):
+        async def stream_chat_completion(
+            self, messages: list[dict[str, Any]], **params: Any
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            self._open()
+            for i in range(5):
+                yield {"choices": [{"delta": {"content": str(i)}}]}
+
+    adapter = _ManyChunks()
+    leaf = LeafBackend(
+        adapter,
+        endpoint_id="m:p",
+        model_id="m",
+        dispatch_gate=RoutingSecurityGate(),
+    )
+    chunks = [
+        chunk async for chunk in leaf.stream_chat_completion([{"role": "user", "content": "hi"}])
+    ]
+    assert len(chunks) == 5
+    assert push_calls == 1
+    with pytest.raises(RuntimeError, match="the attempt has ended"):
+        adapter.kept[0].run(req_ctx.validate_upstream_send, adapter)
