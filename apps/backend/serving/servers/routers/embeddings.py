@@ -283,7 +283,7 @@ async def execute_embeddings(
         metadata["project_id"] = user_ctx["project_id"]
     metadata.update(ledger_attribution(user_ctx, started_at=start_time))
     # Batch attribution (serving/batch/dispatch.py); nothing for other traffic.
-    metadata.update(ctx.batch_log_metadata())
+    metadata.update(ctx.source_log_metadata())
     if is_synthetic_probe:
         metadata["synthetic_probe"] = True
     if declared_session is not None:

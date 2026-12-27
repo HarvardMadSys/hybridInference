@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useAuth } from '@/components/providers';
-import { hasRole } from '@/components/providers/AuthProvider';
+import { hasRole, mayUsePlayground } from '@/components/providers/AuthProvider';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { revealHorizontally } from '@/components/ui/revealHorizontally';
@@ -95,7 +95,7 @@ export function ConsoleNav() {
 
   const pages: NavItem[] = [
     { href: '/dashboard', label: t('console.nav.home', 'Home') },
-    ...(isInternal
+    ...(mayUsePlayground(state.user)
       ? [{ href: '/dashboard/playground', label: t('console.nav.chat', 'Chat') }]
       : []),
     ...(showAgents

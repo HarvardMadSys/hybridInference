@@ -1383,7 +1383,8 @@ async def execute_chat(
     # Present only when the batch worker runs the request for a batch
     # (serving/batch/dispatch.py); lands in api_logs.batch_job_id, the batch's
     # cost and usage attribution, with the item and attempt in the metadata.
-    metadata.update(ctx.batch_log_metadata())
+    # Or, for a turn of the console Playground, the word that it is one.
+    metadata.update(ctx.source_log_metadata())
     metadata.update(ledger_attribution(user_ctx, started_at=start_time))
 
     early_params: dict[str, Any] = {"stream": effective_stream}

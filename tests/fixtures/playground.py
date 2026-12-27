@@ -147,6 +147,9 @@ def _client(
     store: Any = None,
     limiter: UserConcurrencyLimiter | None = None,
     concurrency_resolver: Any = None,
+    runtime_settings: Any = None,
+    log_store: Any = None,
+    completions_logger: Any = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(playground.router)
@@ -156,6 +159,9 @@ def _client(
         user_concurrency_limiter=limiter or UserConcurrencyLimiter(static_limits_provider(limits)),
         operational_store=store,
         model_concurrency_resolver=concurrency_resolver,
+        runtime_settings=runtime_settings,
+        log_store=log_store,
+        completions_logger=completions_logger,
     )
     app.dependency_overrides[get_current_user] = lambda: user
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")

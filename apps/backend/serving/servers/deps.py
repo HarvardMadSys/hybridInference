@@ -18,7 +18,8 @@ from serving import organizations
 from serving.audit import AuditActor
 from serving.auth.browser_sessions import email_verification_required, identity_unverified
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
-from serving.config.settings import get_settings
+from serving.config.runtime_settings import get_runtime_settings
+from serving.config.settings import get_settings, has_role
 from serving.config.site_identity import get_site_identity
 from serving.routing_runtime.refresh import (
     model_router_transition_lock as _runtime_model_router_transition_lock,
@@ -613,13 +614,31 @@ def require_role(min_role: str):
     async def _check(
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        from serving.config.settings import has_role
-
         if not has_role(current_user.get("role", "free"), min_role):
             raise HTTPException(status_code=403, detail=f"Requires role '{min_role}' or higher.")
         return current_user
 
     return _check
+
+
+async def playground_min_role(runtime_settings: Any = Depends(get_runtime_settings)) -> str:
+    """The lowest role that may use the Playground: the ``playground_min_role`` setting.
+
+    ``internal``, its default, where the process has no runtime settings.
+    """
+    if runtime_settings is None:
+        return "internal"
+    return await runtime_settings.get_choice("playground_min_role")
+
+
+async def require_playground_access(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    min_role: str = Depends(playground_min_role),
+) -> dict[str, Any]:
+    """The session's caller, when its role may use the Playground."""
+    if not has_role(current_user.get("role", "free"), min_role):
+        raise HTTPException(status_code=403, detail=f"Requires role '{min_role}' or higher.")
+    return current_user
 
 
 #: Methods that change nothing, which is all ADMIN_TOKEN may use while the

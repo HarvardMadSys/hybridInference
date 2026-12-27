@@ -641,7 +641,10 @@ export async function jsonOrThrow<T>(resp: Response): Promise<T> {
       }
     } else if (data.detail) {
       // FastAPI validation error format: { detail: "..." }
-      errorMessage = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      // or { detail: { message: "...", ... } }, as a spent quota's 429 is.
+      const { message } = data.detail as { message?: unknown };
+      const detail = typeof message === 'string' ? message : data.detail;
+      errorMessage = typeof detail === 'string' ? detail : JSON.stringify(detail);
       const lowerMessage = errorMessage.toLowerCase();
 
       // Try to extract more specific error from detail message

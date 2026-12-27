@@ -9,6 +9,7 @@ import {
 } from '@/lib/api/admin';
 import { AdminLoading, AdminSection } from '@/components/features/admin/AdminPrimitives';
 import { CONTROL, PANEL } from '@/components/features/admin/adminStyles';
+import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
@@ -33,6 +34,7 @@ const ANALYTICS_SETTING_LABELS: Readonly<Record<string, string>> = {
 const SETTING_LABELS: Readonly<Record<string, string>> = {
   ...ANALYTICS_SETTING_LABELS,
   user_auth_enabled: 'Require API key for inference',
+  playground_min_role: 'Lowest role that may use the Playground',
   signup_enabled: 'Allow new sign-ups',
   signup_require_email_verification: 'Require email verification for sign-ups',
   signup_admin_notify_enabled: 'Email admins about new sign-ups',
@@ -114,12 +116,17 @@ function validateNumeric(setting: RuntimeSettingItem, draft: string) {
 /** A changed runtime setting: what is saved, and the value the save would write. */
 interface SettingChange {
   setting: RuntimeSettingItem;
-  value: boolean | number;
+  value: boolean | number | string;
 }
 
-/** Whether a setting is a switch rather than a number. */
+/** Whether a setting is a switch rather than a number or a choice. */
 function isFlag(setting: RuntimeSettingItem): boolean {
   return setting.value_type === 'bool';
+}
+
+/** Whether a setting takes one of a few words, picked from a list. */
+function isChoice(setting: RuntimeSettingItem): boolean {
+  return !!setting.choices?.length;
 }
 
 /** What a save says once it is done. */
@@ -132,13 +139,13 @@ function savedMessage(pending: SettingChange[]): string {
 }
 
 /**
- * A group of runtime settings, switches and numbers alike, edited in place.
+ * A group of runtime settings (switches, numbers and choices) edited in place.
  * The edited values are drafts until Save; each changed setting is one
  * request. Nothing once loaded with no settings to show: a deployment may not
  * have every setting a group lists.
  *
- * A save that changes a `security_relevant` setting -- who may sign in or sign
- * up, whether requests need a key, what is logged of them, what each account
+ * A save that changes a `security_relevant` setting -- who may sign in, sign up
+ * or use the Playground, whether requests need a key, what is logged of them, what each account
  * may spend and run -- is confirmed first, as the gateway requires: by a code,
  * the administrator's password, or a fresh single sign-on (`ReauthPassword`).
  * Its changes are then written together, behind that one confirmation.
@@ -208,6 +215,9 @@ export function RuntimeSettingsSection({
     if (isFlag(setting)) {
       return draft === !!setting.value ? [] : [{ setting, value: draft as boolean }];
     }
+    if (isChoice(setting)) {
+      return draft === setting.value ? [] : [{ setting, value: draft as string }];
+    }
     const validated = validateNumeric(setting, String(draft));
     if (!validated.ok || validated.value === settingValue(setting)) return [];
     return [{ setting, value: validated.value as number }];
@@ -215,6 +225,7 @@ export function RuntimeSettingsSection({
   const invalid = settings.filter(
     (setting) =>
       !isFlag(setting) &&
+      !isChoice(setting) &&
       setting.key in drafts &&
       !validateNumeric(setting, String(drafts[setting.key])).ok,
   );
@@ -254,8 +265,8 @@ export function RuntimeSettingsSection({
         <div className="space-y-2">
           <p>
             {guarded.length === 1 ? 'This setting decides' : 'These settings decide'} who may sign
-            in or sign up, whether requests need a key, what is logged of them, or what each account
-            may spend and run:{' '}
+            in, sign up or use the Playground, whether requests need a key, what is logged of them,
+            or what each account may spend and run:{' '}
             {guarded.map((key, index) => (
               <span key={key}>
                 {index > 0 ? ', ' : null}
@@ -357,7 +368,8 @@ export function RuntimeSettingsSection({
             const flag = isFlag(setting);
             const isDefault = settingValue(setting) === settingDefault(setting);
             const draft = draftOf(setting);
-            const validated = flag ? null : validateNumeric(setting, String(draft));
+            const choice = isChoice(setting);
+            const validated = flag || choice ? null : validateNumeric(setting, String(draft));
             const hint = flag ? null : rangeHint(setting);
             const name = flag
               ? `Toggle ${ANALYTICS_SETTING_LABELS[setting.key] ?? setting.key.replace(/_/g, ' ')}`
@@ -408,6 +420,18 @@ export function RuntimeSettingsSection({
                         onCheckedChange={(next) => changeDraft(setting, next)}
                       />
                     </>
+                  ) : choice ? (
+                    <Select
+                      aria-label={name}
+                      className="w-32"
+                      value={String(draft)}
+                      disabled={writes.busy}
+                      onValueChange={(next) => changeDraft(setting, next)}
+                      options={(setting.choices ?? []).map((value) => ({
+                        value,
+                        label: value.charAt(0).toUpperCase() + value.slice(1),
+                      }))}
+                    />
                   ) : (
                     <input
                       type="number"

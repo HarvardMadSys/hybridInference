@@ -34,6 +34,6 @@ async def test_the_list_of_the_organization_does_not_hold_an_administrator(
 ):
     store = _store(membership_role, account_role)
 
-    caller = await playground._require_internal({"user_id": "u1", "role": account_role}, store)
+    caller = await playground._playground_caller({"user_id": "u1", "role": account_role}, store)
 
     assert caller["disabled_models"] == ["off-by-the-platform"]

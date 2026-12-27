@@ -2141,6 +2141,8 @@ export interface RuntimeSettingItem {
   description: string;
   min?: number | null;
   max?: number | null;
+  /** The values it takes, for a setting that takes only some. */
+  choices?: string[] | null;
   /**
    * Changing it needs the signed-in administrator's confirmation: a recent
    * authenticator code, the account's password, or a fresh single sign-on.
