@@ -12,6 +12,7 @@ import {
   removeProviderRoute,
   getGeoAnalytics,
   getRoutewiseDecisions,
+  listModelProviderRoutes,
   listProviderKeyProviders,
   listOpenRouterProviderOptions,
   listProviderRoutes,
@@ -881,6 +882,24 @@ describe('provider route client', () => {
     expect(out.openrouter_provider_options?.[0].provider).toBe('parasail');
     const [url] = fetchMock.mock.calls[0];
     expect(String(url)).toMatch(/\/admin\/routing\/provider-routes$/);
+  });
+
+  it('lists the routes of one model with its whole id encoded once', async () => {
+    const data = { model_id: 'org/chat a', strategy: 'fixed', provider_options: [], routes: [] };
+    fetchMock.mockResolvedValueOnce(Response.json(data));
+
+    expect(await listModelProviderRoutes(data.model_id)).toEqual(data);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/admin\/routing\/provider-routes\/org%2Fchat%20a$/);
+    expect(init.method ?? 'GET').toBe('GET');
+  });
+
+  it.each([
+    { model_id: 'other', routes: [] },
+    { model_id: 'wanted', routes: [{ model_id: 'other' }] },
+  ])('rejects a route snapshot for the wrong model (%j)', async (data) => {
+    fetchMock.mockResolvedValueOnce(Response.json(data));
+    await expect(listModelProviderRoutes('wanted')).rejects.toThrow(/different model/);
   });
 
   it('listOpenRouterProviderOptions hits model endpoint discovery', async () => {

@@ -102,6 +102,7 @@ vi.mock('@/lib/api/admin', () => ({
       buckets: [],
     }),
   ),
+  listModelProviderRoutes: vi.fn(),
   listOffloadRoutes: vi.fn(),
   listOpenRouterProviderOptions: vi.fn(),
   listProviderKeys: vi.fn(),
@@ -155,6 +156,7 @@ import {
   createProviderRouteCandidate,
   deleteProviderRoute,
   deleteProviderRouteCandidate,
+  listModelProviderRoutes,
   listOffloadRoutes,
   listOpenRouterProviderOptions,
   listProviderKeys,
@@ -279,6 +281,11 @@ const ROUTE_CAPABILITIES = {
   input_modalities: ['text'],
   supports_tools: true,
 };
+
+const highCoverage = (cloud: number) => ({
+  default_effort: 'high',
+  levels: [{ effort: 'high', local: 0, cloud }],
+});
 
 const route = {
   model_id: 'minimax-fast',
@@ -1507,50 +1514,77 @@ describe('ProviderRoutesTab', () => {
     expect(setRouteWeight).toHaveBeenCalledTimes(1);
   });
 
-  it('refreshes strict reasoning coverage after zeroing a weight', async () => {
-    const fixed = {
-      ...route,
-      strategy: 'fixed',
-      effective_weight: 1,
-      model_reasoning_coverage: {
-        default_effort: 'high',
-        levels: [{ effort: 'high', local: 0, cloud: 1 }],
-      },
-    };
-    const listed = {
-      provider_options: providerOptions,
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [fixed],
-    };
-    vi.mocked(listProviderRoutes)
-      .mockResolvedValueOnce(listed)
-      .mockResolvedValue({
-        ...listed,
+  it('refreshes strict reasoning coverage for only the edited model on zero and reset', async () => {
+    const snapshot = (enabled: boolean) => {
+      const shared = {
+        strategy: 'fixed',
+        reasoning_efforts_published: ['high'],
+        model_reasoning_coverage: highCoverage(enabled ? 2 : 1),
+      };
+      return {
+        model_id: route.model_id,
+        provider_options: providerOptions,
         routes: [
-          {
-            ...fixed,
-            effective_weight: 0,
-            reasoning_included: false,
-            model_reasoning_coverage: { default_effort: 'high', levels: [] },
-          },
+          { ...route, ...shared, effective_weight: enabled ? 1 : 0, reasoning_included: enabled },
+          { ...quotaRoute, ...shared, reasoning_included: true },
         ],
-      });
+      };
+    };
+    const fixed = { ...route, strategy: 'fixed' };
+    const other = { ...fixed, model_id: 'other', route_id: 'other:api', endpoint_id: 'other:api' };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      routes: [...snapshot(true).routes, other],
+    });
+    vi.mocked(listModelProviderRoutes)
+      .mockResolvedValueOnce(snapshot(false))
+      .mockResolvedValueOnce(snapshot(true));
+    vi.mocked(listProviderKeys).mockResolvedValue(providerKeysResponse('chutes'));
     vi.mocked(listRouteWeights).mockResolvedValue([]);
     vi.mocked(setRouteWeight).mockResolvedValue({
       ...fixed,
       override_weight: 0,
       effective_weight: 0,
     });
+    vi.mocked(clearRouteWeight).mockResolvedValue({ ...fixed, override_weight: null });
     render(<ProviderRoutesTab />);
     const input = await screen.findByLabelText('Runtime weight for minimax-fast:featherless-api');
     fireEvent.change(input, { target: { value: '0' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
-    await waitFor(() => expect(listProviderRoutes).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText('Disabled')).toBeVisible();
+    const reset = await screen.findByLabelText(
+      'Clear minimax-fast:featherless-api weight override',
+    );
+    await waitFor(() => expect(reset).toBeEnabled());
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([[route.model_id]]);
+    expect(screen.getByText('Disabled')).toBeVisible();
+
+    // The weight response changes the badge. Only the read updates the sibling's coverage.
+    const expectSiblingCoverage = (text: string) => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[1]);
+      const dialog = within(screen.getByRole('dialog', { name: 'Edit provider route' }));
+      expect(dialog.getByText(/minimax-fast \/ chutes/)).toBeVisible();
+      expect(dialog.getByText(text)).toBeVisible();
+      fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+    };
+    expectSiblingCoverage('1 cloud · Cloud only · Single route');
+
+    fireEvent.click(reset);
+    const selector = screen.getByLabelText('Selected model');
+    await waitFor(() => expect(selector).toBeEnabled());
+    expect(input).toHaveValue(1);
+    expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([
+      [route.model_id],
+      [route.model_id],
+    ]);
+    expectSiblingCoverage('2 cloud · Cloud only');
+    chooseValue(selector, 'other');
+    expect(screen.getByLabelText('Runtime weight for other:api')).toBeVisible();
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
   });
 
   it('edits fixed route weights in place, saves each change on Save, and resets one on its click', async () => {
-    const fixedRoute = { ...route, strategy: 'fixed' };
+    const fixedRoute = { ...route, strategy: 'fixed', model_reasoning_coverage: highCoverage(1) };
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
       openrouter_provider_options: openRouterProviderOptions,
@@ -1636,6 +1670,9 @@ describe('ProviderRoutesTab', () => {
         1,
       );
     });
+    // Both writes kept the weight positive.
+    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+    expect(listModelProviderRoutes).not.toHaveBeenCalled();
   });
 
   it('holds a weight Reset while that weight has an unsaved change', async () => {
@@ -3651,18 +3688,22 @@ describe('ProviderRoutesTab', () => {
       expect(setRouteWeight).not.toHaveBeenCalled();
     });
 
-    it('reports a partial weight save and retries only the unsaved weight', async () => {
+    it('retries only the unsaved weight after a partial save and a failed coverage read', async () => {
       vi.mocked(listProviderRoutes).mockResolvedValue({
         provider_options: providerOptions,
         openrouter_provider_options: openRouterProviderOptions,
-        routes: [fixedRoute, secondFixedRoute],
+        routes: [fixedRoute, secondFixedRoute].map((row) => ({
+          ...row,
+          model_reasoning_coverage: highCoverage(2),
+        })),
       });
+      vi.mocked(listModelProviderRoutes).mockRejectedValueOnce(new Error('read failed'));
       vi.mocked(listRouteWeights).mockResolvedValue([
         weightFor(fixedRoute.endpoint_id, 1),
         weightFor(secondFixedRoute.endpoint_id, 1),
       ]);
       vi.mocked(setRouteWeight)
-        .mockResolvedValueOnce(weightFor(fixedRoute.endpoint_id, 2))
+        .mockResolvedValueOnce(weightFor(fixedRoute.endpoint_id, 0))
         .mockRejectedValueOnce(new Error('write failed'))
         .mockResolvedValueOnce(weightFor(secondFixedRoute.endpoint_id, 4));
 
@@ -3670,7 +3711,7 @@ describe('ProviderRoutesTab', () => {
 
       fireEvent.change(
         await screen.findByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`),
-        { target: { value: '2' } },
+        { target: { value: '0' } },
       );
       fireEvent.change(
         screen.getByLabelText(`Runtime weight for ${secondFixedRoute.endpoint_id}`),
@@ -3684,7 +3725,10 @@ describe('ProviderRoutesTab', () => {
       ).toHaveTextContent('1 change was saved; the rest are still unsaved.');
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       expect(screen.getByText('1 unsaved change')).toBeVisible();
-      expect(screen.getByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`)).toHaveValue(2);
+      expect(toast.error).toHaveBeenCalledWith(
+        'Could not refresh reasoning coverage. Reload before editing mappings.',
+      );
+      expect(screen.getByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`)).toHaveValue(0);
       expect(
         screen.getByLabelText(`Runtime weight for ${secondFixedRoute.endpoint_id}`),
       ).toHaveValue(4);
@@ -3697,10 +3741,12 @@ describe('ProviderRoutesTab', () => {
         ).not.toBeInTheDocument(),
       );
       expect(vi.mocked(setRouteWeight).mock.calls).toEqual([
-        ['minimax-fast', fixedRoute.endpoint_id, 2],
+        ['minimax-fast', fixedRoute.endpoint_id, 0],
         ['minimax-fast', secondFixedRoute.endpoint_id, 4],
         ['minimax-fast', secondFixedRoute.endpoint_id, 4],
       ]);
+      expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(listModelProviderRoutes).mock.calls).toEqual([[fixedRoute.model_id]]);
     });
 
     it('refuses an invalid concurrency limit before any write', async () => {
