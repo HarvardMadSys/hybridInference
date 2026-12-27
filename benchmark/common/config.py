@@ -656,6 +656,15 @@ def validate_run_spec(
         validate_input_profile_name(traf.input_profile)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
+    if data.compare_full_content and not data.protocol_checks:
+        raise ConfigError(
+            "--compare-full-content requires --protocol-checks (or --suite protocol-smoke)"
+        )
+    if data.protocol_checks and traf.skip_direct:
+        raise ConfigError(
+            "--protocol-checks / --suite protocol-smoke requires direct calibration "
+            "and cannot be combined with --skip-direct"
+        )
 
     if data.db_mode not in _VALID_DB_MODES:
         raise ConfigError(f"unsupported db_mode {data.db_mode!r}")

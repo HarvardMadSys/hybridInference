@@ -266,17 +266,25 @@ uv run python -m benchmark.compare "$out/chat-100k" "$out/messages-100k" --allow
   `api_logs.metadata->>'surface' == "anthropic_messages"`. Direct baseline
   calibration uses the equivalent OpenAI `chat` upstream request rather than
   sending `/v1/messages` to a Chat-only server.
-- **Strict stream, terminal-stop, and tool/reasoning integrity**: Excludes empty
-  `role` frames, `message_start`, and `content_block_start` from first valid
-  content / TTFT; tracks `wire_sse_events`, `wire_bytes`, and post-replacement
-  `request_bytes_avg`/`request_bytes_max` across both long and short workloads;
-  enforces exact stop reasons (`stop` for Chat, `end_turn` for Messages,
-  `tool_calls`/`tool_use` for tools) and Anthropic event ordering in both the Go
-  engine and Python validators; separates tool first-delta and reasoning
-  first-delta latencies from text TTFT; enforces full JSON object completeness
-  on fragmented tool arguments; and rejects missing stop markers, block
-  lifecycle violations, trailing post-stop data, and end-of-stream duplicate
-  full-text (without double-counting duplicate markers into logical frames).
+- **Go engine real-time measurement & stream integrity**: Excludes empty
+  `role` frames, `message_start`, and `content_block_start` from TTFT; tracks
+  `wire_sse_events`, `wire_bytes`, and post-replacement
+  `request_bytes_avg`/`request_bytes_max` across long and short workloads;
+  enforces numbered frame ordering/deduplication (without double-counting
+  duplicate markers into logical frames), exact Chat/Messages terminal stop
+  markers and stop reasons (`stop`/`end_turn`), Anthropic block lifecycle
+  ordering, clean disconnect-prefix stops, and rejects mid-stream error or
+  corrupt SSE frames.
+- **Python controlled smoke suite (`benchmark/common/protocol_suite.py`)**:
+  Verifies real-gateway Chat vs Messages stream and JSON parity (including
+  translation path evidence), Mock-received tool definition SHA-256 schemas,
+  separate tool first-delta and reasoning first-delta latencies, tool-call
+  argument JSON completeness (and truncated-argument rejection plus rejecting
+  unexpected text when `expected_frames=0`), reasoning-before-text event
+  ordering, exact upstream truncation and trailing-fulltext fault sequences,
+  clean HTTP transport completion (rejecting chunk/timeout errors), and
+  controlled mid-stream disconnect estimation/re-acquire. Deep translator and
+  SSE parser edge cases live in `tests/unit/serving/`.
 - **Per-request reconciliation & ID separation**: All protocol suite cases and
   main benchmark trials reconcile per-request `api_logs` (rejecting duplicates),
   in-process ledger charges, `request_id_map`/`writes`, identity (`user_id`,
@@ -286,14 +294,33 @@ uv run python -m benchmark.compare "$out/chat-100k" "$out/messages-100k" --allow
   `req_*` mismatch detection. Mid-stream disconnects reconcile `499` logs,
   estimated prompt/output usage across protocol templates, ledger charges, and
   zero leftover reservations.
-- **Three representative input profiles**: `short_en_1k` (~1 KiB English),
-  `zh_multi_turn_100k` (~100 KiB Chinese multi-turn), and `long_tools_300k`
-  (~300 KiB long context with 12 tool definitions). Requests are transmitted as
-  exact compact UTF-8 JSON matching `serialized_request_bytes` alongside
-  `content_utf8_bytes`, `estimated_tokens`, and Go's post-replacement observed
-  request bytes. `--compare-full-content` runs a targeted second pass over the
-  3 input profiles with `--store-full-content` enabled and compares latency and
-  reconciled `has_content` flags against metadata-only logging.
+- **Isolated single-gateway protocol suite scope & flag guards**:
+  `--protocol-checks` (and `--suite protocol-smoke`) runs
+  `benchmark/common/protocol_suite.py` against an isolated single-worker gateway
+  and private PostgreSQL instance, writing `protocol_checks.json` with an
+  explicit `execution_scope` (`topology="single_gateway_isolated"`, `workers=1`,
+  `shared_with_main_trial=false`). `--compare-full-content` requires
+  `--protocol-checks` (or `--suite protocol-smoke`), and `--protocol-checks`
+  cannot be combined with `--skip-direct` (non-protocol workloads keep their
+  existing `--skip-direct` behavior). Its pass/fail status is reported
+  separately from every main trial's `trial.json` verdict (never folded into a
+  multi-worker bundle's verdict), while the CLI still enforces strict
+  calibration, per-request accounting, non-aborted runtime, and exit-code gating
+  across every worker-sweep bundle and the protocol suite alike. Python SSE
+  framing in the smoke checker reuses `serving.servers.sse.SSEParser` (failing
+  closed on truncated/unterminated EOF frames), while deep translator/SSE
+  edge-case semantics live in `tests/unit/serving/`.
+- **Three representative input profiles & smoke-sample boundaries**:
+  `short_en_1k` (~1 KiB English), `zh_multi_turn_100k` (~100 KiB Chinese
+  multi-turn), and `long_tools_300k` (~300 KiB long context with 12 tool
+  definitions). Requests are transmitted as exact compact UTF-8 JSON matching
+  `serialized_request_bytes` alongside `content_utf8_bytes`, `estimated_tokens`,
+  and Go's post-replacement observed request bytes. `--compare-full-content`
+  runs a targeted single-sample smoke pass (`sample_count_per_cell=1`,
+  `scope="smoke_sample_not_overhead_benchmark"`) over the 3 input profiles with
+  `--store-full-content` enabled to verify reconciled `has_content` flags and
+  basic latency visibility; treat those single-sample numbers as smoke
+  observations rather than statistical overhead conclusions.
 
 ## Streaming capacity (legacy entrypoint)
 

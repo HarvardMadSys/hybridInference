@@ -47,10 +47,8 @@ from benchmark.common.protocols import (
     protocol_endpoint_path,
     serialize_protocol_body,
     summarize_context_overhead,
-    validate_chat_json_response,
-    validate_chat_sse_stream,
-    validate_messages_json_response,
-    validate_messages_sse_stream,
+    validate_json_response,
+    validate_sse_stream,
 )
 from benchmark.common.reconcile import (
     _is_iso_day,
@@ -451,253 +449,212 @@ def audit_protocol_case_records(
     store_full_content: bool,
     reservations_after: int = 0,
 ) -> dict[str, Any]:
-    """Perform strict per-request log, ledger, identity, and 4-scope DB counter reconciliation.
-
-    Rejects duplicate logs, unexpected extra logs, missing or duplicate ledger charges,
-    wrong ``user_id``/``api_key_id``/``project_id`` attribution, surface mismatches,
-    cross-request ID mismatches (distinguishing Chat ``req_*`` from Messages ``amsg_*``),
-    and per-entity counter skew (e.g. ``56 + 0`` instead of ``28 + 28``).
-    """
+    """Strict per-request log, ledger, identity, and 4-scope DB counter reconciliation."""
     issues: Counter[str] = Counter()
     if reservations_after != 0:
         issues["unsettled_reservations"] += int(reservations_after)
+    if int(probe_samples.get("unattributed_charges") or 0) > 0:
+        issues["unattributed_charges"] += int(probe_samples["unattributed_charges"])
 
-    unattr = int(probe_samples.get("unattributed_charges") or 0)
-    if unattr > 0:
-        issues["unattributed_charges"] += unattr
+    def _probe_map(key: str) -> Mapping[str, Any]:
+        val = probe_samples.get(key)
+        if not isinstance(val, Mapping):
+            issues[f"missing_probe_{key}"] += 1
+            return {}
+        return val
 
-    charges_map = probe_samples.get("charges")
-    writes_map = probe_samples.get("writes")
-    req_id_map = probe_samples.get("request_id_map")
-    if not isinstance(charges_map, Mapping):
-        issues["missing_probe_charges"] += 1
-        charges_map = {}
-    if not isinstance(writes_map, Mapping):
-        issues["missing_probe_writes"] += 1
-        writes_map = {}
-    if not isinstance(req_id_map, Mapping):
-        issues["missing_probe_request_id_map"] += 1
-        req_id_map = {}
+    charges_map = _probe_map("charges")
+    writes_map = _probe_map("writes")
+    req_id_map = _probe_map("request_id_map")
 
     logs_by_client: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for row in log_rows:
         logs_by_client[str(row.get("client") or "")].append(row)
 
-    expected_bucket_counts: Counter[tuple[str, ...]] = Counter()
-    expected_bucket_amounts: Counter[tuple[str, ...]] = Counter()
-    consumed_clients: set[str] = set()
-    consumed_writes: set[str] = set()
-    consumed_charges: set[str] = set()
+    exp_counts: Counter[tuple[str, ...]] = Counter()
+    exp_amounts: Counter[tuple[str, ...]] = Counter()
+    seen_clients, seen_writes, seen_charges = set(), set(), set()
     per_request: dict[str, dict[str, Any]] = {}
-    expected_micro_total = 0
-    logged_micro_total = 0
+    exp_micro_total = logged_micro_total = 0
 
     for spec in expected_requests:
-        cid = str(spec["bench_id"])
-        acc_idx = int(spec["account_idx"])
-        proto = str(spec["protocol"])
-        exp_status = spec.get("status_code", 200)
-        exp_amount = spec.get("expected_amount")
-        exp_prompt = spec.get("expected_prompt_tokens")
-        exp_comp = spec.get("expected_completion_tokens")
-        exp_estimated = spec.get("expected_estimated")
-        expect_billed = bool(spec.get("expect_billed", True))
-        require_positive_billing = bool(spec.get("require_positive_billing", False))
-
-        if acc_idx < 0 or acc_idx >= len(owners):
+        cid, acc_idx, proto = str(spec["bench_id"]), int(spec["account_idx"]), str(spec["protocol"])
+        if not (0 <= acc_idx < len(owners)):
             issues["invalid_account_index"] += 1
             continue
-        owner_uid, owner_kid, owner_pid = owners[acc_idx]
-        consumed_clients.add(cid)
+        uid, kid, pid = owners[acc_idx]
+        seen_clients.add(cid)
 
         matches = logs_by_client.get(cid, [])
-        if not matches:
-            issues["missing_log"] += 1
-            per_request[cid] = {"ok": False, "error": "missing_log"}
-            continue
-        if len(matches) > 1:
-            issues["duplicate_log"] += len(matches) - 1
-            per_request[cid] = {"ok": False, "error": f"duplicate_log:{len(matches)}"}
+        if len(matches) != 1:
+            issues["missing_log" if not matches else "duplicate_log"] += max(1, len(matches) - 1)
+            per_request[cid] = {
+                "ok": False,
+                "error": "missing_log" if not matches else f"duplicate_log:{len(matches)}",
+            }
             continue
 
         row = matches[0]
         req_id = str(row.get("request_id") or "")
-        log_uid = row.get("user_id")
-        col_kid = row.get("col_key_id")
-        meta_kid = row.get("kid")
-        col_pid = row.get("col_project_id")
-        meta_pid = row.get("project_id")
-        surface = row.get("surface")
-        status_code = row.get("status_code")
         amount = int(row.get("amount") or 0)
-        prompt_tok = int(row.get("prompt_tokens") or 0)
-        comp_tok = int(row.get("completion_tokens") or 0)
-        estimated_flag = bool(row.get("estimated"))
-        has_content = bool(row.get("has_content"))
-
+        p_tok, c_tok = int(row.get("prompt_tokens") or 0), int(row.get("completion_tokens") or 0)
         logged_micro_total += amount
-        if log_uid != owner_uid:
+
+        if row.get("user_id") != uid:
             issues["user_mismatch"] += 1
-        if str(col_kid) != str(owner_kid) or str(meta_kid) != str(owner_kid):
+        if str(row.get("col_key_id")) != str(kid) or str(row.get("kid")) != str(kid):
             issues["key_mismatch"] += 1
-        if str(col_pid) != str(owner_pid) or str(meta_pid) != str(owner_pid):
+        if str(row.get("col_project_id")) != str(pid) or str(row.get("project_id")) != str(pid):
             issues["project_mismatch"] += 1
-        if surface != expected_log_surface(proto):
+        if row.get("surface") != expected_log_surface(proto):
             issues["surface_mismatch"] += 1
-        if has_content != store_full_content:
+        if bool(row.get("has_content")) != store_full_content:
             issues["full_content_flag_mismatch"] += 1
-        if exp_status is not None and status_code != int(exp_status):
+        if spec.get("status_code", 200) is not None and row.get("status_code") != int(
+            spec.get("status_code", 200)
+        ):
             issues["status_mismatch"] += 1
-        if exp_estimated is not None and estimated_flag != bool(exp_estimated):
+        if spec.get("expected_estimated") is not None and bool(row.get("estimated")) != bool(
+            spec["expected_estimated"]
+        ):
             issues["estimated_flag_mismatch"] += 1
-        if exp_prompt is not None and prompt_tok != int(exp_prompt):
+        if spec.get("expected_prompt_tokens") is not None and p_tok != int(
+            spec["expected_prompt_tokens"]
+        ):
             issues["prompt_tokens_mismatch"] += 1
-        if exp_comp is not None and comp_tok != int(exp_comp):
+        if spec.get("expected_completion_tokens") is not None and c_tok != int(
+            spec["expected_completion_tokens"]
+        ):
             issues["completion_tokens_mismatch"] += 1
-        if exp_amount is not None:
-            if amount != int(exp_amount):
-                issues["amount_mismatch"] += 1
-        elif require_positive_billing and (
-            prompt_tok <= 0 or comp_tok < 0 or amount <= 0 or amount != prompt_tok + comp_tok
+        exp_amt = spec.get("expected_amount")
+        if exp_amt is not None and amount != int(exp_amt):
+            issues["amount_mismatch"] += 1
+        elif (
+            exp_amt is None
+            and spec.get("require_positive_billing")
+            and (p_tok <= 0 or c_tok < 0 or amount <= 0 or amount != p_tok + c_tok)
         ):
             issues["disconnect_usage_or_cost_invalid"] += 1
 
         raw_mapped = req_id_map.get(cid)
-        mapped_list = [str(x) for x in raw_mapped] if isinstance(raw_mapped, (list, tuple)) else []
-        single_mapped_id: str | None = None
-        if len(mapped_list) == 0:
-            issues["missing_request_id_map"] += 1
-        elif len(mapped_list) > 1:
-            issues["duplicate_request_id_map"] += len(mapped_list) - 1
-        else:
-            single_mapped_id = mapped_list[0]
-            if not req_id or req_id != single_mapped_id:
+        mapped = [str(x) for x in raw_mapped] if isinstance(raw_mapped, (list, tuple)) else []
+        mapped_id: str | None = None
+        if len(mapped) == 1:
+            mapped_id = mapped[0]
+            if not req_id or req_id != mapped_id:
                 issues["request_id_map_mismatch"] += 1
+        else:
+            issues["missing_request_id_map" if not mapped else "duplicate_request_id_map"] += max(
+                1, len(mapped) - 1
+            )
         if not req_id or req_id not in writes_map:
             issues["missing_probe_write"] += 1
         else:
-            consumed_writes.add(req_id)
+            seen_writes.add(req_id)
 
-        raw_charges = charges_map.get(cid) or ()
-        parsed_charges = [p for p in (_parse_charge_entry(c) for c in raw_charges) if p is not None]
-        consumed_charges.add(cid)
-
-        billed_amount = int(exp_amount) if exp_amount is not None else amount
-        if expect_billed and billed_amount > 0:
-            expected_micro_total += billed_amount
-            if len(parsed_charges) == 0:
-                issues["missing_charge"] += 1
-            elif len(parsed_charges) > 1:
-                issues["duplicate_charge"] += len(parsed_charges) - 1
+        parsed_charges = [
+            p
+            for p in (_parse_charge_entry(c) for c in (charges_map.get(cid) or ()))
+            if p is not None
+        ]
+        seen_charges.add(cid)
+        billed_amt = int(exp_amt) if exp_amt is not None else amount
+        if bool(spec.get("expect_billed", True)) and billed_amt > 0:
+            exp_micro_total += billed_amt
+            if len(parsed_charges) != 1:
+                issues["missing_charge" if not parsed_charges else "duplicate_charge"] += max(
+                    1, len(parsed_charges) - 1
+                )
             else:
                 ch = parsed_charges[0]
                 if not ch["rich"]:
                     issues["non_rich_charge"] += 1
-                if ch["amount"] != billed_amount:
+                if ch["amount"] != billed_amt:
                     issues["charge_amount_mismatch"] += 1
-                if ch["user_id"] != owner_uid:
+                if ch["user_id"] != uid:
                     issues["charge_user_mismatch"] += 1
-                if str(ch["api_key_id"]) != str(owner_kid):
+                if str(ch["api_key_id"]) != str(kid):
                     issues["charge_key_mismatch"] += 1
-                if str(ch["project_id"]) != str(owner_pid):
+                if str(ch["project_id"]) != str(pid):
                     issues["charge_project_mismatch"] += 1
                 if ch.get("client_request_id") is not None and str(ch["client_request_id"]) != cid:
                     issues["charge_client_id_mismatch"] += 1
-
-                ch_req_id = str(ch["request_id"]) if ch.get("request_id") is not None else None
-                ch_trans_id = (
+                ch_req = str(ch["request_id"]) if ch.get("request_id") is not None else None
+                ch_trans = (
                     str(ch["transport_request_id"])
                     if ch.get("transport_request_id") is not None
                     else None
                 )
-                ch_log_id = (
-                    str(ch["log_request_id"]) if ch.get("log_request_id") is not None else None
-                )
+                ch_log = str(ch["log_request_id"]) if ch.get("log_request_id") is not None else None
                 if proto == "messages":
-                    # Messages uses amsg_* in api_logs while ctx.request_id stays client bench_id.
-                    transport_ok = ch_trans_id == cid
-                    log_link_ok = (
-                        single_mapped_id is not None
-                        and ch_log_id is not None
-                        and ch_log_id == single_mapped_id
-                    )
-                    if not (transport_ok and log_link_ok):
+                    if not (ch_trans == cid and mapped_id is not None and ch_log == mapped_id):
                         issues["charge_request_id_mismatch"] += 1
-                else:
-                    if (
-                        single_mapped_id is None
-                        or ch_req_id != single_mapped_id
-                        or (ch_log_id is not None and ch_log_id != single_mapped_id)
-                    ):
-                        issues["charge_request_id_mismatch"] += 1
+                elif (
+                    mapped_id is None
+                    or ch_req != mapped_id
+                    or (ch_log is not None and ch_log != mapped_id)
+                ):
+                    issues["charge_request_id_mismatch"] += 1
 
                 spend_days, spend_invalid = _parse_spend_charged_days(
-                    row.get("spend_charged_days"), billed_amount
+                    row.get("spend_charged_days"), billed_amt
                 )
                 if spend_invalid:
                     issues["invalid_spend_charged_days"] += 1
-                probe_days: list[tuple[str, int, int]] | None = None
-                if _is_iso_day(ch.get("day")):
-                    probe_days = [(str(ch["day"]), int(ch["amount"]), 1)]
-                if spend_days is not None and probe_days is not None:
-                    spend_by_day = Counter({d: amt for d, amt, _ in spend_days})
-                    probe_by_day = Counter({d: amt for d, amt, _ in probe_days})
-                    if spend_by_day != probe_by_day:
-                        issues["charge_day_mismatch"] += 1
+                probe_days = (
+                    [(str(ch["day"]), int(ch["amount"]), 1)] if _is_iso_day(ch.get("day")) else None
+                )
+                if (
+                    spend_days
+                    and probe_days
+                    and Counter({d: a for d, a, _ in spend_days})
+                    != Counter({d: a for d, a, _ in probe_days})
+                ):
+                    issues["charge_day_mismatch"] += 1
                 resolved_days = spend_days or probe_days
                 if resolved_days is None:
                     issues["missing_charge_day"] += 1
                 else:
                     for bday, day_amt, day_reqs in resolved_days:
-                        bmonth = bday[:7]
                         for bkey in (
-                            ("user", owner_uid, bday),
-                            ("key", str(owner_kid), bday),
-                            ("scope", owner_pid, f"d:{bday}"),
-                            ("scope", owner_pid, f"m:{bmonth}"),
+                            ("user", uid, bday),
+                            ("key", str(kid), bday),
+                            ("scope", pid, f"d:{bday}"),
+                            ("scope", pid, f"m:{bday[:7]}"),
                         ):
-                            expected_bucket_counts[bkey] += day_reqs
-                            expected_bucket_amounts[bkey] += day_amt
+                            exp_counts[bkey] += day_reqs
+                            exp_amounts[bkey] += day_amt
         elif parsed_charges:
             issues["unexpected_charge_for_unbilled_request"] += len(parsed_charges)
 
         per_request[cid] = {
             "request_id": req_id,
             "protocol": proto,
-            "status_code": status_code,
+            "status_code": row.get("status_code"),
             "amount": amount,
-            "prompt_tokens": prompt_tok,
-            "completion_tokens": comp_tok,
-            "estimated": estimated_flag,
-            "surface": surface,
-            "has_content": has_content,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "estimated": bool(row.get("estimated")),
+            "surface": row.get("surface"),
+            "has_content": bool(row.get("has_content")),
             "charges_count": len(parsed_charges),
         }
 
-    # Check for unexpected extra logs, request_id_map entries, writes, or charges.
-    for cid, rows_for_cid in logs_by_client.items():
-        if cid not in consumed_clients:
-            issues["unexpected_extra_log"] += len(rows_for_cid)
-    for cid, mapped_vals in req_id_map.items():
-        if str(cid) not in consumed_clients and mapped_vals:
-            issues["unexpected_request_id_map"] += (
-                len(mapped_vals) if isinstance(mapped_vals, (list, tuple)) else 1
-            )
+    for cid, rows_c in logs_by_client.items():
+        if cid not in seen_clients:
+            issues["unexpected_extra_log"] += len(rows_c)
+    for cid, mv in req_id_map.items():
+        if str(cid) not in seen_clients and mv:
+            issues["unexpected_request_id_map"] += len(mv) if isinstance(mv, (list, tuple)) else 1
     for rid in writes_map:
-        if str(rid) not in consumed_writes:
+        if str(rid) not in seen_writes:
             issues["unexpected_probe_write"] += 1
     for cid, chs in charges_map.items():
-        if str(cid) not in consumed_charges and chs:
+        if str(cid) not in seen_charges and chs:
             issues["unexpected_probe_charge"] += len(chs) if isinstance(chs, (list, tuple)) else 1
 
-    # Strict per-entity 4-scope DB counter comparison (catches 56+0 vs 28+28, missing/extra writes).
-    all_bkeys = (
-        set(counters_before.keys())
-        | set(counters_after.keys())
-        | set(expected_bucket_counts.keys())
-    )
     charged_micro_total = 0
-    for bkey in all_bkeys:
+    for bkey in set(counters_before) | set(counters_after) | set(exp_counts):
         n0, c0 = counters_before.get(bkey, (0, 0))
         n1, c1 = counters_after.get(bkey, (0, 0))
         dn, dc = n1 - n0, c1 - c0
@@ -705,17 +662,15 @@ def audit_protocol_case_records(
             charged_micro_total += dc
         if dn < 0 or dc < 0:
             issues["negative_counter_delta"] += 1
-        exp_dn = expected_bucket_counts.get(bkey, 0)
-        exp_dc = expected_bucket_amounts.get(bkey, 0)
-        if (dn, dc) != (exp_dn, exp_dc):
+        if (dn, dc) != (exp_counts.get(bkey, 0), exp_amounts.get(bkey, 0)):
             issues[f"{bkey[0]}_counter_mismatch"] += 1
 
     return {
-        "accounted": len(issues) == 0,
+        "accounted": not issues,
         "issues": dict(issues),
         "rows": len(log_rows),
         "expected_logs": len(expected_requests),
-        "expected_micro_usd": expected_micro_total,
+        "expected_micro_usd": exp_micro_total,
         "logged_micro_usd": logged_micro_total,
         "charged_micro_usd": charged_micro_total,
         "reservations_after": int(reservations_after),
@@ -723,125 +678,902 @@ def audit_protocol_case_records(
     }
 
 
-async def _run_input_profiles_case(
+_SMOKE_SAMPLE_SCOPE = "smoke_sample_not_overhead_benchmark"
+_SMOKE_SAMPLE_NOTE = (
+    "Single smoke sample per (protocol, input_profile); verifies wire bytes, token estimates, "
+    "tool schemas, and store_full_content logging flags, not a statistical overhead benchmark."
+)
+
+
+def _ms(us: int | None) -> float | None:
+    return round(us / 1000.0, 3) if isinstance(us, int) else None
+
+
+def _transport_ok(raw: Mapping[str, Any]) -> bool:
+    """Normal HTTP 200 responses must complete without a client/chunk transport error."""
+    return raw.get("status") == 200 and raw.get("error") is None
+
+
+def verify_reasoning_result(
+    protocol: str,
+    raw: Mapping[str, Any],
+    val: Mapping[str, Any],
+) -> bool:
+    """Verify reasoning-before-text by SSE event order (immune to same-chunk timestamps)."""
+    first_r_idx = val.get("first_reasoning_event_idx")
+    last_r_idx = val.get("last_reasoning_event_idx")
+    first_t_idx = val.get("first_valid_text_event_idx")
+    first_r_us = val.get("first_reasoning_us")
+    first_t_us = val.get("first_valid_text_us")
+    return (
+        _transport_ok(raw)
+        and bool(val.get("ok"))
+        and isinstance(first_r_idx, int)
+        and isinstance(last_r_idx, int)
+        and isinstance(first_t_idx, int)
+        and first_r_idx <= last_r_idx < first_t_idx
+        and isinstance(first_r_us, int)
+        and isinstance(first_t_us, int)
+        and first_r_us <= first_t_us
+        and (protocol == "chat" or val.get("block_order") == ["thinking", "text"])
+    )
+
+
+def verify_truncation_result(
+    protocol: str,
+    raw: Mapping[str, Any],
+    val: Mapping[str, Any],
+    mock_event: Mapping[str, Any] | None,
     *,
-    session: aiohttp.ClientSession,
-    gw_url: str,
-    mock_url: str,
-    db: asyncpg.Connection,
-    keys: list[str],
-    owners: list[tuple[str, int, str]],
-    run_tag: str,
-    store_full_content: bool,
+    expected_prefix_frames: int = 3,
+    total_frames: int = 10,
+    require_error_event: bool = True,
+) -> bool:
+    """Verify upstream truncation fails with exact prefix [0..k-1] and expected issues only."""
+    if not _transport_ok(raw) or val.get("ok") is not False:
+        return False
+    saw_stop = bool(val.get("saw_done") if protocol == "chat" else val.get("saw_message_stop"))
+    stop_reason = val.get("finish_reason") if protocol == "chat" else val.get("stop_reason")
+    if (
+        val.get("frames_seen") != list(range(expected_prefix_frames))
+        or val.get("logical_content_frames") != expected_prefix_frames
+        or val.get("duplicate_frames") != 0
+        or val.get("out_of_order_frames") != 0
+        or saw_stop
+        or val.get("saw_usage") is not False
+        or stop_reason is not None
+    ):
+        return False
+    if not isinstance(mock_event, Mapping) or (
+        mock_event.get("outcome") != "truncated"
+        or mock_event.get("frames_sent") != expected_prefix_frames
+    ):
+        return False
+
+    issues = list(val.get("issues") or [])
+    err_issues = [
+        x for x in issues if x.startswith("stream_error_event:") and x.split(":", 1)[1].isdigit()
+    ]
+    other_issues = [x for x in issues if x not in err_issues]
+    if require_error_event:
+        if len(err_issues) != 1:
+            return False
+    elif len(err_issues) > 1:
+        return False
+    wire_events = int(val.get("wire_sse_events", 0))
+    for ei in err_issues:
+        err_idx = int(ei.split(":", 1)[1])
+        if wire_events < 2 or err_idx != wire_events - 1:
+            return False
+
+    frame_issue = (
+        f"frame_count_mismatch:seen={expected_prefix_frames},"
+        f"next={expected_prefix_frames},expected={total_frames}"
+    )
+    if protocol == "chat":
+        expected_other = [
+            "missing_done_marker",
+            frame_issue,
+            "stop_reason_mismatch:expected=stop,got=None",
+            "missing_usage",
+        ]
+    else:
+        # Real OpenAIToAnthropicStreamTranslator.abort() closes open visible blocks
+        # via content_block_stop without emitting message_delta or message_stop.
+        if val.get("block_order") != ["text"]:
+            return False
+        expected_other = [
+            "missing_message_delta",
+            "missing_message_stop",
+            frame_issue,
+            "stop_reason_mismatch:expected=end_turn,got=None",
+            "missing_usage",
+        ]
+    return Counter(other_issues) == Counter(expected_other)
+
+
+def verify_trailing_fulltext_result(
+    protocol: str,
+    raw: Mapping[str, Any],
+    val: Mapping[str, Any],
+    *,
+    expected_frames: int = 4,
+) -> bool:
+    """Verify trailing full-text repetition matches exact two-round Mock output with stop+usage."""
+    if not _transport_ok(raw) or val.get("ok") is not False:
+        return False
+    saw_stop = bool(val.get("saw_done") if protocol == "chat" else val.get("saw_message_stop"))
+    stop_reason = val.get("finish_reason") if protocol == "chat" else val.get("stop_reason")
+    expected_stop = "stop" if protocol == "chat" else "end_turn"
+    expected_issues = ["duplicate_frames:1"]
+    if expected_frames > 1:
+        expected_issues.append(f"out_of_order_frames:{expected_frames - 1}")
+    return (
+        val.get("frames_seen") == list(range(expected_frames)) * 2
+        and val.get("logical_content_frames") == expected_frames
+        and val.get("raw_markers_seen") == expected_frames * 2
+        and saw_stop
+        and val.get("saw_usage") is True
+        and stop_reason == expected_stop
+        and Counter(val.get("issues") or []) == Counter(expected_issues)
+    )
+
+
+def _req_spec(
+    bench_id: str,
+    account_idx: int,
+    protocol: str,
+    *,
+    prompt_tokens: int | None = 16,
+    completion_tokens: int | None = None,
+    amount: int | None = None,
+    status_code: int = 200,
+    estimated: bool | None = None,
+    expect_billed: bool = True,
 ) -> dict[str, Any]:
-    """Run all 3 representative input profiles across both protocols with full per-request audit."""
-    profile_entries: list[dict[str, Any]] = []
+    if amount is None and prompt_tokens is not None and completion_tokens is not None:
+        amount = prompt_tokens + completion_tokens
+    spec: dict[str, Any] = {
+        "bench_id": bench_id,
+        "account_idx": account_idx,
+        "protocol": protocol,
+        "status_code": status_code,
+        "expected_prompt_tokens": prompt_tokens,
+        "expected_completion_tokens": completion_tokens,
+        "expected_amount": amount,
+        "expect_billed": expect_billed,
+    }
+    if estimated is not None:
+        spec["expected_estimated"] = estimated
+    return spec
+
+
+class _CaseHarness:
+    """Shared per-case reset, dispatch, idle-wait, and DB/probe/mock audit helper."""
+
+    def __init__(
+        self,
+        *,
+        session: aiohttp.ClientSession,
+        gw_url: str,
+        mock_url: str,
+        db: asyncpg.Connection,
+        keys: list[str],
+        owners: list[tuple[str, int, str]],
+        run_tag: str,
+        store_full_content: bool,
+    ) -> None:
+        self.session = session
+        self.gw_url = gw_url
+        self.mock_url = mock_url
+        self.db = db
+        self.keys = keys
+        self.owners = owners
+        self.run_tag = run_tag
+        self.store_full_content = store_full_content
+
+    def prefix(self, label: str) -> str:
+        return f"p5-{label}-{self.run_tag}-"
+
+    async def reset(self) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
+        return await _reset_case(self.session, self.gw_url, self.mock_url, self.db)
+
+    async def send_stream(
+        self,
+        protocol: str,
+        acc_idx: int,
+        bench_id: str,
+        *,
+        input_profile: str = "short_en_1k",
+        frames: int = 4,
+        interval_ms: float = 5.0,
+        ttft_ms: float = 5.0,
+        include_tools: bool = False,
+        extra_tags: Sequence[str] = (),
+        slow_read_ms: float = 0.0,
+        disconnect_after_frames: int | None = None,
+    ) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+        body, hdrs, meta = build_protocol_request(
+            protocol=protocol,
+            model=harness.BENCH_MODEL_ID,
+            input_profile=input_profile,
+            bench_id=bench_id,
+            stream=True,
+            frames=frames,
+            interval_ms=interval_ms,
+            ttft_ms=ttft_ms,
+            include_tools=include_tools,
+            extra_tags=extra_tags,
+        )
+        raw = await _send_stream_request(
+            self.session,
+            gw_url=self.gw_url,
+            protocol=protocol,
+            api_key=self.keys[acc_idx],
+            body=body,
+            headers=hdrs,
+            slow_read_ms=slow_read_ms,
+            disconnect_after_frames=disconnect_after_frames,
+        )
+        return body, meta, raw
+
+    async def send_json(
+        self,
+        protocol: str,
+        acc_idx: int,
+        bench_id: str,
+        *,
+        ttft_ms: float = 10.0,
+    ) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+        body, hdrs, meta = build_protocol_request(
+            protocol=protocol,
+            model=harness.BENCH_MODEL_ID,
+            input_profile="short_en_1k",
+            bench_id=bench_id,
+            stream=False,
+            frames=0,
+            ttft_ms=ttft_ms,
+        )
+        raw = await _send_json_request(
+            self.session,
+            gw_url=self.gw_url,
+            protocol=protocol,
+            api_key=self.keys[acc_idx],
+            body=body,
+            headers=hdrs,
+        )
+        return body, meta, raw
+
+    async def fetch_evidence(
+        self,
+        last_log_id: int,
+        *,
+        fetch_mock: bool = False,
+        wait_idle: bool = True,
+    ) -> dict[str, Any]:
+        """Collect post-case idle status, counters, DB logs, probe samples, mock events, and reservations."""
+        idle_ok = True
+        if wait_idle:
+            idle_ok, _ = await _wait_gateway_idle(self.session, self.gw_url, self.mock_url)
+        return {
+            "idle_ok": idle_ok,
+            "counters_after": await snapshot_counters(self.db, bucketed=True),
+            "log_rows": await _fetch_logs_since(self.db, last_log_id),
+            "probe": await _fetch_probe_samples(self.session, self.gw_url),
+            "mock_evs": (
+                {e["bench_id"]: e for e in await _fetch_mock_events(self.session, self.mock_url)}
+                if fetch_mock
+                else {}
+            ),
+            "reservations_after": int(
+                await self.db.fetchval("SELECT count(*) FROM spend_reservations")
+            ),
+        }
+
+    async def collect_audit(
+        self,
+        before: Mapping[tuple[str, ...], tuple[int, int]],
+        last_log_id: int,
+        expected_reqs: Sequence[Mapping[str, Any]],
+        *,
+        fetch_mock: bool = False,
+    ) -> tuple[bool, dict[str, Any], dict[str, dict[str, Any]], dict[str, Any], int]:
+        ev = await self.fetch_evidence(last_log_id, fetch_mock=fetch_mock, wait_idle=True)
+        audit = audit_protocol_case_records(
+            expected_requests=expected_reqs,
+            log_rows=ev["log_rows"],
+            probe_samples=ev["probe"],
+            owners=self.owners,
+            counters_before=before,
+            counters_after=ev["counters_after"],
+            store_full_content=self.store_full_content,
+            reservations_after=ev["reservations_after"],
+        )
+        return ev["idle_ok"], audit, ev["mock_evs"], ev["probe"], ev["reservations_after"]
+
+
+async def _case_input_profiles(h: _CaseHarness) -> dict[str, Any]:
+    """Run all 3 representative input profiles across both protocols (1 smoke sample per cell)."""
+    entries: list[dict[str, Any]] = []
     expected_reqs: list[dict[str, Any]] = []
-    expected_tools_by_rid: dict[str, list[dict[str, Any]]] = {}
-    c_pfx = f"p5-prof-{run_tag}-"
-    before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
+    expected_tools: dict[str, list[dict[str, Any]]] = {}
+    pfx = h.prefix("prof")
+    before, last_log_id = await h.reset()
     acc_i = 0
     for proto in SUPPORTED_PROTOCOLS:
         for prof in ("short_en_1k", "zh_multi_turn_100k", "long_tools_300k"):
-            rid = f"{c_pfx}{proto}-{prof}"
-            acc_idx = acc_i % len(keys)
+            rid = f"{pfx}{proto}-{prof}"
+            acc_idx = acc_i % len(h.keys)
             acc_i += 1
-            b_p, h_p, p_meta = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile=prof,
-                bench_id=rid,
-                stream=True,
-                frames=4,
-                interval_ms=5.0,
-                ttft_ms=10.0,
+            body, meta, raw = await h.send_stream(
+                proto, acc_idx, rid, input_profile=prof, frames=4, interval_ms=5.0, ttft_ms=10.0
             )
-            expected_tools_by_rid[rid] = expected_mock_tool_summaries(b_p, proto)
-            raw_p = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[acc_idx],
-                body=b_p,
-                headers=h_p,
+            expected_tools[rid] = expected_mock_tool_summaries(body, proto)
+            val = validate_sse_stream(
+                proto, raw["chunks"], expected_frames=4, expected_completion_tokens=4
             )
-            val_p = (
-                validate_chat_sse_stream(
-                    raw_p["chunks"], expected_frames=4, expected_completion_tokens=4
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    raw_p["chunks"], expected_frames=4, expected_output_tokens=4
-                )
-            )
-            expected_reqs.append(
-                {
-                    "bench_id": rid,
-                    "account_idx": acc_idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 4,
-                    "expected_amount": 20,
-                }
-            )
-            profile_entries.append(
+            entry_issues = list(val["issues"])
+            if raw["error"] is not None:
+                entry_issues.append(f"transport_error:{raw['error']}")
+            expected_reqs.append(_req_spec(rid, acc_idx, proto, completion_tokens=4))
+            entries.append(
                 {
                     "bench_id": rid,
                     "protocol": proto,
                     "input_profile": prof,
-                    "status": raw_p["status"],
+                    "sample_count": 1,
+                    "status": raw["status"],
                     "ok": (
-                        raw_p["status"] == 200
-                        and val_p["ok"]
-                        and raw_p["sent_bytes"] == p_meta.serialized_request_bytes
+                        _transport_ok(raw)
+                        and val["ok"]
+                        and raw["sent_bytes"] == meta.serialized_request_bytes
                     ),
-                    "issues": val_p["issues"],
-                    "sent_request_bytes": raw_p["sent_bytes"],
-                    "latency_ms": raw_p["elapsed_ms"],
-                    "first_valid_text_ms": (
-                        round(val_p["first_valid_text_us"] / 1000.0, 3)
-                        if isinstance(val_p["first_valid_text_us"], int)
-                        else None
-                    ),
-                    "wire_sse_events": val_p["wire_sse_events"],
-                    "wire_bytes": val_p["wire_bytes"],
-                    "store_full_content": store_full_content,
-                    **p_meta.to_dict(),
+                    "issues": entry_issues,
+                    "sent_request_bytes": raw["sent_bytes"],
+                    "latency_ms": raw["elapsed_ms"],
+                    "first_valid_text_ms": _ms(val["first_valid_text_us"]),
+                    "wire_sse_events": val["wire_sse_events"],
+                    "wire_bytes": val["wire_bytes"],
+                    "store_full_content": h.store_full_content,
+                    **meta.to_dict(),
                 }
             )
-    idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-    after = await snapshot_counters(db, bucketed=True)
-    log_rows = await _fetch_logs_since(db, last_log_id)
-    probe = await _fetch_probe_samples(session, gw_url)
-    mock_evs_prof = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-    res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
+    idle_ok, audit, mock_evs, _, _ = await h.collect_audit(
+        before, last_log_id, expected_reqs, fetch_mock=True
+    )
+    for item in entries:
+        pr = audit["per_request"].get(item["bench_id"]) or {}
+        tc = verify_mock_received_tools(
+            mock_evs.get(item["bench_id"]), expected_tools[item["bench_id"]]
+        )
+        item.update(
+            {
+                "mock_tools_count": tc["observed_count"],
+                "mock_tools_verified": tc["ok"],
+                "mock_tools_reason": tc["reason"],
+                "ok": bool(item["ok"]) and tc["ok"],
+                "logged_micro_usd": pr.get("amount"),
+                "logged_has_content": pr.get("has_content"),
+                "reconciled": audit["accounted"],
+            }
+        )
+    return {
+        "passed": idle_ok and audit["accounted"] and all(e["ok"] for e in entries),
+        "scope": _SMOKE_SAMPLE_SCOPE,
+        "sample_count_per_cell": 1,
+        "note": _SMOKE_SAMPLE_NOTE,
+        "reconciliation": audit,
+        "entries": entries,
+        "context_overhead_summary": summarize_context_overhead(entries),
+    }
+
+
+async def _case_protocol_parity(h: _CaseHarness) -> dict[str, Any]:
+    """Verify Chat vs Messages stream + JSON parity, real translation path, and role-delay exclusion."""
+    pfx = h.prefix("par")
+    before, last_log_id = await h.reset()
+    c_sid, m_sid = f"{pfx}sc", f"{pfx}sm"
+    c_jid, m_jid = f"{pfx}jc", f"{pfx}jm"
+    c_rid, m_rid = f"{pfx}rc", f"{pfx}rm"
+
+    _, c_meta, c_raw = await h.send_stream(
+        "chat", 0, c_sid, frames=12, interval_ms=8.0, ttft_ms=15.0
+    )
+    _, m_meta, m_raw = await h.send_stream(
+        "messages", 1, m_sid, frames=12, interval_ms=8.0, ttft_ms=15.0
+    )
+    _, _, c_jraw = await h.send_json("chat", 2, c_jid)
+    _, _, m_jraw = await h.send_json("messages", 3, m_jid)
+    _, _, c_rraw = await h.send_stream(
+        "chat", 4, c_rid, frames=4, extra_tags=("[role_delay_ms:120]",)
+    )
+    _, _, m_rraw = await h.send_stream(
+        "messages", 5, m_rid, frames=4, extra_tags=("[role_delay_ms:120]",)
+    )
+
+    idle_ok, audit, mock_evs, _, res_after = await h.collect_audit(
+        before,
+        last_log_id,
+        [
+            _req_spec(c_sid, 0, "chat", completion_tokens=12),
+            _req_spec(m_sid, 1, "messages", completion_tokens=12),
+            _req_spec(c_jid, 2, "chat", completion_tokens=1),
+            _req_spec(m_jid, 3, "messages", completion_tokens=1),
+            _req_spec(c_rid, 4, "chat", completion_tokens=4),
+            _req_spec(m_rid, 5, "messages", completion_tokens=4),
+        ],
+        fetch_mock=True,
+    )
+
+    def _parity_pair(
+        chat_res: dict[str, Any],
+        msg_res: dict[str, Any],
+        c_id: str,
+        m_id: str,
+    ) -> dict[str, Any]:
+        trans_ok = (audit["per_request"].get(m_id) or {}).get("surface") == expected_log_surface(
+            "messages"
+        ) and (mock_evs.get(m_id) or {}).get("request_path") == "/v1/chat/completions"
+        return compare_protocol_parity(
+            chat_result=chat_res,
+            messages_result=msg_res,
+            chat_cost_micro_usd=(audit["per_request"].get(c_id) or {}).get("amount"),
+            messages_cost_micro_usd=(audit["per_request"].get(m_id) or {}).get("amount"),
+            messages_translation_verified=trans_ok,
+        )
+
+    stream_parity = _parity_pair(
+        validate_sse_stream(
+            "chat", c_raw["chunks"], expected_frames=12, expected_completion_tokens=12
+        ),
+        validate_sse_stream(
+            "messages", m_raw["chunks"], expected_frames=12, expected_completion_tokens=12
+        ),
+        c_sid,
+        m_sid,
+    )
+    json_parity = _parity_pair(
+        validate_json_response("chat", c_jraw["payload"] or {}),
+        validate_json_response("messages", m_jraw["payload"] or {}),
+        c_jid,
+        m_jid,
+    )
+    role_checks = {}
+    for proto, raw_r in (("chat", c_rraw), ("messages", m_rraw)):
+        vr = validate_sse_stream(
+            proto, raw_r["chunks"], expected_frames=4, expected_completion_tokens=4
+        )
+        first_ms = _ms(vr["first_valid_text_us"])
+        role_checks[proto] = {
+            "role_delay_ok": _transport_ok(raw_r)
+            and vr["ok"]
+            and first_ms is not None
+            and first_ms >= 100.0,
+            "first_valid_text_ms": first_ms,
+        }
+
+    return {
+        "passed": (
+            idle_ok
+            and audit["accounted"]
+            and all(_transport_ok(r) for r in (c_raw, m_raw, c_jraw, m_jraw))
+            and c_raw["sent_bytes"] == c_meta.serialized_request_bytes
+            and m_raw["sent_bytes"] == m_meta.serialized_request_bytes
+            and stream_parity["parity_pass"]
+            and json_parity["parity_pass"]
+            and all(v["role_delay_ok"] for v in role_checks.values())
+        ),
+        "stream_parity": stream_parity,
+        "json_parity": json_parity,
+        "role_exclusion": role_checks,
+        "reconciliation": audit,
+        "reservations_after": res_after,
+    }
+
+
+async def _case_tools_and_reasoning(h: _CaseHarness) -> dict[str, Any]:
+    """Verify real-gateway tool schemas, complete/truncated tool args, reasoning blocks, and split frames."""
+    per_proto: dict[str, Any] = {}
+    expected: list[dict[str, Any]] = []
+    expected_tools: dict[str, list[dict[str, Any]]] = {}
+    pfx = h.prefix("tr")
+    before, last_log_id = await h.reset()
+    for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
+        stop_r = "tool_calls" if proto == "chat" else "tool_use"
+        rid_ok, rid_bad, rid_reas, rid_sp = (
+            f"{pfx}tok-{proto}",
+            f"{pfx}tbad-{proto}",
+            f"{pfx}reas-{proto}",
+            f"{pfx}sp-{proto}",
+        )
+        b_ok, _, r_ok = await h.send_stream(
+            proto,
+            idx,
+            rid_ok,
+            frames=3,
+            ttft_ms=10.0,
+            include_tools=True,
+            extra_tags=("[mode:tool_call]",),
+        )
+        b_bad, _, r_bad = await h.send_stream(
+            proto,
+            idx + 2,
+            rid_bad,
+            frames=2,
+            include_tools=True,
+            extra_tags=("[mode:tool_call_truncated]",),
+        )
+        _, _, r_reas = await h.send_stream(
+            proto,
+            idx + 4,
+            rid_reas,
+            frames=4,
+            interval_ms=8.0,
+            ttft_ms=10.0,
+            extra_tags=("[mode:reasoning][reasoning_frames:3]",),
+        )
+        _, _, r_sp = await h.send_stream(
+            proto, idx + 6, rid_sp, frames=6, extra_tags=("[split_frames:1]",)
+        )
+        expected_tools[rid_ok] = expected_mock_tool_summaries(b_ok, proto)
+        expected_tools[rid_bad] = expected_mock_tool_summaries(b_bad, proto)
+        expected.extend(
+            [
+                _req_spec(rid_ok, idx, proto, completion_tokens=3),
+                _req_spec(rid_bad, idx + 2, proto, completion_tokens=2),
+                _req_spec(rid_reas, idx + 4, proto, completion_tokens=7),
+                _req_spec(rid_sp, idx + 6, proto, completion_tokens=6),
+            ]
+        )
+        v_ok = validate_sse_stream(
+            proto,
+            r_ok["chunks"],
+            expected_frames=0,
+            expected_completion_tokens=3,
+            expected_stop_reason=stop_r,
+            expect_tool_calls=True,
+            expected_tool_count=1,
+            expected_tool_name="bench_lookup",
+        )
+        v_bad = validate_sse_stream(
+            proto,
+            r_bad["chunks"],
+            expected_frames=0,
+            expected_completion_tokens=2,
+            expected_stop_reason=stop_r,
+            expect_tool_calls=True,
+            expected_tool_count=1,
+            expected_tool_name="bench_lookup",
+        )
+        v_reas = validate_sse_stream(
+            proto,
+            r_reas["chunks"],
+            expected_frames=4,
+            expected_completion_tokens=7,
+            expected_reasoning_frames=3,
+        )
+        v_sp = validate_sse_stream(
+            proto, r_sp["chunks"], expected_frames=6, expected_completion_tokens=6
+        )
+
+        ok_tcs, bad_tcs = v_ok.get("tool_calls") or [], v_bad.get("tool_calls") or []
+        bad_raw = str(bad_tcs[0].get("raw_arguments") or "") if len(bad_tcs) == 1 else ""
+        per_proto[proto] = {
+            "ok_bench_id": rid_ok,
+            "bad_bench_id": rid_bad,
+            "tool_complete_ok": (
+                _transport_ok(r_ok)
+                and v_ok["ok"]
+                and len(ok_tcs) == 1
+                and bool(ok_tcs[0].get("id"))
+                and v_ok["first_tool_delta_us"] is not None
+                and v_ok["first_valid_text_us"] is None
+                and v_ok["full_text"] == ""
+                and ok_tcs[0].get("parsed_arguments") == {"path": "/tmp/bench.txt", "lines": 42}
+            ),
+            "tool_truncated_caught": (
+                _transport_ok(r_bad)
+                and len(bad_tcs) == 1
+                and bool(bad_tcs[0].get("id"))
+                and bad_raw.startswith('{"path":"/tmp/bench.txt"')
+                and bad_tcs[0].get("arguments_complete") is False
+                and v_bad["full_text"] == ""
+                and (not v_bad["ok"])
+                and v_bad["issues"] == ["incomplete_tool_arguments:index=0"]
+            ),
+            "reasoning_ok": verify_reasoning_result(proto, r_reas, v_reas),
+            "split_merge_ok": _transport_ok(r_sp)
+            and v_sp["ok"]
+            and v_sp["logical_content_frames"] == 6,
+            "first_tool_delta_ms": _ms(v_ok["first_tool_delta_us"]),
+            "first_reasoning_ms": _ms(v_reas["first_reasoning_us"]),
+            "first_valid_text_ms": _ms(v_reas["first_valid_text_us"]),
+            "block_order": v_reas.get("block_order"),
+        }
+
+    idle_ok, audit, mock_evs, _, _ = await h.collect_audit(
+        before, last_log_id, expected, fetch_mock=True
+    )
+    for rec in per_proto.values():
+        ok_tc = verify_mock_received_tools(
+            mock_evs.get(rec["ok_bench_id"]), expected_tools[rec["ok_bench_id"]]
+        )
+        bad_tc = verify_mock_received_tools(
+            mock_evs.get(rec["bad_bench_id"]), expected_tools[rec["bad_bench_id"]]
+        )
+        rec["mock_tools_verified"] = ok_tc["ok"] and bad_tc["ok"]
+        rec["tool_complete_ok"] = bool(rec["tool_complete_ok"]) and ok_tc["ok"]
+        rec["tool_truncated_caught"] = bool(rec["tool_truncated_caught"]) and bad_tc["ok"]
+
+    return {
+        "passed": (
+            idle_ok
+            and audit["accounted"]
+            and all(
+                r["tool_complete_ok"]
+                and r["tool_truncated_caught"]
+                and r["reasoning_ok"]
+                and r["split_merge_ok"]
+                for r in per_proto.values()
+            )
+        ),
+        "reconciliation": audit,
+        "per_protocol": per_proto,
+    }
+
+
+async def _case_truncation_and_fulltext(h: _CaseHarness) -> dict[str, Any]:
+    # Upstream truncation -> client 200 / exact prefix [0,1,2] / mock truncated / gateway 500(chat)|502(messages) zero billing
+    trunc_res: dict[str, Any] = {}
+    trunc_raws: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    trunc_exp: list[dict[str, Any]] = []
+    before_tr, last_tr = await h.reset()
+    for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
+        rid = f"{h.prefix('trunc')}{proto}"
+        _, _, raw = await h.send_stream(
+            proto, idx, rid, frames=10, extra_tags=("[fault:truncate_after:3]",)
+        )
+        val = validate_sse_stream(
+            proto, raw["chunks"], expected_frames=10, expected_completion_tokens=10
+        )
+        trunc_raws[proto] = (raw, val)
+        trunc_exp.append(
+            _req_spec(
+                rid,
+                idx,
+                proto,
+                prompt_tokens=0,
+                completion_tokens=0,
+                amount=0,
+                status_code=500 if proto == "chat" else 502,
+                expect_billed=False,
+            )
+        )
+        trunc_res[proto] = {
+            "bench_id": rid,
+            "status": raw["status"],
+            "logical_content_frames": val["logical_content_frames"],
+            "saw_terminal_stop": bool(
+                val.get("saw_done") if proto == "chat" else val.get("saw_message_stop")
+            ),
+            "ok_validator": val["ok"],
+            "issues": val["issues"],
+        }
+    idle_tr, trunc_audit, mock_tr, _, res_tr = await h.collect_audit(
+        before_tr, last_tr, trunc_exp, fetch_mock=True
+    )
+    for proto, rec in trunc_res.items():
+        raw_t, val_t = trunc_raws[proto]
+        mev = mock_tr.get(rec["bench_id"]) or {}
+        rec["mock_outcome"], rec["mock_frames_sent"] = mev.get("outcome"), mev.get("frames_sent")
+        rec["truncation_caught"] = verify_truncation_result(
+            proto,
+            raw_t,
+            val_t,
+            mev,
+            expected_prefix_frames=3,
+            total_frames=10,
+            require_error_event=True,
+        )
+
+    # Trailing full-text repetition -> exact two rounds [0,1,2,3,0,1,2,3] with stop+usage, no double-count
+    dup_res: dict[str, Any] = {}
+    dup_exp: list[dict[str, Any]] = []
+    before_dup, last_dup = await h.reset()
+    for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
+        rid = f"{h.prefix('dup')}{proto}"
+        _, _, raw = await h.send_stream(
+            proto, idx + 2, rid, frames=4, extra_tags=("[fault:trailing_fulltext]",)
+        )
+        val = validate_sse_stream(
+            proto, raw["chunks"], expected_frames=4, expected_completion_tokens=4
+        )
+        dup_exp.append(_req_spec(rid, idx + 2, proto, completion_tokens=4))
+        dup_res[proto] = {
+            "bench_id": rid,
+            "status": raw["status"],
+            "logical_content_frames": val["logical_content_frames"],
+            "raw_markers_seen": val["raw_markers_seen"],
+            "trailing_fulltext_caught": verify_trailing_fulltext_result(
+                proto, raw, val, expected_frames=4
+            ),
+            "trailing_fulltext_issues": val["issues"],
+        }
+    idle_dup, dup_audit, _, _, res_dup = await h.collect_audit(before_dup, last_dup, dup_exp)
+    return {
+        "passed": (
+            idle_tr
+            and idle_dup
+            and trunc_audit["accounted"]
+            and dup_audit["accounted"]
+            and all(r["truncation_caught"] for r in trunc_res.values())
+            and all(r["trailing_fulltext_caught"] for r in dup_res.values())
+        ),
+        "reservations_after": max(res_tr, res_dup),
+        "truncation_reconciliation": trunc_audit,
+        "trailing_fulltext_reconciliation": dup_audit,
+        "per_protocol": {
+            p: {"truncation": trunc_res[p], "trailing_fulltext": dup_res[p]}
+            for p in SUPPORTED_PROTOCOLS
+        },
+    }
+
+
+async def _case_disconnect(h: _CaseHarness) -> dict[str, Any]:
+    per_proto: dict[str, Any] = {}
+    sent_bodies: dict[str, dict[str, Any]] = {}
+    reacq_exp: list[dict[str, Any]] = []
+    pfx = h.prefix("disc")
+    before, last_log_id = await h.reset()
+    for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
+        rid = f"{pfx}{proto}"
+        body_d, _, r_d = await h.send_stream(
+            proto, idx, rid, frames=100, interval_ms=25.0, ttft_ms=10.0, disconnect_after_frames=3
+        )
+        sent_bodies[proto] = body_d
+        idle_d, st_d = await _wait_gateway_idle(h.session, h.gw_url, h.mock_url)
+        rid_re = f"{pfx}reacq-{proto}"
+        _, _, r_re = await h.send_stream(proto, idx, rid_re, frames=2)
+        v_re = validate_sse_stream(
+            proto, r_re["chunks"], expected_frames=2, expected_completion_tokens=2
+        )
+        idle_re, _ = await _wait_gateway_idle(h.session, h.gw_url, h.mock_url)
+        reacq_exp.append(_req_spec(rid_re, idx, proto, completion_tokens=2, estimated=False))
+        per_proto[proto] = {
+            "bench_id": rid,
+            "account_idx": idx,
+            "cancelled_early": r_d["cancelled_early"] and _transport_ok(r_d),
+            "frames_received_before_cancel": r_d["frames_received_before_cancel"],
+            "prefix_errors": r_d["prefix_errors"],
+            "upstream_released": idle_d and st_d["mock"].get("active_streams") == 0,
+            "reacquire_ok": idle_re and _transport_ok(r_re) and v_re["ok"],
+        }
+
+    ev = await h.fetch_evidence(last_log_id, fetch_mock=True, wait_idle=False)
+    after, log_rows, probe = ev["counters_after"], ev["log_rows"], ev["probe"]
+    mock_evs, res_after = ev["mock_evs"], ev["reservations_after"]
+    cancelled_map = probe.get("cancelled") if isinstance(probe.get("cancelled"), Mapping) else {}
+
+    disc_exp: list[dict[str, Any]] = []
+    for proto, dr in per_proto.items():
+        mev = mock_evs.get(dr["bench_id"])
+        est = verify_disconnect_estimation(
+            protocol=proto,
+            sent_body=sent_bodies[proto],
+            frames_total=100,
+            client_frames_received=int(dr["frames_received_before_cancel"]),
+            mock_event=mev,
+            probe_cancelled=cancelled_map.get(dr["bench_id"]),
+            min_frames_before_cancel=3,
+            prefix_errors=dr["prefix_errors"],
+        )
+        dr.update(
+            {
+                "estimation": est,
+                "mock_outcome": mev.get("outcome") if isinstance(mev, Mapping) else None,
+                "mock_frames_sent": mev.get("frames_sent") if isinstance(mev, Mapping) else None,
+            }
+        )
+        disc_exp.append(
+            _req_spec(
+                dr["bench_id"],
+                dr["account_idx"],
+                proto,
+                prompt_tokens=est["expected_prompt_tokens"],
+                completion_tokens=est["expected_completion_tokens"],
+                amount=est["expected_amount"],
+                status_code=499,
+                estimated=True,
+            )
+        )
+    disc_exp.extend(reacq_exp)
     audit = audit_protocol_case_records(
-        expected_requests=expected_reqs,
+        expected_requests=disc_exp,
         log_rows=log_rows,
         probe_samples=probe,
-        owners=owners,
+        owners=h.owners,
         counters_before=before,
         counters_after=after,
-        store_full_content=store_full_content,
+        store_full_content=h.store_full_content,
         reservations_after=res_after,
     )
-    for item in profile_entries:
-        pr = audit["per_request"].get(item["bench_id"]) or {}
-        mev = mock_evs_prof.get(item["bench_id"])
-        tools_check = verify_mock_received_tools(mev, expected_tools_by_rid[item["bench_id"]])
-        item["mock_tools_count"] = tools_check["observed_count"]
-        item["mock_tools_verified"] = tools_check["ok"]
-        item["mock_tools_reason"] = tools_check["reason"]
-        item["ok"] = bool(item["ok"]) and tools_check["ok"]
-        item["logged_micro_usd"] = pr.get("amount")
-        item["logged_has_content"] = pr.get("has_content")
-        item["reconciled"] = audit["accounted"]
+    for dr in per_proto.values():
+        pr = audit["per_request"].get(dr["bench_id"]) or {}
+        dr.update(
+            {
+                "logged_status": pr.get("status_code"),
+                "logged_micro_usd": pr.get("amount"),
+                "logged_estimated": pr.get("estimated"),
+            }
+        )
     return {
-        "passed": idle_ok and audit["accounted"] and all(e["ok"] for e in profile_entries),
+        "passed": (
+            audit["accounted"]
+            and all(
+                r["cancelled_early"]
+                and not r["prefix_errors"]
+                and r["frames_received_before_cancel"] >= 3
+                and r["upstream_released"]
+                and r["estimation"]["ok"]
+                and r["logged_status"] == 499
+                and r["logged_estimated"] is True
+                and r["mock_outcome"] == "cancelled"
+                and r["reacquire_ok"]
+                for r in per_proto.values()
+            )
+        ),
         "reconciliation": audit,
-        "entries": profile_entries,
-        "context_overhead_summary": summarize_context_overhead(profile_entries),
+        "reservations_after": res_after,
+        "per_protocol": per_proto,
+    }
+
+
+async def _case_slow_reader_and_burst(h: _CaseHarness) -> dict[str, Any]:
+    """Verify slow-reader backpressure and concurrent mixed-protocol burst arrival in one pass."""
+    pfx = h.prefix("sb")
+    before, last_log_id = await h.reset()
+    meta: list[tuple[str, str, int, int]] = []
+    expected: list[dict[str, Any]] = []
+    tasks = []
+    # 2 slow-reader streams (chat + messages) + 8 concurrent burst streams (4 chat + 4 messages)
+    for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
+        rid = f"{pfx}slow-{proto}"
+        meta.append((rid, proto, idx, 8))
+        expected.append(_req_spec(rid, idx, proto, completion_tokens=8))
+        tasks.append(
+            asyncio.create_task(h.send_stream(proto, idx, rid, frames=8, slow_read_ms=15.0))
+        )
+    for idx in range(8):
+        proto = "chat" if idx % 2 == 0 else "messages"
+        acc_idx = (idx + 2) % len(h.keys)
+        rid = f"{pfx}burst-{idx:02d}-{proto}"
+        meta.append((rid, proto, acc_idx, 6))
+        expected.append(_req_spec(rid, acc_idx, proto, completion_tokens=6))
+        tasks.append(
+            asyncio.create_task(
+                h.send_stream(proto, acc_idx, rid, frames=6, interval_ms=5.0, ttft_ms=10.0)
+            )
+        )
+    raws = [res[2] for res in await asyncio.gather(*tasks)]
+    idle_ok, audit, _, _, res_after = await h.collect_audit(before, last_log_id, expected)
+    ok_count = msg_surface_ok = 0
+    for (rid, proto, _, n_frames), raw in zip(meta, raws, strict=True):
+        val = validate_sse_stream(
+            proto, raw["chunks"], expected_frames=n_frames, expected_completion_tokens=n_frames
+        )
+        if _transport_ok(raw) and val["ok"]:
+            ok_count += 1
+        if proto == "messages" and (audit["per_request"].get(rid) or {}).get(
+            "surface"
+        ) == expected_log_surface("messages"):
+            msg_surface_ok += 1
+    return {
+        "passed": idle_ok and audit["accounted"] and ok_count == len(meta) and msg_surface_ok == 5,
+        "reconciliation": audit,
+        "completed_ok": ok_count,
+        "expected": len(meta),
+        "messages_surface_verified": msg_surface_ok,
+        "reservations_after": res_after,
     }
 
 
@@ -854,1182 +1586,29 @@ async def _run_cases_against_gateway(
     store_full_content: bool = False,
     input_profiles_only: bool = False,
 ) -> dict[str, Any]:
-    """Execute the full PR 5 protocol, input-profile, tool, reasoning, and anomaly suite."""
-    cases: dict[str, Any] = {}
-    run_tag = secrets.token_hex(3)
+    """Execute the streamlined PR 5 real-gateway E2E protocol, input-profile, and anomaly suite."""
     owners = await _fetch_owners(db)
-
     async with aiohttp.ClientSession() as session:
-        if input_profiles_only:
-            cases["input_profiles_and_context_overhead"] = await _run_input_profiles_case(
-                session=session,
-                gw_url=gw_url,
-                mock_url=mock_url,
-                db=db,
-                keys=keys,
-                owners=owners,
-                run_tag=run_tag,
-                store_full_content=store_full_content,
-            )
-            return cases
-
-        # 1. Cross-protocol streaming parity (Chat vs Messages on identical content)
-        c_pfx = f"p5-sp-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        chat_id, msg_id = f"{c_pfx}chat", f"{c_pfx}messages"
-        c_body, c_hdrs, c_meta = build_protocol_request(
-            protocol="chat",
-            model=harness.BENCH_MODEL_ID,
-            input_profile="short_en_1k",
-            bench_id=chat_id,
-            stream=True,
-            frames=12,
-            interval_ms=8.0,
-            ttft_ms=15.0,
-        )
-        m_body, m_hdrs, m_meta = build_protocol_request(
-            protocol="messages",
-            model=harness.BENCH_MODEL_ID,
-            input_profile="short_en_1k",
-            bench_id=msg_id,
-            stream=True,
-            frames=12,
-            interval_ms=8.0,
-            ttft_ms=15.0,
-        )
-        c_raw = await _send_stream_request(
-            session, gw_url=gw_url, protocol="chat", api_key=keys[0], body=c_body, headers=c_hdrs
-        )
-        m_raw = await _send_stream_request(
-            session,
-            gw_url=gw_url,
-            protocol="messages",
-            api_key=keys[1],
-            body=m_body,
-            headers=m_hdrs,
-        )
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        mock_evs = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-
-        audit = audit_protocol_case_records(
-            expected_requests=[
-                {
-                    "bench_id": chat_id,
-                    "account_idx": 0,
-                    "protocol": "chat",
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 12,
-                    "expected_amount": 28,
-                },
-                {
-                    "bench_id": msg_id,
-                    "account_idx": 1,
-                    "protocol": "messages",
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 12,
-                    "expected_amount": 28,
-                },
-            ],
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        c_val = validate_chat_sse_stream(
-            c_raw["chunks"],
-            expected_frames=12,
-            expected_prompt_tokens=16,
-            expected_completion_tokens=12,
-        )
-        m_val = validate_messages_sse_stream(
-            m_raw["chunks"], expected_frames=12, expected_input_tokens=16, expected_output_tokens=12
-        )
-        c_pr = audit["per_request"].get(chat_id) or {}
-        m_pr = audit["per_request"].get(msg_id) or {}
-        m_mock = mock_evs.get(msg_id) or {}
-        translation_verified = (
-            m_pr.get("surface") == expected_log_surface("messages")
-            and m_mock.get("request_path") == "/v1/chat/completions"
-        )
-        parity = compare_protocol_parity(
-            chat_result=c_val,
-            messages_result=m_val,
-            chat_cost_micro_usd=c_pr.get("amount"),
-            messages_cost_micro_usd=m_pr.get("amount"),
-            messages_translation_verified=translation_verified,
-        )
-        cases["stream_parity_chat_vs_messages"] = {
-            "passed": (
-                idle_ok
-                and audit["accounted"]
-                and c_raw["status"] == 200
-                and m_raw["status"] == 200
-                and c_raw["sent_bytes"] == c_meta.serialized_request_bytes
-                and m_raw["sent_bytes"] == m_meta.serialized_request_bytes
-                and parity["parity_pass"]
-            ),
-            "parity": parity,
-            "reconciliation": audit,
-            "chat_elapsed_ms": c_raw["elapsed_ms"],
-            "messages_elapsed_ms": m_raw["elapsed_ms"],
-            "chat_input_metrics": c_meta.to_dict(),
-            "messages_input_metrics": m_meta.to_dict(),
-            "messages_log_surface": m_pr.get("surface"),
-            "messages_mock_request_path": m_mock.get("request_path"),
-            "reservations_after": res_after,
-        }
-
-        # 2. Cross-protocol non-streaming parity (Chat vs Messages)
-        c_pfx = f"p5-nsp-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        chat_id, msg_id = f"{c_pfx}chat", f"{c_pfx}messages"
-        c_body, c_hdrs, _ = build_protocol_request(
-            protocol="chat",
-            model=harness.BENCH_MODEL_ID,
-            input_profile="short_en_1k",
-            bench_id=chat_id,
-            stream=False,
-            frames=0,
-            ttft_ms=10.0,
-        )
-        m_body, m_hdrs, _ = build_protocol_request(
-            protocol="messages",
-            model=harness.BENCH_MODEL_ID,
-            input_profile="short_en_1k",
-            bench_id=msg_id,
-            stream=False,
-            frames=0,
-            ttft_ms=10.0,
-        )
-        c_jraw = await _send_json_request(
-            session, gw_url=gw_url, protocol="chat", api_key=keys[0], body=c_body, headers=c_hdrs
-        )
-        m_jraw = await _send_json_request(
-            session,
-            gw_url=gw_url,
-            protocol="messages",
-            api_key=keys[1],
-            body=m_body,
-            headers=m_hdrs,
-        )
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        mock_evs = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-
-        audit = audit_protocol_case_records(
-            expected_requests=[
-                {
-                    "bench_id": chat_id,
-                    "account_idx": 0,
-                    "protocol": "chat",
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 1,
-                    "expected_amount": 17,
-                },
-                {
-                    "bench_id": msg_id,
-                    "account_idx": 1,
-                    "protocol": "messages",
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 1,
-                    "expected_amount": 17,
-                },
-            ],
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        c_jval = validate_chat_json_response(c_jraw["payload"] or {})
-        m_jval = validate_messages_json_response(m_jraw["payload"] or {})
-        c_pr, m_pr = (
-            audit["per_request"].get(chat_id) or {},
-            audit["per_request"].get(msg_id) or {},
-        )
-        m_mock = mock_evs.get(msg_id) or {}
-        j_parity = compare_protocol_parity(
-            chat_result=c_jval,
-            messages_result=m_jval,
-            chat_cost_micro_usd=c_pr.get("amount"),
-            messages_cost_micro_usd=m_pr.get("amount"),
-            messages_translation_verified=(
-                m_pr.get("surface") == expected_log_surface("messages")
-                and m_mock.get("request_path") == "/v1/chat/completions"
-            ),
-        )
-        cases["non_stream_parity_chat_vs_messages"] = {
-            "passed": (
-                idle_ok
-                and audit["accounted"]
-                and c_jraw["status"] == 200
-                and m_jraw["status"] == 200
-                and j_parity["parity_pass"]
-            ),
-            "parity": j_parity,
-            "reconciliation": audit,
-            "chat_elapsed_ms": c_jraw["elapsed_ms"],
-            "messages_elapsed_ms": m_jraw["elapsed_ms"],
-        }
-
-        # 3. Role-as-first-frame exclusion & chunk split/merge integrity
-        role_split_results: dict[str, Any] = {}
-        rs_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-rs-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid_role = f"{c_pfx}role-{proto}"
-            b_role, h_role, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_role,
-                stream=True,
-                frames=4,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-                extra_tags=("[role_delay_ms:120]",),
-            )
-            r_role = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx],
-                body=b_role,
-                headers=h_role,
-            )
-            v_role = (
-                validate_chat_sse_stream(
-                    r_role["chunks"], expected_frames=4, expected_completion_tokens=4
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_role["chunks"], expected_frames=4, expected_output_tokens=4
-                )
-            )
-            rs_expected.append(
-                {
-                    "bench_id": rid_role,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 4,
-                    "expected_amount": 20,
-                }
-            )
-
-            rid_split = f"{c_pfx}split-{proto}"
-            b_split, h_split, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_split,
-                stream=True,
-                frames=6,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-                extra_tags=("[split_frames:1]",),
-            )
-            r_split = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx + 2],
-                body=b_split,
-                headers=h_split,
-            )
-            v_split = (
-                validate_chat_sse_stream(
-                    r_split["chunks"], expected_frames=6, expected_completion_tokens=6
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_split["chunks"], expected_frames=6, expected_output_tokens=6
-                )
-            )
-            rs_expected.append(
-                {
-                    "bench_id": rid_split,
-                    "account_idx": idx + 2,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 6,
-                    "expected_amount": 22,
-                }
-            )
-            role_first_ms = (
-                round(v_role["first_valid_text_us"] / 1000.0, 3)
-                if isinstance(v_role["first_valid_text_us"], int)
-                else None
-            )
-            role_split_results[proto] = {
-                "role_delay_ok": (
-                    r_role["status"] == 200
-                    and v_role["ok"]
-                    and role_first_ms is not None
-                    and role_first_ms >= 100.0
-                ),
-                "role_first_valid_text_ms": role_first_ms,
-                "split_merge_ok": (
-                    r_split["status"] == 200
-                    and v_split["ok"]
-                    and v_split["logical_content_frames"] == 6
-                ),
-                "split_wire_sse_events": v_split["wire_sse_events"],
-                "split_logical_frames": v_split["logical_content_frames"],
-            }
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        rs_audit = audit_protocol_case_records(
-            expected_requests=rs_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        cases["role_exclusion_and_chunk_split_merge"] = {
-            "passed": (
-                idle_ok
-                and rs_audit["accounted"]
-                and all(
-                    r["role_delay_ok"] and r["split_merge_ok"] for r in role_split_results.values()
-                )
-            ),
-            "reconciliation": rs_audit,
-            "per_protocol": role_split_results,
-        }
-
-        # 4. Tool-call argument fragmentation & completeness (+ truncated counterexample)
-        tool_results: dict[str, Any] = {}
-        tool_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-tool-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid_ok = f"{c_pfx}ok-{proto}"
-            b_ok, h_ok, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_ok,
-                stream=True,
-                frames=3,
-                interval_ms=5.0,
-                ttft_ms=10.0,
-                include_tools=True,
-                extra_tags=("[mode:tool_call]",),
-            )
-            r_ok = await _send_stream_request(
-                session, gw_url=gw_url, protocol=proto, api_key=keys[idx], body=b_ok, headers=h_ok
-            )
-            v_ok = (
-                validate_chat_sse_stream(
-                    r_ok["chunks"],
-                    expected_frames=0,
-                    expected_completion_tokens=3,
-                    expected_finish_reason="tool_calls",
-                    expect_tool_calls=True,
-                    expected_tool_count=1,
-                    expected_tool_name="bench_lookup",
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_ok["chunks"],
-                    expected_frames=0,
-                    expected_output_tokens=3,
-                    expected_stop_reason="tool_use",
-                    expect_tool_calls=True,
-                    expected_tool_count=1,
-                    expected_tool_name="bench_lookup",
-                )
-            )
-            tool_expected.append(
-                {
-                    "bench_id": rid_ok,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 3,
-                    "expected_amount": 19,
-                }
-            )
-
-            rid_bad = f"{c_pfx}trunc-{proto}"
-            b_bad, h_bad, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_bad,
-                stream=True,
-                frames=2,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-                include_tools=True,
-                extra_tags=("[mode:tool_call_truncated]",),
-            )
-            r_bad = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx + 2],
-                body=b_bad,
-                headers=h_bad,
-            )
-            v_bad = (
-                validate_chat_sse_stream(
-                    r_bad["chunks"],
-                    expected_frames=0,
-                    expected_completion_tokens=2,
-                    expected_finish_reason="tool_calls",
-                    expect_tool_calls=True,
-                    expected_tool_count=1,
-                    expected_tool_name="bench_lookup",
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_bad["chunks"],
-                    expected_frames=0,
-                    expected_output_tokens=2,
-                    expected_stop_reason="tool_use",
-                    expect_tool_calls=True,
-                    expected_tool_count=1,
-                    expected_tool_name="bench_lookup",
-                )
-            )
-            tool_expected.append(
-                {
-                    "bench_id": rid_bad,
-                    "account_idx": idx + 2,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 2,
-                    "expected_amount": 18,
-                }
-            )
-            ok_tcs = v_ok.get("tool_calls") or []
-            parsed_args = ok_tcs[0].get("parsed_arguments") if len(ok_tcs) == 1 else None
-            bad_tcs = v_bad.get("tool_calls") or []
-            bad_raw_args = str(bad_tcs[0].get("raw_arguments") or "") if len(bad_tcs) == 1 else ""
-            trunc_caught = (
-                r_bad["status"] == 200
-                and len(bad_tcs) == 1
-                and bool(bad_tcs[0].get("id"))
-                and bad_tcs[0].get("name") == "bench_lookup"
-                and bad_raw_args.startswith('{"path":"/tmp/bench.txt"')
-                and bad_tcs[0].get("arguments_complete") is False
-                and (not v_bad["ok"])
-                and v_bad["issues"] == ["incomplete_tool_arguments:index=0"]
-            )
-            tool_results[proto] = {
-                "ok_bench_id": rid_ok,
-                "bad_bench_id": rid_bad,
-                "expected_tools_ok": expected_mock_tool_summaries(b_ok, proto),
-                "expected_tools_bad": expected_mock_tool_summaries(b_bad, proto),
-                "complete_ok": (
-                    r_ok["status"] == 200
-                    and v_ok["ok"]
-                    and len(ok_tcs) == 1
-                    and bool(ok_tcs[0].get("id"))
-                    and ok_tcs[0].get("name") == "bench_lookup"
-                    and v_ok["first_tool_delta_us"] is not None
-                    and v_ok["first_valid_text_us"] is None
-                    and parsed_args == {"path": "/tmp/bench.txt", "lines": 42}
-                ),
-                "first_tool_delta_ms": (
-                    round(v_ok["first_tool_delta_us"] / 1000.0, 3)
-                    if isinstance(v_ok["first_tool_delta_us"], int)
-                    else None
-                ),
-                "first_valid_text_us": v_ok["first_valid_text_us"],
-                "parsed_arguments": parsed_args,
-                "truncated_status": r_bad["status"],
-                "truncated_raw_arguments": bad_raw_args,
-                "truncated_counterexample_caught": trunc_caught,
-                "truncated_issues": v_bad["issues"],
-            }
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        mock_evs_tool = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        for tr in tool_results.values():
-            ok_tc = verify_mock_received_tools(
-                mock_evs_tool.get(tr["ok_bench_id"]), tr.pop("expected_tools_ok")
-            )
-            bad_tc = verify_mock_received_tools(
-                mock_evs_tool.get(tr["bad_bench_id"]), tr.pop("expected_tools_bad")
-            )
-            tr["mock_tools_count_ok"] = ok_tc["observed_count"]
-            tr["mock_tools_verified_ok"] = ok_tc["ok"]
-            tr["mock_tools_count_truncated"] = bad_tc["observed_count"]
-            tr["mock_tools_verified_truncated"] = bad_tc["ok"]
-            tr["complete_ok"] = bool(tr["complete_ok"]) and ok_tc["ok"]
-            tr["truncated_counterexample_caught"] = (
-                bool(tr["truncated_counterexample_caught"]) and bad_tc["ok"]
-            )
-        tool_audit = audit_protocol_case_records(
-            expected_requests=tool_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        cases["tool_call_fragmentation_and_completeness"] = {
-            "passed": (
-                idle_ok
-                and tool_audit["accounted"]
-                and all(
-                    r["complete_ok"] and r["truncated_counterexample_caught"]
-                    for r in tool_results.values()
-                )
-            ),
-            "reconciliation": tool_audit,
-            "per_protocol": tool_results,
-        }
-
-        # 5. Reasoning / thinking frames + block transition
-        reasoning_results: dict[str, Any] = {}
-        reas_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-reas-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid = f"{c_pfx}{proto}"
-            b_r, h_r, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid,
-                stream=True,
-                frames=4,
-                interval_ms=8.0,
-                ttft_ms=10.0,
-                extra_tags=("[mode:reasoning][reasoning_frames:3]",),
-            )
-            raw_r = await _send_stream_request(
-                session, gw_url=gw_url, protocol=proto, api_key=keys[idx], body=b_r, headers=h_r
-            )
-            val_r = (
-                validate_chat_sse_stream(
-                    raw_r["chunks"],
-                    expected_frames=4,
-                    expected_completion_tokens=7,
-                    expected_reasoning_frames=3,
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    raw_r["chunks"],
-                    expected_frames=4,
-                    expected_output_tokens=7,
-                    expected_reasoning_frames=3,
-                )
-            )
-            reas_expected.append(
-                {
-                    "bench_id": rid,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 7,
-                    "expected_amount": 23,
-                }
-            )
-            order_ok = (
-                isinstance(val_r["first_reasoning_us"], int)
-                and isinstance(val_r["first_valid_text_us"], int)
-                and val_r["first_reasoning_us"] < val_r["first_valid_text_us"]
-            )
-            block_ok = (
-                True if proto == "chat" else (val_r.get("block_order") == ["thinking", "text"])
-            )
-            reasoning_results[proto] = {
-                "ok": raw_r["status"] == 200 and val_r["ok"] and order_ok and block_ok,
-                "issues": val_r["issues"],
-                "reasoning_frames": val_r["reasoning_frames"],
-                "logical_content_frames": val_r["logical_content_frames"],
-                "first_reasoning_ms": (
-                    round(val_r["first_reasoning_us"] / 1000.0, 3)
-                    if isinstance(val_r["first_reasoning_us"], int)
-                    else None
-                ),
-                "first_valid_text_ms": (
-                    round(val_r["first_valid_text_us"] / 1000.0, 3)
-                    if isinstance(val_r["first_valid_text_us"], int)
-                    else None
-                ),
-                "block_order": val_r.get("block_order"),
-            }
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        reas_audit = audit_protocol_case_records(
-            expected_requests=reas_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        cases["reasoning_frames_and_block_transition"] = {
-            "passed": (
-                idle_ok
-                and reas_audit["accounted"]
-                and all(r["ok"] for r in reasoning_results.values())
-            ),
-            "reconciliation": reas_audit,
-            "per_protocol": reasoning_results,
-        }
-
-        # 6. Three minimum input profiles (1 KiB EN, 100 KiB ZH multi-turn, 300 KiB long+tools)
-        cases["input_profiles_and_context_overhead"] = await _run_input_profiles_case(
+        h = _CaseHarness(
             session=session,
             gw_url=gw_url,
             mock_url=mock_url,
             db=db,
             keys=keys,
             owners=owners,
-            run_tag=run_tag,
+            run_tag=secrets.token_hex(3),
             store_full_content=store_full_content,
         )
-
-        # 7a. Anomaly: mid-stream upstream truncation (HTTP 200 to client, 3 frames, mock truncated,
-        # independent failure logs 500/502 with zero billing, zero counter deltas, zero reservations)
-        trunc_results: dict[str, Any] = {}
-        trunc_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-trunc-{run_tag}-"
-        before_tr, last_log_tr = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid_tr = f"{c_pfx}{proto}"
-            b_tr, h_tr, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_tr,
-                stream=True,
-                frames=10,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-                extra_tags=("[fault:truncate_after:3]",),
-            )
-            r_tr = await _send_stream_request(
-                session, gw_url=gw_url, protocol=proto, api_key=keys[idx], body=b_tr, headers=h_tr
-            )
-            v_tr = (
-                validate_chat_sse_stream(
-                    r_tr["chunks"], expected_frames=10, expected_completion_tokens=10
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_tr["chunks"], expected_frames=10, expected_output_tokens=10
-                )
-            )
-            # Production gateway logs failure with zero billing: Chat 500 (routing_info fallback),
-            # Messages 502 (anthropic_messages stream error handler).
-            trunc_expected.append(
-                {
-                    "bench_id": rid_tr,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 500 if proto == "chat" else 502,
-                    "expected_prompt_tokens": 0,
-                    "expected_completion_tokens": 0,
-                    "expected_amount": 0,
-                    "expect_billed": False,
-                }
-            )
-            trunc_results[proto] = {
-                "bench_id": rid_tr,
-                "status": r_tr["status"],
-                "logical_content_frames": v_tr["logical_content_frames"],
-                "saw_terminal_stop": (
-                    bool(v_tr.get("saw_done"))
-                    if proto == "chat"
-                    else bool(v_tr.get("saw_message_stop"))
-                ),
-                "ok_validator": v_tr["ok"],
-                "issues": v_tr["issues"],
-            }
-        idle_tr, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after_tr = await snapshot_counters(db, bucketed=True)
-        logs_tr = await _fetch_logs_since(db, last_log_tr)
-        mock_evs_tr = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-        probe_tr = await _fetch_probe_samples(session, gw_url)
-        res_tr = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        trunc_audit = audit_protocol_case_records(
-            expected_requests=trunc_expected,
-            log_rows=logs_tr,
-            probe_samples=probe_tr,
-            owners=owners,
-            counters_before=before_tr,
-            counters_after=after_tr,
-            store_full_content=store_full_content,
-            reservations_after=res_tr,
-        )
-        for tr_rec in trunc_results.values():
-            mev = mock_evs_tr.get(tr_rec["bench_id"]) or {}
-            tr_rec["mock_outcome"] = mev.get("outcome")
-            tr_rec["mock_frames_sent"] = mev.get("frames_sent")
-            tr_rec["truncation_caught"] = (
-                tr_rec["status"] == 200
-                and tr_rec["logical_content_frames"] == 3
-                and (not tr_rec["ok_validator"])
-                and (not tr_rec["saw_terminal_stop"])
-                and mev.get("outcome") == "truncated"
-                and mev.get("frames_sent") == 3
-            )
-
-        # 7b. Anomaly: trailing full-text repetition (must NOT double-count logical_content_frames, must fail validation & reconcile billing)
-        dup_results: dict[str, Any] = {}
-        dup_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-dup-{run_tag}-"
-        before_dup, last_log_dup = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid_dup = f"{c_pfx}{proto}"
-            b_dup, h_dup, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_dup,
-                stream=True,
-                frames=4,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-                extra_tags=("[fault:trailing_fulltext]",),
-            )
-            r_dup = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx + 2],
-                body=b_dup,
-                headers=h_dup,
-            )
-            v_dup = (
-                validate_chat_sse_stream(
-                    r_dup["chunks"], expected_frames=4, expected_completion_tokens=4
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_dup["chunks"], expected_frames=4, expected_output_tokens=4
-                )
-            )
-            dup_expected.append(
-                {
-                    "bench_id": rid_dup,
-                    "account_idx": idx + 2,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 4,
-                    "expected_amount": 20,
-                }
-            )
-            dup_results[proto] = {
-                "bench_id": rid_dup,
-                "status": r_dup["status"],
-                "logical_content_frames": v_dup["logical_content_frames"],
-                "raw_markers_seen": v_dup["raw_markers_seen"],
-                "trailing_fulltext_caught": (
-                    r_dup["status"] == 200
-                    and (not v_dup["ok"])
-                    and v_dup["logical_content_frames"] == 4
-                    and v_dup["raw_markers_seen"] > 4
-                    and (v_dup["duplicate_frames"] > 0 or v_dup["out_of_order_frames"] > 0)
-                ),
-                "trailing_fulltext_issues": v_dup["issues"],
-            }
-        idle_dup, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after_dup = await snapshot_counters(db, bucketed=True)
-        logs_dup = await _fetch_logs_since(db, last_log_dup)
-        probe_dup = await _fetch_probe_samples(session, gw_url)
-        res_dup = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        dup_audit = audit_protocol_case_records(
-            expected_requests=dup_expected,
-            log_rows=logs_dup,
-            probe_samples=probe_dup,
-            owners=owners,
-            counters_before=before_dup,
-            counters_after=after_dup,
-            store_full_content=store_full_content,
-            reservations_after=res_dup,
-        )
-        cases["anomaly_truncation_and_trailing_fulltext"] = {
-            "passed": (
-                idle_tr
-                and idle_dup
-                and trunc_audit["accounted"]
-                and dup_audit["accounted"]
-                and all(r["truncation_caught"] for r in trunc_results.values())
-                and all(r["trailing_fulltext_caught"] for r in dup_results.values())
-            ),
-            "reservations_after": max(res_tr, res_dup),
-            "truncation_reconciliation": trunc_audit,
-            "trailing_fulltext_reconciliation": dup_audit,
-            "per_protocol": {
-                proto: {
-                    "truncation": trunc_results[proto],
-                    "trailing_fulltext": dup_results[proto],
-                }
-                for proto in SUPPORTED_PROTOCOLS
-            },
+        if input_profiles_only:
+            return {"input_profiles_and_context_overhead": await _case_input_profiles(h)}
+        return {
+            "protocol_parity_chat_vs_messages": await _case_protocol_parity(h),
+            "tools_and_reasoning": await _case_tools_and_reasoning(h),
+            "input_profiles_and_context_overhead": await _case_input_profiles(h),
+            "anomaly_truncation_and_trailing_fulltext": await _case_truncation_and_fulltext(h),
+            "anomaly_midstream_disconnect": await _case_disconnect(h),
+            "anomaly_slow_reader_and_burst": await _case_slow_reader_and_burst(h),
         }
-
-        # 8. Anomaly: slow reader backpressure
-        slow_results: dict[str, Any] = {}
-        slow_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-slow-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid = f"{c_pfx}{proto}"
-            b_s, h_s, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid,
-                stream=True,
-                frames=8,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-            )
-            r_s = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx],
-                body=b_s,
-                headers=h_s,
-                slow_read_ms=15.0,
-            )
-            v_s = (
-                validate_chat_sse_stream(
-                    r_s["chunks"], expected_frames=8, expected_completion_tokens=8
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_s["chunks"], expected_frames=8, expected_output_tokens=8
-                )
-            )
-            slow_expected.append(
-                {
-                    "bench_id": rid,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 8,
-                    "expected_amount": 24,
-                }
-            )
-            slow_results[proto] = {
-                "ok": r_s["status"] == 200 and v_s["ok"],
-                "elapsed_ms": r_s["elapsed_ms"],
-                "logical_content_frames": v_s["logical_content_frames"],
-                "issues": v_s["issues"],
-            }
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        slow_audit = audit_protocol_case_records(
-            expected_requests=slow_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        cases["anomaly_slow_reader"] = {
-            "passed": (
-                idle_ok and slow_audit["accounted"] and all(r["ok"] for r in slow_results.values())
-            ),
-            "reconciliation": slow_audit,
-            "reservations_after": res_after,
-            "per_protocol": slow_results,
-        }
-
-        # 9. Anomaly: mid-stream client disconnect (semantic frame boundary + independent
-        # estimated usage verification + upstream release + re-acquire + full billing audit)
-        disc_results: dict[str, Any] = {}
-        disc_sent_bodies: dict[str, dict[str, Any]] = {}
-        disc_reacq_expected: list[dict[str, Any]] = []
-        c_pfx = f"p5-disc-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        for idx, proto in enumerate(SUPPORTED_PROTOCOLS):
-            rid = f"{c_pfx}{proto}"
-            b_d, h_d, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid,
-                stream=True,
-                frames=100,
-                interval_ms=25.0,
-                ttft_ms=10.0,
-            )
-            disc_sent_bodies[proto] = b_d
-            r_d = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx],
-                body=b_d,
-                headers=h_d,
-                disconnect_after_frames=3,
-            )
-            idle_d, st_d = await _wait_gateway_idle(session, gw_url, mock_url)
-            # Re-acquire with same key & protocol
-            rid_re = f"{c_pfx}reacq-{proto}"
-            b_re, h_re, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid_re,
-                stream=True,
-                frames=2,
-                interval_ms=5.0,
-                ttft_ms=5.0,
-            )
-            r_re = await _send_stream_request(
-                session,
-                gw_url=gw_url,
-                protocol=proto,
-                api_key=keys[idx],
-                body=b_re,
-                headers=h_re,
-            )
-            v_re = (
-                validate_chat_sse_stream(
-                    r_re["chunks"], expected_frames=2, expected_completion_tokens=2
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    r_re["chunks"], expected_frames=2, expected_output_tokens=2
-                )
-            )
-            idle_re, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-            disc_reacq_expected.append(
-                {
-                    "bench_id": rid_re,
-                    "account_idx": idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 2,
-                    "expected_amount": 18,
-                    "expected_estimated": False,
-                }
-            )
-            disc_results[proto] = {
-                "bench_id": rid,
-                "account_idx": idx,
-                "cancelled_early": r_d["cancelled_early"],
-                "frames_received_before_cancel": r_d["frames_received_before_cancel"],
-                "prefix_errors": r_d["prefix_errors"],
-                "upstream_released": idle_d and st_d["mock"].get("active_streams") == 0,
-                "reacquire_ok": idle_re and r_re["status"] == 200 and v_re["ok"],
-            }
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        mock_evs_d = {e["bench_id"]: e for e in await _fetch_mock_events(session, mock_url)}
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-
-        disc_expected: list[dict[str, Any]] = []
-        cancelled_map = (
-            probe.get("cancelled") if isinstance(probe.get("cancelled"), Mapping) else {}
-        )
-        for proto, dr in disc_results.items():
-            rid = dr["bench_id"]
-            mev = mock_evs_d.get(rid)
-            est = verify_disconnect_estimation(
-                protocol=proto,
-                sent_body=disc_sent_bodies[proto],
-                frames_total=100,
-                client_frames_received=int(dr["frames_received_before_cancel"]),
-                mock_event=mev,
-                probe_cancelled=cancelled_map.get(rid),
-                min_frames_before_cancel=3,
-                prefix_errors=dr["prefix_errors"],
-            )
-            dr["estimation"] = est
-            dr["mock_outcome"] = mev.get("outcome") if isinstance(mev, Mapping) else None
-            dr["mock_frames_sent"] = mev.get("frames_sent") if isinstance(mev, Mapping) else None
-            disc_expected.append(
-                {
-                    "bench_id": rid,
-                    "account_idx": dr["account_idx"],
-                    "protocol": proto,
-                    "status_code": 499,
-                    "expected_prompt_tokens": est["expected_prompt_tokens"],
-                    "expected_completion_tokens": est["expected_completion_tokens"],
-                    "expected_amount": est["expected_amount"],
-                    "expected_estimated": True,
-                }
-            )
-        disc_expected.extend(disc_reacq_expected)
-
-        disc_audit = audit_protocol_case_records(
-            expected_requests=disc_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-        for dr in disc_results.values():
-            pr = disc_audit["per_request"].get(dr["bench_id"]) or {}
-            dr["logged_status"] = pr.get("status_code")
-            dr["logged_micro_usd"] = pr.get("amount")
-            dr["logged_estimated"] = pr.get("estimated")
-        cases["anomaly_midstream_disconnect"] = {
-            "passed": (
-                disc_audit["accounted"]
-                and all(
-                    r["cancelled_early"]
-                    and not r["prefix_errors"]
-                    and r["frames_received_before_cancel"] >= 3
-                    and r["upstream_released"]
-                    and r["estimation"]["ok"]
-                    and r["logged_status"] == 499
-                    and r["logged_estimated"] is True
-                    and r["mock_outcome"] == "cancelled"
-                    and r["reacquire_ok"]
-                    for r in disc_results.values()
-                )
-            ),
-            "reconciliation": disc_audit,
-            "reservations_after": res_after,
-            "per_protocol": disc_results,
-        }
-
-        # 10. Anomaly: burst arrival across both Chat & Messages simultaneously
-        c_pfx = f"p5-burst-{run_tag}-"
-        before, last_log_id = await _reset_case(session, gw_url, mock_url, db)
-        burst_tasks = []
-        burst_meta: list[tuple[str, str, int]] = []
-        burst_expected: list[dict[str, Any]] = []
-        for idx in range(12):
-            proto = "chat" if idx % 2 == 0 else "messages"
-            acc_idx = idx % len(keys)
-            rid = f"{c_pfx}{idx:02d}-{proto}"
-            b_b, h_b, _ = build_protocol_request(
-                protocol=proto,
-                model=harness.BENCH_MODEL_ID,
-                input_profile="short_en_1k",
-                bench_id=rid,
-                stream=True,
-                frames=6,
-                interval_ms=5.0,
-                ttft_ms=10.0,
-            )
-            burst_meta.append((rid, proto, acc_idx))
-            burst_expected.append(
-                {
-                    "bench_id": rid,
-                    "account_idx": acc_idx,
-                    "protocol": proto,
-                    "status_code": 200,
-                    "expected_prompt_tokens": 16,
-                    "expected_completion_tokens": 6,
-                    "expected_amount": 22,
-                }
-            )
-            burst_tasks.append(
-                asyncio.create_task(
-                    _send_stream_request(
-                        session,
-                        gw_url=gw_url,
-                        protocol=proto,
-                        api_key=keys[acc_idx],
-                        body=b_b,
-                        headers=h_b,
-                    )
-                )
-            )
-        burst_raws = await asyncio.gather(*burst_tasks)
-        idle_ok, _ = await _wait_gateway_idle(session, gw_url, mock_url)
-        after = await snapshot_counters(db, bucketed=True)
-        log_rows = await _fetch_logs_since(db, last_log_id)
-        probe = await _fetch_probe_samples(session, gw_url)
-        res_after = int(await db.fetchval("SELECT count(*) FROM spend_reservations"))
-        burst_audit = audit_protocol_case_records(
-            expected_requests=burst_expected,
-            log_rows=log_rows,
-            probe_samples=probe,
-            owners=owners,
-            counters_before=before,
-            counters_after=after,
-            store_full_content=store_full_content,
-            reservations_after=res_after,
-        )
-
-        burst_ok = 0
-        messages_surface_ok = 0
-        for (rid, proto, _acc_idx), raw_b in zip(burst_meta, burst_raws, strict=True):
-            v_b = (
-                validate_chat_sse_stream(
-                    raw_b["chunks"], expected_frames=6, expected_completion_tokens=6
-                )
-                if proto == "chat"
-                else validate_messages_sse_stream(
-                    raw_b["chunks"], expected_frames=6, expected_output_tokens=6
-                )
-            )
-            if raw_b["status"] == 200 and v_b["ok"]:
-                burst_ok += 1
-            pr = burst_audit["per_request"].get(rid) or {}
-            if proto == "messages" and pr.get("surface") == expected_log_surface("messages"):
-                messages_surface_ok += 1
-        cases["anomaly_burst_arrival"] = {
-            "passed": (
-                idle_ok and burst_audit["accounted"] and burst_ok == 12 and messages_surface_ok == 6
-            ),
-            "reconciliation": burst_audit,
-            "completed_ok": burst_ok,
-            "expected": 12,
-            "messages_surface_verified": messages_surface_ok,
-            "reservations_after": res_after,
-        }
-
-    return cases
 
 
 def run_protocol_suite(
@@ -2042,7 +1621,7 @@ def run_protocol_suite(
     compare_full_content: bool = False,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the full PR 5 protocol verification suite against a real local gateway and PG15."""
+    """Run the PR 5 protocol suite against an isolated single-worker gateway and private PG15."""
     if db_mode not in ("private-tmpfs", "private-disk"):
         raise ConfigError(f"protocol suite requires private-tmpfs or private-disk, got {db_mode!r}")
     if accounting_mode not in ("local", "shared"):
@@ -2150,29 +1729,32 @@ def run_protocol_suite(
     all_cases = dict(meta_pass["cases"])
 
     if compare_full_content:
-        # Only re-run the 3 input profiles with full-content logging enabled (metadata vs full-content).
         full_pass = _run_pass(store_full=True, input_profiles_only=True)
         full_case = full_pass["cases"]["input_profiles_and_context_overhead"]
         meta_entries = all_cases["input_profiles_and_context_overhead"]["entries"]
         full_entries = full_case["entries"]
         by_key_meta = {(e["protocol"], e["input_profile"]): e for e in meta_entries}
         by_key_full = {(e["protocol"], e["input_profile"]): e for e in full_entries}
-        diffs: list[dict[str, Any]] = []
-        for key in sorted(by_key_meta.keys() & by_key_full.keys()):
-            m_e, f_e = by_key_meta[key], by_key_full[key]
-            diffs.append(
-                {
-                    "protocol": key[0],
-                    "input_profile": key[1],
-                    "metadata_latency_ms": m_e["latency_ms"],
-                    "full_content_latency_ms": f_e["latency_ms"],
-                    "delta_ms": round(float(f_e["latency_ms"]) - float(m_e["latency_ms"]), 3),
-                    "metadata_has_content": m_e.get("logged_has_content"),
-                    "full_content_has_content": f_e.get("logged_has_content"),
-                }
-            )
+        diffs = [
+            {
+                "protocol": key[0],
+                "input_profile": key[1],
+                "sample_count": 1,
+                "metadata_latency_ms": by_key_meta[key]["latency_ms"],
+                "full_content_latency_ms": by_key_full[key]["latency_ms"],
+                "delta_ms": round(
+                    float(by_key_full[key]["latency_ms"]) - float(by_key_meta[key]["latency_ms"]), 3
+                ),
+                "metadata_has_content": by_key_meta[key].get("logged_has_content"),
+                "full_content_has_content": by_key_full[key].get("logged_has_content"),
+            }
+            for key in sorted(by_key_meta.keys() & by_key_full.keys())
+        ]
         all_cases["full_content_vs_metadata_overhead"] = {
             "passed": bool(full_case["passed"]),
+            "scope": _SMOKE_SAMPLE_SCOPE,
+            "sample_count_per_cell": 1,
+            "note": _SMOKE_SAMPLE_NOTE,
             "reconciliation": full_case["reconciliation"],
             "full_content_entries": full_entries,
             "comparisons": diffs,
@@ -2181,6 +1763,17 @@ def run_protocol_suite(
     all_passed = all(bool(v.get("passed", False)) for v in all_cases.values())
     result = {
         "schema_version": 1,
+        "execution_scope": {
+            "topology": "single_gateway_isolated",
+            "workers": 1,
+            "shared_with_main_trial": False,
+            "accounting_mode": accounting_mode,
+            "db_mode": db_mode,
+            "note": (
+                "Protocol suite runs against an isolated single-worker gateway and private "
+                "PostgreSQL instance, independent of the main benchmark trial verdict."
+            ),
+        },
         "protocols": list(SUPPORTED_PROTOCOLS),
         "deferred_protocols": ["responses"],
         "accounting_mode": accounting_mode,

@@ -222,6 +222,51 @@ def _synthetic_tool_definitions(count: int) -> list[dict[str, Any]]:
     return tools
 
 
+def _build_multiturn(
+    *,
+    system: str,
+    tag: str,
+    target_bytes: int,
+    turns: int,
+    unit_u: str,
+    unit_a: str,
+    u_fmt: str,
+    a_fmt: str,
+    final_fmt: str,
+    tools: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    tools_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8")) if tools else 0
+    tag_bytes = len(tag.encode("utf-8")) + 1
+    body_budget = max(1024, target_bytes - len(system.encode("utf-8")) - tools_bytes - tag_bytes)
+    per_msg = max(64, body_budget // ((turns * 2) + 1))
+    messages: list[dict[str, str]] = []
+    for turn in range(turns):
+        up, ap = u_fmt.format(turn + 1), a_fmt.format(turn + 1)
+        messages.append(
+            {
+                "role": "user",
+                "content": up
+                + _repeat_to_utf8_bytes(unit_u, max(16, per_msg - len(up.encode("utf-8")))),
+            }
+        )
+        messages.append(
+            {
+                "role": "assistant",
+                "content": ap
+                + _repeat_to_utf8_bytes(unit_a, max(16, per_msg - len(ap.encode("utf-8")))),
+            }
+        )
+    fp = final_fmt.format(tag=tag)
+    used = (
+        len(system.encode("utf-8"))
+        + tools_bytes
+        + sum(len(m["content"].encode("utf-8")) for m in messages)
+    )
+    rem = max(64, target_bytes - used - len(fp.encode("utf-8")))
+    messages.append({"role": "user", "content": fp + _repeat_to_utf8_bytes(unit_u, rem)})
+    return messages
+
+
 def _canonical_conversation(
     input_profile: str,
     *,
@@ -232,124 +277,69 @@ def _canonical_conversation(
     profile = validate_input_profile_name(input_profile)
     if profile == "custom":
         unit = "HybridInference benchmark synthetic English context padding text. "
-        pad_target = max(0, prompt_bytes - len(tag.encode("utf-8")) - 1)
-        pad = _repeat_to_utf8_bytes(unit, pad_target)
-        user_content = f"{tag} {pad}".strip()
-        return None, [{"role": "user", "content": user_content}], [], f"custom ({prompt_bytes} B)"
+        pad = _repeat_to_utf8_bytes(unit, max(0, prompt_bytes - len(tag.encode("utf-8")) - 1))
+        return (
+            None,
+            [{"role": "user", "content": f"{tag} {pad}".strip()}],
+            [],
+            f"custom ({prompt_bytes} B)",
+        )
 
     spec = _INPUT_PROFILE_TARGETS[profile]
     target_bytes = int(spec["target_utf8_bytes"])
-    tag_bytes = len(tag.encode("utf-8")) + 1
-
     if profile == "short_en_1k":
         system = "You are a concise gateway benchmark assistant."
         unit = (
             "Synthetic English short chat turn for cross-protocol translation parity, "
             "ordering verification, and usage accounting. "
         )
-        rem = max(32, target_bytes - len(system.encode("utf-8")) - tag_bytes)
-        user_msg = f"{tag} {_repeat_to_utf8_bytes(unit, rem)}"
-        return system, [{"role": "user", "content": user_msg}], [], spec["description"]
+        rem = max(32, target_bytes - len(system.encode("utf-8")) - len(tag.encode("utf-8")) - 1)
+        return (
+            system,
+            [{"role": "user", "content": f"{tag} {_repeat_to_utf8_bytes(unit, rem)}"}],
+            [],
+            spec["description"],
+        )
 
     if profile == "zh_multi_turn_100k":
         system = "你是混合推理网关基准测试助手，请严格保持多轮中文对话上下文并输出编号内容。"  # noqa: RUF001
-        turns = int(spec["turns"])  # 8 user/assistant pairs -> 17 messages ending on user
-        unit_u = "用户多轮中文上下文测试语料：网关需要验证高并发流式转发、字节统计、账单核算与跨协议一致性。"  # noqa: RUF001
-        unit_a = "助手历史回复摘要：已完成前序分片检查、首帧计时配对、日志落库与预算预留核验。"  # noqa: RUF001
-        body_budget = max(1024, target_bytes - len(system.encode("utf-8")) - tag_bytes)
-        total_msgs = (turns * 2) + 1
-        per_msg_bytes = max(64, body_budget // total_msgs)
-        messages: list[dict[str, str]] = []
-        for turn in range(turns):
-            u_prefix = f"第{turn + 1}轮提问："  # noqa: RUF001
-            a_prefix = f"第{turn + 1}轮回答："  # noqa: RUF001
-            messages.append(
-                {
-                    "role": "user",
-                    "content": u_prefix
-                    + _repeat_to_utf8_bytes(
-                        unit_u, max(16, per_msg_bytes - len(u_prefix.encode("utf-8")))
-                    ),
-                }
-            )
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": a_prefix
-                    + _repeat_to_utf8_bytes(
-                        unit_a, max(16, per_msg_bytes - len(a_prefix.encode("utf-8")))
-                    ),
-                }
-            )
-        final_prefix = f"{tag} 最终轮请求："  # noqa: RUF001
-        used = len(system.encode("utf-8")) + sum(
-            len(m["content"].encode("utf-8")) for m in messages
-        )
-        rem_final = max(64, target_bytes - used - len(final_prefix.encode("utf-8")))
-        messages.append(
-            {
-                "role": "user",
-                "content": final_prefix + _repeat_to_utf8_bytes(unit_u, rem_final),
-            }
+        messages = _build_multiturn(
+            system=system,
+            tag=tag,
+            target_bytes=target_bytes,
+            turns=int(spec["turns"]),
+            unit_u="用户多轮中文上下文测试语料：网关需要验证高并发流式转发、字节统计、账单核算与跨协议一致性。",  # noqa: RUF001
+            unit_a="助手历史回复摘要：已完成前序分片检查、首帧计时配对、日志落库与预算预留核验。",  # noqa: RUF001
+            u_fmt="第{}轮提问：",  # noqa: RUF001
+            a_fmt="第{}轮回答：",  # noqa: RUF001
+            final_fmt="{tag} 最终轮请求：",  # noqa: RUF001
+            tools=[],
         )
         return system, messages, [], spec["description"]
 
-    # long_tools_300k: 300 KiB long context + 12 structured tool definitions
     system = (
         "You are a long-context coding and tool-use benchmark assistant. "
         "Inspect the multi-turn technical transcript and tool schemas carefully."
     )
     tools = _synthetic_tool_definitions(int(spec["tools"]))
-    turns = int(spec["turns"])
-    unit_u = (
-        "Long-context benchmark transcript chunk discussing gateway streaming translation, "
-        "SSE block ordering, tool argument reassembly, and PostgreSQL spend reconciliation. "
-        "长上下文混合语料补充用于校验大请求序列化与分词开销。"
-    )
-    unit_a = (
-        "Acknowledged previous inspection turn: verified frame sequence integrity, "
-        "tool schema validation, usage parity, and zero leaked reservations. "
-    )
-    tools_json_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
-    body_budget = max(
-        4096, target_bytes - len(system.encode("utf-8")) - tools_json_bytes - tag_bytes
-    )
-    total_msgs = (turns * 2) + 1
-    per_msg_bytes = max(128, body_budget // total_msgs)
-    messages = []
-    for turn in range(turns):
-        u_prefix = f"[turn-{turn + 1:02d}-user] "
-        a_prefix = f"[turn-{turn + 1:02d}-assistant] "
-        messages.append(
-            {
-                "role": "user",
-                "content": u_prefix
-                + _repeat_to_utf8_bytes(
-                    unit_u, max(32, per_msg_bytes - len(u_prefix.encode("utf-8")))
-                ),
-            }
-        )
-        messages.append(
-            {
-                "role": "assistant",
-                "content": a_prefix
-                + _repeat_to_utf8_bytes(
-                    unit_a, max(32, per_msg_bytes - len(a_prefix.encode("utf-8")))
-                ),
-            }
-        )
-    final_prefix = f"{tag} [final-turn] "
-    used = (
-        len(system.encode("utf-8"))
-        + tools_json_bytes
-        + sum(len(m["content"].encode("utf-8")) for m in messages)
-    )
-    rem_final = max(128, target_bytes - used - len(final_prefix.encode("utf-8")))
-    messages.append(
-        {
-            "role": "user",
-            "content": final_prefix + _repeat_to_utf8_bytes(unit_u, rem_final),
-        }
+    messages = _build_multiturn(
+        system=system,
+        tag=tag,
+        target_bytes=target_bytes,
+        turns=int(spec["turns"]),
+        unit_u=(
+            "Long-context benchmark transcript chunk discussing gateway streaming translation, "
+            "SSE block ordering, tool argument reassembly, and PostgreSQL spend reconciliation. "
+            "长上下文混合语料补充用于校验大请求序列化与分词开销。"
+        ),
+        unit_a=(
+            "Acknowledged previous inspection turn: verified frame sequence integrity, "
+            "tool schema validation, usage parity, and zero leaked reservations. "
+        ),
+        u_fmt="[turn-{:02d}-user] ",
+        a_fmt="[turn-{:02d}-assistant] ",
+        final_fmt="{tag} [final-turn] ",
+        tools=tools,
     )
     return system, messages, tools, spec["description"]
 
@@ -402,197 +392,6 @@ def expected_mock_tool_summaries(body: Mapping[str, Any], protocol: str) -> list
             }
         )
     return out
-
-
-class StreamingPrefixTracker:
-    """Strictly validate an ordered SSE prefix up to a target frame count before disconnect.
-
-    Rejects invalid JSON, ``error`` payloads, Anthropic block/delta type violations,
-    out-of-order or duplicate frame markers, and premature stream termination, while
-    tolerating multiple ordered frames coalesced into a single TCP read chunk (e.g.
-    ``[0, 1]`` followed by ``[2, 3]``).
-    """
-
-    def __init__(self, protocol: str, *, target_frames: int) -> None:
-        self.protocol = validate_protocol_name(protocol)
-        self.target_frames = int(target_frames)
-        self.expected_next = 0
-        self.frames_seen: list[int] = []
-        self.errors: list[str] = []
-        self.reached_target = False
-        self._sse_buf = b""
-        self._pending_text = ""
-        self._saw_finish = False
-        self._saw_msg_start = False
-        self._saw_msg_delta = False
-        self._open_block_idx: int | None = None
-        self._open_block_type: str | None = None
-        self._expected_next_block_idx = 0
-
-    def _on_frame(self, idx: int) -> None:
-        if self.reached_target or self.errors:
-            return
-        if idx != self.expected_next:
-            self.errors.append(f"prefix_frame_order:got={idx},expected={self.expected_next}")
-            return
-        self.frames_seen.append(idx)
-        self.expected_next += 1
-        if self.expected_next >= self.target_frames:
-            self.reached_target = True
-
-    def feed(self, raw_bytes: bytes) -> bool:
-        """Consume raw SSE bytes; return True when target frames are reached or an error occurs."""
-        if self.reached_target or self.errors:
-            return True
-        self._sse_buf += raw_bytes
-        while b"\n" in self._sse_buf:
-            if self.reached_target or self.errors:
-                break
-            line_b, self._sse_buf = self._sse_buf.split(b"\n", 1)
-            line = line_b.rstrip(b"\r").decode("utf-8", errors="replace")
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if not payload:
-                continue
-            if payload == "[DONE]":
-                if not self.reached_target:
-                    self.errors.append(f"premature_done:frames={self.expected_next}")
-                break
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
-                self.errors.append("prefix_invalid_json")
-                break
-            if not isinstance(obj, dict):
-                self.errors.append("prefix_non_object_event")
-                break
-            if obj.get("error") is not None:
-                self.errors.append("prefix_error_event")
-                break
-
-            if self.protocol == "messages":
-                ev_type = str(obj.get("type") or "")
-                if ev_type == "ping":
-                    continue
-                if ev_type == "error":
-                    self.errors.append("prefix_messages_error_event")
-                    break
-                if ev_type == "message_start":
-                    if self._saw_msg_start:
-                        self.errors.append("prefix_duplicate_message_start")
-                        break
-                    self._saw_msg_start = True
-                    continue
-                if not self._saw_msg_start:
-                    self.errors.append(f"prefix_event_before_message_start:{ev_type}")
-                    break
-                if ev_type == "content_block_start":
-                    b_idx = obj.get("index")
-                    cb = obj.get("content_block")
-                    b_type = str(cb.get("type") or "") if isinstance(cb, dict) else ""
-                    if (
-                        self._saw_msg_delta
-                        or self._open_block_idx is not None
-                        or b_idx != self._expected_next_block_idx
-                        or not b_type
-                    ):
-                        self.errors.append("prefix_invalid_content_block_start")
-                        break
-                    elif isinstance(b_idx, int):
-                        self._open_block_idx = b_idx
-                        self._open_block_type = b_type
-                        self._expected_next_block_idx = b_idx + 1
-                    continue
-                if ev_type == "content_block_delta":
-                    b_idx = obj.get("index")
-                    delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
-                    d_type = str(delta.get("type") or "")
-                    if (
-                        self._saw_msg_delta
-                        or self._open_block_idx is None
-                        or b_idx != self._open_block_idx
-                    ):
-                        self.errors.append("prefix_delta_closed_or_wrong_block")
-                        break
-                    if d_type == "text_delta":
-                        if self._open_block_type != "text":
-                            self.errors.append(f"prefix_text_delta_in_{self._open_block_type}")
-                            break
-                        text = delta.get("text")
-                        if isinstance(text, str) and text:
-                            self._pending_text = _consume_numbered_markers(
-                                self._pending_text + text, on_frame=self._on_frame
-                            )
-                    elif d_type in ("thinking_delta", "signature_delta"):
-                        if self._open_block_type != "thinking":
-                            self.errors.append(f"prefix_thinking_delta_in_{self._open_block_type}")
-                            break
-                    elif d_type == "input_json_delta":
-                        if self._open_block_type != "tool_use":
-                            self.errors.append(f"prefix_input_json_in_{self._open_block_type}")
-                            break
-                    else:
-                        self.errors.append(f"prefix_unknown_delta_type:{d_type}")
-                        break
-                    if self.reached_target or self.errors:
-                        break
-                    continue
-                if ev_type == "content_block_stop":
-                    b_idx = obj.get("index")
-                    if self._open_block_idx is None or b_idx != self._open_block_idx:
-                        self.errors.append("prefix_invalid_content_block_stop")
-                        break
-                    else:
-                        self._open_block_idx = None
-                        self._open_block_type = None
-                    continue
-                if ev_type == "message_delta":
-                    if self._saw_msg_delta or self._open_block_idx is not None:
-                        self.errors.append("prefix_invalid_message_delta")
-                        break
-                    self._saw_msg_delta = True
-                    if not self.reached_target:
-                        self.errors.append(f"premature_message_delta:frames={self.expected_next}")
-                        break
-                    continue
-                if ev_type == "message_stop":
-                    if not self.reached_target:
-                        self.errors.append(f"premature_message_stop:frames={self.expected_next}")
-                    break
-            else:
-                choices = obj.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    choice = choices[0]
-                    delta = choice.get("delta") or {}
-                    has_delta_payload = isinstance(delta, dict) and (
-                        bool(delta.get("content"))
-                        or bool(delta.get("reasoning_content"))
-                        or bool(delta.get("tool_calls"))
-                    )
-                    if self._saw_finish and has_delta_payload:
-                        self.errors.append("prefix_content_after_finish")
-                        break
-                    if isinstance(delta, dict) and isinstance(delta.get("content"), str):
-                        text = delta["content"]
-                        if text:
-                            self._pending_text = _consume_numbered_markers(
-                                self._pending_text + text, on_frame=self._on_frame
-                            )
-                    if self.reached_target or self.errors:
-                        break
-                    finish_reason = choice.get("finish_reason")
-                    if finish_reason is not None and finish_reason != "":
-                        if self._saw_finish:
-                            self.errors.append("prefix_duplicate_finish_reason")
-                            break
-                        self._saw_finish = True
-                        if not self.reached_target:
-                            self.errors.append(
-                                f"premature_finish_reason:{finish_reason}:frames={self.expected_next}"
-                            )
-                            break
-        return self.reached_target or bool(self.errors)
 
 
 def serialize_protocol_body(body: Mapping[str, Any]) -> bytes:
@@ -944,235 +743,433 @@ def _consume_numbered_markers(
     return ""
 
 
-def _parse_sse_events(
-    chunks: Sequence[bytes | tuple[int, bytes]],
-) -> list[tuple[int, str, str, int]]:
-    """Parse raw SSE byte chunks (or ``(ts_us, bytes)`` pairs) into ``(ts_us, event, data, raw_bytes)``.
+def _is_valid_error_payload(protocol: str, obj: Mapping[str, Any]) -> bool:
+    """Return True iff *obj* carries a well-formed in-band gateway SSE error payload."""
+    err = obj.get("error")
+    if not isinstance(err, dict):
+        return False
+    msg = err.get("message")
+    if not isinstance(msg, str) or not msg.strip():
+        return False
+    if protocol == "messages":
+        err_type = err.get("type")
+        return obj.get("type") == "error" and isinstance(err_type, str) and bool(err_type.strip())
+    return True
 
-    Ignores SSE comment lines (e.g. ``: keepalive``) while still tracking wire bytes.
+
+class SSEStreamChecker:
+    """Lightweight known-Mock SSE checker backed by ``serving.servers.sse.SSEParser``.
+
+    Reuses the gateway's incremental SSE framer instead of a custom line parser,
+    fails closed on truncated/unterminated EOF frames, and serves both incremental
+    disconnect-prefix tracking (``stop_at_frames=N``) and complete stream checks.
     """
-    events: list[tuple[int, str, str, int]] = []
-    buf = b""
-    cur_event = ""
-    cur_data: list[str] = []
-    cur_bytes = 0
-    last_ts = 0
 
-    def _flush(ts_us: int) -> None:
-        nonlocal cur_event, cur_data, cur_bytes
-        if cur_data:
-            events.append((ts_us, cur_event, "\n".join(cur_data), cur_bytes))
-        cur_event = ""
-        cur_data = []
-        cur_bytes = 0
+    def __init__(
+        self,
+        protocol: str,
+        *,
+        expected_frames: int | None = None,
+        stop_at_frames: int | None = None,
+    ) -> None:
+        from serving.servers.sse import SSEParser
 
-    for idx, item in enumerate(chunks):
-        if isinstance(item, tuple):
-            ts_us, raw = int(item[0]), item[1]
+        self.protocol = validate_protocol_name(protocol)
+        self.expected_frames = expected_frames
+        self.stop_at_frames = stop_at_frames
+        self._parser = SSEParser()
+        self.issues: list[str] = []
+        self.wire_sse_events = 0
+        self.wire_bytes = 0
+        self.frames_seen: list[int] = []
+        self.unique_frames: set[int] = set()
+        self.expected_next = 0
+        self.duplicate_frames = 0
+        self.out_of_order_frames = 0
+        self.missing_frames = 0
+        self.reached_target = False
+        self.pending_text = ""
+        self.full_text_parts: list[str] = []
+        self.reasoning_markers: list[int] = []
+        self.first_valid_text_us: int | None = None
+        self.first_valid_text_event_idx: int | None = None
+        self.first_reasoning_us: int | None = None
+        self.first_reasoning_event_idx: int | None = None
+        self.last_reasoning_event_idx: int | None = None
+        self.first_tool_delta_us: int | None = None
+        self.role_only_events = 0
+        self.tool_state: dict[int, dict[str, Any]] = {}
+        self.stop_reason: str | None = None
+        self.saw_stop_reason = False
+        self.saw_terminal = False
+        self.saw_message_start = False
+        self.saw_message_delta = False
+        self.trailing_after_stop = False
+        self.open_block: tuple[int, str] | None = None
+        self.next_block_idx = 0
+        self.block_order: list[str] = []
+        self.start_input_seed: int | None = None
+        self.usage_prompt: int | None = None
+        self.usage_completion: int | None = None
+        self.saw_usage = False
+
+    @property
+    def stopped(self) -> bool:
+        """Return whether prefix-mode tracking has reached its target or failed."""
+        return self.stop_at_frames is not None and (self.reached_target or bool(self.issues))
+
+    def _on_frame(self, n: int) -> None:
+        if self.stop_at_frames is not None:
+            if self.stopped:
+                return
+            if n != self.expected_next:
+                self.issues.append(f"prefix_frame_order:got={n},expected={self.expected_next}")
+                return
+            self.frames_seen.append(n)
+            self.unique_frames.add(n)
+            self.expected_next += 1
+            if self.expected_next >= self.stop_at_frames:
+                self.reached_target = True
+            return
+        self.frames_seen.append(n)
+        if n == self.expected_next:
+            self.unique_frames.add(n)
+            self.expected_next += 1
+        elif n > self.expected_next:
+            self.missing_frames += n - self.expected_next
+            self.unique_frames.add(n)
+            self.expected_next = n + 1
+        elif n == self.expected_next - 1:
+            self.duplicate_frames += 1
         else:
-            ts_us, raw = idx * 1000, item
-        last_ts = ts_us
-        buf += raw
-        while b"\n" in buf:
-            line_b, buf = buf.split(b"\n", 1)
-            raw_len = len(line_b) + 1
-            line = line_b.rstrip(b"\r").decode("utf-8", errors="replace")
-            if line == "":
-                _flush(ts_us)
+            self.out_of_order_frames += 1
+
+    def feed(self, raw_bytes: bytes, *, ts_us: int = 0) -> bool:
+        """Feed raw SSE bytes via ``SSEParser``; return True once stopped in prefix mode."""
+        if self.stopped:
+            return True
+        self.wire_bytes += len(raw_bytes)
+        for msg in self._parser.feed(raw_bytes):
+            if self.stopped:
+                break
+            if not msg.data:
                 continue
-            if line.startswith(":"):
-                continue
-            cur_bytes += raw_len
-            if line.startswith("event:"):
-                cur_event = line[6:].strip()
-            elif line.startswith("data:"):
-                val = line[5:]
-                if val.startswith(" "):
-                    val = val[1:]
-                cur_data.append(val)
-    if buf:
-        line = buf.rstrip(b"\r").decode("utf-8", errors="replace")
-        if line.startswith("data:"):
-            val = line[5:]
-            if val.startswith(" "):
-                val = val[1:]
-            cur_data.append(val)
-            cur_bytes += len(buf)
-    _flush(last_ts)
-    return events
+            self._handle_event(self.wire_sse_events, ts_us, msg.event or "", msg.data)
+            self.wire_sse_events += 1
+        return self.stopped
+
+    def finish(self) -> None:
+        """Fail closed on any truncated UTF-8 sequence or unterminated trailing SSE frame."""
+        if self._parser.has_incomplete_utf8:
+            self.issues.append("truncated_utf8_eof")
+        if self._parser.unfinished.strip():
+            self.issues.append("unterminated_sse_frame")
+
+    def _consume_text(self, text: str, ts_us: int, ev_idx: int) -> None:
+        self.full_text_parts.append(text)
+        before = len(self.frames_seen)
+        self.pending_text = _consume_numbered_markers(
+            self.pending_text + text, on_frame=self._on_frame
+        )
+        if self.first_valid_text_us is None and (
+            len(self.frames_seen) > before or (self.expected_frames is None and text.strip())
+        ):
+            self.first_valid_text_us = ts_us
+            self.first_valid_text_event_idx = ev_idx
+
+    def _consume_reasoning(self, text: str, ts_us: int, ev_idx: int) -> None:
+        if self.first_reasoning_us is None:
+            self.first_reasoning_us = ts_us
+            self.first_reasoning_event_idx = ev_idx
+        self.last_reasoning_event_idx = ev_idx
+        if self.first_valid_text_event_idx is not None:
+            self.issues.append(f"reasoning_after_text:{ev_idx}")
+        for m in _REASONING_MARKER_RE.finditer(text):
+            self.reasoning_markers.append(int(m.group(1)))
+
+    def _handle_event(self, ev_idx: int, ts_us: int, ev_name: str, data: str) -> None:
+        trimmed = data.strip()
+        prefix_mode = self.stop_at_frames is not None
+        if self.saw_terminal:
+            if trimmed:
+                self.trailing_after_stop = True
+            return
+        if self.protocol == "chat" and trimmed == "[DONE]":
+            self.saw_terminal = True
+            if prefix_mode and not self.reached_target:
+                self.issues.append(f"premature_done:frames={self.expected_next}")
+            return
+        try:
+            obj = json.loads(trimmed)
+        except json.JSONDecodeError:
+            self.issues.append(f"invalid_json_event:{ev_idx}")
+            return
+        if not isinstance(obj, dict):
+            self.issues.append(f"non_object_event:{ev_idx}")
+            return
+        if self.protocol == "messages" and ev_name:
+            raw_type = obj.get("type")
+            if not isinstance(raw_type, str) or raw_type != ev_name:
+                self.issues.append(f"event_type_mismatch:{ev_name}!={raw_type}:{ev_idx}")
+                return
+        is_err_frame = obj.get("error") is not None or (
+            self.protocol == "messages" and obj.get("type") == "error"
+        )
+        if is_err_frame:
+            if prefix_mode:
+                self.issues.append(f"prefix_error_event:{ev_idx}")
+            elif _is_valid_error_payload(self.protocol, obj):
+                self.issues.append(f"stream_error_event:{ev_idx}")
+            else:
+                self.issues.append(f"malformed_error_event:{ev_idx}")
+            return
+        if self.protocol == "chat":
+            self._handle_chat(ev_idx, ts_us, obj, prefix_mode=prefix_mode)
+        else:
+            self._handle_messages(ev_idx, ts_us, obj, prefix_mode=prefix_mode)
+
+    def _handle_chat(
+        self, ev_idx: int, ts_us: int, obj: dict[str, Any], *, prefix_mode: bool
+    ) -> None:
+        usage = obj.get("usage")
+        if isinstance(usage, dict) and usage:
+            self.saw_usage = True
+            if isinstance(usage.get("prompt_tokens"), int):
+                self.usage_prompt = int(usage["prompt_tokens"])
+            if isinstance(usage.get("completion_tokens"), int):
+                self.usage_completion = int(usage["completion_tokens"])
+        choices = obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return
+        choice = choices[0]
+        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        content = delta.get("content")
+        reasoning = (
+            delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+        )
+        tcs = delta.get("tool_calls")
+        has_text = isinstance(content, str) and bool(content)
+        has_reas = isinstance(reasoning, str) and bool(reasoning)
+        has_tools = isinstance(tcs, list) and bool(tcs)
+        if self.saw_stop_reason and (has_text or has_reas or has_tools):
+            self.issues.append("content_after_finish_reason")
+            if prefix_mode:
+                return
+        if not (has_text or has_reas or has_tools) and delta.get("role"):
+            self.role_only_events += 1
+        if has_reas:
+            self._consume_reasoning(reasoning, ts_us, ev_idx)
+        if has_text:
+            self._consume_text(content, ts_us, ev_idx)
+            if self.stopped:
+                return
+        if has_tools:
+            for tc in tcs:
+                raw_idx = tc.get("index", 0) if isinstance(tc, dict) else None
+                if (
+                    not isinstance(tc, dict)
+                    or isinstance(raw_idx, bool)
+                    or not isinstance(raw_idx, int)
+                    or raw_idx < 0
+                ):
+                    self.issues.append(f"malformed_tool_delta:{ev_idx}")
+                    continue
+                t_idx = raw_idx
+                st = self.tool_state.setdefault(
+                    t_idx, {"index": t_idx, "id": "", "name": "", "raw_args": []}
+                )
+                if isinstance(tc.get("id"), str) and tc["id"] and not st["id"]:
+                    st["id"] = tc["id"]
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                if isinstance(fn.get("name"), str) and fn["name"] and not st["name"]:
+                    st["name"] = fn["name"]
+                arg_part = fn.get("arguments")
+                if isinstance(arg_part, dict):
+                    arg_part = json.dumps(arg_part)
+                if isinstance(arg_part, str) and arg_part:
+                    if self.first_tool_delta_us is None:
+                        self.first_tool_delta_us = ts_us
+                    st["raw_args"].append(arg_part)
+        fr = choice.get("finish_reason")
+        if isinstance(fr, str) and fr:
+            if self.saw_stop_reason:
+                self.issues.append(f"duplicate_finish_reason:{fr}")
+            else:
+                self.saw_stop_reason = True
+                self.stop_reason = fr
+            if prefix_mode and not self.reached_target:
+                self.issues.append(f"premature_finish_reason:{fr}:frames={self.expected_next}")
+
+    def _handle_messages(
+        self, ev_idx: int, ts_us: int, obj: dict[str, Any], *, prefix_mode: bool
+    ) -> None:
+        raw_type = obj.get("type")
+        ev_type = raw_type if isinstance(raw_type, str) else ""
+        if ev_type == "ping":
+            return
+        if ev_type == "message_start":
+            if self.saw_message_start:
+                self.issues.append("duplicate_message_start")
+            self.saw_message_start = True
+            u = (
+                ((obj.get("message") or {}).get("usage"))
+                if isinstance(obj.get("message"), dict)
+                else {}
+            )
+            if isinstance(u, dict) and isinstance(u.get("input_tokens"), int):
+                self.start_input_seed = int(u["input_tokens"])
+            return
+        if not self.saw_message_start:
+            self.issues.append(f"event_before_message_start:{ev_type}")
+            return
+        if ev_type == "content_block_start":
+            b_idx = obj.get("index")
+            cb = obj.get("content_block") if isinstance(obj.get("content_block"), dict) else {}
+            b_type = str(cb.get("type") or "")
+            if self.saw_message_delta:
+                self.issues.append("event_after_message_delta:content_block_start")
+            if (
+                self.open_block is not None
+                or isinstance(b_idx, bool)
+                or not isinstance(b_idx, int)
+                or b_idx != self.next_block_idx
+                or not b_type
+            ):
+                self.issues.append("invalid_content_block_start")
+                return
+            self.open_block = (b_idx, b_type)
+            self.next_block_idx = b_idx + 1
+            self.block_order.append(b_type)
+            if b_type == "tool_use":
+                self.tool_state[b_idx] = {
+                    "index": b_idx,
+                    "id": str(cb.get("id") or ""),
+                    "name": str(cb.get("name") or ""),
+                    "raw_args": [],
+                }
+            return
+        if ev_type == "content_block_delta":
+            b_idx = obj.get("index")
+            if self.saw_message_delta:
+                self.issues.append("event_after_message_delta:content_block_delta")
+            if (
+                self.open_block is None
+                or isinstance(b_idx, bool)
+                or not isinstance(b_idx, int)
+                or b_idx != self.open_block[0]
+            ):
+                self.issues.append("delta_for_closed_or_wrong_block")
+                return
+            b_type = self.open_block[1]
+            delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
+            d_type = str(delta.get("type") or "")
+            if d_type == "text_delta":
+                if b_type != "text":
+                    self.issues.append(f"text_delta_in_{b_type}_block")
+                    return
+                text = delta.get("text")
+                if isinstance(text, str) and text:
+                    self._consume_text(text, ts_us, ev_idx)
+            elif d_type in ("thinking_delta", "signature_delta"):
+                if b_type != "thinking":
+                    self.issues.append(f"thinking_delta_in_{b_type}_block")
+                elif (
+                    d_type == "thinking_delta"
+                    and isinstance(delta.get("thinking"), str)
+                    and delta["thinking"]
+                ):
+                    self._consume_reasoning(delta["thinking"], ts_us, ev_idx)
+            elif d_type == "input_json_delta":
+                if b_type != "tool_use":
+                    self.issues.append(f"input_json_delta_in_{b_type}_block")
+                elif isinstance(delta.get("partial_json"), str) and delta["partial_json"]:
+                    if self.first_tool_delta_us is None:
+                        self.first_tool_delta_us = ts_us
+                    self.tool_state[int(b_idx)]["raw_args"].append(delta["partial_json"])
+            elif prefix_mode:
+                self.issues.append(f"prefix_unknown_delta_type:{d_type}")
+            return
+        if ev_type == "content_block_stop":
+            b_idx = obj.get("index")
+            if self.saw_message_delta:
+                self.issues.append("event_after_message_delta:content_block_stop")
+            if (
+                self.open_block is None
+                or isinstance(b_idx, bool)
+                or not isinstance(b_idx, int)
+                or b_idx != self.open_block[0]
+            ):
+                self.issues.append("block_stop_mismatch")
+            else:
+                self.open_block = None
+            return
+        if ev_type == "message_delta":
+            if self.saw_message_delta or self.open_block is not None:
+                self.issues.append("invalid_message_delta")
+            self.saw_message_delta = True
+            delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
+            if isinstance(delta.get("stop_reason"), str) and delta["stop_reason"]:
+                self.saw_stop_reason = True
+                self.stop_reason = delta["stop_reason"]
+            u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+            if u:
+                self.saw_usage = True
+                if isinstance(u.get("input_tokens"), int):
+                    self.usage_prompt = int(u["input_tokens"])
+                if isinstance(u.get("output_tokens"), int):
+                    self.usage_completion = int(u["output_tokens"])
+            if prefix_mode and not self.reached_target:
+                self.issues.append(f"premature_message_delta:frames={self.expected_next}")
+            return
+        if ev_type == "message_stop":
+            if self.open_block is not None or not self.saw_message_delta:
+                self.issues.append("invalid_message_stop")
+            self.saw_terminal = True
+            if prefix_mode and not self.reached_target:
+                self.issues.append(f"premature_message_stop:frames={self.expected_next}")
 
 
-def validate_chat_sse_stream(
+class StreamingPrefixTracker(SSEStreamChecker):
+    """Incremental disconnect-prefix tracker reusing ``SSEStreamChecker`` + ``SSEParser``."""
+
+    def __init__(self, protocol: str, *, target_frames: int) -> None:
+        super().__init__(protocol, stop_at_frames=int(target_frames))
+        self.target_frames = int(target_frames)
+
+    @property
+    def errors(self) -> list[str]:
+        """Return validation issues recorded while tracking the stream prefix."""
+        return self.issues
+
+
+def validate_sse_stream(
+    protocol: str,
     chunks: Sequence[bytes | tuple[int, bytes]],
     *,
     expected_frames: int | None = None,
     expected_prompt_tokens: int | None = 16,
     expected_completion_tokens: int | None = None,
-    expected_finish_reason: str | None = "stop",
+    expected_stop_reason: str | None = "__default__",
     expect_tool_calls: bool = False,
     expected_tool_count: int | None = None,
     expected_tool_name: str | None = None,
     expected_reasoning_frames: int = 0,
     require_usage: bool = True,
 ) -> dict[str, Any]:
-    """Validate an OpenAI Chat Completions SSE stream with strict content/tool/stop/usage checks."""
-    wire_bytes = sum(len(item[1] if isinstance(item, tuple) else item) for item in chunks)
-    events = _parse_sse_events(chunks)
-    wire_sse_events = len(events)
+    """Validate a known-Mock Chat or Messages SSE stream using ``SSEParser``."""
+    proto = validate_protocol_name(protocol)
+    if expected_stop_reason == "__default__":
+        expected_stop_reason = "stop" if proto == "chat" else "end_turn"
+    chk = SSEStreamChecker(proto, expected_frames=expected_frames)
+    for idx, item in enumerate(chunks):
+        ts_us, raw = (int(item[0]), item[1]) if isinstance(item, tuple) else (idx * 1000, item)
+        chk.feed(raw, ts_us=ts_us)
+    chk.finish()
 
-    issues: list[str] = []
-    frames_seen: list[int] = []
-    unique_frames_seen: set[int] = set()
-    missing_frames = 0
-    duplicate_frames = 0
-    out_of_order_frames = 0
-    expected_next = 0
-    pending_text = ""
-    full_text_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    reasoning_markers: list[int] = []
-
-    first_valid_text_us: int | None = None
-    first_valid_text_event_idx: int | None = None
-    first_reasoning_us: int | None = None
-    first_tool_delta_us: int | None = None
-    role_only_events = 0
-
-    tool_calls_state: dict[int, dict[str, Any]] = {}
-    finish_reason: str | None = None
-    saw_finish_reason = False
-    saw_done = False
-    trailing_after_done = False
-    usage_prompt: int | None = None
-    usage_completion: int | None = None
-    saw_usage = False
-
-    def _on_frame(n: int) -> None:
-        nonlocal expected_next, missing_frames, duplicate_frames, out_of_order_frames
-        frames_seen.append(n)
-        if n == expected_next:
-            unique_frames_seen.add(n)
-            expected_next += 1
-        elif n > expected_next:
-            missing_frames += n - expected_next
-            unique_frames_seen.add(n)
-            expected_next = n + 1
-        elif n == expected_next - 1:
-            duplicate_frames += 1
-        else:
-            out_of_order_frames += 1
-
-    for ev_idx, (ts_us, _ev_name, data, _raw_len) in enumerate(events):
-        trimmed = data.strip()
-        if saw_done:
-            if trimmed:
-                trailing_after_done = True
-            continue
-        if trimmed == "[DONE]":
-            saw_done = True
-            continue
-        try:
-            obj = json.loads(trimmed)
-        except json.JSONDecodeError:
-            issues.append(f"invalid_json_event:{ev_idx}")
-            continue
-        if not isinstance(obj, dict):
-            issues.append(f"non_object_event:{ev_idx}")
-            continue
-        if obj.get("error") is not None:
-            issues.append(f"stream_error_event:{ev_idx}")
-            continue
-
-        usage = obj.get("usage")
-        if isinstance(usage, dict) and usage:
-            saw_usage = True
-            if isinstance(usage.get("prompt_tokens"), int):
-                usage_prompt = int(usage["prompt_tokens"])
-            if isinstance(usage.get("completion_tokens"), int):
-                usage_completion = int(usage["completion_tokens"])
-
-        choices = obj.get("choices") or []
-        if not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        fr = choice.get("finish_reason")
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            delta = {}
-
-        content = delta.get("content")
-        reasoning = (
-            delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
-        )
-        tcs = delta.get("tool_calls")
-
-        has_text = isinstance(content, str) and len(content) > 0
-        has_reasoning = isinstance(reasoning, str) and len(reasoning) > 0
-        has_tools = isinstance(tcs, list) and len(tcs) > 0
-
-        if saw_finish_reason and (has_text or has_reasoning or has_tools):
-            issues.append("content_after_finish_reason")
-
-        if isinstance(fr, str) and fr:
-            if saw_finish_reason:
-                issues.append(f"duplicate_finish_reason:{fr}")
-            else:
-                saw_finish_reason = True
-                finish_reason = fr
-
-        if not has_text and not has_reasoning and not has_tools and delta.get("role"):
-            role_only_events += 1
-
-        if has_reasoning:
-            if first_reasoning_us is None:
-                first_reasoning_us = ts_us
-            reasoning_parts.append(reasoning)
-            for m in _REASONING_MARKER_RE.finditer(reasoning):
-                reasoning_markers.append(int(m.group(1)))
-
-        if has_text:
-            full_text_parts.append(content)
-            before_count = len(frames_seen)
-            pending_text = _consume_numbered_markers(pending_text + content, on_frame=_on_frame)
-            if first_valid_text_us is None and (
-                len(frames_seen) > before_count or (expected_frames is None and content.strip())
-            ):
-                first_valid_text_us = ts_us
-                first_valid_text_event_idx = ev_idx
-
-        if has_tools:
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    issues.append(f"malformed_tool_delta:{ev_idx}")
-                    continue
-                t_idx = tc.get("index", 0)
-                if not isinstance(t_idx, int) or isinstance(t_idx, bool):
-                    issues.append(f"invalid_tool_index:{t_idx!r}")
-                    continue
-                state = tool_calls_state.setdefault(
-                    t_idx, {"index": t_idx, "id": "", "name": "", "raw_args": []}
-                )
-                if isinstance(tc.get("id"), str) and tc["id"] and not state["id"]:
-                    state["id"] = tc["id"]
-                fn = tc.get("function") or {}
-                if isinstance(fn, dict):
-                    if isinstance(fn.get("name"), str) and fn["name"] and not state["name"]:
-                        state["name"] = fn["name"]
-                    arg_part = fn.get("arguments")
-                    if isinstance(arg_part, dict):
-                        arg_part = json.dumps(arg_part)
-                    if isinstance(arg_part, str) and arg_part:
-                        if first_tool_delta_us is None:
-                            first_tool_delta_us = ts_us
-                        state["raw_args"].append(arg_part)
-                if first_tool_delta_us is None and (state["id"] or state["name"]):
-                    # Only treat argument or named tool start as tool delta; wait for args if present
-                    pass
-
-    # Finalize tool calls and validate JSON completeness.
+    issues = chk.issues
     tool_calls_out: list[dict[str, Any]] = []
-    for t_idx in sorted(tool_calls_state):
-        st = tool_calls_state[t_idx]
+    for t_idx in sorted(chk.tool_state):
+        st = chk.tool_state[t_idx]
         raw_args = "".join(st["raw_args"])
         complete, parsed = is_complete_json_object(raw_args)
         tool_calls_out.append(
@@ -1188,502 +1185,190 @@ def validate_chat_sse_stream(
         )
         if not complete:
             issues.append(f"incomplete_tool_arguments:index={t_idx}")
-        if not st["id"]:
-            issues.append(f"missing_tool_id:index={t_idx}")
-        if not st["name"]:
-            issues.append(f"missing_tool_name:index={t_idx}")
+        if not st["id"] or not st["name"]:
+            issues.append(f"missing_tool_identity:index={t_idx}")
         if expected_tool_name and st["name"] != expected_tool_name:
             issues.append(f"tool_name_mismatch:expected={expected_tool_name},got={st['name']}")
 
-    if not saw_done:
-        issues.append("missing_done_marker")
-    if trailing_after_done:
-        issues.append("trailing_data_after_done")
-    if pending_text:
-        issues.append(f"dangling_marker_fragment:{pending_text!r}")
-    if missing_frames > 0:
-        issues.append(f"missing_frames:{missing_frames}")
-    if duplicate_frames > 0:
-        issues.append(f"duplicate_frames:{duplicate_frames}")
-    if out_of_order_frames > 0:
-        issues.append(f"out_of_order_frames:{out_of_order_frames}")
-    logical_frames = len(unique_frames_seen)
+    if proto == "chat":
+        if not chk.saw_terminal:
+            issues.append("missing_done_marker")
+        if chk.trailing_after_stop:
+            issues.append("trailing_data_after_done")
+    else:
+        if not chk.saw_message_start:
+            issues.append("missing_message_start")
+        if chk.open_block is not None:
+            issues.append(f"unclosed_content_block:{chk.open_block[0]}")
+        if not chk.saw_message_delta:
+            issues.append("missing_message_delta")
+        if not chk.saw_terminal:
+            issues.append("missing_message_stop")
+        if chk.trailing_after_stop:
+            issues.append("trailing_data_after_message_stop")
+
+    if chk.pending_text:
+        issues.append(f"dangling_marker_fragment:{chk.pending_text!r}")
+    if chk.missing_frames:
+        issues.append(f"missing_frames:{chk.missing_frames}")
+    if chk.duplicate_frames:
+        issues.append(f"duplicate_frames:{chk.duplicate_frames}")
+    if chk.out_of_order_frames:
+        issues.append(f"out_of_order_frames:{chk.out_of_order_frames}")
+    full_text = "".join(chk.full_text_parts)
+    logical_frames = len(chk.unique_frames)
     if expected_frames is not None and (
-        logical_frames != expected_frames or expected_next != expected_frames
+        logical_frames != expected_frames or chk.expected_next != expected_frames
     ):
         issues.append(
-            f"frame_count_mismatch:seen={logical_frames},next={expected_next},expected={expected_frames}"
+            f"frame_count_mismatch:seen={logical_frames},next={chk.expected_next},expected={expected_frames}"
         )
-    if expect_tool_calls:
-        if not tool_calls_out:
-            issues.append("missing_tool_calls")
-        elif expected_tool_count is not None and len(tool_calls_out) != expected_tool_count:
-            issues.append(
-                f"tool_call_count_mismatch:expected={expected_tool_count},got={len(tool_calls_out)}"
-            )
+    if expected_frames == 0 and full_text:
+        issues.append("unexpected_text_content")
+    if expect_tool_calls and (
+        not tool_calls_out
+        or (expected_tool_count is not None and len(tool_calls_out) != expected_tool_count)
+    ):
+        issues.append(f"tool_call_count_mismatch:got={len(tool_calls_out)}")
     if expected_reasoning_frames > 0:
-        if len(reasoning_markers) != expected_reasoning_frames:
-            issues.append(
-                f"reasoning_frame_mismatch:seen={len(reasoning_markers)},expected={expected_reasoning_frames}"
-            )
-        elif reasoning_markers != list(range(expected_reasoning_frames)):
-            issues.append("reasoning_out_of_order")
-    if expected_finish_reason is not None and finish_reason != expected_finish_reason:
-        issues.append(
-            f"finish_reason_mismatch:expected={expected_finish_reason},got={finish_reason}"
-        )
+        if chk.reasoning_markers != list(range(expected_reasoning_frames)):
+            issues.append(f"reasoning_mismatch:seen={len(chk.reasoning_markers)}")
+        if proto == "messages" and "thinking" not in chk.block_order:
+            issues.append("missing_thinking_block")
+        if (
+            chk.first_valid_text_event_idx is not None
+            and chk.last_reasoning_event_idx is not None
+            and chk.last_reasoning_event_idx >= chk.first_valid_text_event_idx
+            and not any(x.startswith("reasoning_after_text:") for x in issues)
+        ):
+            issues.append("reasoning_not_before_text")
+    if expected_stop_reason is not None and chk.stop_reason != expected_stop_reason:
+        issues.append(f"stop_reason_mismatch:expected={expected_stop_reason},got={chk.stop_reason}")
+
+    eff_prompt = (
+        chk.usage_prompt
+        if proto == "chat" or chk.usage_prompt is not None
+        else chk.start_input_seed
+    )
     if require_usage:
-        if not saw_usage:
+        if not chk.saw_usage:
             issues.append("missing_usage")
         else:
-            if expected_prompt_tokens is not None and usage_prompt != expected_prompt_tokens:
+            if expected_prompt_tokens is not None and eff_prompt != expected_prompt_tokens:
                 issues.append(
-                    f"prompt_tokens_mismatch:expected={expected_prompt_tokens},got={usage_prompt}"
+                    f"prompt_tokens_mismatch:expected={expected_prompt_tokens},got={eff_prompt}"
                 )
             if (
                 expected_completion_tokens is not None
-                and usage_completion != expected_completion_tokens
+                and chk.usage_completion != expected_completion_tokens
             ):
                 issues.append(
-                    f"completion_tokens_mismatch:expected={expected_completion_tokens},got={usage_completion}"
+                    f"completion_tokens_mismatch:expected={expected_completion_tokens},got={chk.usage_completion}"
                 )
 
-    return {
-        "protocol": "chat",
-        "ok": len(issues) == 0,
+    out: dict[str, Any] = {
+        "protocol": proto,
+        "ok": not issues,
         "issues": issues,
-        "wire_sse_events": wire_sse_events,
-        "wire_bytes": wire_bytes,
-        "role_only_events": role_only_events,
+        "wire_sse_events": chk.wire_sse_events,
+        "wire_bytes": chk.wire_bytes,
         "logical_content_frames": logical_frames,
-        "raw_markers_seen": len(frames_seen),
-        "frames_seen": frames_seen,
-        "missing_frames": missing_frames,
-        "duplicate_frames": duplicate_frames,
-        "out_of_order_frames": out_of_order_frames,
-        "first_valid_text_us": first_valid_text_us,
-        "first_valid_text_event_idx": first_valid_text_event_idx,
-        "first_reasoning_us": first_reasoning_us,
-        "reasoning_frames": len(reasoning_markers),
-        "reasoning_text": "".join(reasoning_parts),
-        "first_tool_delta_us": first_tool_delta_us,
+        "raw_markers_seen": len(chk.frames_seen),
+        "frames_seen": chk.frames_seen,
+        "duplicate_frames": chk.duplicate_frames,
+        "out_of_order_frames": chk.out_of_order_frames,
+        "first_valid_text_us": chk.first_valid_text_us,
+        "first_valid_text_event_idx": chk.first_valid_text_event_idx,
+        "first_reasoning_us": chk.first_reasoning_us,
+        "first_reasoning_event_idx": chk.first_reasoning_event_idx,
+        "last_reasoning_event_idx": chk.last_reasoning_event_idx,
+        "reasoning_frames": len(chk.reasoning_markers),
+        "first_tool_delta_us": chk.first_tool_delta_us,
         "tool_calls": tool_calls_out,
-        "full_text": "".join(full_text_parts),
-        "finish_reason": finish_reason,
-        "saw_done": saw_done,
-        "trailing_after_stop": trailing_after_done,
-        "saw_usage": saw_usage,
+        "full_text": full_text,
+        "saw_usage": chk.saw_usage,
         "usage": {
-            "prompt_tokens": usage_prompt,
-            "completion_tokens": usage_completion,
+            "prompt_tokens": eff_prompt,
+            "completion_tokens": chk.usage_completion,
+            **(
+                {"input_tokens": eff_prompt, "output_tokens": chk.usage_completion}
+                if proto == "messages"
+                else {}
+            ),
         },
     }
-
-
-def validate_messages_sse_stream(
-    chunks: Sequence[bytes | tuple[int, bytes]],
-    *,
-    expected_frames: int | None = None,
-    expected_input_tokens: int | None = 16,
-    expected_output_tokens: int | None = None,
-    expected_stop_reason: str | None = "end_turn",
-    expect_tool_calls: bool = False,
-    expected_tool_count: int | None = None,
-    expected_tool_name: str | None = None,
-    expected_reasoning_frames: int = 0,
-    require_usage: bool = True,
-) -> dict[str, Any]:
-    """Validate an Anthropic Messages SSE stream with strict block lifecycle & content checks."""
-    wire_bytes = sum(len(item[1] if isinstance(item, tuple) else item) for item in chunks)
-    events = _parse_sse_events(chunks)
-    wire_sse_events = len(events)
-
-    issues: list[str] = []
-    frames_seen: list[int] = []
-    unique_frames_seen: set[int] = set()
-    missing_frames = 0
-    duplicate_frames = 0
-    out_of_order_frames = 0
-    expected_next = 0
-    pending_text = ""
-    full_text_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    reasoning_markers: list[int] = []
-
-    first_valid_text_us: int | None = None
-    first_valid_text_event_idx: int | None = None
-    first_reasoning_us: int | None = None
-    first_tool_delta_us: int | None = None
-
-    saw_message_start = False
-    saw_message_delta = False
-    saw_message_stop = False
-    trailing_after_stop = False
-    stop_reason: str | None = None
-
-    open_block_idx: int | None = None
-    open_block_type: str | None = None
-    expected_next_block_idx = 0
-    block_order: list[str] = []
-    tool_blocks: dict[int, dict[str, Any]] = {}
-
-    # Track message_start seed separately from terminal message_delta usage!
-    start_input_tokens: int | None = None
-    usage_input: int | None = None
-    usage_output: int | None = None
-    saw_terminal_usage = False
-
-    def _on_frame(n: int) -> None:
-        nonlocal expected_next, missing_frames, duplicate_frames, out_of_order_frames
-        frames_seen.append(n)
-        if n == expected_next:
-            unique_frames_seen.add(n)
-            expected_next += 1
-        elif n > expected_next:
-            missing_frames += n - expected_next
-            unique_frames_seen.add(n)
-            expected_next = n + 1
-        elif n == expected_next - 1:
-            duplicate_frames += 1
-        else:
-            out_of_order_frames += 1
-
-    for ev_idx, (ts_us, ev_name, data, _raw_len) in enumerate(events):
-        trimmed = data.strip()
-        if saw_message_stop:
-            if trimmed:
-                trailing_after_stop = True
-            continue
-        try:
-            obj = json.loads(trimmed)
-        except json.JSONDecodeError:
-            issues.append(f"invalid_json_event:{ev_idx}")
-            continue
-        if not isinstance(obj, dict):
-            issues.append(f"non_object_event:{ev_idx}")
-            continue
-        if obj.get("error") is not None:
-            issues.append(f"stream_error_event:{ev_idx}")
-            continue
-        ev_type = str(obj.get("type") or ev_name or "")
-        if ev_name and obj.get("type") and ev_name != obj.get("type"):
-            issues.append(f"event_type_mismatch:{ev_name}!={obj.get('type')}")
-
-        if ev_type == "ping":
-            continue
-        if ev_type == "error":
-            err_obj = obj.get("error") or {}
-            issues.append(f"stream_error_event:{err_obj.get('type', 'unknown')}")
-            continue
-
-        if ev_type == "message_start":
-            if saw_message_start:
-                issues.append("duplicate_message_start")
-            saw_message_start = True
-            msg_obj = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-            u = msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else {}
-            if isinstance(u.get("input_tokens"), int):
-                start_input_tokens = int(u["input_tokens"])
-            continue
-
-        if not saw_message_start:
-            issues.append(f"event_before_message_start:{ev_type}")
-
-        if ev_type == "content_block_start":
-            if saw_message_delta:
-                issues.append("event_after_message_delta:content_block_start")
-            b_idx = obj.get("index")
-            cb = obj.get("content_block") if isinstance(obj.get("content_block"), dict) else {}
-            b_type = str(cb.get("type") or "")
-            if open_block_idx is not None:
-                issues.append(f"overlapping_content_block:open={open_block_idx},new={b_idx}")
-            if b_idx != expected_next_block_idx:
-                issues.append(
-                    f"block_index_out_of_order:expected={expected_next_block_idx},got={b_idx}"
-                )
-            if isinstance(b_idx, int):
-                open_block_idx = b_idx
-                open_block_type = b_type
-                expected_next_block_idx = b_idx + 1
-                block_order.append(b_type)
-                if b_type == "tool_use":
-                    tool_blocks[b_idx] = {
-                        "index": b_idx,
-                        "id": str(cb.get("id") or ""),
-                        "name": str(cb.get("name") or ""),
-                        "raw_args": [],
-                    }
-            continue
-
-        if ev_type == "content_block_delta":
-            if saw_message_delta:
-                issues.append("event_after_message_delta:content_block_delta")
-            b_idx = obj.get("index")
-            if open_block_idx is None or b_idx != open_block_idx:
-                issues.append(f"delta_for_closed_or_wrong_block:open={open_block_idx},got={b_idx}")
-            delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
-            d_type = str(delta.get("type") or "")
-            if d_type == "text_delta":
-                if open_block_type not in (None, "text"):
-                    issues.append(f"text_delta_in_{open_block_type}_block")
-                text = delta.get("text")
-                if isinstance(text, str) and text:
-                    full_text_parts.append(text)
-                    before_count = len(frames_seen)
-                    pending_text = _consume_numbered_markers(
-                        pending_text + text, on_frame=_on_frame
-                    )
-                    if first_valid_text_us is None and (
-                        len(frames_seen) > before_count
-                        or (expected_frames is None and text.strip())
-                    ):
-                        first_valid_text_us = ts_us
-                        first_valid_text_event_idx = ev_idx
-            elif d_type == "thinking_delta":
-                if open_block_type not in (None, "thinking"):
-                    issues.append(f"thinking_delta_in_{open_block_type}_block")
-                thinking = delta.get("thinking")
-                if isinstance(thinking, str) and thinking:
-                    if first_reasoning_us is None:
-                        first_reasoning_us = ts_us
-                    reasoning_parts.append(thinking)
-                    for m in _REASONING_MARKER_RE.finditer(thinking):
-                        reasoning_markers.append(int(m.group(1)))
-            elif d_type == "input_json_delta":
-                if open_block_type not in (None, "tool_use"):
-                    issues.append(f"input_json_delta_in_{open_block_type}_block")
-                pjson = delta.get("partial_json")
-                if isinstance(pjson, str) and pjson:
-                    if first_tool_delta_us is None:
-                        first_tool_delta_us = ts_us
-                    if isinstance(b_idx, int) and b_idx in tool_blocks:
-                        tool_blocks[b_idx]["raw_args"].append(pjson)
-            continue
-
-        if ev_type == "content_block_stop":
-            if saw_message_delta:
-                issues.append("event_after_message_delta:content_block_stop")
-            b_idx = obj.get("index")
-            if open_block_idx is None or b_idx != open_block_idx:
-                issues.append(f"block_stop_mismatch:open={open_block_idx},got={b_idx}")
-            else:
-                open_block_idx = None
-                open_block_type = None
-            continue
-
-        if ev_type == "message_delta":
-            if saw_message_delta:
-                issues.append("duplicate_message_delta")
-            if open_block_idx is not None:
-                issues.append(f"unclosed_block_before_message_delta:{open_block_idx}")
-            saw_message_delta = True
-            delta = obj.get("delta") if isinstance(obj.get("delta"), dict) else {}
-            sr = delta.get("stop_reason")
-            if isinstance(sr, str) and sr:
-                stop_reason = sr
-            u = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
-            if u:
-                saw_terminal_usage = True
-                if isinstance(u.get("input_tokens"), int):
-                    usage_input = int(u["input_tokens"])
-                if isinstance(u.get("output_tokens"), int):
-                    usage_output = int(u["output_tokens"])
-            continue
-
-        if ev_type == "message_stop":
-            if open_block_idx is not None:
-                issues.append(f"unclosed_block_before_message_stop:{open_block_idx}")
-            if not saw_message_delta:
-                issues.append("message_stop_without_message_delta")
-            saw_message_stop = True
-            continue
-
-    # Finalize tool blocks and validate JSON completeness.
-    tool_calls_out: list[dict[str, Any]] = []
-    for b_idx in sorted(tool_blocks):
-        st = tool_blocks[b_idx]
-        raw_args = "".join(st["raw_args"])
-        complete, parsed = is_complete_json_object(raw_args)
-        tool_calls_out.append(
+    if proto == "chat":
+        out.update(
             {
-                "index": b_idx,
-                "id": st["id"],
-                "name": st["name"],
-                "raw_arguments": raw_args,
-                "parsed_arguments": parsed,
-                "arguments_complete": complete,
-                "fragment_count": len(st["raw_args"]),
+                "role_only_events": chk.role_only_events,
+                "finish_reason": chk.stop_reason,
+                "saw_done": chk.saw_terminal,
             }
         )
-        if not complete:
-            issues.append(f"incomplete_tool_arguments:index={b_idx}")
-        if not st["id"]:
-            issues.append(f"missing_tool_id:index={b_idx}")
-        if not st["name"]:
-            issues.append(f"missing_tool_name:index={b_idx}")
-        if expected_tool_name and st["name"] != expected_tool_name:
-            issues.append(f"tool_name_mismatch:expected={expected_tool_name},got={st['name']}")
-
-    if not saw_message_start:
-        issues.append("missing_message_start")
-    if open_block_idx is not None:
-        issues.append(f"unclosed_content_block:{open_block_idx}")
-    if not saw_message_delta:
-        issues.append("missing_message_delta")
-    if not saw_message_stop:
-        issues.append("missing_message_stop")
-    if trailing_after_stop:
-        issues.append("trailing_data_after_message_stop")
-    if pending_text:
-        issues.append(f"dangling_marker_fragment:{pending_text!r}")
-    if missing_frames > 0:
-        issues.append(f"missing_frames:{missing_frames}")
-    if duplicate_frames > 0:
-        issues.append(f"duplicate_frames:{duplicate_frames}")
-    if out_of_order_frames > 0:
-        issues.append(f"out_of_order_frames:{out_of_order_frames}")
-    logical_frames = len(unique_frames_seen)
-    if expected_frames is not None and (
-        logical_frames != expected_frames or expected_next != expected_frames
-    ):
-        issues.append(
-            f"frame_count_mismatch:seen={logical_frames},next={expected_next},expected={expected_frames}"
+    else:
+        out.update(
+            {
+                "block_order": chk.block_order,
+                "stop_reason": chk.stop_reason,
+                "saw_message_stop": chk.saw_terminal,
+            }
         )
-    if expect_tool_calls:
-        if not tool_calls_out:
-            issues.append("missing_tool_calls")
-        elif expected_tool_count is not None and len(tool_calls_out) != expected_tool_count:
-            issues.append(
-                f"tool_call_count_mismatch:expected={expected_tool_count},got={len(tool_calls_out)}"
-            )
-    if expected_reasoning_frames > 0:
-        if len(reasoning_markers) != expected_reasoning_frames:
-            issues.append(
-                f"reasoning_frame_mismatch:seen={len(reasoning_markers)},expected={expected_reasoning_frames}"
-            )
-        elif reasoning_markers != list(range(expected_reasoning_frames)):
-            issues.append("reasoning_out_of_order")
-        if "thinking" not in block_order:
-            issues.append("missing_thinking_block")
-    if expected_stop_reason is not None and stop_reason != expected_stop_reason:
-        issues.append(f"stop_reason_mismatch:expected={expected_stop_reason},got={stop_reason}")
-    if require_usage:
-        if not saw_terminal_usage:
-            issues.append("missing_terminal_usage")
-        else:
-            eff_in = usage_input if usage_input is not None else start_input_tokens
-            if expected_input_tokens is not None and eff_in != expected_input_tokens:
-                issues.append(
-                    f"input_tokens_mismatch:expected={expected_input_tokens},got={eff_in}"
-                )
-            if expected_output_tokens is not None and usage_output != expected_output_tokens:
-                issues.append(
-                    f"output_tokens_mismatch:expected={expected_output_tokens},got={usage_output}"
-                )
-
-    eff_input = usage_input if usage_input is not None else start_input_tokens
-    return {
-        "protocol": "messages",
-        "ok": len(issues) == 0,
-        "issues": issues,
-        "wire_sse_events": wire_sse_events,
-        "wire_bytes": wire_bytes,
-        "logical_content_frames": logical_frames,
-        "raw_markers_seen": len(frames_seen),
-        "frames_seen": frames_seen,
-        "missing_frames": missing_frames,
-        "duplicate_frames": duplicate_frames,
-        "out_of_order_frames": out_of_order_frames,
-        "first_valid_text_us": first_valid_text_us,
-        "first_valid_text_event_idx": first_valid_text_event_idx,
-        "first_reasoning_us": first_reasoning_us,
-        "reasoning_frames": len(reasoning_markers),
-        "reasoning_text": "".join(reasoning_parts),
-        "first_tool_delta_us": first_tool_delta_us,
-        "tool_calls": tool_calls_out,
-        "full_text": "".join(full_text_parts),
-        "block_order": block_order,
-        "stop_reason": stop_reason,
-        "saw_message_start": saw_message_start,
-        "saw_message_delta": saw_message_delta,
-        "saw_message_stop": saw_message_stop,
-        "trailing_after_stop": trailing_after_stop,
-        "saw_usage": saw_terminal_usage,
-        "start_input_tokens_seed": start_input_tokens,
-        "usage": {
-            "prompt_tokens": eff_input,
-            "completion_tokens": usage_output,
-            "input_tokens": eff_input,
-            "output_tokens": usage_output,
-        },
-    }
+    return out
 
 
-def validate_chat_json_response(
+def validate_json_response(
+    protocol: str,
     payload: Mapping[str, Any],
     *,
     expected_text: str | None = "[000000]",
     expected_prompt_tokens: int | None = 16,
     expected_completion_tokens: int | None = 1,
-    expected_finish_reason: str | None = "stop",
-    expect_tool_calls: bool = False,
-    expected_tool_count: int | None = None,
-    expected_tool_name: str | None = None,
+    expected_stop_reason: str | None = "__default__",
 ) -> dict[str, Any]:
-    """Validate a non-streaming OpenAI Chat Completions JSON response."""
+    """Validate a known-Mock non-streaming Chat or Messages JSON response."""
+    proto = validate_protocol_name(protocol)
+    if expected_stop_reason == "__default__":
+        expected_stop_reason = "stop" if proto == "chat" else "end_turn"
     issues: list[str] = []
-    choices = payload.get("choices")
-    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
-        issues.append("invalid_choices")
-        choice: dict[str, Any] = {}
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+
+    if proto == "chat":
+        choices = payload.get("choices")
+        choice = (
+            choices[0]
+            if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict)
+            else None
+        )
+        if choice is None:
+            issues.append("invalid_choices")
+            choice = {}
+        msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        if msg.get("tool_calls"):
+            issues.append("unexpected_tool_calls")
+        full_text = msg.get("content") if isinstance(msg.get("content"), str) else ""
+        stop_val = choice.get("finish_reason")
+        p_tok, c_tok = usage.get("prompt_tokens"), usage.get("completion_tokens")
     else:
-        choice = choices[0]
-    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-    text = msg.get("content") if isinstance(msg.get("content"), str) else ""
-    finish_reason = choice.get("finish_reason")
-    if expected_finish_reason is not None and finish_reason != expected_finish_reason:
-        issues.append(
-            f"finish_reason_mismatch:expected={expected_finish_reason},got={finish_reason}"
+        if payload.get("type") != "message" or payload.get("role") != "assistant":
+            issues.append("invalid_messages_envelope")
+        stop_val = payload.get("stop_reason")
+        blocks = payload.get("content")
+        if not isinstance(blocks, list):
+            issues.append("missing_content_blocks")
+            blocks = []
+        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+            issues.append("unexpected_tool_use")
+        full_text = "".join(
+            b["text"]
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
         )
-    if expected_text is not None and text != expected_text:
-        issues.append(f"content_mismatch:expected={expected_text!r},got={text!r}")
+        p_tok, c_tok = usage.get("input_tokens"), usage.get("output_tokens")
 
-    tool_calls_out: list[dict[str, Any]] = []
-    for idx, tc in enumerate(msg.get("tool_calls") or ()):
-        if not isinstance(tc, dict):
-            issues.append(f"malformed_tool_call:{idx}")
-            continue
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-        raw_args = fn.get("arguments")
-        if isinstance(raw_args, dict):
-            raw_args = json.dumps(raw_args)
-        complete, parsed = is_complete_json_object(raw_args or "")
-        name = str(fn.get("name") or "")
-        tool_calls_out.append(
-            {
-                "index": idx,
-                "id": str(tc.get("id") or ""),
-                "name": name,
-                "raw_arguments": raw_args or "",
-                "parsed_arguments": parsed,
-                "arguments_complete": complete,
-            }
-        )
-        if not complete:
-            issues.append(f"incomplete_tool_arguments:index={idx}")
-        if expected_tool_name and name != expected_tool_name:
-            issues.append(f"tool_name_mismatch:expected={expected_tool_name},got={name}")
-    if expect_tool_calls:
-        if not tool_calls_out:
-            issues.append("missing_tool_calls")
-        elif expected_tool_count is not None and len(tool_calls_out) != expected_tool_count:
-            issues.append(
-                f"tool_call_count_mismatch:expected={expected_tool_count},got={len(tool_calls_out)}"
-            )
-
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
-    p_tok = usage.get("prompt_tokens") if usage else None
-    c_tok = usage.get("completion_tokens") if usage else None
+    if expected_stop_reason is not None and stop_val != expected_stop_reason:
+        issues.append(f"stop_reason_mismatch:expected={expected_stop_reason},got={stop_val}")
+    if expected_text is not None and full_text != expected_text:
+        issues.append(f"content_mismatch:expected={expected_text!r},got={full_text!r}")
     if expected_prompt_tokens is not None and p_tok != expected_prompt_tokens:
         issues.append(f"prompt_tokens_mismatch:expected={expected_prompt_tokens},got={p_tok}")
     if expected_completion_tokens is not None and c_tok != expected_completion_tokens:
@@ -1692,98 +1377,15 @@ def validate_chat_json_response(
         )
 
     return {
-        "protocol": "chat",
-        "ok": len(issues) == 0,
-        "issues": issues,
-        "full_text": text,
-        "finish_reason": finish_reason,
-        "tool_calls": tool_calls_out,
-        "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok},
-    }
-
-
-def validate_messages_json_response(
-    payload: Mapping[str, Any],
-    *,
-    expected_text: str | None = "[000000]",
-    expected_input_tokens: int | None = 16,
-    expected_output_tokens: int | None = 1,
-    expected_stop_reason: str | None = "end_turn",
-    expect_tool_calls: bool = False,
-    expected_tool_count: int | None = None,
-    expected_tool_name: str | None = None,
-) -> dict[str, Any]:
-    """Validate a non-streaming Anthropic Messages JSON response."""
-    issues: list[str] = []
-    if payload.get("type") != "message":
-        issues.append(f"invalid_type:{payload.get('type')!r}")
-    if payload.get("role") != "assistant":
-        issues.append(f"invalid_role:{payload.get('role')!r}")
-    stop_reason = payload.get("stop_reason")
-    if expected_stop_reason is not None and stop_reason != expected_stop_reason:
-        issues.append(f"stop_reason_mismatch:expected={expected_stop_reason},got={stop_reason}")
-
-    content_blocks = payload.get("content")
-    if not isinstance(content_blocks, list):
-        issues.append("missing_content_blocks")
-        content_blocks = []
-    text_parts: list[str] = []
-    tool_calls_out: list[dict[str, Any]] = []
-    for idx, block in enumerate(content_blocks):
-        if not isinstance(block, dict):
-            continue
-        btype = block.get("type")
-        if btype == "text" and isinstance(block.get("text"), str):
-            text_parts.append(block["text"])
-        elif btype == "tool_use":
-            inp = block.get("input")
-            complete = isinstance(inp, dict)
-            name = str(block.get("name") or "")
-            tool_calls_out.append(
-                {
-                    "index": idx,
-                    "id": str(block.get("id") or ""),
-                    "name": name,
-                    "parsed_arguments": inp if complete else None,
-                    "arguments_complete": complete,
-                }
-            )
-            if not complete:
-                issues.append(f"incomplete_tool_arguments:index={idx}")
-            if expected_tool_name and name != expected_tool_name:
-                issues.append(f"tool_name_mismatch:expected={expected_tool_name},got={name}")
-
-    full_text = "".join(text_parts)
-    if expected_text is not None and full_text != expected_text:
-        issues.append(f"content_mismatch:expected={expected_text!r},got={full_text!r}")
-    if expect_tool_calls:
-        if not tool_calls_out:
-            issues.append("missing_tool_calls")
-        elif expected_tool_count is not None and len(tool_calls_out) != expected_tool_count:
-            issues.append(
-                f"tool_call_count_mismatch:expected={expected_tool_count},got={len(tool_calls_out)}"
-            )
-
-    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else None
-    in_tok = usage.get("input_tokens") if usage else None
-    out_tok = usage.get("output_tokens") if usage else None
-    if expected_input_tokens is not None and in_tok != expected_input_tokens:
-        issues.append(f"input_tokens_mismatch:expected={expected_input_tokens},got={in_tok}")
-    if expected_output_tokens is not None and out_tok != expected_output_tokens:
-        issues.append(f"output_tokens_mismatch:expected={expected_output_tokens},got={out_tok}")
-
-    return {
-        "protocol": "messages",
-        "ok": len(issues) == 0,
+        "protocol": proto,
+        "ok": not issues,
         "issues": issues,
         "full_text": full_text,
-        "stop_reason": stop_reason,
-        "tool_calls": tool_calls_out,
+        ("finish_reason" if proto == "chat" else "stop_reason"): stop_val,
         "usage": {
-            "prompt_tokens": in_tok,
-            "completion_tokens": out_tok,
-            "input_tokens": in_tok,
-            "output_tokens": out_tok,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            **({"input_tokens": p_tok, "output_tokens": c_tok} if proto == "messages" else {}),
         },
     }
 
@@ -1879,20 +1481,29 @@ def compare_protocol_parity(
 def summarize_context_overhead(
     entries: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Summarize short-vs-long context overhead (1 KiB vs 100 KiB vs 300 KiB) per protocol."""
-    by_proto: dict[str, dict[str, Mapping[str, Any]]] = {}
+    """Summarize smoke observations across input profiles (1 KiB vs 100 KiB vs 300 KiB).
+
+    Each cell records its explicit ``sample_count`` and scope boundary: single-sample
+    smoke runs verify wire bytes, token estimates, and logging flags, and must not be
+    interpreted as statistical overhead benchmarks.
+    """
+    by_proto: dict[str, dict[str, list[Mapping[str, Any]]]] = {}
     for item in entries:
         proto = str(item.get("protocol", "chat"))
         prof = str(item.get("input_profile", "custom"))
-        by_proto.setdefault(proto, {})[prof] = item
+        by_proto.setdefault(proto, {}).setdefault(prof, []).append(item)
 
     comparisons: list[dict[str, Any]] = []
+    sample_counts: dict[str, int] = {}
     for proto, prof_map in sorted(by_proto.items()):
-        base = prof_map.get("short_en_1k")
+        base_list = prof_map.get("short_en_1k") or []
+        base = base_list[-1] if base_list else None
         for prof in ("short_en_1k", "zh_multi_turn_100k", "long_tools_300k"):
-            cur = prof_map.get(prof)
-            if cur is None:
+            cur_list = prof_map.get(prof) or []
+            if not cur_list:
                 continue
+            cur = cur_list[-1]
+            sample_counts[f"{proto}:{prof}"] = len(cur_list)
             lat_ms = cur.get("latency_ms")
             base_lat = base.get("latency_ms") if base else None
             delta_ms = (
@@ -1911,6 +1522,7 @@ def summarize_context_overhead(
                 {
                     "protocol": proto,
                     "input_profile": prof,
+                    "sample_count": len(cur_list),
                     "content_utf8_bytes": cur.get("content_utf8_bytes"),
                     "serialized_request_bytes": cur.get("serialized_request_bytes"),
                     "estimated_tokens": cur.get("estimated_tokens"),
@@ -1920,4 +1532,13 @@ def summarize_context_overhead(
                     "store_full_content": cur.get("store_full_content", False),
                 }
             )
-    return {"profiles": comparisons}
+    return {
+        "scope": "smoke_sample_not_overhead_benchmark",
+        "total_samples": len(entries),
+        "sample_count_per_cell": sample_counts,
+        "note": (
+            "Smoke sample summary only (typically 1 request per protocol/profile); "
+            "verifies byte/token accounting and logging flags, not statistical overhead."
+        ),
+        "profiles": comparisons,
+    }

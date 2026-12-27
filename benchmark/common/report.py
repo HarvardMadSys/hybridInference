@@ -3069,7 +3069,6 @@ def _aggregate_run_verdict(
     calibration_status: str | None = None,
     disconnect_check: dict[str, Any] | None = None,
     contention_checks: dict[str, Any] | None = None,
-    protocol_checks: dict[str, Any] | None = None,
     abort_reason: str | None = None,
 ) -> dict[str, Any]:
     disc_status, disc_record = _normalize_disconnect_check(scenario, disconnect_check)
@@ -3094,17 +3093,6 @@ def _aggregate_run_verdict(
             contention_reasons.append(
                 f"contention_checks:failed({','.join(failed_cases) or 'unknown'})"
             )
-    protocol_pass: bool | None = None
-    protocol_reasons: list[str] = []
-    if isinstance(protocol_checks, dict):
-        protocol_pass = bool(protocol_checks.get("all_passed", False))
-        if not protocol_pass:
-            failed_p = [
-                str(k)
-                for k, v in (protocol_checks.get("cases") or {}).items()
-                if isinstance(v, dict) and not v.get("passed", False)
-            ]
-            protocol_reasons.append(f"protocol_checks:failed({','.join(failed_p) or 'unknown'})")
     if not trials:
         return {
             "valid": False,
@@ -3113,14 +3101,12 @@ def _aggregate_run_verdict(
             "target_pass": None,
             "disconnect_pass": disconnect_pass,
             "contention_pass": contention_pass,
-            "protocol_pass": protocol_pass,
             "reasons": list(
                 dict.fromkeys(
                     [
                         "no_trials_recorded",
                         *(f"disconnect_check:{r}" for r in disc_reasons),
                         *contention_reasons,
-                        *protocol_reasons,
                     ]
                 )
             ),
@@ -3151,12 +3137,7 @@ def _aggregate_run_verdict(
         cal_missing_or_skipped = calibration_status == "skipped_uncalibrated" or calibration is None
         if cal_missing_or_skipped:
             extra_target_reasons.append("target_requires_direct_calibration")
-        if (
-            any(v is False for v in tgt_vals)
-            or cal_missing_or_skipped
-            or contention_pass is False
-            or protocol_pass is False
-        ):
+        if any(v is False for v in tgt_vals) or cal_missing_or_skipped or contention_pass is False:
             target_pass: bool | None = False
         elif all(v is True for v in tgt_vals):
             target_pass = bool(valid and disc_status != "failed")
@@ -3173,7 +3154,6 @@ def _aggregate_run_verdict(
                 *extra_target_reasons,
                 *(f"disconnect_check:{r}" for r in disc_reasons),
                 *contention_reasons,
-                *protocol_reasons,
                 *(
                     f"{t['trial_id']}:{r}"
                     for t in trials
@@ -3189,7 +3169,6 @@ def _aggregate_run_verdict(
         "target_pass": target_pass,
         "disconnect_pass": disconnect_pass,
         "contention_pass": contention_pass,
-        "protocol_pass": protocol_pass,
         "reasons": reasons,
     }
 
@@ -3269,8 +3248,6 @@ def render_summary_markdown(
         verdict_parts.append(f"disconnect_pass=`{overall_verdict['disconnect_pass']}`")
     if overall_verdict.get("contention_pass") is not None:
         verdict_parts.append(f"contention_pass=`{overall_verdict['contention_pass']}`")
-    if overall_verdict.get("protocol_pass") is not None:
-        verdict_parts.append(f"protocol_pass=`{overall_verdict['protocol_pass']}`")
     lines.extend(["- **Overall Verdict**: " + ", ".join(verdict_parts), ""])
 
     if isinstance(manifest.get("contention_checks"), dict):
@@ -3283,10 +3260,19 @@ def render_summary_markdown(
 
     if isinstance(manifest.get("protocol_checks"), dict):
         pc = manifest["protocol_checks"]
+        pscope = pc.get("execution_scope") if isinstance(pc.get("execution_scope"), dict) else {}
+        topo = pscope.get("topology", "single_gateway_isolated")
+        pworkers = pscope.get("workers", 1)
+        extra_note = (
+            ", metadata_vs_full_content=`smoke_sample_only(n=1/cell, not_overhead_benchmark)`"
+            if pc.get("compare_full_content")
+            else ""
+        )
         lines.append(
-            f"- **Protocol Checks**: all_passed=`{pc.get('all_passed')}`, "
+            f"- **Protocol Checks** (isolated single-gateway, separate from main trial verdict): "
+            f"all_passed=`{pc.get('all_passed')}`, topology=`{topo}`, workers={pworkers}, "
             f"protocols=`{','.join(pc.get('protocols') or ())}`, "
-            f"cases={len(pc.get('cases') or {})}"
+            f"cases={len(pc.get('cases') or {})}{extra_note}"
         )
         lines.append("")
 
@@ -3644,7 +3630,6 @@ def write_run_bundle(
         calibration_status=manifest_out.get("calibration_status"),
         disconnect_check=disc_record,
         contention_checks=manifest_out.get("contention_checks"),
-        protocol_checks=manifest_out.get("protocol_checks"),
         abort_reason=str(abort_reason_val) if abort_reason_val else None,
     )
     timelines = timelines or {}

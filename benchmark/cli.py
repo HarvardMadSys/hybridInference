@@ -833,7 +833,6 @@ def main(argv: list[str] | None = None) -> int:
                 calibration_status=manifest_doc.get("calibration_status"),
                 disconnect_check=manifest_doc.get("disconnect_check"),
                 contention_checks=cont_res,
-                protocol_checks=manifest_doc.get("protocol_checks"),
                 abort_reason=(manifest_doc.get("runtime") or {}).get("abort_reason"),
             )
             trial_doc["verdict"] = overall_verdict
@@ -893,46 +892,32 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(manifest_doc.get("runtime"), dict)
                 else None
             )
-            if spec_item is top_spec:
+            # Keep every main trial's verdict strictly scoped to its own topology and workers;
+            # never fold the isolated single-gateway protocol suite into trial_doc["verdict"].
+            main_verdict = _aggregate_run_verdict(
+                trials_list,
+                scenario=str(manifest_doc.get("scenario", "streaming")),
+                calibration=manifest_doc.get("calibration"),
+                calibration_status=manifest_doc.get("calibration_status"),
+                disconnect_check=manifest_doc.get("disconnect_check"),
+                contention_checks=manifest_doc.get("contention_checks"),
+                abort_reason=str(bundle_abort_reason) if bundle_abort_reason else None,
+            )
+            if len(specs) == 1:
                 manifest_doc["protocol_checks"] = proto_res
-                overall_verdict = _aggregate_run_verdict(
-                    trials_list,
-                    scenario=str(manifest_doc.get("scenario", "streaming")),
-                    calibration=manifest_doc.get("calibration"),
-                    calibration_status=manifest_doc.get("calibration_status"),
-                    disconnect_check=manifest_doc.get("disconnect_check"),
-                    contention_checks=manifest_doc.get("contention_checks"),
-                    protocol_checks=proto_res,
-                    abort_reason=bundle_abort_reason,
-                )
-                trial_doc["verdict"] = overall_verdict
-                trial_doc["protocol_checks"] = proto_res
                 _atomic_write_json(manifest_path, manifest_doc)
-                _atomic_write_json(trial_path, trial_doc)
                 _atomic_write_text(
                     bundle_dir / "summary.md",
                     render_summary_markdown(
                         manifest_doc,
                         trials_list,
-                        overall_verdict,
+                        trial_doc.get("verdict")
+                        if isinstance(trial_doc.get("verdict"), dict)
+                        else main_verdict,
                         disconnect_check=manifest_doc.get("disconnect_check"),
                     ),
                 )
-            else:
-                overall_verdict = (
-                    trial_doc.get("verdict")
-                    if isinstance(trial_doc.get("verdict"), dict)
-                    else _aggregate_run_verdict(
-                        trials_list,
-                        scenario=str(manifest_doc.get("scenario", "streaming")),
-                        calibration=manifest_doc.get("calibration"),
-                        calibration_status=manifest_doc.get("calibration_status"),
-                        disconnect_check=manifest_doc.get("disconnect_check"),
-                        contention_checks=manifest_doc.get("contention_checks"),
-                        abort_reason=bundle_abort_reason,
-                    )
-                )
-            if not _protocol_run_passed(manifest_doc, overall_verdict, proto_res):
+            if not _protocol_run_passed(manifest_doc, main_verdict, proto_res):
                 all_bundles_passed = False
         if not all_bundles_passed:
             return 1
@@ -947,14 +932,17 @@ def _protocol_run_passed(
 ) -> bool:
     """Strict CLI gate for ``--protocol-checks`` / ``--suite protocol-smoke``.
 
-    Requires the protocol check suite AND the primary trial's validity, delivery,
-    per-request accounting, and non-aborted runtime to pass; ``target_pass=None``
-    (e.g. regression/smoke mode) is allowed, while ``target_pass=False`` fails.
+    Requires the isolated single-gateway protocol suite AND every main trial bundle's
+    calibration, validity, delivery, per-request accounting, and non-aborted runtime to
+    pass; ``target_pass=None`` (e.g. regression/smoke mode) is allowed, while
+    ``target_pass=False`` fails.
     """
     if not proto_res.get("all_passed"):
         return False
     runtime = manifest_doc.get("runtime")
     if isinstance(runtime, dict) and runtime.get("abort_reason"):
+        return False
+    if manifest_doc.get("calibration_status") in ("failed", "skipped_uncalibrated"):
         return False
     if overall_verdict.get("valid") is not True:
         return False
