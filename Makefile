@@ -8,6 +8,7 @@ export COMPOSE_PROFILES
 endif
 
 .PHONY: help bench bench-streaming bench-throughput format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
+	bench-frontend bench-frontend-bundle bench-frontend-compare \
 	frontend-install frontend-lint frontend-type-check frontend-test frontend-check \
 	check-all all-with-frontend \
 	test-db-local test-db-local-reset test-db-local-clean test-db-local-down docs docs-gettext docs-translate \
@@ -45,6 +46,15 @@ bench-streaming:  ## Measure concurrent SSE streams with a local gateway
 
 bench-throughput:  ## Measure request throughput (use ARGS for CPU, disk and output options)
 	$(UV_RUN) python -m benchmark.throughput.run $(if $(strip $(ARGS)),$(ARGS),--help)
+
+bench-frontend:  ## Measure the production console and Admin Routing in Chromium
+	node benchmark/frontend/run.mjs $(ARGS)
+
+bench-frontend-bundle:  ## Build the console and report page JavaScript sizes
+	node benchmark/frontend/run.mjs --bundle-only $(ARGS)
+
+bench-frontend-compare:  ## Compare two frontend reports (ARGS="BASE_DIR CANDIDATE_DIR")
+	@node benchmark/frontend/compare.mjs $(ARGS)
 
 format:  ## Format code with ruff (configured for Google style)
 	@echo "$(YELLOW)Running formatter...$(RESET)"
