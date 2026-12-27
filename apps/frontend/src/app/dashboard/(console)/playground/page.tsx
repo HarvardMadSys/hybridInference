@@ -897,11 +897,15 @@ export default function PlaygroundPage() {
         label,
         sessionId: removed[0].id,
         restore: () => {
-          setSessions((prev) =>
-            prev.some((s) => ids.has(s.id))
-              ? prev
-              : [...prev.slice(0, index), ...removed, ...prev.slice(index)],
-          );
+          setSessions((prev) => {
+            if (prev.some((s) => ids.has(s.id))) return prev;
+            // Sessions opened since went in at the front.
+            const at = index + prev.length - remaining.length;
+            // A column rejoins the message box with what was typed there since.
+            const sibling = prev.find((s) => s.compareId && s.compareId === removed[0].compareId);
+            const back = sibling ? removed.map((s) => ({ ...s, input: sibling.input })) : removed;
+            return [...prev.slice(0, at), ...back, ...prev.slice(at)];
+          });
           setActiveSessionId(removed[0].id);
         },
       });
@@ -1227,8 +1231,19 @@ export default function PlaygroundPage() {
   const answerColumn = (id: string) => {
     const column = shown.find((s) => s.id === id);
     if (!column) return;
-    const answered = column.messages[column.messages.length - 1]?.role === 'assistant';
-    void startTurn(column, answered ? column.messages.slice(0, -1) : column.messages);
+    const snapshot = column.messages;
+    const last = snapshot[snapshot.length - 1];
+    void startTurn(
+      column,
+      last?.role === 'assistant' ? snapshot.slice(0, -1) : snapshot,
+      isUsableReply(last)
+        ? {
+            label: 'Replaced the last reply',
+            sessionId: id,
+            restore: () => restoreMessages(id, snapshot, ''),
+          }
+        : null,
+    );
   };
 
   /** Move the last question back into the editor, dropping its reply. */

@@ -1731,16 +1731,38 @@ describe('PlaygroundPage', () => {
         const second = column('Column 2: Model B');
         expect(await within(second).findByText(/at its limit of requests at once/)).toBeVisible();
 
-        // It neither gives up nor asks again while the first column runs.
-        await act(() => vi.advanceTimersByTimeAsync(40_000));
-        await act(async () => a.push(contentFrame('from A')));
-        await act(() => vi.advanceTimersByTimeAsync(20_000));
+        await act(() => vi.advanceTimersByTimeAsync(3000));
         expect(requests()).toHaveLength(2);
 
         await act(async () => a.end());
         await act(() => vi.advanceTimersByTimeAsync(1000));
         expect(await within(second).findByText('from B')).toBeInTheDocument();
         expect(within(second).queryByText(/^Error/)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('starts a waiting column when another one fails before it answers', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        let fail: (response: unknown) => void = () => {};
+        const failing = new Promise((resolve) => {
+          fail = resolve;
+        });
+        const refused = errorResponse('Too many concurrent requests (limit: 2).', 429);
+        const b = controlledStream();
+        mockModels({ a: [failing], b: [b.response], c: [refused, reply('from C')] });
+        await openComparison();
+        fireEvent.click(screen.getByRole('button', { name: 'Add model' }));
+        await sendPrompt();
+        const third = column('Column 3: Model C');
+        expect(await within(third).findByText(/at its limit of requests at once/)).toBeVisible();
+
+        // B still runs: only A's failure can have made room.
+        await act(async () => fail(errorResponse('model down')));
+        await act(() => vi.advanceTimersByTimeAsync(2000));
+        expect(await within(third).findByText('from C')).toBeInTheDocument();
       } finally {
         vi.useRealTimers();
       }
@@ -1795,8 +1817,13 @@ describe('PlaygroundPage', () => {
         within(column('Column 1: Model A')).getByRole('button', { name: 'Remove column' }),
       );
       expect(screen.getAllByRole('region', { name: /^Column/ })).toHaveLength(3);
+      // Undo puts it back in its place, and leaves what was typed since.
+      fireEvent.change(screen.getByLabelText('Message'), { target: { value: 'draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
       fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
       expect(within(column('Column 1: Model A')).getByText('from A')).toBeInTheDocument();
+      expect(column('Column 4: Model D')).toBeInTheDocument();
+      expect(screen.getByLabelText('Message')).toHaveValue('draft');
     });
 
     it('shows one column at a time on a narrow window, picked by its tab', async () => {

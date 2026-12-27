@@ -23,6 +23,8 @@ export interface Slots {
 
 /** The pause the gateway asks for (`Retry-After: 1`) when an account is at its cap. */
 const SLOT_RETRY_MS = 1000;
+/** How often a waiting turn asks anyway: a slot can also free up outside the page. */
+const SLOT_RECHECK_MS = 10_000;
 /** Tries while no turn of this page holds a slot, so another tab or key must. */
 const SLOT_TRIES = 10;
 
@@ -58,9 +60,10 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
 /**
  * Send turn `id`, and send it again when a slot frees up if the account's
  * concurrency cap refused it. While other turns of the page hold slots it waits
- * for one of them to end; with none, it tries for a few seconds and then gives
- * up with the refusal. `slots.held` keeps `id` once sent: the caller drops it,
- * and counts it as freed, when the turn ends.
+ * for one of them to end, asking again now and then; with none, it tries for a
+ * few seconds and then gives up with the refusal. Only a refusal takes `id` out
+ * of `slots.held` here: the caller drops it, and counts it as freed, when the
+ * turn ends, however it ends.
  */
 export async function sendWhenSlotFrees<T>(
   slots: Slots,
@@ -77,14 +80,16 @@ export async function sendWhenSlotFrees<T>(
     try {
       return await send();
     } catch (error) {
-      slots.held.delete(id);
       if (!isConcurrencyLimit(error)) throw error;
+      slots.held.delete(id);
       if (slots.held.size === 0 && ++tries >= SLOT_TRIES) throw error;
     }
     onWait();
+    let waited = 0;
     do {
       await pause(SLOT_RETRY_MS, signal);
-    } while (slots.held.size > 0 && slots.freed === freed);
+      waited += SLOT_RETRY_MS;
+    } while (slots.held.size > 0 && slots.freed === freed && waited < SLOT_RECHECK_MS);
   }
 }
 
@@ -111,25 +116,26 @@ export function comparisonTable(
       message.role === 'assistant' ? [{ prompt: messages[index - 1], reply: message }] : [],
     ),
   );
-  const rows = Array.from({ length: Math.max(0, ...turns.map((column) => column.length)) }).flatMap(
-    (_, turn) =>
-      turns.flatMap((column) => {
-        const entry = column[turn];
-        if (!entry) return [];
-        const { prompt, reply } = entry;
-        return [
-          [
-            prompt?.content ?? '',
-            reply.modelName || reply.modelId || '',
-            answerText(reply),
-            reply.ttftMs != null ? `${reply.ttftMs} ms` : '—',
-            decodeRate(reply)?.toFixed(1) ?? '—',
-            reply.promptTokens?.toString() ?? '—',
-            reply.completionTokens?.toString() ?? '—',
-            formatCost(reply.cost),
-          ],
-        ];
-      }),
+  // Lined up from the last round: a column added later joined at the latest question.
+  const rounds = Math.max(0, ...turns.map((column) => column.length));
+  const rows = Array.from({ length: rounds }).flatMap((_, round) =>
+    turns.flatMap((column) => {
+      const entry = column[round - rounds + column.length];
+      if (!entry) return [];
+      const { prompt, reply } = entry;
+      return [
+        [
+          prompt?.content ?? '',
+          reply.modelName || reply.modelId || '',
+          answerText(reply),
+          reply.ttftMs != null ? `${reply.ttftMs} ms` : '—',
+          decodeRate(reply)?.toFixed(1) ?? '—',
+          reply.promptTokens?.toString() ?? '—',
+          reply.completionTokens?.toString() ?? '—',
+          formatCost(reply.cost),
+        ],
+      ];
+    }),
   );
   const header = [
     'Prompt',

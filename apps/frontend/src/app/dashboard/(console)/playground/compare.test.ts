@@ -28,7 +28,7 @@ describe('sendWhenSlotFrees', () => {
     const onWait = vi.fn();
     const sent = sendWhenSlotFrees(slots, 'c', new AbortController().signal, send, onWait);
 
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(5000);
     expect(onWait).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledOnce();
     expect(slots.held.has('c')).toBe(false);
@@ -56,6 +56,16 @@ describe('sendWhenSlotFrees', () => {
     await expect(sent).resolves.toBe('ok');
   });
 
+  it('asks again now and then, for a slot that frees up outside the page', async () => {
+    const slots: Slots = { held: new Set(['a']), freed: 0 };
+    const send = vi.fn().mockRejectedValueOnce(REFUSED).mockResolvedValue('ok');
+    const sent = sendWhenSlotFrees(slots, 'c', new AbortController().signal, send, vi.fn());
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(send).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(sent).resolves.toBe('ok');
+  });
+
   it('gives up with the refusal when nothing on the page holds a slot', async () => {
     const slots: Slots = { held: new Set(), freed: 0 };
     const send = vi.fn().mockRejectedValue(REFUSED);
@@ -72,6 +82,9 @@ describe('sendWhenSlotFrees', () => {
     const failing = vi.fn().mockRejectedValue(down);
     const signal = new AbortController().signal;
     await expect(sendWhenSlotFrees(slots, 'c', signal, failing, vi.fn())).rejects.toBe(down);
+    // The caller counts the slot as freed only if it is still held here.
+    expect(slots.held.has('c')).toBe(true);
+    slots.held.delete('c');
 
     const ctrl = new AbortController();
     const send = vi.fn().mockRejectedValue(REFUSED);
@@ -133,5 +146,21 @@ describe('comparisonTable', () => {
       '| a \\| b?<br>And c? | GLM | x \\|\\| y<br><br>z | 100 ms | 40.0 | 12 | 80 | $0.01 |',
       '| a \\| b?<br>And c? | ds | Error: no | — | — | — | — | — |',
     ]);
+  });
+
+  it('keeps a round together when a column was added after the first one', () => {
+    const turn = (n: number, model: string): Message[] => [
+      { id: `${model}-u${n}`, role: 'user', content: `q${n}` },
+      { id: `${model}-r${n}`, role: 'assistant', content: `${model}${n}`, modelName: model },
+    ];
+    const table = comparisonTable(
+      [
+        { id: '1', selectedModelId: 'a', messages: [...turn(1, 'a'), ...turn(2, 'a')] },
+        { id: '2', selectedModelId: 'c', messages: turn(2, 'c') },
+      ],
+      format,
+    );
+    const rows = table.split('\n').slice(2);
+    expect(rows.map((row) => row.split(' | ')[2])).toEqual(['a1', 'a2', 'c2']);
   });
 });
