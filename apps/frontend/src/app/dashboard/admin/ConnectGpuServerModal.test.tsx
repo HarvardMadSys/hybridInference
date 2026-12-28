@@ -1206,8 +1206,11 @@ describe('ConnectGpuServerModal', () => {
       // Focus on neither, as after a click on the backdrop.
       (document.activeElement as HTMLElement).blur();
 
+      const gpuDialog = screen.getByRole('dialog', { name: 'Connect GPU server' });
+      const confirmDialog = screen.getByRole('dialog', { name: 'Enter a code' });
       fireEvent.keyDown(document.body, { key: 'Tab' });
-      expect(document.body).toHaveFocus();
+      expect(gpuDialog.contains(document.activeElement)).toBe(false);
+      expect(confirmDialog.contains(document.activeElement)).toBe(true);
       fireEvent.keyDown(document.body, { key: 'Escape' });
       expect(onCancel).toHaveBeenCalledTimes(1);
       expect(onClose).not.toHaveBeenCalled();

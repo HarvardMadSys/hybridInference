@@ -105,6 +105,7 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
@@ -224,6 +225,8 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
   { value: 'pro', label: 'Pro, internal, and admins' },
   { value: 'free', label: 'All users' },
 ];
+const ROUTE_DIALOG_FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 // The gateway's own reason. The shared mapping puts the sign-in pages' text in
 // place of some sentences (one that names an invalid token reads "Invalid or
@@ -816,6 +819,12 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [unlistedModel, setUnlistedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
+  const createOverlayRef = useRef<HTMLDivElement>(null);
+  const createDialogRef = useRef<HTMLDivElement>(null);
+  const createTriggerRef = useRef<HTMLElement | null>(null);
+  const editOverlayRef = useRef<HTMLDivElement>(null);
+  const editDialogRef = useRef<HTMLDivElement>(null);
+  const editTriggerRef = useRef<HTMLElement | null>(null);
   // The edited route's capability fields as typed, saved with its other fields.
   const [editCapabilityDraft, setEditCapabilityDraft] =
     useState<CapabilityDraft>(emptyCapabilityDraft);
@@ -1797,7 +1806,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     }));
   };
 
-  const openAddForm = () => {
+  const openAddForm = (trigger?: HTMLElement | null) => {
+    createTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const firstProvider = createProviderOptionsFor(
       providerSelectBaseOptions,
       emptyCreateForm.routeType,
@@ -1841,7 +1852,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     setEditingRoute(null);
   };
 
-  const openCreateModelForm = () => {
+  const openCreateModelForm = (trigger?: HTMLElement | null) => {
+    createTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const firstProvider = createProviderOptionsFor(
       providerSelectBaseOptions,
       emptyCreateForm.routeType,
@@ -1951,17 +1964,33 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     setCreatingModel(false);
   };
 
-  // Both route dialogs stay open on a backdrop click, but Escape dismisses them
-  // like the confirmation dialog that can sit on top.
-  useEffect(() => {
-    if (!createFormOpen && !editingRoute) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || confirmation.busy || confirmation.open) return;
-      if (createFormOpen) closeCreateForm();
-      else closeRouteEdit();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+  // Both route dialogs stay open on a backdrop click, trap focus, inert the
+  // background, and dismiss on Escape unless a confirmation sits on top.
+  useDialogFocusTrap({
+    open: createFormOpen,
+    containerRef: createDialogRef,
+    inertContainerRef: createOverlayRef,
+    escapeDisabled: confirmation.busy || confirmation.open,
+    focusableSelector: ROUTE_DIALOG_FOCUSABLE_SELECTOR,
+    focusKey: creatingModel ? 'create-model' : 'add-route',
+    getInitialFocus: () =>
+      createDialogRef.current?.querySelector<HTMLElement>(
+        creatingModel ? '#new-model-id' : '#new-route-provider',
+      ),
+    getRestoreFocus: () => createTriggerRef.current,
+    onEscape: closeCreateForm,
+  });
+
+  useDialogFocusTrap({
+    open: editingRoute !== null,
+    containerRef: editDialogRef,
+    inertContainerRef: editOverlayRef,
+    escapeDisabled: confirmation.busy || confirmation.open,
+    focusableSelector: ROUTE_DIALOG_FOCUSABLE_SELECTOR,
+    focusKey: editingRoute ? routeKey(editingRoute) : null,
+    getInitialFocus: () => editDialogRef.current?.querySelector<HTMLElement>('#route-provider'),
+    getRestoreFocus: () => editTriggerRef.current,
+    onEscape: closeRouteEdit,
   });
 
   /**
@@ -3030,7 +3059,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           )}
           <button
             type="button"
-            onClick={() => {
+            onClick={(event) => {
+              editTriggerRef.current = event.currentTarget;
               setEditingRoute(route);
               setRouteEditError(null);
               setAddingRoute(false);
@@ -3189,7 +3219,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           {!showNimbus && (
             <button
               type="button"
-              onClick={openAddForm}
+              onClick={(event) => openAddForm(event.currentTarget)}
               disabled={addProviderDisabled}
               className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -3198,7 +3228,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           )}
           <button
             type="button"
-            onClick={openCreateModelForm}
+            onClick={(event) => openCreateModelForm(event.currentTarget)}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
             className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -3359,7 +3389,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               </div>
               <button
                 type="button"
-                onClick={openAddForm}
+                onClick={(event) => openAddForm(event.currentTarget)}
                 disabled={addProviderDisabled}
                 className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -3461,12 +3491,17 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       )}
 
       {createFormOpen && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
+        <div
+          ref={createOverlayRef}
+          className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8"
+        >
           <div
+            ref={createDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="create-provider-route-title"
-            className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl"
+            tabIndex={-1}
+            className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl focus:outline-none"
           >
             <form onSubmit={(event) => void onCreateSubmit(event)}>
               <div className="mb-4 flex items-start justify-between gap-3">
@@ -4056,12 +4091,17 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       )}
 
       {editingRoute && (
-        <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
+        <div
+          ref={editOverlayRef}
+          className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8"
+        >
           <div
+            ref={editDialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="edit-provider-route-title"
-            className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl"
+            tabIndex={-1}
+            className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl focus:outline-none"
           >
             <form onSubmit={(event) => void onSubmit(event)}>
               <div className="mb-4 flex items-start justify-between gap-3">
