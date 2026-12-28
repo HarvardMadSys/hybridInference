@@ -100,10 +100,11 @@ _RETRY_MAX_SECONDS = 30.0
 #:   next batch commits) before peer workers observe it in PostgreSQL; this
 #:   process's own admission sees it immediately. ``shared`` spend mode checks
 #:   and reserves synchronously in PostgreSQL and is unaffected.
-#: - Hard-crash (``SIGKILL`` / OOM) exposure: at most one unconfirmed batch
-#:   window (~20 ms or ``_WRITE_BATCH_MAX_REQUESTS`` requests) of newly recorded
-#:   spend could be lost on abrupt process death; graceful ``SIGTERM`` drains
-#:   via :meth:`SpendLedger.flush`.
+#: - Hard-crash (``SIGKILL`` / OOM) exposure: ``_WRITE_COALESCE_WINDOW_S``
+#:   (20 ms) and ``_WRITE_BATCH_MAX_REQUESTS`` (64) are flush-trigger thresholds
+#:   for healthy writes, not a hard cap when PostgreSQL writes are blocked or
+#:   stalled. Under healthy writes at most one batch window is unconfirmed on
+#:   abrupt process death; graceful ``SIGTERM`` drains via :meth:`SpendLedger.flush`.
 _WRITE_COALESCE_WINDOW_S = 0.020
 _WRITE_BATCH_MAX_REQUESTS = 64
 
@@ -495,6 +496,7 @@ class SpendLedger:
         self._last_write_finished_at: float | None = None
         self._pending_requests = 0
         self._flush_waiters = 0
+        self._pool_closed = False
 
     # -- the gate -----------------------------------------------------------
 
@@ -731,16 +733,29 @@ class SpendLedger:
         self._pending_requests += 1
         return self._start_write()
 
+    def _mark_pool_closed(self) -> None:
+        """Stop background retries/coalescing for a permanently closed pool without dropping owed spend."""
+        self._pool_closed = True
+        if self._coalesce_timer is not None:
+            self._coalesce_timer.cancel()
+            self._coalesce_timer = None
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
+
     def _start_write(self) -> asyncio.Task[None] | None:
         if self._writer is not None:
             return self._writer
-        if self._retry is not None or not self._pending:
+        if self._pool_closed or self._retry is not None or not self._pending:
             return None
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
         store = self._store()
+        if store is not None and _store_pool_closed(store):
+            self._mark_pool_closed()
+            return None
         if (
             getattr(store, "atomic_cost_increments", False) is True
             and self._flush_waiters == 0
@@ -758,7 +773,11 @@ class SpendLedger:
     def _launch_writer(self) -> asyncio.Task[None] | None:
         if self._writer is not None:
             return self._writer
-        if self._retry is not None or not self._pending:
+        if self._pool_closed or self._retry is not None or not self._pending:
+            return None
+        store = self._store()
+        if store is not None and _store_pool_closed(store):
+            self._mark_pool_closed()
             return None
         try:
             asyncio.get_running_loop()
@@ -786,11 +805,20 @@ class SpendLedger:
         if not batch:
             return
         store = self._store()
-        if store is None or _store_pool_closed(store):
-            # The store is gone or its asyncpg pool was permanently closed:
-            # retrying a closed pool can never succeed and would pin dead ledgers.
+        if store is None:
+            # The store is gone (only a test drops one): nothing to write to.
             for key, amount in batch.items():
                 self._unconfirm(key, amount)
+            return
+        if _store_pool_closed(store):
+            # Restore unwritten entries so unwritten()/handoff_report() remain honest,
+            # while stopping background retry loops on a permanently closed pool.
+            for key, amount in batch.items():
+                self._pending.setdefault(key, _Amount(project_id=amount.project_id)).add(
+                    amount.cost, amount.counted, amount.requests
+                )
+                self._pending_requests += amount.requests
+            self._mark_pool_closed()
             return
         self._writing = batch
         try:
@@ -808,21 +836,21 @@ class SpendLedger:
         if outcome.refused:
             self._set_aside([(key, batch[key], error) for key, error in outcome.refused])
         if outcome.failed:
-            if _store_pool_closed(store) or (
-                outcome.error is not None and _is_pool_closed_error(outcome.error)
-            ):
-                for key in outcome.failed:
-                    self._unconfirm(key, batch[key])
-                logger.debug(
-                    "Dropping cost counter batch for permanently closed pool",
-                    extra={"event": "cost_counter_pool_closed", "entries": len(outcome.failed)},
-                )
-                return
             for key in outcome.failed:
                 self._pending.setdefault(key, _Amount(project_id=batch[key].project_id)).add(
                     batch[key].cost, batch[key].counted, batch[key].requests
                 )
                 self._pending_requests += batch[key].requests
+            if _store_pool_closed(store) or (
+                outcome.error is not None and _is_pool_closed_error(outcome.error)
+            ):
+                self._mark_pool_closed()
+                logger.warning(
+                    "Cost counter pool is permanently closed; preserving %d unwritten entries",
+                    len(outcome.failed),
+                    extra={"event": "cost_counter_pool_closed", "entries": len(outcome.failed)},
+                )
+                return
             self._schedule_retry()
         else:
             self._retry_delay = 0.0
@@ -971,7 +999,7 @@ class SpendLedger:
                 if not self._pending:
                     return True
                 store = self._store()
-                if store is None or _store_pool_closed(store):
+                if store is None:
                     if self._retry is not None:
                         self._retry.cancel()
                         self._retry = None
@@ -980,6 +1008,9 @@ class SpendLedger:
                     for key, amount in dropped.items():
                         self._unconfirm(key, amount)
                     return True
+                if self._pool_closed or _store_pool_closed(store):
+                    self._mark_pool_closed()
+                    return False
                 if remaining <= 0:
                     return False
                 if self._retry is not None:
@@ -1028,7 +1059,16 @@ class SpendLedger:
             "unconfirmed_usd": round(float(policy.as_usd(unconfirmed_cost)), 6),
             "unconfirmed_requests": sum(a.requests for a in unconfirmed),
             "finished": not owed and self._writer is None,
-            "confirmed": not unconfirmed,
+            "confirmed": (
+                not unconfirmed
+                and not (
+                    bool(owed)
+                    and (
+                        self._pool_closed
+                        or ((store := self._store()) is not None and _store_pool_closed(store))
+                    )
+                )
+            ),
             **native,
         }
 
