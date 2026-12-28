@@ -13,66 +13,87 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 }
 
 const firstEndpoint = `${routing.firstModel}:local`;
-const weightInputSelector = `input[aria-label="Runtime weight for ${firstEndpoint}"]`;
-const allWeightInputsSelector = `input[aria-label^="Runtime weight for "]`;
+const weightSel = `input[aria-label="Runtime weight for ${firstEndpoint}"]`;
+const allWeightsSel = 'input[aria-label^="Runtime weight for "]';
+const editDialogSel =
+  '[role="dialog"][aria-labelledby="edit-provider-route-title"]';
+const createDialogSel =
+  '[role="dialog"][aria-labelledby="create-provider-route-title"]';
 
-async function inspectFocusAndBackground(
-  page,
-  dialogSelector,
-  backgroundSelector,
-) {
+function inspectModal(page, dialogSel, bgSel) {
   return page.evaluate(
-    ({ dialogSelector, backgroundSelector }) => {
-      const dialog = document.querySelector(dialogSelector);
+    ({ dialogSel, bgSel }) => {
+      const dialog = document.querySelector(dialogSel);
       const active = document.activeElement;
-      const bg = document.querySelector(backgroundSelector);
-      let backgroundInert = false;
+      const bg = document.querySelector(bgSel);
+      let bgInert = false;
       for (let el = bg; el; el = el.parentElement) {
         if (el.inert || el.hasAttribute("inert")) {
-          backgroundInert = true;
+          bgInert = true;
           break;
         }
       }
       return {
-        dialogOpen: Boolean(dialog),
-        activeInsideDialog: Boolean(
-          dialog && active && dialog.contains(active),
+        inside: Boolean(dialog && active && dialog.contains(active)),
+        bgInert,
+        tag: active?.tagName ?? null,
+        id: active?.id ?? null,
+        text: (active?.textContent ?? "").trim().slice(0, 50),
+        ariaLabel: active?.getAttribute?.("aria-label") ?? null,
+        isWeight: Boolean(
+          active?.matches?.('input[aria-label^="Runtime weight for "]'),
         ),
-        activeTag: active?.tagName ?? null,
-        activeId: active?.id ?? null,
-        activeText: (active?.textContent ?? "").trim().slice(0, 60),
-        activeAriaLabel: active?.getAttribute?.("aria-label") ?? null,
-        activeIsBackgroundWeight: Boolean(
-          active &&
-          active.matches?.('input[aria-label^="Runtime weight for "]'),
-        ),
-        backgroundInert,
       };
     },
-    { dialogSelector, backgroundSelector },
+    { dialogSel, bgSel },
   );
 }
 
-async function countDialogFocusables(page, dialogSelector) {
-  return page.evaluate((selector) => {
-    const dialog = document.querySelector(selector);
-    if (!dialog) return 0;
-    const candidates = dialog.querySelectorAll(
-      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-    );
-    return Array.from(candidates).filter((el) => {
-      if (el.closest('[inert], [hidden], [aria-hidden="true"]')) return false;
-      const style = window.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden")
-        return false;
-      const details = el.closest("details");
-      if (details && !details.open && !el.closest("summary")) return false;
-      return true;
-    }).length;
-  }, dialogSelector);
+function isNodeInert(locator) {
+  return locator.evaluate((el) => {
+    for (let node = el; node; node = node.parentElement) {
+      if (node.inert || node.hasAttribute("inert")) return true;
+    }
+    return false;
+  });
 }
 
-async function openAdminRouting(browser, origin) {
+function strayWrites(gateway, since) {
+  return gateway.requests
+    .slice(since)
+    .filter(
+      (r) =>
+        r.method === "PATCH" ||
+        (r.method === "PUT" && r.path.startsWith("/admin/routing/weights/")),
+    );
+}
+
+async function assertTabCycleInside(
+  page,
+  dialogSel,
+  bgSel,
+  steps,
+  failures,
+  label,
+) {
+  const visited = new Set();
+  for (const key of ["Tab", "Shift+Tab"]) {
+    for (let i = 1; i <= steps; i += 1) {
+      await page.keyboard.press(key);
+      const s = await inspectModal(page, dialogSel, bgSel);
+      if (!s.inside || s.isWeight) {
+        failures.push(
+          `${label} ${key} #${i} escaped to <${s.tag}> id=${s.id} text=${JSON.stringify(s.text)} aria-label=${JSON.stringify(s.ariaLabel)}`,
+        );
+        return visited.size;
+      }
+      if (key === "Tab") visited.add(`${s.tag}#${s.id}:${s.text}`);
+    }
+  }
+  return visited.size;
+}
+
+async function openRouting(browser, origin) {
   const context = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1440, height: 900 },
@@ -119,346 +140,212 @@ describe("Admin Routing route dialogs modal focus isolation", () => {
     try {
       await browser?.close();
     } finally {
-      await Promise.all([server?.close(), gateway?.close()]);
+      await Promise.all([server?.close(), gateway.close()]);
     }
   });
 
-  test("Scenario 1: Edit provider route traps focus, inerts background, keeps Select interactive, and restores focus", async () => {
+  test("Scenario 1: Edit dialog isolates Tab/Enter, keeps Select interactive, recovers focus from nested ConfirmDialog, and restores Edit trigger", async () => {
     gateway.reset();
-    const { context, page } = await openAdminRouting(browser, server.origin);
+    const { context, page } = await openRouting(browser, server.origin);
     try {
-      const weightInput = page.locator(weightInputSelector);
-      const editButton = weightInput
+      const editBtn = page
+        .locator(weightSel)
         .locator('xpath=ancestor::div[.//button[normalize-space()="Edit"]][1]')
         .getByRole("button", { name: "Edit", exact: true });
-      const dialogSelector =
-        '[role="dialog"][aria-labelledby="edit-provider-route-title"]';
-      const dialog = page.locator(dialogSelector);
+      const dialog = page.locator(editDialogSel);
 
       const keysLoaded = page.waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === "/admin/provider-keys",
+        (res) => new URL(res.url()).pathname === "/admin/provider-keys",
       );
-      await editButton.click();
+      await editBtn.click();
       await dialog.waitFor({ state: "visible" });
       await keysLoaded;
       await dialog.locator("#route-api-key:enabled").waitFor();
 
-      const requestsAfterOpen = gateway.requests.length;
-      const initial = await inspectFocusAndBackground(
-        page,
-        dialogSelector,
-        weightInputSelector,
-      );
+      const since = gateway.requests.length;
       const failures = [];
-      if (!initial.activeInsideDialog) {
+      const init = await inspectModal(page, editDialogSel, weightSel);
+      if (!init.inside)
         failures.push(
-          `Initial focus was outside Edit dialog: <${initial.activeTag}> id=${initial.activeId} text=${JSON.stringify(initial.activeText)}`,
+          `Initial focus outside Edit: <${init.tag}> "${init.text}"`,
         );
-      }
-      if (!initial.backgroundInert) {
-        failures.push(
-          "Background route table was not inert while Edit dialog was open",
-        );
-      }
+      if (!init.bgInert)
+        failures.push("Background not inert while Edit dialog open");
 
-      // Reproduce Scenario 1: Tab twice then Enter must never escape to background Disable button.
-      for (let step = 1; step <= 2; step += 1) {
+      // Scenario 1 repro: Tab x2 then Enter must never hit background Disable.
+      for (let i = 1; i <= 2; i += 1) {
         await page.keyboard.press("Tab");
-        const state = await inspectFocusAndBackground(
-          page,
-          dialogSelector,
-          weightInputSelector,
-        );
-        if (!state.activeInsideDialog) {
-          failures.push(
-            `Tab #${step} escaped Edit dialog to <${state.activeTag}> text=${JSON.stringify(state.activeText)} aria-label=${JSON.stringify(state.activeAriaLabel)}`,
-          );
-        }
+        const s = await inspectModal(page, editDialogSel, weightSel);
+        if (!s.inside)
+          failures.push(`Tab #${i} escaped Edit to <${s.tag}> "${s.text}"`);
       }
       await page.keyboard.press("Enter");
       await page.waitForTimeout(150);
-
-      const strayWrites = gateway.requests
-        .slice(requestsAfterOpen)
-        .filter(
-          (req) =>
-            req.method === "PATCH" ||
-            (req.method === "PUT" &&
-              req.path.startsWith("/admin/routing/weights/")),
-        );
-      if (strayWrites.length > 0) {
+      const writes = strayWrites(gateway, since);
+      if (writes.length > 0) {
         failures.push(
-          `Stray background write(s) fired while Edit dialog open: ${strayWrites.map((r) => `${r.method} ${r.path}`).join(", ")}`,
+          `Stray writes: ${writes.map((w) => `${w.method} ${w.path}`).join(", ")}`,
         );
       }
 
-      // Full forward Tab and reverse Shift+Tab cycle must stay strictly inside Edit dialog.
-      const focusableCount = await countDialogFocusables(page, dialogSelector);
-      assert.ok(
-        focusableCount >= 5,
-        `Expected at least 5 focusables in Edit dialog, got ${focusableCount}`,
+      const visited = await assertTabCycleInside(
+        page,
+        editDialogSel,
+        weightSel,
+        22,
+        failures,
+        "Edit",
       );
-      const cycleSteps = focusableCount + 4;
-      const visitedForward = new Set();
-      for (let step = 1; step <= cycleSteps; step += 1) {
-        await page.keyboard.press("Tab");
-        const state = await inspectFocusAndBackground(
-          page,
-          dialogSelector,
-          weightInputSelector,
-        );
-        if (!state.activeInsideDialog) {
-          failures.push(
-            `Forward Tab cycle step ${step} escaped Edit dialog to <${state.activeTag}> id=${state.activeId} text=${JSON.stringify(state.activeText)}`,
-          );
-          break;
-        }
-        visitedForward.add(
-          `${state.activeTag}#${state.activeId}:${state.activeText}`,
-        );
-      }
-      for (let step = 1; step <= cycleSteps; step += 1) {
-        await page.keyboard.press("Shift+Tab");
-        const state = await inspectFocusAndBackground(
-          page,
-          dialogSelector,
-          weightInputSelector,
-        );
-        if (!state.activeInsideDialog) {
-          failures.push(
-            `Reverse Shift+Tab cycle step ${step} escaped Edit dialog to <${state.activeTag}> id=${state.activeId} text=${JSON.stringify(state.activeText)}`,
-          );
-          break;
-        }
-      }
-
       assert.equal(
         failures.length,
         0,
         `Scenario 1 failures:\n- ${failures.join("\n- ")}`,
       );
       assert.ok(
-        visitedForward.size >= 4,
-        `Expected forward Tab cycle to traverse controls inside Edit dialog, visited ${visitedForward.size}`,
+        visited >= 4,
+        `Expected >=4 controls visited in Edit, got ${visited}`,
       );
 
-      // Verify <Select> inside Edit dialog remains keyboard-interactive (portaled inside dialog, not inert).
-      const deploymentSelect = dialog.locator("#route-deployment-type");
-      const beforeDeployment =
-        await deploymentSelect.getAttribute("data-value");
-      await deploymentSelect.focus();
+      // <Select> inside Edit dialog stays non-inert, selects via keyboard, and consumes Escape.
+      const deploySelect = dialog.locator("#route-deployment-type");
+      const beforeVal = await deploySelect.getAttribute("data-value");
+      await deploySelect.focus();
       await page.keyboard.press("Enter");
       const listbox = dialog.getByRole("listbox");
       await listbox.waitFor({ state: "visible" });
-      const listboxInert = await listbox.evaluate((el) => {
-        for (let node = el; node; node = node.parentElement) {
-          if (node.inert || node.hasAttribute("inert")) return true;
-        }
-        return false;
-      });
-      assert.equal(
-        listboxInert,
-        false,
-        "Select listbox inside Edit dialog must not be inert",
-      );
+      assert.equal(await isNodeInert(listbox), false);
       await page.keyboard.press("ArrowDown");
       await page.keyboard.press("Enter");
       await listbox.waitFor({ state: "hidden" });
-      const afterDeployment = await deploymentSelect.getAttribute("data-value");
-      assert.notEqual(
-        afterDeployment,
-        beforeDeployment,
-        "Keyboard selection inside Edit dialog Select must update the value",
-      );
-
-      // Escape while Select is open closes only the Select, leaving the dialog open.
+      assert.notEqual(await deploySelect.getAttribute("data-value"), beforeVal);
       await page.keyboard.press("Enter");
       await listbox.waitFor({ state: "visible" });
       await page.keyboard.press("Escape");
       await listbox.waitFor({ state: "hidden" });
-      assert.equal(
-        await dialog.isVisible(),
-        true,
-        "Escape on open Select must not close Edit dialog",
-      );
+      assert.equal(await dialog.isVisible(), true);
 
-      // Confirm zero PATCH or background weight PUT requests occurred throughout.
-      const totalStrayWrites = gateway.requests
-        .slice(requestsAfterOpen)
-        .filter(
-          (req) =>
-            req.method === "PATCH" ||
-            (req.method === "PUT" &&
-              req.path.startsWith("/admin/routing/weights/")),
+      // Nested ConfirmDialog: cancelling via Escape OR Cancel keeps focus inside Edit (not body).
+      const saveRouteUrl = `**/admin/routing/provider-routes/${routing.firstModel}/*`;
+      await page.route(saveRouteUrl, (route) => {
+        if (route.request().method() !== "PUT") return route.continue();
+        return route.fulfill({
+          status: 403,
+          contentType: "application/json",
+          body: JSON.stringify({
+            detail: "Confirm with your password.",
+            error_code: "ADMIN_CONFIRMATION_REQUIRED",
+          }),
+        });
+      });
+      await dialog
+        .locator("#route-base-url")
+        .fill("https://new-host.example.test/v1");
+      const saveBtn = dialog.getByRole("button", { name: /^Save changes to / });
+      const confirmDialog = page.getByRole("dialog", {
+        name: "Send the provider's keys to a new address?",
+      });
+      for (const method of ["Escape", "Cancel"]) {
+        await saveBtn.click();
+        await confirmDialog.waitFor({ state: "visible" });
+        assert.equal(await isNodeInert(confirmDialog), false);
+        if (method === "Escape") await page.keyboard.press("Escape");
+        else
+          await confirmDialog
+            .getByRole("button", { name: "Cancel", exact: true })
+            .click();
+        await confirmDialog.waitFor({ state: "hidden" });
+        const afterCancel = await inspectModal(page, editDialogSel, weightSel);
+        assert.equal(
+          afterCancel.bgInert,
+          true,
+          `Background must stay inert after ${method}`,
         );
-      assert.deepEqual(totalStrayWrites, []);
+        assert.equal(
+          afterCancel.inside,
+          true,
+          `Focus must stay inside Edit after nested ConfirmDialog ${method}, got <${afterCancel.tag}>`,
+        );
+      }
+      await page.unroute(saveRouteUrl);
 
-      // Escape closes the Edit dialog, clears background inert, and restores focus to the Edit button.
+      assert.deepEqual(strayWrites(gateway, since), []);
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
-      const afterClose = await inspectFocusAndBackground(
-        page,
-        dialogSelector,
-        weightInputSelector,
-      );
       assert.equal(
-        afterClose.backgroundInert,
+        (await inspectModal(page, editDialogSel, weightSel)).bgInert,
         false,
-        "Background inert must be cleared on close",
-      );
-      const focusRestored = await editButton.evaluate(
-        (el) => document.activeElement === el,
       );
       assert.equal(
-        focusRestored,
+        await editBtn.evaluate((el) => document.activeElement === el),
         true,
-        "Focus must return to the Edit button when dialog closes",
       );
     } finally {
       await context.close();
     }
   });
 
-  test("Scenario 2: Create model traps focus, blocks Tab into background weights, and restores focus", async () => {
+  test("Scenario 2: Create model traps Tab/Shift+Tab, protects background weights, and restores Create model trigger", async () => {
     gateway.reset();
-    const { context, page } = await openAdminRouting(browser, server.origin);
+    const { context, page } = await openRouting(browser, server.origin);
     try {
-      const createModelButton = page.getByRole("button", {
+      const createBtn = page.getByRole("button", {
         name: "Create model",
         exact: true,
       });
-      const weightInput = page.locator(weightInputSelector);
-      assert.equal(await weightInput.inputValue(), "1");
+      assert.equal(await page.locator(weightSel).inputValue(), "1");
+      const dialog = page.locator(createDialogSel);
 
-      const dialogSelector =
-        '[role="dialog"][aria-labelledby="create-provider-route-title"]';
-      const dialog = page.locator(dialogSelector);
-
-      await createModelButton.click();
+      await createBtn.click();
       await dialog.waitFor({ state: "visible" });
 
-      const requestsAfterOpen = gateway.requests.length;
-      const initial = await inspectFocusAndBackground(
-        page,
-        dialogSelector,
-        weightInputSelector,
-      );
+      const since = gateway.requests.length;
       const failures = [];
-      if (!initial.activeInsideDialog) {
+      const init = await inspectModal(page, createDialogSel, weightSel);
+      if (!init.inside)
         failures.push(
-          `Initial focus was outside Create model dialog: <${initial.activeTag}> id=${initial.activeId} text=${JSON.stringify(initial.activeText)}`,
+          `Initial focus outside Create: <${init.tag}> "${init.text}"`,
         );
-      }
-      if (!initial.backgroundInert) {
-        failures.push(
-          "Background route table was not inert while Create model dialog was open",
-        );
-      }
+      if (!init.bgInert)
+        failures.push("Background not inert while Create model open");
 
-      const focusableCount = await countDialogFocusables(page, dialogSelector);
-      assert.ok(
-        focusableCount >= 5,
-        `Expected at least 5 focusables in Create model dialog, got ${focusableCount}`,
+      await assertTabCycleInside(
+        page,
+        createDialogSel,
+        weightSel,
+        24,
+        failures,
+        "Create",
       );
-      const cycleSteps = focusableCount + 4;
-      let escapedToWeight = false;
-      for (let step = 1; step <= cycleSteps; step += 1) {
-        await page.keyboard.press("Tab");
-        const state = await inspectFocusAndBackground(
-          page,
-          dialogSelector,
-          weightInputSelector,
-        );
-        if (state.activeIsBackgroundWeight) {
-          escapedToWeight = true;
-          failures.push(
-            `Forward Tab step ${step} landed on background weight input: ${state.activeAriaLabel}`,
-          );
-          break;
-        }
-        if (!state.activeInsideDialog) {
-          failures.push(
-            `Forward Tab step ${step} escaped Create model dialog to <${state.activeTag}> id=${state.activeId} text=${JSON.stringify(state.activeText)} aria-label=${JSON.stringify(state.activeAriaLabel)}`,
-          );
-          break;
-        }
-      }
-      if (!escapedToWeight) {
-        for (let step = 1; step <= cycleSteps; step += 1) {
-          await page.keyboard.press("Shift+Tab");
-          const state = await inspectFocusAndBackground(
-            page,
-            dialogSelector,
-            weightInputSelector,
-          );
-          if (state.activeIsBackgroundWeight || !state.activeInsideDialog) {
-            failures.push(
-              `Reverse Shift+Tab step ${step} escaped Create model dialog to <${state.activeTag}> id=${state.activeId} text=${JSON.stringify(state.activeText)} aria-label=${JSON.stringify(state.activeAriaLabel)}`,
-            );
-            break;
-          }
-        }
-      }
-
       assert.equal(
         failures.length,
         0,
         `Scenario 2 failures:\n- ${failures.join("\n- ")}`,
       );
 
-      // Verify <Select> inside Create model dialog remains keyboard-interactive.
-      const strategySelect = dialog.locator("#new-model-strategy");
-      await strategySelect.focus();
+      // <Select> inside Create model dialog consumes Escape without closing dialog.
+      await dialog.locator("#new-model-strategy").focus();
       await page.keyboard.press("Enter");
       const listbox = dialog.getByRole("listbox");
       await listbox.waitFor({ state: "visible" });
       await page.keyboard.press("Escape");
       await listbox.waitFor({ state: "hidden" });
-      assert.equal(
-        await dialog.isVisible(),
-        true,
-        "Escape on open Select must not close Create model dialog",
-      );
+      assert.equal(await dialog.isVisible(), true);
 
-      // Confirm all background weight inputs are untouched ('1') and no background writes occurred.
-      const weightValues = await page
-        .locator(allWeightInputsSelector)
-        .evaluateAll((inputs) => inputs.map((el) => el.value));
-      assert.ok(
-        weightValues.length > 0 && weightValues.every((value) => value === "1"),
-        `Expected all background weights to remain "1", got: ${weightValues.join(", ")}`,
-      );
-      const strayWrites = gateway.requests
-        .slice(requestsAfterOpen)
-        .filter(
-          (req) =>
-            req.method === "PATCH" ||
-            (req.method === "PUT" &&
-              req.path.startsWith("/admin/routing/weights/")),
-        );
-      assert.deepEqual(strayWrites, []);
+      const weights = await page
+        .locator(allWeightsSel)
+        .evaluateAll((els) => els.map((e) => e.value));
+      assert.ok(weights.length > 0 && weights.every((v) => v === "1"));
+      assert.deepEqual(strayWrites(gateway, since), []);
 
-      // Escape closes Create model dialog, clears background inert, and restores focus to Create model button.
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
-      const afterClose = await inspectFocusAndBackground(
-        page,
-        dialogSelector,
-        weightInputSelector,
-      );
       assert.equal(
-        afterClose.backgroundInert,
+        (await inspectModal(page, createDialogSel, weightSel)).bgInert,
         false,
-        "Background inert must be cleared on close",
-      );
-      const focusRestored = await createModelButton.evaluate(
-        (el) => document.activeElement === el,
       );
       assert.equal(
-        focusRestored,
+        await createBtn.evaluate((el) => document.activeElement === el),
         true,
-        "Focus must return to the Create model button when dialog closes",
       );
     } finally {
       await context.close();

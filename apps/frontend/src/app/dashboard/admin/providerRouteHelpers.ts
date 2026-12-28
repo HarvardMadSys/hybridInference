@@ -14,7 +14,7 @@ import type {
 } from '@/lib/api/admin';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 
-import type { CapabilityDraft } from './RouteCapabilityFields';
+import { sameEffortMap, type CapabilityDraft } from './routeCapabilities';
 import {
   OPENROUTER_PROVIDER_AUTO,
   routeOpenRouterProvider,
@@ -458,18 +458,6 @@ export function withDefaultEffortMap(
   return { ...draft, reasoning_effort_map: defaults.reasoning_effort_map ?? null };
 }
 
-function sameEffortMaps(
-  a: Record<string, string> | null | undefined,
-  b: Record<string, string> | null | undefined,
-) {
-  const left = Object.entries(a ?? {});
-  const right = Object.entries(b ?? {});
-  return (
-    left.length === right.length &&
-    left.every(([level, value], index) => right[index][0] === level && right[index][1] === value)
-  );
-}
-
 // The effort map to save with the other values. Different from the route's
 // default: the map. Equal to it: none is sent, which keeps the route's current
 // setting -- or, when a console map is in use now, null, which returns the
@@ -479,9 +467,9 @@ export function effortMapToSend(
   defaults: RouteCapabilities,
   served: RouteCapabilities,
 ): RuntimeModelCapabilities {
-  if (!sameEffortMaps(draft.reasoning_effort_map, defaults.reasoning_effort_map)) return draft;
+  if (!sameEffortMap(draft.reasoning_effort_map, defaults.reasoning_effort_map)) return draft;
   const { reasoning_effort_map: _default, ...rest } = draft;
-  return sameEffortMaps(served.reasoning_effort_map, defaults.reasoning_effort_map)
+  return sameEffortMap(served.reasoning_effort_map, defaults.reasoning_effort_map)
     ? rest
     : { ...rest, reasoning_effort_map: null };
 }

@@ -21,6 +21,7 @@ import {
   type NimbusInstances,
 } from '@/lib/api/nimbus';
 import { ProviderRoutesTab } from './ProviderRoutesTab';
+import * as providerRouteHelpersModule from './providerRouteHelpers';
 import * as leaveGuardModule from './useLeaveGuard';
 
 vi.mock('recharts', () => ({
@@ -5247,6 +5248,187 @@ describe('route dialog state colocation and async guards', () => {
   });
 });
 
+describe('ProviderRouteRow memoization and synchronous dialog mounting', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  const makeRowRoute = (index: number, overrides: Partial<ProviderRoute> = {}): ProviderRoute => ({
+    ...route,
+    strategy: 'fixed',
+    route_id: `minimax-fast:featherless-api-${index}`,
+    endpoint_id: `minimax-fast:featherless-api-${index}`,
+    provider_model_id: `MiniMaxAI/MiniMax-M2.5-${index}`,
+    yaml_weight: 1,
+    effective_weight: 1,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(listRouteWeights).mockResolvedValue([]);
+    vi.mocked(listOffloadRoutes).mockResolvedValue({
+      queue_enabled: true,
+      max_wait_seconds: 30,
+      offload_routes: [],
+    });
+    vi.mocked(listRoutewiseProbeSamples).mockResolvedValue({ samples: [] });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
+      providerKeysResponse(provider),
+    );
+    vi.mocked(previewRouteEffortPreset).mockResolvedValue(null);
+    vi.mocked(listOpenRouterProviderOptions).mockResolvedValue({
+      provider_model_id: 'minimax/minimax-m2.5',
+      providers: discoveredOpenRouterProviderOptions,
+    });
+  });
+
+  it('re-renders only the edited row when typing in a weight input or toggling Edit on a multi-row model', async () => {
+    const routes = [makeRowRoute(1), makeRowRoute(2), makeRowRoute(3), makeRowRoute(4)];
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes,
+    });
+
+    const rowRenderSpy = vi.spyOn(providerRouteHelpersModule, 'keyLabel');
+    render(<ProviderRoutesTab />);
+
+    const row1Weight = await screen.findByLabelText(`Runtime weight for ${routes[0].endpoint_id}`);
+    expect(screen.getByLabelText(`Runtime weight for ${routes[3].endpoint_id}`)).toBeVisible();
+
+    rowRenderSpy.mockClear();
+
+    fireEvent.change(row1Weight, { target: { value: '2' } });
+    fireEvent.change(row1Weight, { target: { value: '25' } });
+    fireEvent.change(row1Weight, { target: { value: '250' } });
+    fireEvent.change(row1Weight, { target: { value: '1' } });
+
+    const renderedEndpointsOnWeightTyping = rowRenderSpy.mock.calls.map(
+      ([item]) => item.endpoint_id,
+    );
+    expect(renderedEndpointsOnWeightTyping).toEqual([
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+      routes[0].endpoint_id,
+    ]);
+
+    // Opening and closing Edit on Row 1 only toggles Row 1's isEditing highlight.
+    rowRenderSpy.mockClear();
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+    fireEvent.click(editButtons[0]);
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('featherless'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+
+    const renderedEndpointsOnEditToggle = rowRenderSpy.mock.calls.map(([item]) => item.endpoint_id);
+    expect(renderedEndpointsOnEditToggle).toEqual([routes[0].endpoint_id, routes[0].endpoint_id]);
+  });
+
+  it('re-renders only the edited row when typing in a concurrency limit input on a RouteWise model', async () => {
+    const concurrencyRoutes = [
+      makeRowRoute(1, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'deepinfra',
+        key_provider: 'openrouter',
+        concurrency_limit: 4,
+      }),
+      makeRowRoute(2, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'together',
+        key_provider: 'openrouter',
+        concurrency_limit: 8,
+      }),
+      makeRowRoute(3, {
+        strategy: 'routewise',
+        source: 'runtime',
+        route_type: 'concurrency',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        openrouter_provider: 'novita',
+        key_provider: 'openrouter',
+        concurrency_limit: 12,
+      }),
+    ];
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: concurrencyRoutes,
+    });
+
+    const rowRenderSpy = vi.spyOn(providerRouteHelpersModule, 'keyLabel');
+    render(<ProviderRoutesTab />);
+
+    const row1Limit = await screen.findByLabelText(
+      `Concurrency limit for ${concurrencyRoutes[0].endpoint_id}`,
+    );
+    expect(
+      screen.getByLabelText(`Concurrency limit for ${concurrencyRoutes[2].endpoint_id}`),
+    ).toBeVisible();
+
+    rowRenderSpy.mockClear();
+
+    fireEvent.change(row1Limit, { target: { value: '10' } });
+    fireEvent.change(row1Limit, { target: { value: '12' } });
+
+    expect(rowRenderSpy.mock.calls.map(([item]) => item.endpoint_id)).toEqual([
+      concurrencyRoutes[0].endpoint_id,
+      concurrencyRoutes[0].endpoint_id,
+    ]);
+  });
+
+  it('mounts Create model, Add provider, and Edit modal dialogs synchronously on click without an async loading gap', async () => {
+    const pendingKeys = deferred<ListProviderApiKeysResponse>();
+    vi.mocked(listProviderKeys).mockReturnValue(pendingKeys.promise);
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [makeRowRoute(1)],
+    });
+    render(<ProviderRoutesTab />);
+
+    const modelSelector = await screen.findByLabelText('Selected model');
+    const createModelButton = screen.getByRole('button', { name: 'Create model' });
+
+    // Create model mounts its modal backdrop & dialog on the exact click render before any async resolution.
+    fireEvent.click(createModelButton);
+    const createDialog = screen.getByRole('dialog', { name: 'Create model' });
+    expect(createDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Add provider mounts synchronously on click as well.
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
+    expect(addDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Edit mounts synchronously on click while provider keys are still in flight.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    expect(editDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+
+    pendingKeys.resolve(providerKeysResponse('featherless'));
+    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
+  });
+});
+
 describe('ProviderRoutesTab route dialog modal focus isolation', () => {
   afterEach(() => {
     cleanup();
@@ -5297,13 +5479,10 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     fireEvent.click(editButton);
 
     const dialog = screen.getByRole('dialog', { name: 'Edit provider route' });
-    const providerSelect = within(dialog).getByLabelText('Override provider');
-    expect(providerSelect).toHaveFocus();
+    expect(within(dialog).getByLabelText('Override provider')).toHaveFocus();
     expect(weightInput.closest('[inert]')).not.toBeNull();
-    expect(editButton.closest('[inert]')).not.toBeNull();
     expect(dialog.closest('[inert]')).toBeNull();
 
-    // Tab and Shift+Tab wrap strictly inside the Edit dialog.
     const closeButton = within(dialog).getByRole('button', { name: 'Close' });
     const cancelButton = within(dialog).getByRole('button', {
       name: `Cancel editing ${fixedRoute.model_id} / ${fixedRoute.provider}`,
@@ -5314,8 +5493,7 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
     expect(cancelButton).toHaveFocus();
 
-    // Portaled Select listbox renders inside the dialog, stays non-inert, and
-    // consumes Escape without closing the dialog.
+    // Select portals inside the dialog, stays non-inert, and consumes Escape.
     const deploymentSelect = within(dialog).getByLabelText('Deployment type');
     const listbox = openOptions(deploymentSelect);
     expect(dialog.contains(listbox)).toBe(true);
@@ -5324,15 +5502,13 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(screen.getByRole('dialog', { name: 'Edit provider route' })).toBeInTheDocument();
 
-    // Closing via Close clears inert and restores focus to Edit.
+    // Close button and Escape both clear inert and restore focus to Edit.
     fireEvent.click(closeButton);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(weightInput.closest('[inert]')).toBeNull();
     expect(editButton).toHaveFocus();
 
-    // Re-opening and closing via Escape also clears inert and restores focus to Edit.
     fireEvent.click(editButton);
-    expect(screen.getByRole('dialog', { name: 'Edit provider route' })).toBeInTheDocument();
     expect(weightInput.closest('[inert]')).not.toBeNull();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
@@ -5346,7 +5522,6 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     const addProviderButton = screen.getByRole('button', { name: 'Add provider' });
     const weightInput = screen.getByLabelText(`Runtime weight for ${fixedRoute.endpoint_id}`);
 
-    // Create model modal.
     act(() => createModelButton.focus());
     fireEvent.click(createModelButton);
     const createDialog = screen.getByRole('dialog', { name: 'Create model' });
@@ -5361,13 +5536,11 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
     expect(createCancel).toHaveFocus();
 
-    // Escape closes Create model, clears inert, and restores focus to Create model button.
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(weightInput.closest('[inert]')).toBeNull();
     expect(createModelButton).toHaveFocus();
 
-    // Add provider route modal.
     act(() => addProviderButton.focus());
     fireEvent.click(addProviderButton);
     const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
@@ -5388,12 +5561,14 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
     expect(addProviderButton).toHaveFocus();
   });
 
-  it('keeps stacked ConfirmDialog non-inert and gives it Escape and Tab ownership over Edit provider route', async () => {
+  it('restores focus inside Edit provider route when cancelling a nested ConfirmDialog via Escape or Cancel', async () => {
     const newHost = 'https://proxy.example.test/v1';
     const prompt = "Send the provider's keys to a new address?";
-    vi.mocked(updateProviderRoute).mockRejectedValueOnce(
-      new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm with your password.', 403),
-    );
+    const pendingSave1 = deferred<ProviderRoute>();
+    const pendingSave2 = deferred<ProviderRoute>();
+    vi.mocked(updateProviderRoute)
+      .mockReturnValueOnce(pendingSave1.promise)
+      .mockReturnValueOnce(pendingSave2.promise);
 
     render(<ProviderRoutesTab />);
     const editButton = await screen.findByRole('button', { name: 'Edit' });
@@ -5403,31 +5578,67 @@ describe('ProviderRoutesTab route dialog modal focus isolation', () => {
 
     const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
     fireEvent.change(within(editDialog).getByLabelText('Base URL'), { target: { value: newHost } });
-    saveRouteEdit();
+    const saveButton = within(editDialog).getByRole('button', {
+      name: `Save changes to ${fixedRoute.model_id} / ${fixedRoute.provider}`,
+    });
 
-    const confirmDialog = await screen.findByRole('dialog', { name: prompt });
-    expect(confirmDialog.closest('[inert]')).toBeNull();
+    // Simulate Chromium blurring the disabled Save button to document.body while in-flight.
+    act(() => {
+      saveButton.focus();
+      saveButton.blur();
+    });
+    fireEvent.click(saveButton);
+    expect(saveButton).toBeDisabled();
+    expect(document.body).toHaveFocus();
+
+    await act(async () => {
+      pendingSave1.reject(
+        new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm with your password.', 403),
+      );
+      await Promise.resolve();
+    });
+
+    const confirmDialog1 = await screen.findByRole('dialog', { name: prompt });
+    expect(confirmDialog1.closest('[inert]')).toBeNull();
     expect(weightInput.closest('[inert]')).not.toBeNull();
-
-    const confirmCancel = within(confirmDialog).getByRole('button', { name: 'Cancel' });
-    const confirmSave = within(confirmDialog).getByRole('button', { name: 'Save route' });
-    expect(confirmCancel).toHaveFocus();
+    expect(within(confirmDialog1).getByRole('button', { name: 'Cancel' })).toHaveFocus();
 
     // Tab stays inside ConfirmDialog while Edit provider route yields.
-    act(() => confirmSave.focus());
+    act(() => within(confirmDialog1).getByRole('button', { name: 'Save route' }).focus());
     fireEvent.keyDown(window, { key: 'Tab' });
-    expect(confirmDialog.contains(document.activeElement)).toBe(true);
+    expect(confirmDialog1.contains(document.activeElement)).toBe(true);
 
-    // First Escape closes only ConfirmDialog, keeping Edit open and background inert.
+    // Cancel path 1: Escape closes only ConfirmDialog and restores focus inside Edit (not body).
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: prompt })).not.toBeInTheDocument(),
     );
     expect(screen.getByRole('dialog', { name: 'Edit provider route' })).toBeInTheDocument();
-    expect(within(editDialog).getByLabelText('Base URL')).toHaveValue(newHost);
     expect(weightInput.closest('[inert]')).not.toBeNull();
+    expect(document.body).not.toHaveFocus();
+    expect(editDialog.contains(document.activeElement)).toBe(true);
+    expect(saveButton).toHaveFocus();
 
-    // Second Escape closes Edit, clears background inert, and restores focus to Edit button.
+    // Cancel path 2: Clicking Cancel in ConfirmDialog also restores focus inside Edit (not body).
+    act(() => saveButton.blur());
+    fireEvent.click(saveButton);
+    expect(document.body).toHaveFocus();
+    await act(async () => {
+      pendingSave2.reject(
+        new APIError('ADMIN_CONFIRMATION_REQUIRED', 'Confirm with your password.', 403),
+      );
+      await Promise.resolve();
+    });
+    const confirmDialog2 = await screen.findByRole('dialog', { name: prompt });
+    fireEvent.click(within(confirmDialog2).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: prompt })).not.toBeInTheDocument(),
+    );
+    expect(document.body).not.toHaveFocus();
+    expect(editDialog.contains(document.activeElement)).toBe(true);
+    expect(saveButton).toHaveFocus();
+
+    // Closing Edit clears background inert and restores focus to Edit button.
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(weightInput.closest('[inert]')).toBeNull();

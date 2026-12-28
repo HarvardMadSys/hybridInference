@@ -392,4 +392,42 @@ describe('useDialogFocusTrap', () => {
     render(<Harness />);
     expect(screen.getByRole('button', { name: 'Upper button' })).toHaveFocus();
   });
+
+  it('recovers focus inside the dialog when escapeDisabled clears after focus dropped to document.body', () => {
+    function Harness({ locked }: { locked: boolean }) {
+      const containerRef = useRef<HTMLDivElement>(null);
+      const firstRef = useRef<HTMLButtonElement>(null);
+      useDialogFocusTrap({
+        containerRef,
+        escapeDisabled: locked,
+        focusableSelector: SELECTOR,
+        getInitialFocus: () => firstRef.current,
+        onEscape: vi.fn(),
+      });
+      return (
+        <div ref={containerRef} role="dialog" aria-modal="true" tabIndex={-1}>
+          <button ref={firstRef} type="button" disabled={locked}>
+            First
+          </button>
+          <button type="button" disabled={locked}>
+            Save
+          </button>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness locked={false} />);
+    const save = screen.getByRole('button', { name: 'Save' });
+    act(() => save.focus());
+    expect(save).toHaveFocus();
+
+    // Locking disables controls and simulates browser blur to document.body.
+    act(() => save.blur());
+    rerender(<Harness locked={true} />);
+    expect(document.body).toHaveFocus();
+
+    // Unlocking recovers focus to the last focused control inside the dialog.
+    rerender(<Harness locked={false} />);
+    expect(save).toHaveFocus();
+  });
 });

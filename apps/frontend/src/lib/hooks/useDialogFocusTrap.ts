@@ -84,6 +84,24 @@ function focusContainer(container: HTMLElement): void {
   container.focus();
 }
 
+function focusInitial(
+  container: HTMLElement | null,
+  requested: HTMLElement | null | undefined,
+  focusableSelector: string,
+): void {
+  if (isInitialFocusCandidate(requested, container)) {
+    requested.focus();
+    return;
+  }
+  if (!container) return;
+  const focusables = getFocusableElements(container, focusableSelector);
+  if (focusables.length > 0) {
+    focusables[0].focus();
+    return;
+  }
+  focusContainer(container);
+}
+
 /**
  * Mark every sibling of `root` and its ancestors up to `document.body` as
  * `inert`, skipping elements already `inert` and elements that are or contain
@@ -156,6 +174,8 @@ export function useDialogFocusTrap({
   const onEscapeRef = useRef(onEscape);
   const getInitialFocusRef = useRef(getInitialFocus);
   const getRestoreFocusRef = useRef(getRestoreFocus);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const wasEscapeDisabledRef = useRef(escapeDisabled);
 
   useEffect(() => {
     escapeDisabledRef.current = escapeDisabled;
@@ -176,7 +196,16 @@ export function useDialogFocusTrap({
     const inerted = inertContainerRef?.current
       ? applyBackgroundInert(inertContainerRef.current)
       : [];
+    const container = containerRef.current;
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && event.target !== container) {
+        lastFocusedRef.current = event.target;
+      }
+    };
+    container?.addEventListener('focusin', onFocusIn);
     return () => {
+      container?.removeEventListener('focusin', onFocusIn);
+      lastFocusedRef.current = null;
       for (const el of inerted) {
         el.inert = false;
         el.removeAttribute('inert');
@@ -185,25 +214,33 @@ export function useDialogFocusTrap({
         restore.focus();
       }
     };
-  }, [open, inertContainerRef]);
+  }, [open, containerRef, inertContainerRef]);
 
   useEffect(() => {
     if (!open) return;
     const container = containerRef.current;
     if (container && hasModalAbove(container)) return;
-    const requested = getInitialFocusRef.current();
-    if (isInitialFocusCandidate(requested, container)) {
-      requested.focus();
-      return;
-    }
-    if (!container) return;
-    const focusables = getFocusableElements(container, focusableSelector);
-    if (focusables.length > 0) {
-      focusables[0].focus();
-      return;
-    }
-    focusContainer(container);
+    focusInitial(container, getInitialFocusRef.current(), focusableSelector);
   }, [open, focusKey, containerRef, focusableSelector]);
+
+  // Recover focus inside this dialog when a nested modal or busy lock clears
+  // (e.g. a Save button disabled while in-flight blurred focus to document.body
+  // before a stacked ConfirmDialog opened and was later cancelled).
+  useEffect(() => {
+    const wasDisabled = wasEscapeDisabledRef.current;
+    wasEscapeDisabledRef.current = escapeDisabled;
+    if (!open || !wasDisabled || escapeDisabled) return;
+    const container = containerRef.current;
+    if (!container || hasModalAbove(container)) return;
+    const active = document.activeElement;
+    if (active instanceof Node && container.contains(active) && active !== container) return;
+    const last = lastFocusedRef.current;
+    if (isInitialFocusCandidate(last, container) && container.contains(last)) {
+      last.focus();
+      return;
+    }
+    focusInitial(container, getInitialFocusRef.current(), focusableSelector);
+  }, [open, escapeDisabled, containerRef, focusableSelector]);
 
   useEffect(() => {
     if (!open) return;
