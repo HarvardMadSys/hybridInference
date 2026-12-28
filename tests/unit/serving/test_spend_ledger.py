@@ -655,7 +655,9 @@ async def test_coalescing_writer_flushes_early_at_batch_request_threshold(monkey
 
 
 @pytest.mark.asyncio
-async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirmed(caplog):
+async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirmed(
+    caplog, monkeypatch
+):
     """A permanently closed asyncpg pool stops retries without hanging and preserves owed spend."""
     import asyncpg
 
@@ -727,7 +729,12 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert await asyncio.wait_for(race_ledger.flush(timeout=1.0), timeout=0.5) is False
 
     # flush_all() returns promptly without hanging and logs the unwritten shutdown warning.
+    import weakref
+
     from serving import spend_ledger as sl_mod
+
+    monkeypatch.setattr(sl_mod, "_LEDGERS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(sl_mod, "_PINNED", {})
 
     pin_store = _PoolStore()
     pin_ledger = sl_mod.ledger_for(pin_store)
