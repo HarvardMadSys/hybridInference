@@ -1692,3 +1692,31 @@ async def test_plain_alias_preserves_alias_input_across_nimbus_cloud_spill(monke
     row = log_store.log_request.call_args.kwargs
     assert row["metadata"]["alias_input"] == "glm-anthropic-alias"
     assert row["metadata"]["offload"] == "declined_at_cutoff"
+
+
+def test_apply_reasoning_effort_drops_top_level_effort_on_mapped_route_in_heterogeneous_pool() -> (
+    None
+):
+    """Top-level ``reasoning_effort`` and ``output_config.effort`` behave identically on mapped siblings."""
+    unmapped = _CloudStub("unmapped", prompt_price="10", completion_price="20")
+    unmapped.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    unmapped.config.reasoning_efforts = ["low", "high"]
+
+    mapped = _CloudStub("mapped", prompt_price="0.5", completion_price="1.0")
+    mapped.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    mapped.config.reasoning_effort_map = {"low": "low"}
+
+    b_output_cfg: dict[str, Any] = {"output_config": {"effort": "high"}}
+    anthropic_messages._apply_reasoning_effort(
+        b_output_cfg, mapped, "r1", routes=[unmapped, mapped]
+    )
+    assert b_output_cfg.get("reasoning_effort") is None
+
+    b_top_level: dict[str, Any] = {"reasoning_effort": "high"}
+    anthropic_messages._apply_reasoning_effort(b_top_level, mapped, "r2", routes=[unmapped, mapped])
+    assert b_top_level.get("reasoning_effort") is None
+
+    # A declared level on the mapped route is still forwarded for both spellings.
+    b_low: dict[str, Any] = {"reasoning_effort": "low"}
+    anthropic_messages._apply_reasoning_effort(b_low, mapped, "r3", routes=[unmapped, mapped])
+    assert b_low.get("reasoning_effort") == "low"

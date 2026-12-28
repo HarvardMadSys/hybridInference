@@ -2013,10 +2013,9 @@ def _requested_effort(body: dict[str, Any]) -> Any:
     return None if off and effort != "none" else effort
 
 
-def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortRefused | None:
-    """The refusal for a level ``adapter``'s mapped route does not declare, else ``None``."""
+def _undeclared_mapped_effort_level(effort: Any, adapter) -> ReasoningEffortRefused | None:
+    """The refusal for *effort* on ``adapter``'s mapped route, else ``None``."""
     contract = effort_contract(getattr(adapter, "config", None))
-    effort = _requested_effort(body)
     if not contract.mapped or effort is None:
         return None
     try:
@@ -2024,6 +2023,11 @@ def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortR
     except ReasoningEffortRefused as refused:
         return refused
     return None
+
+
+def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortRefused | None:
+    """The refusal for a level ``adapter``'s mapped route does not declare, else ``None``."""
+    return _undeclared_mapped_effort_level(_requested_effort(body), adapter)
 
 
 def _apply_reasoning_effort(
@@ -2065,8 +2069,8 @@ def _apply_reasoning_effort(
         # undeclared level avoids a spurious 400 on a route that runs without it.
         if (
             len(routes) > 1
-            and _undeclared_mapped_effort(body, adapter) is not None
-            and any(_undeclared_mapped_effort(body, cand) is None for cand in routes)
+            and _undeclared_mapped_effort_level(effort, adapter) is not None
+            and any(_undeclared_mapped_effort_level(effort, cand) is None for cand in routes)
         ):
             logger.info(
                 f"[{request_id}] Dropped reasoning effort {effort!r}: mapped route "
