@@ -114,26 +114,93 @@ def _pool_stats(pool: Any | None) -> dict[str, int] | None:
     return {"size": size, "idle": idle, "in_use": max(0, size - idle), "max_size": max_size}
 
 
-class _PoolTelemetry:
-    """In-process acquire wait, hold time, and client-observed query RTT for one pool.
+class _StageHistogram:
+    """Piecewise latency histogram plus exact sum for additive stage means."""
 
-    ``sql_exec_ms`` records asyncpg's client-side ``LoggedQuery.elapsed``, which includes
-    event-loop wake-up delay rather than pure server-side SQL execution time.
+    __slots__ = ("_hist", "_sum_ms")
+
+    def __init__(self) -> None:
+        self._hist = _LatencyHistogram()
+        self._sum_ms = 0.0
+
+    def record(self, ms: float) -> None:
+        val = max(0.0, ms)
+        self._hist.record(val)
+        self._sum_ms += val
+
+    def reset(self) -> None:
+        self._hist.reset()
+        self._sum_ms = 0.0
+
+    def summary(self) -> dict[str, float | int]:
+        out = self._hist.summary()
+        cnt = int(out["count"])
+        out["mean_ms"] = round(self._sum_ms / cnt, 4) if cnt > 0 else 0.0
+        out["sum_ms"] = round(self._sum_ms, 3)
+        return out
+
+
+class _PoolTelemetry:
+    """In-process acquire wait, hold time, and synchronous DB lifecycle stage timing.
+
+    Measures exact synchronous timestamps around ``await`` points instead of attaching
+    asyncpg's ``add_query_logger`` (which schedules ``loop.call_soon`` per query and
+    races with ``__aexit__`` under CPU saturation). ``sql_exec_ms`` and
+    ``stages["client_query_await_ms"]`` reflect client-observed query await (wire RTT +
+    server SQL exec + Python event-loop wake-up delay). For zero-query checkouts,
+    ``stages["no_query_hold_ms"]`` records the non-release hold duration
+    (``t_exit_enter - t_acquired``, excluding ``pool_release_ms``) so all six hold
+    components sum identically to ``stages["hold_time_ms"]["sum_ms"]``.
     """
 
-    __slots__ = ("acquire_errors", "acquire_wait", "hold_time", "sql_exec")
+    __slots__ = (
+        "acquire_errors",
+        "acquire_wait",
+        "client_query_await",
+        "hold_time",
+        "inter_query_gap",
+        "no_query_checkouts",
+        "no_query_hold",
+        "pool_release",
+        "post_query_to_release",
+        "pre_query_gap",
+        "queries_total",
+        "sql_exec",
+        "stage_acquire_wait",
+        "stage_hold_time",
+    )
 
     def __init__(self) -> None:
         self.acquire_wait = _LatencyHistogram()
         self.hold_time = _LatencyHistogram()
         self.sql_exec = _LatencyHistogram()
+        self.stage_acquire_wait = _StageHistogram()
+        self.pre_query_gap = _StageHistogram()
+        self.client_query_await = _StageHistogram()
+        self.inter_query_gap = _StageHistogram()
+        self.post_query_to_release = _StageHistogram()
+        self.no_query_hold = _StageHistogram()
+        self.pool_release = _StageHistogram()
+        self.stage_hold_time = _StageHistogram()
         self.acquire_errors = 0
+        self.queries_total = 0
+        self.no_query_checkouts = 0
 
     def reset(self) -> None:
         self.acquire_wait.reset()
         self.hold_time.reset()
         self.sql_exec.reset()
+        self.stage_acquire_wait.reset()
+        self.pre_query_gap.reset()
+        self.client_query_await.reset()
+        self.inter_query_gap.reset()
+        self.post_query_to_release.reset()
+        self.no_query_hold.reset()
+        self.pool_release.reset()
+        self.stage_hold_time.reset()
         self.acquire_errors = 0
+        self.queries_total = 0
+        self.no_query_checkouts = 0
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -146,17 +213,149 @@ class _PoolTelemetry:
                 "hold_time_ms": self.hold_time.sparse_histogram(),
                 "sql_exec_ms": self.sql_exec.sparse_histogram(),
             },
+            "stages": {
+                "acquire_wait_ms": self.stage_acquire_wait.summary(),
+                "pre_query_gap_ms": self.pre_query_gap.summary(),
+                "client_query_await_ms": self.client_query_await.summary(),
+                "inter_query_gap_ms": self.inter_query_gap.summary(),
+                "post_query_to_release_ms": self.post_query_to_release.summary(),
+                "no_query_hold_ms": self.no_query_hold.summary(),
+                "pool_release_ms": self.pool_release.summary(),
+                "hold_time_ms": self.stage_hold_time.summary(),
+                "queries_total": self.queries_total,
+                "no_query_checkouts": self.no_query_checkouts,
+            },
         }
 
 
-class _TimedPoolAcquireContext:
-    """Wrap an asyncpg ``PoolAcquireContext`` to record wait, hold, and client-observed RTT."""
+class _CheckoutTimingState:
+    """Mutable per-checkout timestamps accumulated synchronously across query awaits."""
 
-    __slots__ = ("_conn", "_orig", "_query_cb", "_t_acquired", "_tel")
+    __slots__ = ("query_await_s", "query_count", "t_first_send", "t_last_return", "tel")
+
+    def __init__(self, tel: _PoolTelemetry) -> None:
+        self.tel = tel
+        self.t_first_send = 0.0
+        self.t_last_return = 0.0
+        self.query_await_s = 0.0
+        self.query_count = 0
+
+    def record_query(self, t_start: float, t_end: float) -> None:
+        if self.t_first_send == 0.0:
+            self.t_first_send = t_start
+        self.t_last_return = t_end
+        dt = max(0.0, t_end - t_start)
+        self.query_await_s += dt
+        self.query_count += 1
+        self.tel.sql_exec.record(dt * 1000.0)
+        self.tel.queries_total += 1
+
+
+class _TimedTransactionProxy:
+    """Bracket ``transaction()`` enter/exit awaits synchronously without query loggers."""
+
+    __slots__ = ("_state", "_tx")
+
+    def __init__(self, tx: Any, state: _CheckoutTimingState) -> None:
+        self._tx = tx
+        self._state = state
+
+    async def __aenter__(self) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._tx.__aenter__()
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._tx.__aexit__(exc_type, exc, tb)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tx, name)
+
+
+class _TimedConnectionProxy:
+    """Lightweight connection proxy recording synchronous query-await timestamps.
+
+    Delegates all unwrapped attributes (such as ``_protocol``, ``is_closed``, and
+    ``terminate`` used by :func:`serving.storage.pools._cleanup_before_release`) directly
+    to the underlying connection without invoking ``add_query_logger``.
+    """
+
+    __slots__ = ("_conn", "_state")
+
+    def __init__(self, conn: Any, state: _CheckoutTimingState) -> None:
+        self._conn = conn
+        self._state = state
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.fetch(query, *args, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.fetchrow(query, *args, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.fetchval(query, *args, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.execute(query, *args, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def executemany(self, command: str, args: Any, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.executemany(command, args, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def copy_records_to_table(self, table_name: str, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.copy_records_to_table(table_name, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    async def prepare(self, query: str, **kwargs: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return await self._conn.prepare(query, **kwargs)
+        finally:
+            self._state.record_query(t0, time.perf_counter())
+
+    def transaction(self, *args: Any, **kwargs: Any) -> _TimedTransactionProxy:
+        return _TimedTransactionProxy(self._conn.transaction(*args, **kwargs), self._state)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+class _TimedPoolAcquireContext:
+    """Wrap an asyncpg ``PoolAcquireContext`` with synchronous 5-stage lifecycle timing."""
+
+    __slots__ = ("_orig", "_state", "_t_acquired", "_tel")
 
     def __init__(self, orig: Any, tel: _PoolTelemetry) -> None:
         self._orig, self._tel = orig, tel
-        self._conn = self._query_cb = None
+        self._state: _CheckoutTimingState | None = None
         self._t_acquired = 0.0
 
     async def _timed_acquire(self, awaitable: Any) -> Any:
@@ -164,33 +363,48 @@ class _TimedPoolAcquireContext:
         try:
             conn = await awaitable
         except BaseException:
-            self._tel.acquire_wait.record((time.perf_counter() - t0) * 1000.0)
+            wait_ms = (time.perf_counter() - t0) * 1000.0
+            self._tel.acquire_wait.record(wait_ms)
+            self._tel.stage_acquire_wait.record(wait_ms)
             self._tel.acquire_errors += 1
             raise
         self._t_acquired = time.perf_counter()
-        self._tel.acquire_wait.record((self._t_acquired - t0) * 1000.0)
+        wait_ms = (self._t_acquired - t0) * 1000.0
+        self._tel.acquire_wait.record(wait_ms)
+        self._tel.stage_acquire_wait.record(wait_ms)
         return conn
 
     async def __aenter__(self) -> Any:
         conn = await self._timed_acquire(self._orig.__aenter__())
-        self._conn = conn
-        if hasattr(conn, "add_query_logger"):
-            sql_hist = self._tel.sql_exec
-            self._query_cb = lambda rec: sql_hist.record(float(rec.elapsed) * 1000.0)
-            conn.add_query_logger(self._query_cb)
-        return conn
+        self._state = _CheckoutTimingState(self._tel)
+        return _TimedConnectionProxy(conn, self._state)
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
-        conn, cb = self._conn, self._query_cb
-        self._conn = self._query_cb = None
-        if conn is not None and cb is not None and hasattr(conn, "remove_query_logger"):
-            with contextlib.suppress(Exception):
-                conn.remove_query_logger(cb)
+        t_exit_enter = time.perf_counter()
+        state = self._state
+        self._state = None
         try:
             return await self._orig.__aexit__(exc_type, exc, tb)
         finally:
             if self._t_acquired > 0.0:
-                self._tel.hold_time.record((time.perf_counter() - self._t_acquired) * 1000.0)
+                t_released = time.perf_counter()
+                hold_ms = (t_released - self._t_acquired) * 1000.0
+                self._tel.hold_time.record(hold_ms)
+                self._tel.stage_hold_time.record(hold_ms)
+                self._tel.pool_release.record((t_released - t_exit_enter) * 1000.0)
+                if state is not None and state.query_count > 0:
+                    pre_ms = (state.t_first_send - self._t_acquired) * 1000.0
+                    query_ms = state.query_await_s * 1000.0
+                    span_ms = (state.t_last_return - state.t_first_send) * 1000.0
+                    inter_ms = max(0.0, span_ms - query_ms)
+                    post_ms = (t_exit_enter - state.t_last_return) * 1000.0
+                    self._tel.pre_query_gap.record(pre_ms)
+                    self._tel.client_query_await.record(query_ms)
+                    self._tel.inter_query_gap.record(inter_ms)
+                    self._tel.post_query_to_release.record(post_ms)
+                else:
+                    self._tel.no_query_hold.record((t_exit_enter - self._t_acquired) * 1000.0)
+                    self._tel.no_query_checkouts += 1
 
     def __await__(self) -> Any:
         return self._timed_acquire(self._orig).__await__()
