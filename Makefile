@@ -8,7 +8,7 @@ export COMPOSE_PROFILES
 endif
 
 .PHONY: help bench bench-streaming bench-throughput format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
-	bench-frontend bench-frontend-bundle bench-frontend-compare \
+	bench-frontend bench-frontend-bundle bench-frontend-smoke bench-frontend-stress bench-frontend-compare \
 	frontend-install frontend-lint frontend-type-check frontend-test frontend-check \
 	check-all all-with-frontend \
 	test-db-local test-db-local-reset test-db-local-clean test-db-local-down docs docs-gettext docs-translate \
@@ -52,6 +52,12 @@ bench-frontend:  ## Measure the production console and Admin Routing in Chromium
 
 bench-frontend-bundle:  ## Build the console and report page JavaScript sizes
 	node benchmark/frontend/run.mjs --bundle-only $(ARGS)
+
+bench-frontend-smoke:  ## Tier 1 Admin Routing smoke check (1 run, strict single-model refresh)
+	node benchmark/frontend/run.mjs --runs 1 --warmup 0 --strict-single-model-refresh $(ARGS)
+
+bench-frontend-stress:  ## Tier 2 Admin Routing 80-row input stress diagnostic (4x CPU)
+	node benchmark/frontend/run.mjs --scenario admin-routing-stress --cpu-throttle 4 --runs 6 --warmup 1 $(ARGS)
 
 bench-frontend-compare:  ## Compare two frontend reports (ARGS="BASE_DIR CANDIDATE_DIR")
 	@node benchmark/frontend/compare.mjs $(ARGS)
