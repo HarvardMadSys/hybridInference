@@ -257,6 +257,8 @@ async def test_acquire_error_no_query_checkout_reset_and_cluster_compat(
 
     snap = tel.snapshot()
     assert snap["stages"]["no_query_checkouts"] == 1
+    assert snap["stages"]["no_query_hold_ms"]["count"] == 1
+    assert snap["stages"]["no_query_hold_ms"]["mean_ms"] == pytest.approx(0.2, abs=1e-4)
     assert snap["stages"]["hold_time_ms"]["mean_ms"] == pytest.approx(1.2, abs=1e-4)
     assert snap["stages"]["pool_release_ms"]["mean_ms"] == pytest.approx(1.0, abs=1e-4)
     assert snap["stages"]["client_query_await_ms"]["count"] == 0
@@ -283,4 +285,46 @@ async def test_acquire_error_no_query_checkout_reset_and_cluster_compat(
     assert reset_snap["acquire_errors"] == 0
     assert reset_snap["stages"]["queries_total"] == 0
     assert reset_snap["stages"]["no_query_checkouts"] == 0
+    assert reset_snap["stages"]["no_query_hold_ms"]["count"] == 0
+    assert reset_snap["stages"]["no_query_hold_ms"]["sum_ms"] == 0.0
     assert reset_snap["stages"]["hold_time_ms"]["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_mixed_query_and_zero_query_checkouts_additive_hold_closure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed query + zero-query checkouts close identically on hold_time_ms without double-counting release."""
+    clock = _FakeClock()
+    monkeypatch.setattr(gateway_runner.time, "perf_counter", clock)
+    tel = _PoolTelemetry()
+
+    for run_query in (True, False):
+        raw_conn = _FakeConn(clock)
+        orig_ctx = _FakeAcquireContext(clock, raw_conn, release_ms=1.0)
+        async with _TimedPoolAcquireContext(orig_ctx, tel) as conn:
+            if run_query:
+                await conn.fetch("SELECT 1")
+            else:
+                clock.advance_ms(3.0)
+
+    stages = tel.snapshot()["stages"]
+    assert stages["no_query_checkouts"] == 1
+    assert stages["no_query_hold_ms"]["count"] == 1
+    assert stages["no_query_hold_ms"]["sum_ms"] == pytest.approx(3.0, abs=1e-4)
+    assert stages["pool_release_ms"]["count"] == 2
+    assert stages["pool_release_ms"]["sum_ms"] == pytest.approx(2.0, abs=1e-4)
+    assert stages["hold_time_ms"]["sum_ms"] == pytest.approx(6.5, abs=1e-4)
+
+    component_sum = sum(
+        stages[k]["sum_ms"]
+        for k in (
+            "pre_query_gap_ms",
+            "client_query_await_ms",
+            "inter_query_gap_ms",
+            "post_query_to_release_ms",
+            "no_query_hold_ms",
+            "pool_release_ms",
+        )
+    )
+    assert component_sum == pytest.approx(stages["hold_time_ms"]["sum_ms"], abs=1e-4)

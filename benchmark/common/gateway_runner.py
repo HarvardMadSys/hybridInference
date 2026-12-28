@@ -141,13 +141,16 @@ class _StageHistogram:
 
 
 class _PoolTelemetry:
-    """In-process acquire wait, hold time, and synchronous 5-stage DB lifecycle timing.
+    """In-process acquire wait, hold time, and synchronous DB lifecycle stage timing.
 
     Measures exact synchronous timestamps around ``await`` points instead of attaching
     asyncpg's ``add_query_logger`` (which schedules ``loop.call_soon`` per query and
     races with ``__aexit__`` under CPU saturation). ``sql_exec_ms`` and
     ``stages["client_query_await_ms"]`` reflect client-observed query await (wire RTT +
-    server SQL exec + Python event-loop wake-up delay).
+    server SQL exec + Python event-loop wake-up delay). For zero-query checkouts,
+    ``stages["no_query_hold_ms"]`` records the non-release hold duration
+    (``t_exit_enter - t_acquired``, excluding ``pool_release_ms``) so all six hold
+    components sum identically to ``stages["hold_time_ms"]["sum_ms"]``.
     """
 
     __slots__ = (
@@ -157,6 +160,7 @@ class _PoolTelemetry:
         "hold_time",
         "inter_query_gap",
         "no_query_checkouts",
+        "no_query_hold",
         "pool_release",
         "post_query_to_release",
         "pre_query_gap",
@@ -175,6 +179,7 @@ class _PoolTelemetry:
         self.client_query_await = _StageHistogram()
         self.inter_query_gap = _StageHistogram()
         self.post_query_to_release = _StageHistogram()
+        self.no_query_hold = _StageHistogram()
         self.pool_release = _StageHistogram()
         self.stage_hold_time = _StageHistogram()
         self.acquire_errors = 0
@@ -190,6 +195,7 @@ class _PoolTelemetry:
         self.client_query_await.reset()
         self.inter_query_gap.reset()
         self.post_query_to_release.reset()
+        self.no_query_hold.reset()
         self.pool_release.reset()
         self.stage_hold_time.reset()
         self.acquire_errors = 0
@@ -213,6 +219,7 @@ class _PoolTelemetry:
                 "client_query_await_ms": self.client_query_await.summary(),
                 "inter_query_gap_ms": self.inter_query_gap.summary(),
                 "post_query_to_release_ms": self.post_query_to_release.summary(),
+                "no_query_hold_ms": self.no_query_hold.summary(),
                 "pool_release_ms": self.pool_release.summary(),
                 "hold_time_ms": self.stage_hold_time.summary(),
                 "queries_total": self.queries_total,
@@ -396,6 +403,7 @@ class _TimedPoolAcquireContext:
                     self._tel.inter_query_gap.record(inter_ms)
                     self._tel.post_query_to_release.record(post_ms)
                 else:
+                    self._tel.no_query_hold.record((t_exit_enter - self._t_acquired) * 1000.0)
                     self._tel.no_query_checkouts += 1
 
     def __await__(self) -> Any:
