@@ -49,23 +49,39 @@ whether or not it has anything to add.
 
 from __future__ import annotations
 
-import dataclasses
 import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from serving import quota
 from serving.accounting import Money, get_accounting_policy
-from serving.spend_ledger import SpendLedger, max_request_cost, utc_day
+from serving.spend_ledger import SpendCheck, SpendLedger, max_request_cost, utc_day
 from serving.utils.logging import get_logger
 from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from serving.spend_ledger import SpendCheck
-
 logger = get_logger(__name__)
+
+_REAL_DATETIME = datetime
+_wall_time = time.time
+_RESET_ISO_CACHE: tuple[int, str, str] | None = None
+
+
+def _cached_reset_iso(window: str) -> str:
+    """Return cached ISO reset timestamp for ``day`` or ``month`` on the current UTC day."""
+    global _RESET_ISO_CACHE
+    day_idx = int(_wall_time()) // 86400
+    cached = _RESET_ISO_CACHE
+    if cached is not None and cached[0] == day_idx:
+        return cached[1] if window == "day" else cached[2]
+    current = datetime.fromtimestamp(day_idx * 86400, tz=UTC)
+    day_iso = quota.next_utc_midnight(current).isoformat()
+    month_iso = quota.next_utc_month_start(current).isoformat()
+    _RESET_ISO_CACHE = (day_idx, day_iso, month_iso)
+    return day_iso if window == "day" else month_iso
+
 
 #: Usage fields about money that an upstream's billing may have put in a usage
 #: block: the gateway's own names, and OpenRouter's ``cost_details`` and
@@ -142,10 +158,26 @@ def spent_now(check: SpendCheck | None, *, now: datetime | None = None) -> Spend
     if check is None:
         return None
     try:
-        current = now or datetime.now(UTC)
-        read = current - timedelta(seconds=max(time.monotonic() - check.read_at, 0.0))
-        today, read_day = utc_day(current), utc_day(read)
-        new_day, new_month = read_day != today, read_day[:7] != today[:7]
+        if now is None and datetime is _REAL_DATETIME:
+            ts = _wall_time()
+            elapsed = time.monotonic() - check.read_at
+            if elapsed < 0.0:
+                elapsed = 0.0
+            today_idx = int(ts) // 86400
+            read_idx = int(ts - elapsed) // 86400
+            if today_idx == read_idx:
+                new_day = False
+                new_month = False
+            else:
+                current = datetime.fromtimestamp(ts, tz=UTC)
+                read = datetime.fromtimestamp(ts - elapsed, tz=UTC)
+                today, read_day = utc_day(current), utc_day(read)
+                new_day, new_month = read_day != today, read_day[:7] != today[:7]
+        else:
+            current = now or datetime.now(UTC)
+            read = current - timedelta(seconds=max(time.monotonic() - check.read_at, 0.0))
+            today, read_day = utc_day(current), utc_day(read)
+            new_day, new_month = read_day != today, read_day[:7] != today[:7]
         policy = get_accounting_policy()
         if isinstance(check.ledger, SpendLedger):
             costs = check.ledger.recorded_costs(check)
@@ -154,22 +186,38 @@ def spent_now(check: SpendCheck | None, *, now: datetime | None = None) -> Spend
         else:
             return check
         day, month, key_day, key_month, project_day, project_month = costs
+        zero = policy.zero
+        number = policy.number
 
-        def read_spend(spent: Money, earlier: bool) -> Money:
-            return policy.zero if earlier else policy.number(spent)
-
-        return dataclasses.replace(
-            check,
-            account_spent_usd=read_spend(check.account_spent_usd, new_day) + day,
-            account_spent_month_usd=read_spend(check.account_spent_month_usd, new_month) + month,
-            key_spent_today_usd=read_spend(check.key_spent_today_usd, new_day) + key_day,
-            key_spent_month_usd=read_spend(check.key_spent_month_usd, new_month) + key_month,
-            project_spent_today_usd=(
-                read_spend(check.project_spent_today_usd, new_day) + project_day
-            ),
-            project_spent_month_usd=(
-                read_spend(check.project_spent_month_usd, new_month) + project_month
-            ),
+        return SpendCheck(
+            ledger=check.ledger,
+            user_id=check.user_id,
+            key_id=check.key_id,
+            read_at=check.read_at,
+            account_quota_usd=check.account_quota_usd,
+            account_spent_usd=(zero if new_day else number(check.account_spent_usd)) + day,
+            account_quota_monthly_usd=check.account_quota_monthly_usd,
+            account_spent_month_usd=(zero if new_month else number(check.account_spent_month_usd))
+            + month,
+            key_budget_daily_usd=check.key_budget_daily_usd,
+            key_budget_monthly_usd=check.key_budget_monthly_usd,
+            key_spent_today_usd=(zero if new_day else number(check.key_spent_today_usd)) + key_day,
+            key_spent_month_usd=(zero if new_month else number(check.key_spent_month_usd))
+            + key_month,
+            key_prefix=check.key_prefix,
+            key_label=check.key_label,
+            project_id=check.project_id,
+            project_name=check.project_name,
+            project_budget_daily_usd=check.project_budget_daily_usd,
+            project_budget_monthly_usd=check.project_budget_monthly_usd,
+            project_spent_today_usd=(zero if new_day else number(check.project_spent_today_usd))
+            + project_day,
+            project_spent_month_usd=(zero if new_month else number(check.project_spent_month_usd))
+            + project_month,
+            organization_id=check.organization_id,
+            organization_name=check.organization_name,
+            organization_limit_usd=check.organization_limit_usd,
+            organization_spent_month_usd=check.organization_spent_month_usd,
         )
     except Exception:
         logger.warning(
@@ -253,10 +301,16 @@ def quota_report(
     if binding is None:
         return None
     scope, window, limit_amount, spent_amount, left = binding
-    current = now or datetime.now(UTC)
-    reset_at = (
-        quota.next_utc_midnight(current) if window == "day" else quota.next_utc_month_start(current)
-    )
+    if now is None and datetime is _REAL_DATETIME:
+        reset_at_iso = _cached_reset_iso(window)
+    else:
+        current = now or datetime.now(UTC)
+        reset_at = (
+            quota.next_utc_midnight(current)
+            if window == "day"
+            else quota.next_utc_month_start(current)
+        )
+        reset_at_iso = reset_at.isoformat()
     quota_usd = round(policy.usd_value(limit_amount), _QUOTA_PLACES)
     spent_usd = round(policy.usd_value(spent_amount), _QUOTA_PLACES)
     report: dict[str, Any] = {
@@ -265,7 +319,7 @@ def quota_report(
         "quota_usd": quota_usd,
         "spent_usd": spent_usd,
         "remaining_usd": round(max(quota_usd - spent_usd, 0.0), _QUOTA_PLACES),
-        "reset_at": reset_at.isoformat(),
+        "reset_at": reset_at_iso,
     }
     if policy.native:
         report.update(

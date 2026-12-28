@@ -54,7 +54,6 @@ import time
 import weakref
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +70,7 @@ from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
+    from datetime import datetime
 
 logger = get_logger(__name__)
 
@@ -113,9 +113,23 @@ _MAX_FAILURES_BEFORE_ANY_WRITE = 3
 _Key = tuple[str, int | None, str, str | None]  # user id, API key id, UTC day, project id
 
 
+_wall_time = time.time
+_gmtime = time.gmtime
+_strftime = time.strftime
+_utc_day_cache: tuple[int, str] = (-1, "")
+
+
 def utc_day(now: datetime | None = None) -> str:
     """The UTC day a cost recorded now is counted on, as the counters spell it."""
-    return (now or datetime.now(UTC)).strftime("%Y-%m-%d")
+    if now is not None:
+        return now.strftime("%Y-%m-%d")
+    global _utc_day_cache
+    day_num = int(_wall_time()) // 86400
+    if _utc_day_cache[0] == day_num:
+        return _utc_day_cache[1]
+    formatted = _strftime("%Y-%m-%d", _gmtime(day_num * 86400))
+    _utc_day_cache = (day_num, formatted)
+    return formatted
 
 
 def counted_amount(cost: Money) -> Decimal:
@@ -477,15 +491,21 @@ class SpendLedger:
 
     def refusal(self, check: SpendCheck) -> quota.BudgetRefusal | None:
         """Apply the gate's limits to what it read plus what only this ledger knows."""
-        project_extra = (0.0, 0.0)
-        if check.project_id is not None:
-            values = self._extra(
-                check.user_id, check.key_id, check.read_at, project_id=check.project_id
+        want_project = (
+            check.project_id
+            if check.project_id is not None
+            and (
+                check.project_budget_daily_usd is not None
+                or check.project_budget_monthly_usd is not None
             )
-            project_extra = values[:2]
+            else None
+        )
+        extra, project_extra = self._extra_all(
+            check.user_id, check.key_id, check.read_at, project_id=want_project
+        )
         return _refusal(
             check,
-            self._extra(check.user_id, check.key_id, check.read_at),
+            extra,
             project_extra,
             self._organization_extra(check),
         )
@@ -498,18 +518,12 @@ class SpendLedger:
         reserve, which is an estimate and not spent. For a report of what the
         caller has spent (:mod:`serving.servers.usage_billing`), not to admit.
         """
-        zero = get_accounting_policy().zero
-        account = self._extra(check.user_id, check.key_id, check.read_at, reservations=False)
-        project = (
-            self._extra(
-                check.user_id,
-                check.key_id,
-                check.read_at,
-                project_id=check.project_id,
-                reservations=False,
-            )[:2]
-            if check.project_id is not None
-            else (zero, zero)
+        account, project = self._extra_all(
+            check.user_id,
+            check.key_id,
+            check.read_at,
+            project_id=check.project_id,
+            reservations=False,
         )
         return (*account, *project)
 
@@ -531,11 +545,17 @@ class SpendLedger:
         it runs it holds what is left, so the requests admitted alongside it
         cannot overshoot the limit together.
         """
-        extra = self._extra(check.user_id, check.key_id, check.read_at)
-        project_extra = (
-            self._extra(check.user_id, check.key_id, check.read_at, project_id=check.project_id)[:2]
+        want_project = (
+            check.project_id
             if check.project_id
-            else (0.0, 0.0)
+            and (
+                check.project_budget_daily_usd is not None
+                or check.project_budget_monthly_usd is not None
+            )
+            else None
+        )
+        extra, project_extra = self._extra_all(
+            check.user_id, check.key_id, check.read_at, project_id=want_project
         )
         decided, refusal = decide_admission(
             check, amount, extra, project_extra, self._organization_extra(check)
@@ -566,6 +586,89 @@ class SpendLedger:
         if reservation.key_id is not None:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
 
+    def _extra_all(
+        self,
+        user_id: str,
+        key_id: int | None,
+        read_at: float,
+        *,
+        project_id: str | None = None,
+        reservations: bool = True,
+    ) -> tuple[tuple[Money, Money, Money, Money], tuple[Money, Money]]:
+        """Fuse account, key and optional project spend accumulation into one pass."""
+        today = utc_day()
+        month = today[:7]
+        zero = get_accounting_policy().zero
+        day_total = zero
+        month_total = zero
+        key_day_total = zero
+        key_month_total = zero
+        proj_day_total = zero
+        proj_month_total = zero
+
+        unconfirmed_user = self._unconfirmed.get(user_id)
+        if unconfirmed_user:
+            for (cost_key, day, _project), amount in unconfirmed_user.items():
+                if day.startswith(month):
+                    cost = amount.cost
+                    is_today = day == today
+                    month_total += cost
+                    if is_today:
+                        day_total += cost
+                    if key_id is not None and cost_key == key_id:
+                        key_month_total += cost
+                        if is_today:
+                            key_day_total += cost
+                    if project_id is not None and amount.project_id == project_id:
+                        proj_month_total += cost
+                        if is_today:
+                            proj_day_total += cost
+
+        if self._landed:
+            now = time.monotonic()
+            self._forget_landed(now)
+            stale = read_at < now - LANDED_WINDOW_SECONDS
+            for confirmed_at, by_user in reversed(self._landed):
+                if confirmed_at < read_at and not stale:
+                    break
+                entries = by_user.get(user_id)
+                if not entries:
+                    continue
+                for cost_key, day, cost, cost_project in entries:
+                    if day.startswith(month):
+                        is_today = day == today
+                        month_total += cost
+                        if is_today:
+                            day_total += cost
+                        if key_id is not None and cost_key == key_id:
+                            key_month_total += cost
+                            if is_today:
+                                key_day_total += cost
+                        if project_id is not None and cost_project == project_id:
+                            proj_month_total += cost
+                            if is_today:
+                                proj_day_total += cost
+
+        if reservations:
+            reserved_user = self._reserved_users.get(user_id)
+            if reserved_user is not None:
+                day_total += reserved_user[0]
+                month_total += reserved_user[0]
+            if key_id is not None and (reserved_key := self._reserved_keys.get(key_id)) is not None:
+                key_day_total += reserved_key[0]
+                key_month_total += reserved_key[0]
+            if (
+                project_id is not None
+                and (reserved_proj := self._reserved_projects.get(project_id)) is not None
+            ):
+                proj_day_total += reserved_proj[0]
+                proj_month_total += reserved_proj[0]
+
+        return (
+            (day_total, month_total, key_day_total, key_month_total),
+            (proj_day_total, proj_month_total),
+        )
+
     def _extra(
         self,
         user_id: str,
@@ -579,13 +682,18 @@ class SpendLedger:
 
         Without *reservations*, only the costs: not what requests in flight reserve.
         """
+        if project_id is None:
+            account, _ = self._extra_all(
+                user_id, key_id, read_at, project_id=None, reservations=reservations
+            )
+            return account
         today = utc_day()
         month = today[:7]
         zero = get_accounting_policy().zero
         totals = [zero, zero, zero, zero]
 
         def count(cost_key: int | None, day: str, cost: Money, cost_project: str | None) -> None:
-            if project_id is not None and cost_project != project_id:
+            if cost_project != project_id:
                 return
             if day.startswith(month):
                 totals[1] += cost
@@ -609,11 +717,7 @@ class SpendLedger:
         if not reservations:
             return totals[0], totals[1], totals[2], totals[3]
 
-        reserved = (
-            self._reserved_projects.get(project_id)
-            if project_id is not None
-            else self._reserved_users.get(user_id)
-        )
+        reserved = self._reserved_projects.get(project_id)
         if reserved is not None:
             totals[0] += reserved[0]
             totals[1] += reserved[0]

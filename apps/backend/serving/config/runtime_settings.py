@@ -636,7 +636,7 @@ def get_runtime_settings_instance() -> RuntimeSettings:
     return _runtime_settings
 
 
-def get_runtime_settings(request: Request) -> RuntimeSettings | None:
+async def get_runtime_settings(request: Request) -> RuntimeSettings | None:
     """Return the RuntimeSettings from app state (FastAPI dependency).
 
     May be ``None`` early in startup before bootstrap initializes services.

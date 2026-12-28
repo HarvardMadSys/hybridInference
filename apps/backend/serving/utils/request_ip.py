@@ -55,6 +55,7 @@ disables all forwarded identity.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 from contextlib import suppress
 from dataclasses import dataclass
@@ -191,6 +192,7 @@ def _singleton_header(request: Request, name: str) -> tuple[bool, str | None]:
     return True, _header_value(values[0])
 
 
+@functools.lru_cache(maxsize=4096)
 def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse a string into an IP address, returning None on failure.
 
@@ -209,6 +211,15 @@ def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
     return ip
 
 
+def _is_reportable_parsed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> bool:
+    """True when an already-parsed IP address is routable for a remote client."""
+    if ip is None:
+        return False
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    return not any(ip in net for net in _NON_ROUTABLE_NETWORKS)
+
+
 def _is_reportable_ip(value: str | None) -> bool:
     """True when *value* could plausibly identify a real remote client.
 
@@ -219,15 +230,10 @@ def _is_reportable_ip(value: str | None) -> bool:
     """
     if not value:
         return False
-    ip = _parse_ip(value)
-    if ip is None:
-        return False
-    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-        return False
-    return not any(ip in net for net in _NON_ROUTABLE_NETWORKS)
+    return _is_reportable_parsed_ip(_parse_ip(value))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClientIpInfo:
     """Client IP plus enough provenance to debug proxy hops.
 
@@ -265,16 +271,81 @@ class ClientIpInfo:
     trusted_cloudflare_headers: bool = False
 
 
+def _is_in_networks_parsed(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    if ip is None or not networks:
+        return False
+    return any(ip in net for net in networks)
+
+
 def _is_in_networks(
     peer_ip: str, networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
 ) -> bool:
     """True when *peer_ip* falls inside one of the given networks."""
     if not networks:
         return False
-    ip = _parse_ip(peer_ip)
-    if ip is None:
-        return False
-    return any(ip in net for net in networks)
+    return _is_in_networks_parsed(_parse_ip(peer_ip), networks)
+
+
+def _extract_forwarding_headers(
+    request: Request,
+) -> tuple[list[str], tuple[bool, str | None], tuple[bool, str | None], tuple[bool, str | None]]:
+    """Extract all four forwarding headers in one scan over raw ASGI headers when present."""
+    scope = getattr(request, "scope", None)
+    raw_headers = scope.get("headers") if isinstance(scope, dict) else None
+    if raw_headers is None:
+        raw_headers = getattr(request.headers, "raw", None)
+    if raw_headers is None:
+        return (
+            _header_values(request, "x-forwarded-for"),
+            _singleton_header(request, "x-real-ip"),
+            _singleton_header(request, "cf-connecting-ip"),
+            _singleton_header(request, "cf-connecting-ipv6"),
+        )
+    xff: list[str] = []
+    x_real: list[str] = []
+    cf_ip: list[str] = []
+    cf_ipv6: list[str] = []
+    for raw_name, raw_value in raw_headers:
+        if isinstance(raw_name, bytes):
+            name_b = raw_name.lower()
+            if name_b == b"x-forwarded-for":
+                bucket = xff
+            elif name_b == b"x-real-ip":
+                bucket = x_real
+            elif name_b == b"cf-connecting-ip":
+                bucket = cf_ip
+            elif name_b == b"cf-connecting-ipv6":
+                bucket = cf_ipv6
+            else:
+                continue
+        elif isinstance(raw_name, str):
+            name_s = raw_name.lower()
+            if name_s == "x-forwarded-for":
+                bucket = xff
+            elif name_s == "x-real-ip":
+                bucket = x_real
+            elif name_s == "cf-connecting-ip":
+                bucket = cf_ip
+            elif name_s == "cf-connecting-ipv6":
+                bucket = cf_ipv6
+            else:
+                continue
+        else:
+            continue
+        if isinstance(raw_value, bytes):
+            bucket.append(raw_value.decode("latin-1").strip())
+        elif isinstance(raw_value, str):
+            bucket.append(raw_value.strip())
+
+    def _singleton(vals: list[str]) -> tuple[bool, str | None]:
+        if len(vals) != 1:
+            return bool(vals), None
+        return True, _header_value(vals[0])
+
+    return xff, _singleton(x_real), _singleton(cf_ip), _singleton(cf_ipv6)
 
 
 def _pseudo_ipv4_origin(cf_connecting_ip: str | None, cf_connecting_ipv6: str | None) -> str | None:
@@ -447,7 +518,12 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     if isinstance(cached, ClientIpInfo):
         return cached
 
-    peer_ip = request.client.host if request.client else "unknown"
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and "client" in scope:
+        raw_client = scope["client"]
+        peer_ip = raw_client[0] if raw_client else "unknown"
+    else:
+        peer_ip = request.client.host if request.client else "unknown"
     global_trust_enabled = settings.trust_proxy_headers
     cf_trust_enabled = settings.trust_cloudflare_headers
     dynamic_proxy_mode = settings.trust_kubernetes_proxy_discovery
@@ -455,15 +531,17 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     # XFF is list-valued and must preserve every physical field line in wire
     # order. The other forwarding identities are singleton assertions: a
     # duplicate is ambiguous and cannot be made safe by choosing one value.
-    xff_values = _header_values(request, "x-forwarded-for")
+    (
+        xff_values,
+        (x_real_ip_present, x_real_ip),
+        (cf_connecting_ip_present, cf_connecting_ip),
+        (cf_connecting_ipv6_present, cf_connecting_ipv6),
+    ) = _extract_forwarding_headers(request)
     xff_present = bool(xff_values)
     x_forwarded_for = ", ".join(xff_values) if xff_present else None
-    x_real_ip_present, x_real_ip = _singleton_header(request, "x-real-ip")
-    cf_connecting_ip_present, cf_connecting_ip = _singleton_header(request, "cf-connecting-ip")
-    cf_connecting_ipv6_present, cf_connecting_ipv6 = _singleton_header(
-        request, "cf-connecting-ipv6"
-    )
     cf_primary_header_ambiguous = cf_connecting_ip_present and cf_connecting_ip is None
+
+    parsed_peer = _parse_ip(peer_ip)
 
     # Determine whether the immediate peer is a configured trusted proxy.
     # This is the gate for ALL forwarding-header trust. Without this, any
@@ -473,7 +551,9 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     # hop merely because it is still present in TRUSTED_PROXIES.
     proxy_networks = _dynamic_proxy_networks(state) if dynamic_proxy_mode else _trusted_networks()
     cf_networks = _trusted_cloudflare_networks()
-    peer_is_trusted_proxy = global_trust_enabled and _is_in_networks(peer_ip, proxy_networks)
+    peer_is_trusted_proxy = global_trust_enabled and _is_in_networks_parsed(
+        parsed_peer, proxy_networks
+    )
     # Cloudflare trust requires BOTH the global proxy flag AND the Cloudflare flag.
     # This preserves the master kill-switch semantics: TRUST_PROXY_HEADERS=0 means
     # no forwarded headers can influence identity, regardless of other flags.
@@ -481,7 +561,7 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
         not dynamic_proxy_mode
         and global_trust_enabled
         and cf_trust_enabled
-        and _is_in_networks(peer_ip, cf_networks)
+        and _is_in_networks_parsed(parsed_peer, cf_networks)
     )
 
     # Request-level trust: headers are trusted only if the peer is authorized
@@ -498,7 +578,6 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     forwarded = any(
         (xff_present, x_real_ip_present, cf_connecting_ip_present, cf_connecting_ipv6_present)
     )
-    parsed_peer = _parse_ip(peer_ip)
     own_call = not forwarded and (
         headers_trusted or (parsed_peer is not None and parsed_peer.is_loopback)
     )
@@ -620,10 +699,10 @@ def get_client_ip_info(request: Request) -> ClientIpInfo:
     # public connection is a real client; an internal peer (docker bridge,
     # etc.) is unresolved — it cannot represent a real remote client, and
     # logging it as one is the pollution this fix eliminates.
-    if _is_reportable_ip(peer_ip):
+    if _is_reportable_parsed_ip(parsed_peer):
         return _info(peer_ip, "socket", True)
     direct_networks = _trusted_direct_client_networks()
-    if _is_in_networks(peer_ip, direct_networks):
+    if _is_in_networks_parsed(parsed_peer, direct_networks):
         return _info(peer_ip, "socket", True)
     return _info("unknown", "unknown", False)
 

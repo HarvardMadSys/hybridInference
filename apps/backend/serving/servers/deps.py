@@ -7,6 +7,8 @@ test and avoids hidden global state.
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -69,7 +71,7 @@ def auth_database_detail() -> str:
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     import asyncpg
 
@@ -233,9 +235,56 @@ async def get_services(request: Request) -> AppServices:
     return request.app.state.services  # type: ignore[attr-defined]
 
 
-async def get_router(services: AppServices = Depends(get_services)) -> FixedRouter:
+async def resolve_dependency(request: Request, dep: Callable[..., Any]) -> Any:
+    """Resolve a request-taking FastAPI dependency, honoring ``app.dependency_overrides``."""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None)
+    override = overrides.get(dep) if overrides else None
+    if override is None:
+        return await dep(request)
+    sig = inspect.signature(override)
+    if not sig.parameters or all(
+        param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for param in sig.parameters.values()
+    ):
+        result = override()
+        return await result if inspect.isawaitable(result) else result
+    from fastapi.dependencies.utils import get_dependant, solve_dependencies
+
+    dependant = get_dependant(path=request.url.path, call=override)
+    async_exit_stack = request.scope.get("fastapi_inner_astack")
+    if async_exit_stack is None:
+        async with contextlib.AsyncExitStack() as stack:
+            solved = await solve_dependencies(
+                request=request,
+                dependant=dependant,
+                dependency_overrides_provider=request.app,
+                async_exit_stack=stack,
+                embed_body_fields=False,
+            )
+            result = override(**solved.values)
+            return await result if inspect.isawaitable(result) else result
+    solved = await solve_dependencies(
+        request=request,
+        dependant=dependant,
+        dependency_overrides_provider=request.app,
+        async_exit_stack=async_exit_stack,
+        embed_body_fields=False,
+    )
+    result = override(**solved.values)
+    return await result if inspect.isawaitable(result) else result
+
+
+async def _services_for_request(request: Request) -> AppServices:
+    """Return ``AppServices`` for *request*, honoring ``get_services`` overrides."""
+    overrides = getattr(getattr(request, "app", None), "dependency_overrides", None)
+    if overrides and get_services in overrides:
+        return await resolve_dependency(request, get_services)
+    return request.app.state.services  # type: ignore[attr-defined]
+
+
+async def get_router(request: Request) -> FixedRouter:
     """Dependency to obtain the FixedRouter."""
-    return services.router
+    return (await _services_for_request(request)).router
 
 
 async def get_embedding_adapters(
@@ -256,18 +305,14 @@ async def get_db_pool(
     return services.db_pools.pool if services.db_pools is not None else None
 
 
-async def get_operational_store(
-    services: AppServices = Depends(get_services),
-) -> OperationalStore | None:
+async def get_operational_store(request: Request) -> OperationalStore | None:
     """Dependency to obtain the operational store (if configured)."""
-    return services.operational_store
+    return (await _services_for_request(request)).operational_store
 
 
-async def get_log_store(
-    services: AppServices = Depends(get_services),
-) -> LogStore | None:
+async def get_log_store(request: Request) -> LogStore | None:
     """Dependency to obtain the log store (if configured)."""
-    return services.log_store
+    return (await _services_for_request(request)).log_store
 
 
 async def get_response_store(
@@ -305,11 +350,9 @@ async def get_batch_model_limits(
     return getattr(services, "batch_model_limits", None)
 
 
-async def get_user_concurrency_limiter(
-    services: AppServices = Depends(get_services),
-) -> UserConcurrencyLimiter | None:
+async def get_user_concurrency_limiter(request: Request) -> UserConcurrencyLimiter | None:
     """Dependency to obtain the per-user concurrency limiter."""
-    return services.user_concurrency_limiter
+    return (await _services_for_request(request)).user_concurrency_limiter
 
 
 async def get_model_router_registry(
@@ -333,11 +376,9 @@ async def get_auto_mode(
     return getattr(services, "auto_mode", None)
 
 
-async def get_model_concurrency_resolver(
-    services: AppServices = Depends(get_services),
-) -> ModelConcurrencyResolver | None:
+async def get_model_concurrency_resolver(request: Request) -> ModelConcurrencyResolver | None:
     """Dependency to obtain the ModelConcurrencyResolver (if configured)."""
-    return getattr(services, "model_concurrency_resolver", None)
+    return getattr(await _services_for_request(request), "model_concurrency_resolver", None)
 
 
 async def get_completions_logger(

@@ -68,4 +68,14 @@ class SettingsCORSMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        # Starlette CORSMiddleware is a pure no-op when no Origin header is sent.
+        # Avoid settings/middleware lookup and Headers allocation on API traffic.
+        has_origin = False
+        for name, _ in scope.get("headers") or ():
+            if name == b"origin":
+                has_origin = True
+                break
+        if not has_origin:
+            await self.app(scope, receive, send)
+            return
         await self._current()(scope, receive, send)

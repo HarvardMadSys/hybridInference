@@ -16,6 +16,7 @@ in the next. The hard delete purges those tables after the fence commits.
 from __future__ import annotations
 
 import functools
+import hmac as _hmac
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -154,10 +155,12 @@ def fence_account_digest(user_id: str, secret: str) -> str:
             fails startup fingerprint validation; it does not safely rotate
             the existing fence namespace.
     """
-    import hmac as _hmac
+    return _fence_account_digest_cached(user_id, secret)
 
-    mac = _hmac.new(secret.encode(), user_id.encode(), "sha256")
-    return mac.hexdigest()
+
+@functools.lru_cache(maxsize=4096)
+def _fence_account_digest_cached(user_id: str, secret: str) -> str:
+    return _hmac.digest(secret.encode(), user_id.encode(), "sha256").hex()
 
 
 def fence_account_advisory_key(digest: str) -> int:

@@ -20,7 +20,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from serving.accounting import Money, get_accounting_policy
-from serving.batch.attempts import observe_billing
+from serving.batch.attempts import _OBSERVER as _BILLING_OBSERVER, observe_billing
+
+_REAL_OBSERVE_BILLING = observe_billing
 from serving.pricing import effective_pricing, has_scheduled_pricing
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.spend_ledger import ledger_for
@@ -371,17 +373,23 @@ class CostTracker:
         on the normalized usage dict that the logging path persists.
         """
         pricing = routing.pricing or self._pricing.for_routing(routing)
-        usage = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "cache_read_tokens": cache_read_tokens,
-            "cache_write_tokens": cache_write_tokens,
-            "reasoning_tokens": reasoning_tokens,
-        }
+        has_observer = (
+            _BILLING_OBSERVER.get() is not None or observe_billing is not _REAL_OBSERVE_BILLING
+        )
         if pricing is None:
-            # A batch attempt records this charge as unknown, never as zero.
-            observe_billing(cost_usd=None, usage=usage)
+            if has_observer:
+                # A batch attempt records this charge as unknown, never as zero.
+                observe_billing(
+                    cost_usd=None,
+                    usage={
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                        "cache_read_tokens": cache_read_tokens,
+                        "cache_write_tokens": cache_write_tokens,
+                        "reasoning_tokens": reasoning_tokens,
+                    },
+                )
             return routing
 
         cost = self._compute_cost(
@@ -400,13 +408,22 @@ class CostTracker:
         # USD contract and receives the USD equivalent of this charge, while
         # ``routing.upstream_cost_usd`` stays untouched as the upstream-reported
         # dollar cost (e.g. OpenRouter ``usage.cost``) or ``None``.
-        import dataclasses as _dc
-
-        charged_usd = None if cost is None else get_accounting_policy().usd_value(cost)
-        enriched = _dc.replace(routing, pricing=pricing, charged=cost)
-        # What this request is charged, reported to a batch attempt watching it
-        # (serving/batch/attempts.py); nothing outside a batch attempt listens.
-        observe_billing(cost_usd=charged_usd, usage=usage)
+        enriched = routing.with_billing(pricing=pricing, charged=cost)
+        if has_observer:
+            charged_usd = None if cost is None else get_accounting_policy().usd_value(cost)
+            # What this request is charged, reported to a batch attempt watching it
+            # (serving/batch/attempts.py); nothing outside a batch attempt listens.
+            observe_billing(
+                cost_usd=charged_usd,
+                usage={
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_write_tokens": cache_write_tokens,
+                    "reasoning_tokens": reasoning_tokens,
+                },
+            )
 
         if cost is None or cost <= 0 or self._op_store is None:
             return enriched

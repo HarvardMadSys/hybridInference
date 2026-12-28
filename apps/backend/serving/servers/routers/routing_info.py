@@ -93,6 +93,26 @@ class RoutingInfo:
     extra: dict[str, Any] = field(default_factory=dict)
     charged: Money | None = None
 
+    def with_billing(
+        self,
+        *,
+        pricing: Pricing | None,
+        charged: Money | None,
+    ) -> RoutingInfo:
+        """Return a copy with *pricing* and *charged* updated without ``dataclasses.replace``."""
+        return RoutingInfo(
+            request_id=self.request_id,
+            model=self.model,
+            provider=self.provider,
+            endpoint_id=self.endpoint_id,
+            base_url=self.base_url,
+            pricing=pricing,
+            strategy_metadata=self.strategy_metadata,
+            upstream_cost_usd=self.upstream_cost_usd,
+            extra=self.extra,
+            charged=charged,
+        )
+
 
 def build_initial_routing_info(
     request: Any,

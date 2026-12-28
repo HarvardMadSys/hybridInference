@@ -9,6 +9,8 @@ import json
 import time
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from serving.accounting import get_accounting_policy
 from serving.analytics.automation_score import aggregate_user_activity
 from serving.analytics.duplicate_accounts import (
@@ -49,8 +51,10 @@ from serving.storage.utils import (
     conversation_shape,
     float_or_none,
     json_safe,
+    sanitize_for_json,
     strip_null_bytes,
     user_message_stats,
+    user_message_stats_if_short,
 )
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
@@ -64,6 +68,15 @@ if TYPE_CHECKING:
     from serving.analytics.duplicate_accounts import AccountScan
 
 logger = get_logger(__name__)
+
+
+def _encode_json(value: Any) -> str:
+    """Encode an already-sanitized JSON value with ``msgspec``, falling back to stdlib."""
+    try:
+        return msgspec.json.encode(value).decode("utf-8")
+    except (TypeError, ValueError):
+        # ValueError includes UnicodeEncodeError (e.g. lone UTF-16 surrogates).
+        return json.dumps(json_safe(value))
 
 
 def _metadata_dict(value: object) -> dict[str, Any]:
@@ -456,22 +469,23 @@ class PostgresLogStore(LogStore):
             and all(char.isascii() and (char.isalnum() or char in "_.:-") for char in response_id)
         ):
             metadata["response_id"] = response_id
-        sanitized_metadata = strip_null_bytes(metadata)
-        sanitized_tools = strip_null_bytes((params or {}).get("tools"))
+        sanitized_metadata = sanitize_for_json(metadata)
+        raw_tools = (params or {}).get("tools")
+        sanitized_tools = sanitize_for_json(raw_tools) if raw_tools is not None else None
         if self.store_full_prompts:
-            sanitized_prompt = strip_null_bytes(prompt)
-            sanitized_response = strip_null_bytes(response)
+            sanitized_prompt = sanitize_for_json(prompt)
+            sanitized_response = sanitize_for_json(response) if response is not None else None
             # Drop from the stored body whatever this same row already writes to
             # the dedicated ``prompt``/``tools`` columns — the duplication that
             # grew request_payload to roughly half of api_logs on disk. The
             # sanitized column values are passed in so the dedup is verified
             # rather than assumed: anything the columns did not capture (a
             # client's per-message cache_control, or tools on an early-error row
-            # whose params carried none) is kept. Strip *after* strip_null_bytes
+            # whose params carried none) is kept. Strip *after* sanitize_for_json
             # so a key obfuscated with null bytes ("mess\x00ages") is caught too,
             # and so both sides of the comparison are sanitized alike.
             sanitized_request_payload = strip_duplicated_payload_keys(
-                strip_null_bytes(request_payload),
+                sanitize_for_json(request_payload) if request_payload is not None else None,
                 stored_messages=sanitized_prompt,
                 stored_tools=sanitized_tools,
             )
@@ -485,19 +499,19 @@ class PostgresLogStore(LogStore):
             if leftovers_cut:
                 sanitized_metadata = {**(sanitized_metadata or {}), "payload_truncated": True}
             prompt_str = (
-                json.dumps(sanitized_prompt)
+                _encode_json(sanitized_prompt)
                 if isinstance(sanitized_prompt, list)
                 else str(sanitized_prompt)
             )
             response_str = (
-                json.dumps(json_safe(sanitized_response))
+                _encode_json(sanitized_response)
                 if isinstance(sanitized_response, dict)
                 else str(sanitized_response)
                 if sanitized_response is not None
                 else None
             )
             request_payload_str = (
-                json.dumps(json_safe(sanitized_request_payload))
+                _encode_json(sanitized_request_payload)
                 if sanitized_request_payload is not None
                 else None
             )
@@ -530,9 +544,15 @@ class PostgresLogStore(LogStore):
         # derived from the inbound prompt like conversation shape so it is
         # recorded independent of full-content storage and lets the automation
         # score read cheap columns instead of de-TOASTing the payload per row.
-        last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = await user_message_stats(
-            prompt
-        )
+        short_stats = user_message_stats_if_short(prompt)
+        if short_stats is not None:
+            last_user_msg_chars, last_user_msg_entropy, last_user_msg_hash = short_stats
+        else:
+            (
+                last_user_msg_chars,
+                last_user_msg_entropy,
+                last_user_msg_hash,
+            ) = await user_message_stats(prompt)
         # Agent identity declared in the system prompt (e.g. "You are Claude
         # Code, ..."). Stored in metadata so the admin list query can label the
         # client by its declared name, falling back to User-Agent parsing when
@@ -613,8 +633,8 @@ class PostgresLogStore(LogStore):
             sanitized_error,
             (sanitized_metadata or {}).get("user_id"),
             (sanitized_metadata or {}).get("session_id"),
-            json.dumps(json_safe(sanitized_metadata)) if sanitized_metadata else None,
-            json.dumps(json_safe(sanitized_tools)) if sanitized_tools else None,
+            _encode_json(sanitized_metadata) if sanitized_metadata else None,
+            _encode_json(sanitized_tools) if sanitized_tools else None,
             upstream_cost_usd,
             num_turns,
             num_user_turns,

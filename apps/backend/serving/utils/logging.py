@@ -8,6 +8,8 @@ import os
 import re
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from . import context as req_ctx
 
 if TYPE_CHECKING:
@@ -279,8 +281,26 @@ def _bounded_field(value: Any) -> Any:
     return value
 
 
+_STRUCTURED_LOG_KEYS_SET = frozenset(_STRUCTURED_LOG_KEYS)
+_STRUCTURED_KEY_ORDER = {key: idx for idx, key in enumerate(_STRUCTURED_LOG_KEYS)}
+_JSON_LOG_KEYS = (*_STRUCTURED_LOG_KEYS, "headers")
+_JSON_LOG_KEYS_SET = frozenset(_JSON_LOG_KEYS)
+_JSON_KEY_ORDER = {key: idx for idx, key in enumerate(_JSON_LOG_KEYS)}
+
+
 def _format_extra_value(value: Any) -> str:
     """Format a structured extra value for plain logs."""
+    t = type(value)
+    if t is str:
+        if len(value) > MAX_LOGGED_FIELD_CHARS:
+            value = value[:MAX_LOGGED_FIELD_CHARS] + "…"
+        if value.isascii() and value.isprintable() and '"' not in value and "\\" not in value:
+            return f'"{value}"'
+        return json.dumps(value)
+    if t is int:
+        return str(value)
+    if t is bool:
+        return "true" if value else "false"
     value = _bounded_field(value)
     if isinstance(value, str):
         return json.dumps(value)
@@ -293,10 +313,14 @@ class PlainFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Append structured fields to the normal log line."""
         base = super().format(record)
+        rec_dict = record.__dict__
+        matched = _STRUCTURED_LOG_KEYS_SET.intersection(rec_dict)
+        if not matched:
+            return base
         extras = [
-            f"{key}={_format_extra_value(record.__dict__[key])}"
-            for key in _STRUCTURED_LOG_KEYS
-            if key in record.__dict__ and record.__dict__[key] is not None
+            f"{key}={_format_extra_value(val)}"
+            for key in sorted(matched, key=_STRUCTURED_KEY_ORDER.__getitem__)
+            if (val := rec_dict[key]) is not None
         ]
         if not extras:
             return base
@@ -334,13 +358,19 @@ class JsonFormatter(logging.Formatter):
         # Note: logging attaches items from ``extra`` into ``record.__dict__``.
         # Keys with hyphens (e.g., "x-session-id") are not valid attributes,
         # so ``hasattr`` will not work. We therefore read from ``__dict__``.
-        for key in (*_STRUCTURED_LOG_KEYS, "headers"):
-            if key in record.__dict__:
-                payload[key] = _bounded_field(record.__dict__[key])
+        rec_dict = record.__dict__
+        matched = _JSON_LOG_KEYS_SET.intersection(rec_dict)
+        if matched:
+            for key in sorted(matched, key=_JSON_KEY_ORDER.__getitem__):
+                payload[key] = _bounded_field(rec_dict[key])
 
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False, default=str)
+        try:
+            return msgspec.json.encode(payload).decode("utf-8")
+        except (TypeError, ValueError):
+            # ValueError includes UnicodeEncodeError (e.g. lone UTF-16 surrogates).
+            return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 _QUIET_PATHS = frozenset({"/health", "/health/deep", "/health/ready", "/metrics"})
