@@ -9,8 +9,11 @@ short wait instead of hanging.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
+import re
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -409,3 +412,308 @@ async def test_a_failed_start_leaves_no_pool_open(created, monkeypatch):
 
     assert [c["pool"].close.await_count for c in created] == [1, 1]
     assert (owner.pool, owner.request_pool) == (None, None)
+
+
+async def test_request_pool_uses_zero_reset_connection_class_only_on_request_pool(created):
+    owner = DatabasePools({"host": "db"})
+
+    await owner.initialize()
+
+    assert "connection_class" not in created[0]
+    assert created[1]["connection_class"] is pools._RequestPoolConnection
+    assert pools._RequestPoolConnection.get_reset_query(object()) == ""
+    await owner.cleanup()
+
+
+_SESSION_STATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Statement-level SET without LOCAL (allows SET LOCAL and DML UPDATE ... SET / DO UPDATE SET).
+    ("session_SET", re.compile(r"(?:^|;)\s*SET\s+(?!LOCAL\b)", re.IGNORECASE)),
+    # Session-scoped advisory locks/unlocks (allows pg_advisory_xact_lock*).
+    (
+        "session_advisory_lock",
+        re.compile(r"\bpg_(?:try_)?advisory_(?:lock|unlock)(?:_shared|_all)?\b", re.IGNORECASE),
+    ),
+    ("LISTEN_UNLISTEN", re.compile(r"(?:^|;)\s*(?:UN)?LISTEN\b", re.IGNORECASE)),
+    ("PREPARE_DEALLOCATE", re.compile(r"(?:^|;)\s*(?:PREPARE|DEALLOCATE)\b", re.IGNORECASE)),
+    ("CREATE_TEMP", re.compile(r"\bCREATE\s+(?:TEMP|TEMPORARY)\b", re.IGNORECASE)),
+    ("WITH_HOLD_CURSOR", re.compile(r"\bWITH\s+HOLD\b", re.IGNORECASE)),
+    ("DISCARD_RESET", re.compile(r"(?:^|;)\s*(?:DISCARD|RESET)\b", re.IGNORECASE)),
+)
+
+
+def _find_session_state_mutations(sql: str) -> list[str]:
+    """Return labels of any PostgreSQL session-state mutations found in *sql*."""
+    # Strip SQL line comments so prose never causes false positives or hides statements.
+    cleaned = re.sub(r"--[^\n]*", " ", sql)
+    hits: list[str] = []
+    for label, pattern in _SESSION_STATE_PATTERNS:
+        if pattern.search(cleaned):
+            hits.append(label)
+    return hits
+
+
+def _extract_sql_strings(node: ast.AST, module_constants: dict[str, str]) -> list[str]:
+    """Extract literal, f-string, and referenced module-constant SQL strings from *node*."""
+    found: list[str] = []
+
+    def _eval_expr(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in module_constants:
+            return module_constants[expr.id]
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[str] = []
+            for val in expr.values:
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    parts.append(val.value)
+                elif isinstance(val, ast.FormattedValue):
+                    resolved = _eval_expr(val.value)
+                    parts.append(resolved if resolved is not None else " <expr> ")
+            return "".join(parts)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = _eval_expr(expr.left)
+            right = _eval_expr(expr.right)
+            if left is not None or right is not None:
+                return (left or "") + (right or "")
+        return None
+
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            if sub.func.attr in (
+                "execute",
+                "executemany",
+                "fetch",
+                "fetchrow",
+                "fetchval",
+                "prepare",
+            ):
+                if sub.func.attr == "prepare":
+                    found.append("PREPARE <asyncpg.Connection.prepare>")
+                if sub.args:
+                    sql = _eval_expr(sub.args[0])
+                    if sql is not None:
+                        found.append(sql)
+                    else:
+                        # Also capture any nested string constants inside helper call arguments.
+                        for inner in ast.walk(sub.args[0]):
+                            if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+                                found.append(inner.value)
+        elif isinstance(sub, ast.Return) and sub.value is not None:
+            sql = _eval_expr(sub.value)
+            if sql is not None:
+                found.append(sql)
+    return found
+
+
+def _collect_module_string_constants(tree: ast.Module) -> dict[str, str]:
+    """Resolve top-level string/f-string/concatenated SQL constants in *tree*."""
+    constants: dict[str, str] = {}
+
+    def _resolve(expr: ast.AST) -> str | None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in constants:
+            return constants[expr.id]
+        if isinstance(expr, ast.JoinedStr):
+            parts: list[str] = []
+            for val in expr.values:
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    parts.append(val.value)
+                elif isinstance(val, ast.FormattedValue):
+                    parts.append(_resolve(val.value) or " <expr> ")
+            return "".join(parts)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = _resolve(expr.left)
+            right = _resolve(expr.right)
+            if left is not None or right is not None:
+                return (left or "") + (right or "")
+        return None
+
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            val = _resolve(stmt.value)
+            if val is not None:
+                constants[stmt.targets[0].id] = val
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            val = _resolve(stmt.value)
+            if val is not None:
+                constants[stmt.target.id] = val
+    return constants
+
+
+def _uses_request_pool(context_expr: ast.AST) -> bool:
+    """True when an ``async with`` context expression checks out a ``request_pool`` connection."""
+    if not isinstance(context_expr, ast.Call):
+        return False
+    func = context_expr.func
+    if isinstance(func, ast.Attribute) and func.attr == "_request_connection":
+        return True
+    if isinstance(func, ast.Name) and func.id == "request_connection":
+        # Ignore callers passing ``self._pool`` (general pool); inspect only ``request_pool``.
+        for arg in [*context_expr.args, *(kw.value for kw in context_expr.keywords)]:
+            if isinstance(arg, ast.Attribute) and arg.attr in ("request_pool", "_request_pool"):
+                return True
+            if isinstance(arg, ast.Name) and arg.id in ("request_pool", "_request_pool"):
+                return True
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "acquire"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr in ("request_pool", "_request_pool")
+    )
+
+
+def test_session_state_mutation_detector_catches_forbidden_and_allows_safe_sql():
+    """Verify the SQL anti-contamination scanner catches every forbidden mutation and allows safe SQL."""
+    forbidden_samples = [
+        ("SET lock_timeout = '50ms'", "session_SET"),
+        ("SET SESSION search_path = public", "session_SET"),
+        ("SET TIME ZONE 'UTC'", "session_SET"),
+        ("SET ROLE other_role", "session_SET"),
+        ("BEGIN; SET statement_timeout = '1s'", "session_SET"),
+        ("SELECT pg_advisory_lock(123)", "session_advisory_lock"),
+        ("SELECT pg_advisory_lock_shared(123)", "session_advisory_lock"),
+        ("SELECT pg_try_advisory_lock(123)", "session_advisory_lock"),
+        ("SELECT pg_advisory_unlock_all()", "session_advisory_lock"),
+        ("LISTEN channel_a", "LISTEN_UNLISTEN"),
+        ("UNLISTEN *", "LISTEN_UNLISTEN"),
+        ("PREPARE my_plan AS SELECT 1", "PREPARE_DEALLOCATE"),
+        ("DEALLOCATE my_plan", "PREPARE_DEALLOCATE"),
+        ("CREATE TEMP TABLE scratch (id int)", "CREATE_TEMP"),
+        ("CREATE TEMPORARY TABLE scratch (id int)", "CREATE_TEMP"),
+        ("DECLARE c CURSOR WITH HOLD FOR SELECT 1", "WITH_HOLD_CURSOR"),
+        ("DISCARD ALL", "DISCARD_RESET"),
+        ("RESET lock_timeout", "DISCARD_RESET"),
+    ]
+    for sql, expected in forbidden_samples:
+        hits = _find_session_state_mutations(sql)
+        assert expected in hits, f"Expected {expected} for {sql!r}, got {hits}"
+
+    safe_samples = [
+        "SELECT id FROM users WHERE id = $1",
+        (
+            "BEGIN ISOLATION LEVEL READ COMMITTED; "
+            "SET LOCAL lock_timeout = '500ms'; "
+            "SET LOCAL statement_timeout = '500ms'; "
+            "SET LOCAL idle_in_transaction_session_timeout = '500ms'"
+        ),
+        "SELECT pg_advisory_xact_lock($1, $2)",
+        "SELECT pg_advisory_xact_lock_shared($1)",
+        "UPDATE users SET status = 'active' WHERE id = $1",
+        "INSERT INTO t (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+        "SELECT * FROM t LIMIT 10 OFFSET 20",
+    ]
+    for sql in safe_samples:
+        assert _find_session_state_mutations(sql) == [], f"Unexpected hit on safe SQL: {sql!r}"
+
+
+def test_request_pool_callers_never_mutate_session_state():
+    """Static guard: no ``request_pool`` checkout in ``apps/backend/`` may mutate session state.
+
+    ``_RequestPoolConnection.get_reset_query()`` returns ``""`` to eliminate the
+    per-checkout ``RESET ALL`` round-trip. This test scans every ``request_pool``
+    / ``_request_connection`` call site across ``apps/backend/`` (including
+    transitive ``shared_spend`` and ``erasure_fence`` helpers) so any future
+    session-level ``SET``, session advisory lock, ``LISTEN``, ``PREPARE``,
+    temp table, or ``WITH HOLD`` cursor fails CI immediately.
+    """
+    backend_root = Path(__file__).resolve().parents[4] / "apps" / "backend"
+    assert backend_root.is_dir(), backend_root
+
+    # Audited helpers invoked with a ``request_pool`` connection inside a checkout block.
+    audited_helpers: dict[str, tuple[str, tuple[str, ...]]] = {
+        "admit_on": (
+            "serving/shared_spend/store.py",
+            ("admit_on", "_timeouts_sql"),
+        ),
+        "lock_fence_keys_shared": (
+            "serving/storage/erasure_fence.py",
+            ("lock_fence_keys_shared",),
+        ),
+    }
+
+    discovered_sites: list[str] = []
+    violations: list[str] = []
+
+    def _scan_function_in_file(rel_file: str, func_names: tuple[str, ...]) -> None:
+        src_path = backend_root / rel_file
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        consts = _collect_module_string_constants(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name in func_names:
+                for sql in _extract_sql_strings(node, consts):
+                    hits = _find_session_state_mutations(sql)
+                    if hits:
+                        violations.append(
+                            f"{rel_file}:{node.lineno} ({node.name}): {hits} in {sql!r}"
+                        )
+
+    for py_file in sorted(backend_root.rglob("*.py")):
+        rel = py_file.relative_to(backend_root).as_posix()
+        src = py_file.read_text(encoding="utf-8")
+        if "request_pool" not in src and "_request_connection" not in src:
+            continue
+        tree = ast.parse(src, filename=str(py_file))
+        consts = _collect_module_string_constants(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.AsyncWith):
+                continue
+            for item in node.items:
+                if not _uses_request_pool(item.context_expr):
+                    continue
+                discovered_sites.append(f"{rel}:{node.lineno}")
+                conn_name = (
+                    item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
+                )
+                for sql in _extract_sql_strings(node, consts):
+                    hits = _find_session_state_mutations(sql)
+                    if hits:
+                        violations.append(f"{rel}:{node.lineno}: {hits} in {sql!r}")
+                # Check any helper function/method called with ``conn`` inside the block.
+                if conn_name is not None:
+                    for sub in ast.walk(node):
+                        if not isinstance(sub, ast.Call):
+                            continue
+                        passes_conn = any(
+                            isinstance(arg, ast.Name) and arg.id == conn_name
+                            for arg in [*sub.args, *(kw.value for kw in sub.keywords)]
+                        )
+                        if not passes_conn:
+                            continue
+                        callee = (
+                            sub.func.attr
+                            if isinstance(sub.func, ast.Attribute)
+                            else sub.func.id
+                            if isinstance(sub.func, ast.Name)
+                            else "<dynamic>"
+                        )
+                        if callee in audited_helpers:
+                            helper_file, helper_funcs = audited_helpers[callee]
+                            _scan_function_in_file(helper_file, helper_funcs)
+                        else:
+                            violations.append(
+                                f"{rel}:{sub.lineno}: unaudited helper {callee!r} receives request_pool conn; "
+                                "audit for session-state safety and add to audited_helpers"
+                            )
+
+    # Also scan lock_fence_keys_shared directly (called from admit_on).
+    _scan_function_in_file("serving/storage/erasure_fence.py", ("lock_fence_keys_shared",))
+
+    assert len(discovered_sites) >= 18, (
+        f"Expected >= 18 request_pool checkout sites across apps/backend/, found {discovered_sites}"
+    )
+    assert any("serving/shared_spend/ledger.py:" in s for s in discovered_sites)
+    assert any("serving/storage/postgres_operational.py:" in s for s in discovered_sites)
+    assert any("serving/storage/organizations.py:" in s for s in discovered_sites)
+    assert any("serving/storage/two_factor.py:" in s for s in discovered_sites)
+    assert violations == [], "Session-state mutation risk on request_pool:\n" + "\n".join(
+        violations
+    )
