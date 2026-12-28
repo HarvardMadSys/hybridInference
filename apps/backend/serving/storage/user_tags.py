@@ -230,6 +230,24 @@ async def detect_members(conn: Any, tag: str) -> list[str] | None:
     return [row["user_id"] for row in rows]
 
 
+async def add_manual_members(
+    conn: Any, tag: str, user_ids: Sequence[str], *, assigned_by: str | None
+) -> set[str]:
+    """Make existing accounts manual members of *tag*; return those that were not already."""
+    rows = await conn.fetch(
+        "INSERT INTO user_tag_members (user_id, tag, source, assigned_at, assigned_by) "
+        "SELECT id, $1, 'manual', NOW(), $3 FROM unnest($2::text[]) AS id "
+        "ON CONFLICT (user_id, tag) DO UPDATE "
+        "SET source = 'manual', assigned_at = NOW(), assigned_by = EXCLUDED.assigned_by "
+        "WHERE user_tag_members.source <> 'manual' "
+        "RETURNING user_id",
+        tag,
+        list(user_ids),
+        assigned_by,
+    )
+    return {row["user_id"] for row in rows}
+
+
 class PostgresUserTagsMixin:
     """Persist tags, their limits and rules, and which account carries which."""
 
@@ -361,18 +379,12 @@ class PostgresUserTagsMixin:
                     "SELECT id FROM users WHERE id = ANY($1::text[])", wanted
                 )
             }
-            rows = await conn.fetch(
-                "INSERT INTO user_tag_members (user_id, tag, source, assigned_at, assigned_by) "
-                "SELECT id, $1, 'manual', NOW(), $3 FROM unnest($2::text[]) AS id "
-                "ON CONFLICT (user_id, tag) DO UPDATE "
-                "SET source = 'manual', assigned_at = NOW(), assigned_by = EXCLUDED.assigned_by "
-                "WHERE user_tag_members.source <> 'manual' "
-                "RETURNING user_id",
+            changed = await add_manual_members(
+                conn,
                 name,
                 [user_id for user_id in wanted if user_id in known],
-                assigned_by,
+                assigned_by=assigned_by,
             )
-        changed = {row["user_id"] for row in rows}
         return (
             [user_id for user_id in wanted if user_id in changed],
             [user_id for user_id in wanted if user_id not in known],

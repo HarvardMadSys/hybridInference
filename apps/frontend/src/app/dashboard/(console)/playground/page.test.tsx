@@ -9,11 +9,11 @@ vi.mock('@/components/features/auth/ProtectedRoute', () => ({
   ProtectedRoute: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
+const INTERNAL_USER = { role: 'internal', playground_access: true };
+let user = INTERNAL_USER;
 vi.mock('@/components/providers', () => ({
-  useAuth: () => ({ state: { loading: false, user: { role: 'internal' } } }),
+  useAuth: () => ({ state: { loading: false, user } }),
 }));
-
-vi.mock('@/components/providers/AuthProvider', () => ({ hasRole: () => true }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ appName: 'FreeInference', exampleApiKeyEnvVar: 'FREEINFERENCE_API_KEY' }),
@@ -186,7 +186,29 @@ describe('PlaygroundPage', () => {
     Element.prototype.scrollIntoView = vi.fn();
   });
 
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    user = INTERNAL_USER;
+  });
+
+  it('serves an ordinary account the gateway lets in, without the MCP tools', async () => {
+    user = { role: 'free', playground_access: true };
+    mockStream([contentFrame('hello back'), 'data: [DONE]\n\n']);
+    render(<PlaygroundPage />);
+
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    expect(screen.getByLabelText('Temperature')).toBeInTheDocument();
+    expect(screen.queryByText('Tools (MCP)')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ Add MCP server' })).not.toBeInTheDocument();
+  });
+
+  it('turns away an account the gateway does not let in, and loads nothing', () => {
+    user = { role: 'free', playground_access: false };
+    render(<PlaygroundPage />);
+
+    expect(screen.getByRole('heading', { name: 'Access Required' })).toBeInTheDocument();
+    expect(fetchWithAuth).not.toHaveBeenCalled();
+  });
 
   it('preserves a pinned provider when reselecting the current model', async () => {
     fetchWithAuth.mockResolvedValue({

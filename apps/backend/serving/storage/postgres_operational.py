@@ -67,6 +67,7 @@ from serving.storage.base import (
     SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
+from serving.storage.join_codes import PostgresJoinCodesMixin, record_redemption, take_use
 from serving.storage.organizations import (
     PostgresOrganizationsMixin,
     member_quota_join,
@@ -1338,6 +1339,7 @@ class PostgresOperationalStore(
     PostgresOrganizationsMixin,
     PostgresTwoFactorMixin,
     PostgresUserTagsMixin,
+    PostgresJoinCodesMixin,
     OperationalStore,
 ):
     """OperationalStore backed by an asyncpg connection pool."""
@@ -1495,15 +1497,20 @@ class PostgresOperationalStore(
         login_name: str | None = None,
         is_service_account: bool = False,
         signup_consent: SignupConsent | None = None,
+        join_code_id: str | None = None,
     ) -> None:
         """Insert a new user row and its Default project.
 
         Research consent given at sign-up is recorded at the row's own
-        ``created_at``: both are the transaction's ``NOW()``.
+        ``created_at``: both are the transaction's ``NOW()``. A sign-up with a
+        join code takes one of its uses and gives the account its tag in the
+        same transaction, so an account exists only with both.
         """
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
+            if join_code_id is not None:
+                await take_use(conn, join_code_id)
             await conn.execute(
                 "INSERT INTO users (id, email, password_hash, user_name, "
                 "email_verified, status, signup_reason, login_name, is_service_account, "
@@ -1522,6 +1529,8 @@ class PostgresOperationalStore(
                 signup_consent,
             )
             await ensure_default_project(conn, user_id=user_id)
+            if join_code_id is not None:
+                await record_redemption(conn, join_code_id, user_id)
 
     async def get_or_create_setup_code(
         self,

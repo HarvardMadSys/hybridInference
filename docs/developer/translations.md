@@ -163,7 +163,8 @@ changes without the translation.
 ### What stays in English
 
 - Operator-only pages: administration (`/dashboard/admin`), first-run setup
-  (`/setup`) and the API Playground (internal accounts). The admin layout has
+  (`/setup`) and the API Playground (internal accounts, unless
+  `playground_min_role` opens it to more). The admin layout has
   an English `LocaleProvider` with no catalog, `lang="en"` and `en-US` dates.
 - Last-resort error screens (`global-error` and the app-wide boundary), which
   render outside the language provider.

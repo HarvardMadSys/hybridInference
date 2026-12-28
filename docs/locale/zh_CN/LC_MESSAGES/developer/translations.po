@@ -302,12 +302,12 @@ msgstr "保留英文的内容"
 #: ../developer/translations.md:165
 msgid ""
 "Operator-only pages: administration (`/dashboard/admin`), first-run setup"
-" (`/setup`) and the API Playground (internal accounts). The admin layout "
-"has an English `LocaleProvider` with no catalog, `lang=\"en\"` and `en-"
-"US` dates."
+" (`/setup`) and the API Playground (internal accounts, unless "
+"`playground_min_role` opens it to more). The admin layout has an English "
+"`LocaleProvider` with no catalog, `lang=\"en\"` and `en-US` dates."
 msgstr ""
 "只供运营者使用的页面：管理后台（`/dashboard/admin`）、首次运行设置（`/setup`）和 API "
-"Playground（内部账号）。管理后台的布局提供一个不带目录的英文 `LocaleProvider`，使用 `lang=\"en\"` 和 "
+"Playground（内部账号，除非用 `playground_min_role` 向更多账号开放）。管理后台的布局提供一个不带目录的英文 `LocaleProvider`，使用 `lang=\"en\"` 和 "
 "`en-US` 日期。"
 
 #: ../developer/translations.md:168

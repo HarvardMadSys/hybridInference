@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import Any, ClassVar, Literal
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     EmailStr,
@@ -1612,6 +1613,8 @@ class RuntimeSettingItem(NativeOnlyFields):
     description: str
     min: float | None = None
     max: float | None = None
+    #: The values it takes, for a setting that takes only some; None for the others.
+    choices: list[str] | None = None
     #: Changing it needs the signed-in administrator's confirmation: a recent
     #: authenticator code, the account's password, or a fresh single sign-on.
     security_relevant: bool = False
@@ -3638,11 +3641,20 @@ class CreateBroadcastResponse(BaseModel):
     scheduled_at: datetime | None
 
 
+class RetryBroadcastRequest(BaseModel):
+    scheduled_at: datetime | None = Field(None, description="When to retry; now when omitted.")
+
+
 class BroadcastListItem(BaseModel):
     id: str
     subject: str
     status: str
     recipient_count: int
+    # Recipients by status. Their sum can be below recipient_count, which an
+    # account purged since still counts towards.
+    sent_count: int
+    failed_count: int
+    pending_count: int
     scheduled_at: datetime | None
     sent_at: datetime | None
     created_by: str
@@ -3662,10 +3674,24 @@ class BroadcastRecipientItem(BaseModel):
     sent_at: datetime | None
 
 
+class BroadcastFailureReason(BaseModel):
+    error: str
+    count: int
+
+
 class BroadcastDetailResponse(BaseModel):
     broadcast: BroadcastListItem
     recipients: list[BroadcastRecipientItem]
-    total_recipients: int
+    total_recipients: int = Field(description="Recipients with the requested status, or all.")
+    failure_reasons: list[BroadcastFailureReason] = Field(
+        description="Why deliveries failed, the most frequent reasons first."
+    )
+    retryable_count: int = Field(
+        description=(
+            "Failed recipients a retry would mail: not those whose address the provider "
+            "reported as undeliverable, nor accounts deleted or suspended since."
+        )
+    )
 
 
 # ============================================================
@@ -3863,6 +3889,73 @@ class RemoveSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimpo
 
     #: The signed-in administrator's password: the allowlist decides who signs up.
     password: str | None = Field(None, max_length=1024)
+
+
+# ---------------------------------------------------------------------------
+# Join codes
+# ---------------------------------------------------------------------------
+
+JoinCodeStatus = Literal["live", "revoked", "tag_deleted", "expired", "used_up"]
+
+
+class JoinCode(BaseModel):  # type: ignore[no-any-unimported]
+    """A join code, without the code itself, which only its creation returns."""
+
+    id: str
+    label: str
+    #: The tag each account gets; null once the tag was deleted.
+    tag: str | None = None
+    email_domain: str | None = None
+    max_uses: int
+    uses: int
+    expires_at: datetime
+    created_at: datetime
+    created_by: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by: str | None = None
+    status: JoinCodeStatus
+
+
+class ListJoinCodesResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """List response for ``GET /admin/join-codes``."""
+
+    join_codes: list[JoinCode]
+
+
+class CreateJoinCodeRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for ``POST /admin/join-codes``."""
+
+    label: str = Field(..., min_length=1, max_length=120)
+    tag: str = Field(..., min_length=1, max_length=32)
+    max_uses: int = Field(..., ge=1, le=1000)
+    expires_at: AwareDatetime
+    #: ``example.edu``, or ``*.example.edu`` for the domains below it.
+    email_domain: str | None = Field(None, max_length=255)
+    #: The signed-in administrator's password: a code decides who signs up.
+    password: str | None = Field(None, max_length=1024)
+
+
+class CreateJoinCodeResponse(JoinCode):
+    """The new code. ``code`` is stored only as a hash and never returned again."""
+
+    code: str
+
+
+class JoinCodeAccount(BaseModel):  # type: ignore[no-any-unimported]
+    """An account made with a join code."""
+
+    user_id: str
+    redeemed_at: datetime
+    email: str | None = None
+    user_name: str | None = None
+    status: str
+    email_verified: bool
+
+
+class ListJoinCodeAccountsResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """List response for ``GET /admin/join-codes/{code_id}/accounts``."""
+
+    accounts: list[JoinCodeAccount]
 
 
 # ---------------------------------------------------------------------------

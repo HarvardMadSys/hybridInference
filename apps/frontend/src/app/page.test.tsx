@@ -12,6 +12,7 @@ type AuthUser = {
   role: string;
   user_name?: string | null;
   is_admin: boolean;
+  playground_access?: boolean;
 };
 
 type CatalogEntry = string | { id: string; supported_features?: string[] };
@@ -91,9 +92,12 @@ vi.mock('@/components/providers', () => ({
 
 vi.mock('@/components/providers/AuthProvider', () => {
   const rank: Record<string, number> = { free: 0, pro: 1, internal: 2, admin: 3 };
+  const hasRole = (userRole: string | undefined, required: string) =>
+    (rank[userRole ?? 'free'] ?? 0) >= (rank[required] ?? Number.POSITIVE_INFINITY);
   return {
-    hasRole: (userRole: string | undefined, required: string) =>
-      (rank[userRole ?? 'free'] ?? 0) >= (rank[required] ?? Number.POSITIVE_INFINITY),
+    hasRole,
+    mayUsePlayground: (user?: AuthUser) =>
+      user?.playground_access ?? hasRole(user?.role, 'internal'),
   };
 });
 
@@ -265,6 +269,12 @@ describe('HomePage', () => {
     expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
     unmount();
+
+    // The gateway's `playground_min_role` lets every account in.
+    signIn({ ...FREE_USER, playground_access: true });
+    const opened = render(<HomePage />);
+    expect(screen.getByRole('link', { name: 'Playground' })).toBeInTheDocument();
+    opened.unmount();
 
     signIn(ADMIN_USER);
     render(<HomePage />);

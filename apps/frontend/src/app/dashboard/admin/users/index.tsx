@@ -19,6 +19,7 @@ import {
 } from '@/lib/api/admin';
 import { SummaryCards } from './SummaryCards';
 import { UserTagsPanel } from './UserTagsPanel';
+import { JoinCodesPanel } from './JoinCodesPanel';
 import { useReports } from '@/report-ui/useReports';
 import { SavedViews } from './SavedViews';
 import { FilterBar } from './FilterBar';
@@ -441,6 +442,8 @@ export default function UsersTab() {
         activeTag={filterState.tag ?? null}
         onShowMembers={(tag) => changeFilters({ ...filterState, tag })}
       />
+
+      <JoinCodesPanel onShowMembers={(tag) => changeFilters({ ...filterState, tag })} />
 
       {DuplicateAccounts && <DuplicateAccounts />}
 

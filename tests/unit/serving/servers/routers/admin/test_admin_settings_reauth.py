@@ -47,6 +47,7 @@ PASSWORD = "correct-admin-password"
 #: or the other here, deliberately.
 GUARDED = {
     "user_auth_enabled",
+    "playground_min_role",
     "signup_enabled",
     "signup_require_email_verification",
     "signup_admin_notify_enabled",

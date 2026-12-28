@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RuntimeSettingItem } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
+import { chooseOption } from '@/test-utils/select';
 import { RuntimeSettingsSection } from './RuntimeSettingsSection';
 
 const api = vi.hoisted(() => ({
@@ -76,6 +77,13 @@ const SETTINGS = [
     security_relevant: true,
   }),
   setting('analytics_growth_rate_enabled'),
+  setting('playground_min_role', {
+    value: 'internal',
+    value_type: 'str',
+    default_value: 'internal',
+    choices: ['free', 'pro', 'internal'],
+    security_relevant: true,
+  }),
 ];
 
 function renderSection() {
@@ -163,6 +171,36 @@ describe('RuntimeSettingsSection, a guarded setting', () => {
     expect(onSaved).toHaveBeenCalledTimes(2);
     expect(onAfterWrite).toHaveBeenCalledTimes(1);
     expect(api.updateRuntimeSetting).not.toHaveBeenCalled();
+  });
+
+  it('offers a setting with choices as a list, and confirms the one picked', async () => {
+    api.updateRuntimeSettings.mockResolvedValue([
+      setting('playground_min_role', { value: 'free', value_type: 'str' }),
+    ]);
+    const { onToast } = renderSection();
+    const list = screen.getByRole('combobox', { name: 'playground_min_role value' });
+    expect(list).toHaveTextContent('Internal');
+
+    chooseOption('playground_min_role value', 'Pro');
+    // Back to what is saved: nothing to save.
+    chooseOption('playground_min_role value', 'Internal');
+    expect(screen.queryByRole('button', { name: /^Save/ })).not.toBeInTheDocument();
+
+    chooseOption('playground_min_role value', 'Free');
+    save();
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() =>
+      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
+        { playground_min_role: 'free' },
+        'admin-password',
+      ),
+    );
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith('playground_min_role set to free'));
   });
 
   it('keeps a wrong password inside the dialog, with the drafts', async () => {

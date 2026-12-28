@@ -97,6 +97,7 @@ vi.mock('@/lib/api/admin', () => ({
 }));
 vi.mock('./SummaryCards', () => ({ SummaryCards: () => null }));
 vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
+vi.mock('./JoinCodesPanel', () => ({ JoinCodesPanel: () => null }));
 vi.mock('./SavedViews', () => ({ SavedViews: () => null }));
 vi.mock('./FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('./hooks/useUserCostHistory', () => ({ useBulkCostHistory: () => ({ data: {} }) }));

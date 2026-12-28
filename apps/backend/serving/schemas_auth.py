@@ -276,6 +276,8 @@ class SignupRequest(BaseModel):
     accepted_tos: bool
     research_consent: bool = False
     turnstile_token: str | None = None
+    #: A code an administrator made for a group: the account needs no approval.
+    join_code: str | None = Field(default=None, max_length=64)
 
 
 class SignupResponse(BaseModel):
@@ -429,6 +431,10 @@ class UserInfo(BaseModel):
     #: excepted) until the account accepts (``POST /user/research-consent``)
     #: or signs out. Always false while the deployment does not ask.
     research_consent_required: bool = False
+    #: Whether the account's role may use the Playground
+    #: (``playground_min_role``): the console offers Chat by it. None in a
+    #: sign-in's answer, after which the console reads ``/user/me``.
+    playground_access: bool | None = None
 
 
 class ResearchConsentResponse(BaseModel):

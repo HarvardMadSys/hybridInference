@@ -918,6 +918,43 @@ msgid ""
 "**Advanced settings**. Search finds a setting by its label or variable."
 msgstr "没有可设置内容的标签页会被隐藏，调优设置在 **Advanced settings** 下。搜索可以按标签或变量名找到设置项。"
 
+#: ../operator/configuration.md:304
+msgid "Opening the Playground"
+msgstr "开放 Playground"
+
+#: ../operator/configuration.md:306
+msgid ""
+"`playground_min_role` (**Admin → Settings → Sign-in & security**) is the "
+"lowest role that may use the Playground, **Chat** in the console: "
+"`internal` by default. Set it to `free` for every active account, or to "
+"`pro`. It applies in every process within about ten seconds, and a "
+"console page already open offers **Chat** once it's reloaded."
+msgstr ""
+"`playground_min_role`（**Admin → Settings → Sign-in & security**）是可以使用 Playground（控制台中的 "
+"**Chat**）的最低角色，默认为 `internal`。设为 `free` 向所有活跃账号开放，或设为 "
+"`pro`。修改在大约十秒内在每个进程生效；已打开的控制台页面重新加载后才会显示 **Chat**。"
+
+#: ../operator/configuration.md:312
+msgid ""
+"An account it lets in calls the models its role may already call, within "
+"its own quota and concurrency limit, and needs no API key. It can't pin a"
+" route, isn't told which endpoint answered, and has no MCP tools: the "
+"gateway calls MCP servers from its own address, for internal users only. "
+"To stop one account, suspend it or set its daily quota to 0; revoking its"
+" API keys doesn't close the Playground."
+msgstr ""
+"获准的账号调用其角色本来就可以调用的模型，受自己的额度和并发上限约束，不需要 API "
+"key。它不能指定路由，看不到由哪个端点应答，也没有 MCP 工具：网关从自己的地址调用 MCP "
+"服务器，只为内部用户这样做。要阻止某个账号，请暂停该账号或把它的每日额度设为 0；吊销它的 API key 不会关闭 Playground。"
+
+#: ../operator/configuration.md:318
+msgid ""
+"A Playground request's `api_logs` row has `\"playground\": true` in its "
+"metadata and no API key. `log_rejected_requests` doesn't cover the "
+"Playground: a request refused for its quota or concurrency limit leaves "
+"no row."
+msgstr "Playground 请求在 `api_logs` 中的行，其元数据带有 `\"playground\": true`，并且没有 API key。`log_rejected_requests` 不涵盖 Playground：因额度或并发上限被拒绝的请求不会留下记录。"
+
 #: ../operator/configuration.md:299
 msgid "Settings stored in the database"
 msgstr "存储在数据库中的设置项"
@@ -1187,6 +1224,23 @@ msgstr ""
 "`sending`，不会自动恢复：请在 **Send History** 中取消它。仍标记为 `pending` "
 "的收件人没有收到邮件，但其中正在发送的那一批（最多 50 人）可能已经收到。新的群发会发给所选角色和状态下的所有人，无法只发给这些尚未收到的"
 "收件人。"
+
+#: ../operator/configuration.md:448
+msgid ""
+"Open a broadcast under **Send History** to see why deliveries failed. "
+"Once it has ended, **Retry failed** sends it again to the failed "
+"recipients only, now or at a chosen time. It never mails those marked "
+"`sent` or `pending`, and leaves out addresses the provider reported as "
+"undeliverable and accounts deleted or suspended since. A delivery that "
+"timed out counts as failed but may have arrived, so a retry can send a "
+"second copy. Nothing is retried automatically. If the gateway is killed "
+"during a retry, the recipients it had not recorded stay `pending`, and "
+"can't be retried."
+msgstr ""
+"在 **Send History** 中打开一次群发，可以查看投递失败的原因。群发结束后，**Retry failed** "
+"只向投递失败的收件人重新发送，可以立即发送，也可以指定时间。它不会发给标记为 `sent` 或 `pending` "
+"的收件人，也会跳过服务商报告为无法投递的地址，以及此后被删除或停用的账户。超时的投递会记为失败，但邮件可能已经送达，因此重试可能会让对方收到第二封。系统不会自动重试。如果网关在重试过程中被强制终止，尚未记录结果的收件人会停留在"
+" `pending`，无法再重试。"
 
 #: ../operator/configuration.md:433
 msgid ""

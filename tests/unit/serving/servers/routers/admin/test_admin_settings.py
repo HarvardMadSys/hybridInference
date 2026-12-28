@@ -328,6 +328,31 @@ async def test_list_settings_includes_a_logging_switch(admin_client, key):
 
 
 @pytest.mark.asyncio
+async def test_a_setting_with_choices_lists_them_and_takes_no_other_value(admin_client):
+    client, op_store, _ = admin_client
+    headers = {"Authorization": "Bearer test-admin"}
+
+    listed = (await client.get("/admin/settings", headers=headers)).json()["settings"]
+    item = next(item for item in listed if item["key"] == "playground_min_role")
+    assert (item["value"], item["default_value"]) == ("internal", "internal")
+    assert item["choices"] == ["free", "pro", "internal"]
+
+    for refused in ("everyone", "admin", "", True, None):
+        response = await client.patch(
+            "/admin/settings/playground_min_role", json={"value": refused}, headers=headers
+        )
+        assert response.status_code == 400, refused
+    op_store.set_setting.assert_not_awaited()
+
+    response = await client.patch(
+        "/admin/settings/playground_min_role", json={"value": "free"}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.json()["value"] == "free"
+    assert op_store.set_setting.await_args.args[:3] == ("playground_min_role", "free", "str")
+
+
+@pytest.mark.asyncio
 async def test_an_integer_no_float_holds_is_refused(admin_client):
     """``math.isfinite`` raises on it, which answered 500."""
     client, op_store, _ = admin_client

@@ -266,6 +266,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
         envelope = response.json()
     except ValueError:
         envelope = None
+    failure: DeliveryFailure
     if not isinstance(envelope, dict) or envelope.get("success") is not True:
         errors = envelope.get("errors") if isinstance(envelope, dict) else None
         described = _describe_errors(errors, withhold=(token,))
@@ -275,10 +276,13 @@ def deliver(message: EmailMessage) -> EmailDelivery:
             response.status_code,
             described,
         )
+        failure = _refusal_failure(response.status_code, errors)
         return EmailDelivery(
             False,
             _refusal_reason(response.status_code, errors, described),
-            _refusal_failure(response.status_code, errors),
+            failure,
+            # The only refusals of one recipient are of suppressed addresses.
+            address_invalid=failure == "recipient",
         )
 
     result = envelope.get("result")
@@ -288,7 +292,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
         logger.info("Email sent successfully to %s", message.to_email)
         return EmailDelivery(True)
     # One recipient per request: accepted, but neither delivered nor queued.
-    failure: DeliveryFailure = "recipient"
+    failure = "recipient"
     if result.get("permanent_bounces"):
         reason = "the address bounced permanently"
         advice = "Cloudflare accepted the message, but the recipient address bounced permanently."
@@ -303,7 +307,7 @@ def deliver(message: EmailMessage) -> EmailDelivery:
         advice = "Cloudflare accepted the message but reported neither delivery nor queueing."
         failure = "transport"
     logger.error("Cloudflare did not deliver email to %s: %s", message.to_email, reason)
-    return EmailDelivery(False, advice, failure)
+    return EmailDelivery(False, advice, failure, address_invalid=failure == "recipient")
 
 
 def send(message: EmailMessage) -> bool:

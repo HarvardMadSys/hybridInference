@@ -36,6 +36,15 @@ class SelfDeleteRefused(Exception):
     """
 
 
+class JoinCodeUnavailableError(Exception):
+    """The join code had no use left when the account was being created.
+
+    Raised from inside the account's transaction, so nothing was stored: the
+    code expired, was revoked, lost its tag, or gave its last use to another
+    sign-up after the route looked it up.
+    """
+
+
 class HardDeleteStateChanged(Exception):
     """The target account's state changed during hard-delete.
 

@@ -2,10 +2,10 @@
 
 A runtime setting marked security-relevant in the registry
 (:func:`~serving.config.runtime_settings.runtime_setting_security_relevant`:
-who may sign in or register, whether inference needs a key, what is logged,
-what each account may spend and run) is changed only after the signed-in
-administrator confirms it (:func:`confirm_administrator`), as a security
-setting of ``PATCH /admin/config`` is. ``ADMIN_TOKEN`` cannot confirm, so it
+who may sign in, register or use the Playground, whether inference needs a key,
+what is logged, what each account may spend and run) is changed only after the
+signed-in administrator confirms it (:func:`confirm_administrator`), as a
+security setting of ``PATCH /admin/config`` is. ``ADMIN_TOKEN`` cannot confirm, so it
 changes only the others. ``PATCH /admin/settings`` writes several at once
 behind one confirmation.
 """
@@ -91,6 +91,7 @@ async def list_runtime_settings_endpoint(
                 description=i["description"],
                 min=i.get("min"),
                 max=i.get("max"),
+                choices=i.get("choices"),
                 security_relevant=bool(i.get("security_relevant")),
             )
             for i in items
@@ -206,6 +207,7 @@ async def _publish(
         description=entry["description"],
         min=entry.get("min"),
         max=entry.get("max"),
+        choices=entry.get("choices"),
         security_relevant=runtime_setting_security_relevant(key),
     )
 

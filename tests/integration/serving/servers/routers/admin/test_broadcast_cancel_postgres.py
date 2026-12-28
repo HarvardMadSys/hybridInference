@@ -96,8 +96,11 @@ class _SendEndsFirst:
         await self._end()
         return row
 
-    async def execute(self, sql: str, *args):
-        return await self._pool.execute(sql, *args)
+    async def fetchval(self, sql: str, *args):
+        return await self._pool.fetchval(sql, *args)
+
+    def transaction(self):
+        return self
 
 
 async def test_a_broadcast_that_ended_first_is_not_cancelled(pool):

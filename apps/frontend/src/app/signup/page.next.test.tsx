@@ -136,3 +136,54 @@ describe('signing up on the way somewhere', () => {
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', withNext);
   });
 });
+
+describe('signing up with a join code', () => {
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
+
+  async function submitted(): Promise<Parameters<typeof signup>[0]> {
+    vi.mocked(signup).mockResolvedValue({
+      message: 'Account created successfully.',
+      email: 'new@example.test',
+      user_id: 'u-1',
+      requires_approval: false,
+    });
+    fillAccountForm();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+    await screen.findByRole('heading', { name: 'Registration Successful!' });
+    return vi.mocked(signup).mock.calls[0][0];
+  }
+
+  it('fills in the code a class link carries', async () => {
+    window.history.replaceState(null, '', '/signup#code=ABCD-EFGH-JKM2');
+    render(<SignupPage />);
+    completeConsentStep();
+
+    expect(screen.getByLabelText(/^Join code/)).toHaveValue('ABCD-EFGH-JKM2');
+    expect((await submitted()).join_code).toBe('ABCD-EFGH-JKM2');
+  });
+
+  it('fills in a link opened in a tab already on the page', () => {
+    render(<SignupPage />);
+    completeConsentStep();
+    window.history.replaceState(null, '', '/signup#code=WXYZ-2345-ABCD');
+    fireEvent(window, new HashChangeEvent('hashchange'));
+    expect(screen.getByLabelText(/^Join code/)).toHaveValue('WXYZ-2345-ABCD');
+  });
+
+  it('sends the code typed in, and none when it is left empty', async () => {
+    render(<SignupPage />);
+    completeConsentStep();
+    expect((await submitted()).join_code).toBeUndefined();
+    cleanup();
+    vi.mocked(signup).mockReset();
+
+    render(<SignupPage />);
+    completeConsentStep();
+    fireEvent.change(screen.getByLabelText(/^Join code/), {
+      target: { value: ' abcd efgh jkm2 ' },
+    });
+    expect((await submitted()).join_code).toBe('abcd efgh jkm2');
+  });
+});

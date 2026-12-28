@@ -1694,8 +1694,14 @@ export interface CreateBroadcastResponse {
 export interface BroadcastListItem {
   id: string;
   subject: string;
+  // scheduled, sending, sent, failed or cancelled; a retry waits as
+  // retry_scheduled and runs as retrying.
   status: string;
   recipient_count: number;
+  // Recipients by status.
+  sent_count: number;
+  failed_count: number;
+  pending_count: number;
   scheduled_at: string | null;
   sent_at: string | null;
   created_by: string;
@@ -1717,10 +1723,18 @@ export interface BroadcastRecipientItem {
   sent_at: string | null;
 }
 
+export type BroadcastRecipientStatus = 'sent' | 'failed' | 'pending';
+
 export interface BroadcastDetailResponse {
   broadcast: BroadcastListItem;
   recipients: BroadcastRecipientItem[];
+  // Recipients with the requested status, or all of them.
   total_recipients: number;
+  // Why deliveries failed, the most frequent reasons first.
+  failure_reasons: { error: string; count: number }[];
+  // Failed recipients a retry would mail: not an address the provider reported
+  // as undeliverable, nor an account deleted or suspended since.
+  retryable_count: number;
 }
 
 export async function previewBroadcast(
@@ -1764,13 +1778,32 @@ export async function getBroadcastDetail(
   id: string,
   limit = 100,
   offset = 0,
+  status: BroadcastRecipientStatus | null = null,
 ): Promise<BroadcastDetailResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (status) params.set('status', status);
   const resp = await fetchWithAuth(
     API_BASE,
     `/admin/broadcast-email/${encodeURIComponent(id)}?${params}`,
   );
   return jsonOrThrow<BroadcastDetailResponse>(resp);
+}
+
+/** Send an ended broadcast again to its failed recipients, now or at `scheduledAt`. */
+export async function retryFailedBroadcast(
+  id: string,
+  scheduledAt: string | null,
+): Promise<CreateBroadcastResponse> {
+  const resp = await fetchWithAuth(
+    API_BASE,
+    `/admin/broadcast-email/${encodeURIComponent(id)}/retry-failed`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scheduled_at: scheduledAt }),
+    },
+  );
+  return jsonOrThrow<CreateBroadcastResponse>(resp);
 }
 
 export async function cancelBroadcast(id: string): Promise<void> {
@@ -2141,6 +2174,8 @@ export interface RuntimeSettingItem {
   description: string;
   min?: number | null;
   max?: number | null;
+  /** The values it takes, for a setting that takes only some. */
+  choices?: string[] | null;
   /**
    * Changing it needs the signed-in administrator's confirmation: a recent
    * authenticator code, the account's password, or a fresh single sign-on.
@@ -2471,6 +2506,75 @@ export async function previewUserTagRule(
 export async function runUserTagRule(name: string): Promise<{ added: string[] }> {
   const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/detect`, { method: 'POST' });
   return readJson(resp);
+}
+
+// ========================================
+// Join codes
+// ========================================
+
+/** A code that lets a class sign up without approval; the code itself is never read back. */
+export interface JoinCode {
+  id: string;
+  label: string;
+  /** The tag each account gets; `null` once it was deleted, which ends the code. */
+  tag: string | null;
+  /** `example.edu`, or `*.example.edu` for the domains below it; `null` takes any address. */
+  email_domain: string | null;
+  max_uses: number;
+  uses: number;
+  expires_at: string;
+  created_at: string;
+  created_by: string | null;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  status: 'live' | 'revoked' | 'tag_deleted' | 'expired' | 'used_up';
+}
+
+export interface JoinCodeAccount {
+  user_id: string;
+  redeemed_at: string;
+  email: string | null;
+  user_name: string | null;
+  status: string;
+  email_verified: boolean;
+}
+
+export async function listJoinCodes(): Promise<JoinCode[]> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/join-codes');
+  return (await readJson<{ join_codes: JoinCode[] }>(resp)).join_codes;
+}
+
+/**
+ * Make a join code. The answer holds the code, which is shown only then. It
+ * decides who needs no approval, so it is confirmed as an allowlist change is.
+ */
+export async function createJoinCode(data: {
+  label: string;
+  tag: string;
+  max_uses: number;
+  expires_at: string;
+  email_domain?: string;
+  password?: string;
+}): Promise<JoinCode & { code: string }> {
+  const resp = await fetchWithAuth(API_BASE, '/admin/join-codes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  return readJson(resp);
+}
+
+const joinCodePath = (id: string) => `/admin/join-codes/${encodeURIComponent(id)}`;
+
+/** Stop a join code at once; the accounts it made stay. */
+export async function revokeJoinCode(id: string): Promise<JoinCode> {
+  const resp = await fetchWithAuth(API_BASE, `${joinCodePath(id)}/revoke`, { method: 'POST' });
+  return readJson(resp);
+}
+
+export async function listJoinCodeAccounts(id: string): Promise<JoinCodeAccount[]> {
+  const resp = await fetchWithAuth(API_BASE, `${joinCodePath(id)}/accounts`);
+  return (await readJson<{ accounts: JoinCodeAccount[] }>(resp)).accounts;
 }
 
 // ========================================

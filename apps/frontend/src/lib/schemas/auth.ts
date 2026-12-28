@@ -86,6 +86,12 @@ export function createAuthSchemas(t: Translate) {
       .max(500, t('auth.validation.discovery_max', 'Response cannot exceed 500 characters'))
       .optional()
       .or(z.literal('')),
+    joinCode: z
+      .string()
+      .trim()
+      .max(64, t('auth.validation.join_code_max', 'That is too long to be a join code'))
+      .optional()
+      .or(z.literal('')),
   });
 
   const passwordMatchMessage = t('auth.validation.passwords_differ', 'Passwords do not match');
