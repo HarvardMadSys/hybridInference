@@ -12,6 +12,8 @@ from serving.pricing import get_pricing_snapshot
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 _HEADER_BYTES = b"x-request-id"
@@ -73,13 +75,13 @@ class RequestIdMiddleware:
 
         req_id_bytes = req_id.encode("latin-1")
 
-        async def send_with_id(message: dict) -> None:
+        def send_with_id(message: dict) -> Awaitable[None]:
             if message["type"] == "http.response.start":
                 headers = [
                     (k, v) for k, v in message.get("headers", []) if k.lower() != _HEADER_BYTES
                 ]
                 headers.append((_HEADER_BYTES, req_id_bytes))
                 message = {**message, "headers": headers}
-            await send(message)
+            return send(message)
 
         await self.app(scope, receive, send_with_id)

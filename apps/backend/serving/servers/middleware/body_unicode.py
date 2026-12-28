@@ -60,6 +60,8 @@ from serving.utils.errors import categorize_exception
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = get_logger(__name__)
@@ -127,9 +129,20 @@ def holds_lone_surrogate(body: bytes) -> bool:
     return _LONE_ESCAPE_TEXT.search(text.replace("\\\\", "__")) is not None
 
 
+async def _noop_send() -> None:
+    return None
+
+
+def _is_plain_utf8_head(head: bytes) -> bool:
+    """Fast-path UTF-8 detection for ordinary ASCII-leading JSON bodies."""
+    if len(head) >= 2 and 0 < head[0] < 0x80 and 0 < head[1] < 0x80:
+        return True
+    return json.detect_encoding(head) in _UTF8
+
+
 def _may_hold_surrogate(data: bytes) -> bool:
     """Whether *data* holds the start of a surrogate escape or a surrogate's bytes."""
-    if _SURROGATE_ESCAPE_START.search(data):
+    if b"\\u" in data and _SURROGATE_ESCAPE_START.search(data):
         return True
     return not data.isascii() and _SURROGATE_BYTES.search(data) is not None
 
@@ -207,14 +220,14 @@ class RequestBodyUnicodeMiddleware:
                     head = (head + chunk)[:4]
                 if not suspect:
                     # A start the previous chunk ended in the middle of, too.
-                    suspect = _may_hold_surrogate(chunk) or _may_hold_surrogate(
-                        tail + chunk[:_OVERLAP]
+                    suspect = _may_hold_surrogate(chunk) or (
+                        bool(tail) and _may_hold_surrogate(tail + chunk[:_OVERLAP])
                     )
                 tail = (tail + chunk[-_OVERLAP:])[-_OVERLAP:]
             if message.get("more_body", False):
                 return message
             finished = True
-            body = b"".join(chunks) if suspect or json.detect_encoding(head) not in _UTF8 else b""
+            body = b"".join(chunks) if suspect or not _is_plain_utf8_head(head) else b""
             chunks.clear()
             if not body or not holds_lone_surrogate(body):
                 return message
@@ -239,13 +252,13 @@ class RequestBodyUnicodeMiddleware:
             # client go away before it has the whole body.
             return {"type": "http.disconnect"}
 
-        async def guarded_send(message: Message) -> None:
+        def guarded_send(message: Message) -> Awaitable[None]:
             nonlocal response_started
             if answered:
-                return
+                return _noop_send()
             if message["type"] == "http.response.start":
                 response_started = True
-            await send(message)
+            return send(message)
 
         try:
             await self.app(scope, judged_receive, guarded_send)

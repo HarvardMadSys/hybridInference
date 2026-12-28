@@ -262,7 +262,7 @@ class UserConcurrencyLimiter:
 # Dependency lives at the bottom of the module so it can reference the
 # limiter class defined above.
 
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
@@ -293,7 +293,7 @@ from .deps import (
 from .request_body import decode_json_body
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 
     from serving.routing_runtime.view import PublishedModelView, ReadOnlyRoutingSnapshot
     from serving.spend_ledger import SpendCheck
@@ -970,8 +970,7 @@ def _prices(config: Any) -> tuple[float, float] | None:
         return None
 
 
-@contextmanager
-def _track_interactive_request(canonical: str | None) -> Iterator[InteractiveLoadTracker]:
+def _track_interactive_request(canonical: str | None) -> InteractiveLoadTracker:
     """Count this request as interactive load for its full lifetime.
 
     The tracker is retargetable: the route's execution moves the count to the
@@ -979,8 +978,7 @@ def _track_interactive_request(canonical: str | None) -> Iterator[InteractiveLoa
     :class:`~serving.surfaces.context.InteractiveAdmission` the dependency
     yields. A batch item holds no tracker; it is not interactive traffic.
     """
-    with INTERACTIVE_LOAD.track(canonical) as tracker:
-        yield tracker
+    return INTERACTIVE_LOAD.track(canonical)
 
 
 def _exempt_slot_key(user_id: str) -> str:

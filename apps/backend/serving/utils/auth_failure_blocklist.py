@@ -196,6 +196,8 @@ async def is_ip_blocked(provenance: str | ClientIpInfo) -> tuple[bool, int]:
     ip = _client_ip(provenance)
     if ip is None:
         global _unresolved_blocked_until
+        if _unresolved_blocked_until is None:
+            return False, 0
         now = _now()
         async with _lock:
             until = _unresolved_blocked_until
@@ -205,6 +207,8 @@ async def is_ip_blocked(provenance: str | ClientIpInfo) -> tuple[bool, int]:
                 _unresolved_blocked_until = None
                 return False, 0
             return True, max(1, int(until - now + 0.999))
+    if not _blocked_until:
+        return False, 0
     # Exemption outranks an existing block: an exempt address inside a blocked
     # /64 bucket must stay reachable, so this is checked before the bucket.
     if _is_exempt(ip):

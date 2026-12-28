@@ -68,6 +68,7 @@ from serving.utils import context as req_ctx
 from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
 from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
+from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip_info
 
 logger = get_logger(__name__)
@@ -222,7 +223,7 @@ def hash_api_key(plaintext_key: str) -> str:
     secret = get_settings().api_key_secret.encode()
     if not secret:
         raise ValueError("API_KEY_SECRET must be set in environment")
-    return hmac.new(secret, plaintext_key.encode(), hashlib.sha256).hexdigest()
+    return hmac.digest(secret, plaintext_key.encode(), "sha256").hex()
 
 
 def _api_key_cipher() -> Fernet:
@@ -485,6 +486,8 @@ async def _verification_pending(user: dict[str, Any]) -> bool:
     environment value stands in when the runtime settings cannot be read); a
     phone-only account must have verified its phone whatever that setting says.
     """
+    if not user.get("email") or user.get("email_verified"):
+        return phone_identity_unverified(user)
     require_verification = get_settings().signup_require_email_verification
     try:
         from serving.config.runtime_settings import get_runtime_settings_instance

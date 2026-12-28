@@ -16,6 +16,8 @@ from serving.utils.errors import categorize_exception
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -94,11 +96,11 @@ class FallbackErrorMiddleware:
 
         response_started = False
 
-        async def send_wrapper(message: dict) -> None:
+        def send_wrapper(message: dict) -> Awaitable[None]:
             nonlocal response_started
             if message["type"] == "http.response.start":
                 response_started = True
-            await send(message)
+            return send(message)
 
         try:
             await self.app(scope, receive, send_wrapper)
