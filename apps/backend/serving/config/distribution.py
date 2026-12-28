@@ -67,6 +67,10 @@ class DistributionFeatures(_ManifestModel):
     # and an account's organization). None and True keep them on; False turns
     # them off, and is refused while an organization exists.
     organizations: bool | None = None
+    # Opt-in: shadow traffic experiments (Admin -> Experiments, the research
+    # experiment API, and request shadow sampling). None and False keep them
+    # off: their routes answer 404 and no request is copied.
+    experiments: bool | None = None
 
 
 class DistributionPaths(_ManifestModel):

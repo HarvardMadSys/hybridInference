@@ -92,6 +92,23 @@ describe('SiteConfigurationEditor', () => {
     expect(latest).toBeUndefined();
   });
 
+  it('turns experiments on with a switch, off by default', () => {
+    const card = renderSite(null);
+    expect(card.getByRole('switch', { name: /^Experiments/ })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    fireEvent.click(card.getByRole('switch', { name: /^Experiments/ }));
+    expect(saved()).toEqual({
+      schema_version: 1,
+      distribution: { id: 'neutral' },
+      features: { experiments: true },
+    });
+    // Back off: nothing is left to save.
+    fireEvent.click(card.getByRole('switch', { name: /^Experiments/ }));
+    expect(latest).toBeUndefined();
+  });
+
   it('keeps what the form does not edit', () => {
     const card = renderSite(
       JSON.stringify({

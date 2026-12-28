@@ -33,6 +33,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     prompt_variant,
     running_experiment,
     with_timeout,
@@ -42,6 +43,7 @@ from tests.fixtures.experiments import (
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

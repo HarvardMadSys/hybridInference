@@ -23,6 +23,20 @@ Manage experiments in **Admin → Experiments**
 
 A distribution can accept outside proposals through a [research platform](research-platform.md). The `oe-` prefix stays reserved for those records. The gateway enforces a stricter policy and only an administrator can start one.
 
+## Turn experiments on
+
+Experiments are off unless the deployment opts in with
+`features.experiments: true` in the `SITE_CONFIGURATION` setting. In the
+console, turn on the **Experiments** switch under **Admin → Settings → General
+→ Site & features**.
+
+Until then the **Experiments** tab is hidden, every `/admin/experiments` route
+and the research platform's `/internal/research` API return 404, and no
+request is copied, whatever `experiments_enabled` and the stored experiments
+say. Turning the feature off again cancels the shadows in flight within about a
+second and keeps every experiment and result. With the feature on,
+`experiments_enabled` is the kill switch ([An experiment](#an-experiment)).
+
 ## Variants
 
 A variant's `kind` is `engine`, which serves the shadow somewhere else

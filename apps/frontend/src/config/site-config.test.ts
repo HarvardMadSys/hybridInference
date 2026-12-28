@@ -237,6 +237,20 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).features.researchConsent).toBe(false);
   });
 
+  it('reads experiments as opt-in: only an explicit true turns them on', () => {
+    const withFeature = (experiments: unknown) =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, experiments },
+      }).features.experiments;
+    expect(withFeature(true)).toBe(true);
+    expect(withFeature(false)).toBe(false);
+    expect(withFeature(null)).toBe(false);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(false);
+    expect(buildTimeSiteConfig.features.experiments).toBe(false);
+    expect(() => withFeature('true')).toThrow(SiteConfigLoadError);
+  });
+
   it('preserves build-time branding exactly when v1 branding is null', () => {
     const resolved = resolveRuntimeSiteConfig({ ...runtimeDocument, branding: null });
 

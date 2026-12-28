@@ -62,6 +62,16 @@ describe('siteFromForm', () => {
     expect(off).toEqual({ schema_version: 1, distribution: { id: 'neutral' } });
   });
 
+  it('turns experiments on only with an explicit true: they are off by default', () => {
+    expect(formOf('').features.experiments).toBe(false);
+    expect(formOf('{"features": {"experiments": null}}').features.experiments).toBe(false);
+    expect(formOf('{"features": {"experiments": true}}').features.experiments).toBe(true);
+    const on = apply('', withFeature('experiments', true)).document;
+    expect(on.features).toEqual({ experiments: true });
+    const off = apply(JSON.stringify(on), withFeature('experiments', false)).document;
+    expect(off).toEqual({ schema_version: 1, distribution: { id: 'neutral' } });
+  });
+
   it('keeps the keys the form does not edit', () => {
     const text = JSON.stringify({
       schema_version: 1,
@@ -118,7 +128,7 @@ describe('siteSummary', () => {
   it('says which features are on and off', () => {
     expect(siteSummary(formOf('{"features": {"organizations": false}}'))).toEqual([
       'On: Public sign-up, Documentation search (RAG).',
-      'Off: Organizations, Docs assistant for visitors, Public usage statistics, OpenInfra fleet page.',
+      'Off: Organizations, Docs assistant for visitors, Public usage statistics, OpenInfra fleet page, Experiments.',
       'The ledger is kept in USD.',
     ]);
   });

@@ -77,6 +77,35 @@ msgstr ""
 "前缀仍为这些记录保留。网关强制执行更严格的策略，只有管理员可以启动这类实验。"
 
 #: ../operator/experiments.md:26
+msgid "Turn experiments on"
+msgstr "开启实验功能"
+
+#: ../operator/experiments.md:28
+msgid ""
+"Experiments are off unless the deployment opts in with "
+"`features.experiments: true` in the `SITE_CONFIGURATION` setting. In the "
+"console, turn on the **Experiments** switch under **Admin → Settings → "
+"General → Site & features**."
+msgstr ""
+"除非部署在 `SITE_CONFIGURATION` 设置中显式配置 `features.experiments: true`，否则实验功能默认关闭。"
+"在控制台中，可在 **Admin → Settings → General → Site & features** 下打开 **Experiments** 开关。"
+
+#: ../operator/experiments.md:33
+msgid ""
+"Until then the **Experiments** tab is hidden, every `/admin/experiments` "
+"route and the research platform's `/internal/research` API return 404, "
+"and no request is copied, whatever `experiments_enabled` and the stored "
+"experiments say. Turning the feature off again cancels the shadows in "
+"flight within about a second and keeps every experiment and result. With "
+"the feature on, `experiments_enabled` is the kill switch ([An "
+"experiment](#an-experiment))."
+msgstr ""
+"在此之前会隐藏 **Experiments** 选项卡，所有 `/admin/experiments` 路由以及科研平台的 "
+"`/internal/research` API 都会返回 404，且无论 `experiments_enabled` "
+"与已保存的实验如何配置，都不会复制任何请求。再次关闭该功能会在约一秒内取消正在运行的影子请求，"
+"并保留所有实验配置与结果。开启该功能后，`experiments_enabled` 即作为总开关生效（见[实验配置](#an-experiment)）。"
+
+#: ../operator/experiments.md:26
 msgid "Variants"
 msgstr "变体"
 

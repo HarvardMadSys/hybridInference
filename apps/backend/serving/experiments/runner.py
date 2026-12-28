@@ -65,6 +65,7 @@ from serving.experiments.context import (
     shadow_context,
     shadow_priority,
 )
+from serving.experiments.feature import feature_enabled
 from serving.experiments.filters import (
     DEFAULT_ROLE,
     RequestFeatures,
@@ -253,7 +254,14 @@ class ExperimentRunner:
     # -- settings ---------------------------------------------------------------
 
     def _enabled(self) -> bool:
-        """Whether the kill switch is on, as last loaded; off until it was loaded."""
+        """Whether experiments are on: the deployment offers them and the kill switch is on.
+
+        Off while ``features.experiments`` is not ``true`` (:func:`feature_enabled`),
+        whatever the kill switch says; else the kill switch as last loaded, off
+        until it was loaded.
+        """
+        if not feature_enabled():
+            return False
         get_cached = getattr(self._settings, "get_cached", None)
         if not callable(get_cached):
             return False

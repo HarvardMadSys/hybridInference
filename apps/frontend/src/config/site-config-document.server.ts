@@ -176,6 +176,9 @@ const featuresSchema = z
     // The other way round: organizations are on, and the gateway sends this
     // key only when the deployment turns them off.
     organizations: z.boolean().nullable().optional(),
+    // Opt-in again: the gateway sends this key only when the deployment turns
+    // experiments on (`features.experiments`).
+    experiments: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -391,6 +394,8 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       organizations: document.features.organizations !== false,
       // Opt-in: research terms need an explicit true.
       researchConsent: document.features.research_consent === true,
+      // Opt-in: experiments need an explicit true.
+      experiments: document.features.experiments === true,
     },
     setup: { required: document.setup.required },
     configuration: { incomplete: document.configuration.incomplete },

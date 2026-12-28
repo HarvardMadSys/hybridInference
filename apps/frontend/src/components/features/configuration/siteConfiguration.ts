@@ -9,9 +9,9 @@
  * - `site.public_base_url` and `site.support_email`: what the public pages and
  *   backend-produced content show, unless the `SITE_*` settings override them.
  * - `features.*`: switches. `public_signup`, `rag` and `organizations` are on
- *   unless set to `false`; `rag_public`, `public_stats` and `openinfra` are off
- *   unless set to `true`. A switch at its default leaves the key out, or keeps the explicit
- *   default the document already had.
+ *   unless set to `false`; `rag_public`, `public_stats`, `openinfra` and
+ *   `experiments` are off unless set to `true`. A switch at its default leaves
+ *   the key out, or keeps the explicit default the document already had.
  * - `accounting.currency`: the ledger currency the gateway expects. The backend
  *   refuses a change the ledger has not been migrated for.
  * - `deployment.target`: an informational label.
@@ -45,7 +45,8 @@ export type FeatureKey =
   | 'rag'
   | 'rag_public'
   | 'public_stats'
-  | 'openinfra';
+  | 'openinfra'
+  | 'experiments';
 
 export const FEATURES: readonly FeatureDefinition[] = [
   {
@@ -83,6 +84,12 @@ export const FEATURES: readonly FeatureDefinition[] = [
     label: 'OpenInfra fleet page',
     defaultOn: false,
     hint: 'Publishes the GPU fleet and engine metrics OpenInfra reporters collect at /openinfra. Collecting needs only OPENINFRA_INGEST_TOKEN.',
+  },
+  {
+    key: 'experiments',
+    label: 'Experiments',
+    defaultOn: false,
+    hint: 'Admin → Experiments, the research experiment API and request shadow sampling. Off makes their routes answer 404 and stops sampling, whatever the experiments switch in Admin → Experiments says.',
   },
 ];
 

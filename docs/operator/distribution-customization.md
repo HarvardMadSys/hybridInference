@@ -85,6 +85,7 @@ switch for each feature; its **JSON** view shows the whole document.
 | `features.rag_public: true` | Lets visitors who aren't signed in ask the docs assistant, at a limited rate; see [Docs RAG Assistant](rag-chat.md#letting-visitors-ask-without-an-account) |
 | `features.organizations: false` | Turns off **Admin → Organizations**, the organization console and their API routes, which return 404. Refused while an organization exists; see [Turn organizations off](organizations.md#turn-organizations-off) |
 | `features.openinfra: true` | Publishes at `/openinfra` the GPU fleet and engine metrics that OpenInfra reporters collect. The `OPENINFRA_INGEST_TOKEN` setting controls collection; see [OpenInfra](openinfra.md) |
+| `features.experiments: true` | Turns on shadow traffic experiments: **Admin → Experiments**, the research experiment API and request shadow sampling. Without it their routes return 404 and no request is copied; see [Turn experiments on](experiments.md#turn-experiments-on) |
 | `features.public_stats: true` | Allows publication under an installed policy. See [Public usage statistics](#public-usage-statistics). |
 | `accounting.currency` | `USD` by default. Switching to `CNY` needs an offline ledger migration first, and Admin refuses it once the gateway runs on a ledger; see [Accounting Currency](accounting.md) |
 

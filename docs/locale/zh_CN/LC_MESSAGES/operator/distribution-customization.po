@@ -325,6 +325,20 @@ msgstr ""
 "`OPENINFRA_INGEST_TOKEN` 设置项控制；见 [OpenInfra](openinfra.md)"
 
 #: ../operator/distribution-customization.md
+msgid "`features.experiments: true`"
+msgstr ""
+
+#: ../operator/distribution-customization.md
+msgid ""
+"Turns on shadow traffic experiments: **Admin → Experiments**, the "
+"research experiment API and request shadow sampling. Without it their "
+"routes return 404 and no request is copied; see [Turn experiments "
+"on](experiments.md#turn-experiments-on)"
+msgstr ""
+"开启 **Admin → Experiments**、科研实验 API 与请求影子采样等影子流量实验。未开启时，相关路由返回 "
+"404 且不会复制任何请求；见[开启实验功能](experiments.md#turn-experiments-on)"
+
+#: ../operator/distribution-customization.md
 msgid "`features.public_stats: true`"
 msgstr ""
 
