@@ -1481,6 +1481,437 @@ describe('RequestsTab research export', () => {
   );
 });
 
+describe('RequestsTab filter submission and refresh timing', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function makeResponse(
+    overrides: Partial<AdminRecentRequestsResponse> = {},
+  ): AdminRecentRequestsResponse {
+    return {
+      requests: [makeRequest()],
+      total: 1,
+      limit: 50,
+      offset: 0,
+      total_exact: true,
+      has_more: false,
+      ...overrides,
+    };
+  }
+
+  function makePageRequests(prefix: string, modelId: string, count = 50): AdminRecentRequestItem[] {
+    return Array.from({ length: count }, (_, i) =>
+      makeRequest({ request_id: `${prefix}_${i}`, model_id: modelId }),
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.mocked(getRequestMetrics).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      windows: [],
+      source: 'interactive' as const,
+    });
+    vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      groups: [],
+      truncated: false,
+    });
+    vi.mocked(getRecentRequestOffloads).mockResolvedValue({
+      generated_at: '2026-06-30T12:00:00.000Z',
+      days: 1,
+      total_offloaded: 0,
+      groups: [],
+      truncated: false,
+    });
+    vi.mocked(listRecentRequests).mockResolvedValue(makeResponse());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+  });
+
+  async function flushMicrotasks(): Promise<void> {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  it('sends a single refresh=true fetch when Refresh is clicked 100ms after typing, with no debounced follow-up', async () => {
+    const refreshResponse = deferred<AdminRecentRequestsResponse>();
+    vi.mocked(listRecentRequests)
+      .mockResolvedValueOnce(makeResponse())
+      .mockReturnValueOnce(refreshResponse.promise);
+
+    render(<RequestsTab />);
+    await flushMicrotasks();
+    expect(screen.getByText('gpt-4o-mini')).toBeInTheDocument();
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'claude-sonnet' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    // Still inside the 300ms debounce window: no list fetch yet.
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    const refreshCall = vi.mocked(listRecentRequests).mock.calls[1];
+    expect(refreshCall[1]).toBe(0);
+    expect(refreshCall[3]).toBe('claude-sonnet');
+    expect(refreshCall[8]).toBe(true);
+    // Performance & offload panels sync to the visible draft in the same refresh.
+    expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
+      expect.objectContaining({ modelId: 'claude-sonnet', refresh: true }),
+    );
+    expect(getRecentRequestOffloads).toHaveBeenLastCalledWith(
+      expect.objectContaining({ modelId: 'claude-sonnet', refresh: true }),
+    );
+
+    await act(async () => {
+      refreshResponse.resolve(
+        makeResponse({
+          requests: [makeRequest({ request_id: 'req_fresh', model_id: 'claude-sonnet-fresh' })],
+          total: 77,
+          total_exact: false,
+          has_more: true,
+        }),
+      );
+      await refreshResponse.promise;
+    });
+
+    // Advance past the original 300ms debounce window to 500ms total: no
+    // follow-up refresh=false request may fire.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('claude-sonnet-fresh')).toBeInTheDocument();
+    expect(screen.getByText('77+ entries')).toBeInTheDocument();
+    expect(screen.getByText('(page 1)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+    expect(screen.queryByLabelText('Page number to jump to')).not.toBeInTheDocument();
+  });
+
+  it('keeps the newer Refresh rows and total when an earlier stale response resolves later', async () => {
+    const staleResponse = deferred<AdminRecentRequestsResponse>();
+    const newerFilterResponse = deferred<AdminRecentRequestsResponse>();
+    const refreshResponse = deferred<AdminRecentRequestsResponse>();
+
+    vi.mocked(listRecentRequests)
+      .mockResolvedValueOnce(makeResponse())
+      .mockReturnValueOnce(staleResponse.promise)
+      .mockReturnValueOnce(newerFilterResponse.promise)
+      .mockReturnValueOnce(refreshResponse.promise);
+
+    render(<RequestsTab />);
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
+
+    const modelInput = screen.getByPlaceholderText('Filter by model…');
+
+    // Start an earlier request that stays in flight.
+    fireEvent.change(modelInput, { target: { value: 'old-model' } });
+    fireEvent.keyDown(modelInput, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+
+    // Issue and settle a newer filter request so Refresh becomes interactive
+    // while the older request is still pending.
+    fireEvent.change(modelInput, { target: { value: 'new-model' } });
+    fireEvent.keyDown(modelInput, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      newerFilterResponse.resolve(
+        makeResponse({
+          requests: [makeRequest({ request_id: 'req_mid', model_id: 'new-model-cached' })],
+          total: 10,
+          total_exact: true,
+          has_more: false,
+        }),
+      );
+      await newerFilterResponse.promise;
+    });
+    expect(screen.getByText('new-model-cached')).toBeInTheDocument();
+
+    // Trigger Refresh and resolve it BEFORE the earlier stale request resolves.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(4);
+    expect(vi.mocked(listRecentRequests).mock.calls[3][8]).toBe(true);
+
+    await act(async () => {
+      refreshResponse.resolve(
+        makeResponse({
+          requests: [makeRequest({ request_id: 'req_fresh', model_id: 'new-model-fresh' })],
+          total: 77,
+          total_exact: false,
+          has_more: true,
+        }),
+      );
+      await refreshResponse.promise;
+    });
+    expect(screen.getByText('new-model-fresh')).toBeInTheDocument();
+    expect(screen.getByText('77+ entries')).toBeInTheDocument();
+
+    // Now the stale earlier response arrives late and must be discarded.
+    await act(async () => {
+      staleResponse.resolve(
+        makeResponse({
+          requests: [makeRequest({ request_id: 'req_stale', model_id: 'old-model-stale' })],
+          total: 23,
+          total_exact: true,
+          has_more: false,
+        }),
+      );
+      await staleResponse.promise;
+    });
+
+    expect(screen.getByText('new-model-fresh')).toBeInTheDocument();
+    expect(screen.getByText('77+ entries')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+    expect(screen.queryByText('old-model-stale')).not.toBeInTheDocument();
+    expect(screen.queryByText('23 entries')).not.toBeInTheDocument();
+  });
+
+  it('sends one normal fetch on Enter, ignores duplicate Enter/debounce, and sends one refresh=true fetch on Refresh', async () => {
+    render(<RequestsTab />);
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
+
+    const modelInput = screen.getByPlaceholderText('Filter by model…');
+    fireEvent.change(modelInput, { target: { value: 'deepseek-v3' } });
+    fireEvent.keyDown(modelInput, { key: 'Enter' });
+    await flushMicrotasks();
+
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(listRecentRequests).mock.calls[1][1]).toBe(0);
+    expect(vi.mocked(listRecentRequests).mock.calls[1][3]).toBe('deepseek-v3');
+    expect(vi.mocked(listRecentRequests).mock.calls[1][8]).toBe(false);
+
+    // Pressing Enter again with unchanged text does not issue a duplicate fetch.
+    fireEvent.keyDown(modelInput, { key: 'Enter' });
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+
+    // Waiting >300ms does not trigger a second debounced fetch.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(410);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+
+    // Clicking Refresh after that sends exactly one refresh=true request.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(listRecentRequests).mock.calls[2][1]).toBe(0);
+    expect(vi.mocked(listRecentRequests).mock.calls[2][3]).toBe('deepseek-v3');
+    expect(vi.mocked(listRecentRequests).mock.calls[2][8]).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not fetch page 1 of the old filter when typing a new model on page 2', async () => {
+    vi.mocked(listRecentRequests)
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('p1', 'gpt-4o'),
+          total: 100,
+          total_exact: true,
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('p2', 'gpt-4o'),
+          total: 100,
+          offset: 50,
+          total_exact: true,
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('filtered', 'claude-3-7'),
+          total: 50,
+          offset: 0,
+          total_exact: false,
+          has_more: true,
+        }),
+      );
+
+    render(<RequestsTab />);
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(1);
+
+    // Move to page 2 (offset = 50).
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(listRecentRequests).mock.calls[1][1]).toBe(50);
+
+    // Type a new model filter while on page 2.
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'claude-3-7' },
+    });
+
+    // No intermediate offset=0 fetch with the old filter at 0ms, 100ms, or 299ms.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(199);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+
+    // Once the 300ms debounce expires (advancing to 500ms total), only one
+    // fetch fires: offset=0 with the new model filter.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(201);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+    const filteredCall = vi.mocked(listRecentRequests).mock.calls[2];
+    expect(filteredCall[1]).toBe(0);
+    expect(filteredCall[3]).toBe('claude-3-7');
+    expect(filteredCall[8]).toBe(false);
+
+    // total_exact=false + has_more=true presentation is preserved.
+    expect(screen.getByText('50+ entries')).toBeInTheDocument();
+    expect(screen.getByText('(page 1)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+    expect(screen.queryByLabelText('Page number to jump to')).not.toBeInTheDocument();
+  });
+
+  it('preserves page 2 offset on unchanged Refresh and resets offset to 0 on Refresh with changed draft filters', async () => {
+    vi.mocked(listRecentRequests)
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('p1', 'gpt-4o'),
+          total: 120,
+          total_exact: true,
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('p2', 'gpt-4o'),
+          total: 120,
+          offset: 50,
+          total_exact: true,
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: makePageRequests('p2_refreshed', 'gpt-4o'),
+          total: 120,
+          offset: 50,
+          total_exact: true,
+          has_more: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeResponse({
+          requests: [makeRequest({ request_id: 'req_llama', model_id: 'llama-4' })],
+          total: 1,
+          offset: 0,
+          total_exact: true,
+          has_more: false,
+        }),
+      );
+
+    render(<RequestsTab />);
+    await flushMicrotasks();
+
+    // Move to page 2 (offset = 50).
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(listRecentRequests).mock.calls[1][1]).toBe(50);
+
+    // Refresh without changing filters keeps offset=50.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(listRecentRequests).mock.calls[2][1]).toBe(50);
+    expect(vi.mocked(listRecentRequests).mock.calls[2][8]).toBe(true);
+
+    // Type a new user filter on page 2 and click Refresh at 100ms: resets
+    // offset to 0 and fires a single refresh=true request with no follow-up.
+    fireEvent.change(screen.getByPlaceholderText('Search user ID, name, or email…'), {
+      target: { value: 'ada' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(listRecentRequests).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+
+    expect(listRecentRequests).toHaveBeenCalledTimes(4);
+    const changedRefreshCall = vi.mocked(listRecentRequests).mock.calls[3];
+    expect(changedRefreshCall[1]).toBe(0);
+    expect(changedRefreshCall[2]).toBe('ada');
+    expect(changedRefreshCall[8]).toBe(true);
+    expect(screen.getByText('llama-4')).toBeInTheDocument();
+  });
+
+  it('clears previous rows when a Refresh with changed draft filters fails, with no debounced follow-up', async () => {
+    vi.mocked(listRecentRequests)
+      .mockResolvedValueOnce(makeResponse())
+      .mockRejectedValueOnce(new Error('backend timeout'));
+
+    render(<RequestsTab />);
+    await flushMicrotasks();
+    expect(screen.getByText('gpt-4o-mini')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'gemma' },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await flushMicrotasks();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+
+    expect(listRecentRequests).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'The requests could not be loaded: backend timeout',
+    );
+    expect(screen.queryByText('gpt-4o-mini')).not.toBeInTheDocument();
+  });
+});
+
 describe('formatRequestWindow', () => {
   it('names the day once when the stretch stays in it, and both days otherwise', () => {
     const start = new Date(2026, 5, 30, 11, 0);
