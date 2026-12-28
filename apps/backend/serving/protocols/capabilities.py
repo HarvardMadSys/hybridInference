@@ -147,8 +147,8 @@ def has_output_config_format(body: Mapping[str, Any]) -> bool:
     return isinstance(output_cfg, dict) and output_cfg.get("format") is not None
 
 
-def _is_translatable_output_format(body: Mapping[str, Any]) -> bool:
-    """Return whether ``output_config.format`` can be translated to OpenAI ``response_format``."""
+def _is_valid_output_config_format(body: Mapping[str, Any]) -> bool:
+    """Return whether ``output_config.format`` is a valid Anthropic/OpenAI json_schema spec."""
     output_cfg = body.get("output_config")
     if not isinstance(output_cfg, dict):
         return False
@@ -158,6 +158,11 @@ def _is_translatable_output_format(body: Mapping[str, Any]) -> bool:
         and fmt.get("type") == "json_schema"
         and isinstance(fmt.get("schema"), dict)
     )
+
+
+def _is_translatable_output_format(body: Mapping[str, Any]) -> bool:
+    """Return whether ``output_config.format`` can be translated to OpenAI ``response_format``."""
+    return _is_valid_output_config_format(body)
 
 
 def _citations_enabled(value: Any) -> bool:
@@ -298,6 +303,23 @@ class ProtocolCapabilityGate:
         enabled_pool = _in_scope(enabled_adapters)
         eligible_pool = _in_scope(eligible_adapters)
         narrowed = False
+
+        # Validate output_config.format shape up front before any route claim or
+        # irreversible RouteWise quota reservation (invalid schemas fail with 400
+        # on both native Anthropic and OpenAI-compatible upstreams).
+        if reqs.requires_structured_output and not _is_valid_output_config_format(body):
+            return CapabilityDecision(
+                requirements=reqs,
+                endpoint_scope=frozenset(),
+                refusal=CapabilityRefusal(
+                    status=400,
+                    message=(
+                        "Invalid output_config.format: expected "
+                        "{'type': 'json_schema', 'schema': {...}}"
+                    ),
+                    error_code="invalid_request",
+                ),
+            )
 
         # Tier 3: Native-Only Hard Gate.
         if reqs.requires_native:

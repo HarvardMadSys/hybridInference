@@ -1084,6 +1084,42 @@ class _MessagesLeafExecutor:
         return _openai_stream()
 
 
+_MIXED_POOL_SELECTION_SETTING = "MESSAGES_MIXED_POOL_SELECTION"
+_MIXED_POOL_PRESERVE_ORDER = "preserve_order"
+_MIXED_POOL_ROUTEWISE = "routewise"
+
+
+def _mixed_pool_selection_mode() -> str:
+    """Return mixed-pool Messages selection mode: ``preserve_order`` (default) or ``routewise``."""
+    raw = (
+        (config_value(_MIXED_POOL_SELECTION_SETTING, _MIXED_POOL_PRESERVE_ORDER) or "")
+        .strip()
+        .lower()
+    )
+    return _MIXED_POOL_ROUTEWISE if raw == _MIXED_POOL_ROUTEWISE else _MIXED_POOL_PRESERVE_ORDER
+
+
+def _ordered_candidates_for_role(candidates: Iterable[Any], user_role: str) -> list[Any]:
+    """Order *candidates* by route declaration order + ``_pick_adapter_for_role`` tier preference."""
+    preferred: list[Any] = []
+    deferred: list[Any] = []
+    for candidate in candidates:
+        has_capacity = getattr(candidate, "has_capacity_for_role", None)
+        if not callable(has_capacity) or has_capacity(user_role):
+            preferred.append(candidate)
+        else:
+            deferred.append(candidate)
+    return [*preferred, *deferred]
+
+
+def _is_pre_io_reservation_refusal(exc: BaseException) -> bool:
+    """True when *exc* is a pre-upstream-I/O reservation or circuit admission refusal."""
+    return (
+        isinstance(exc, (TargetUnavailableError, AllCircuitsOpenError))
+        and getattr(exc, "prior_upstream_error", None) is None
+    )
+
+
 class _RoutedMessagesDispatcher:
     """Dispatch Messages across a RouteWise model or Nimbus cloud pool (OpenAI or mixed).
 
@@ -1091,6 +1127,14 @@ class _RoutedMessagesDispatcher:
     quota), health claims, hedging, and fallback. Each bound ``LeafBackend`` hop
     executes natively for ``native_format != "openai"`` adapters and translates
     freshly from an immutable copy for ``native_format == "openai"`` adapters.
+
+    When ``ordered_endpoint_ids`` is provided (default ``preserve_order`` mode on
+    mixed-protocol pools), candidates are tried in exact route-declaration +
+    key-tier preference order by scoping each attempt to
+    ``endpoint_scope=frozenset({ep_id})`` through the same RouteWise router:
+    RouteWise still owns concurrency/quota reservations, streaming ``finally``
+    release, and ``RoutingObservation``, while only pre-I/O reservation/circuit
+    refusals advance to the next candidate.
     """
 
     native_format = "openai"
@@ -1103,6 +1147,7 @@ class _RoutedMessagesDispatcher:
         representative_adapter: Any,
         modalities: frozenset[str],
         endpoint_scope: frozenset[str] | None = None,
+        ordered_endpoint_ids: tuple[str, ...] | None = None,
         session_id: str | None = None,
         caller_role: str | None = None,
         model_role_exempt: bool = False,
@@ -1119,6 +1164,7 @@ class _RoutedMessagesDispatcher:
         self._representative = representative_adapter
         self.modalities = modalities
         self.endpoint_scope = endpoint_scope
+        self._ordered_endpoint_ids = ordered_endpoint_ids
         self.session_id = session_id
         self.caller_role = caller_role
         self.model_role_exempt = model_role_exempt
@@ -1157,6 +1203,7 @@ class _RoutedMessagesDispatcher:
         *,
         request_id: str,
         stream: bool,
+        endpoint_scope_override: frozenset[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         oai_messages, oai_params = self._representative._anthropic_to_openai(body)
         oai_params["request_id"] = request_id
@@ -1165,9 +1212,12 @@ class _RoutedMessagesDispatcher:
         if stream:
             oai_params["stream"] = True
         ctx = req_ctx.get()
+        effective_scope = (
+            endpoint_scope_override if endpoint_scope_override is not None else self.endpoint_scope
+        )
         oai_params["routing_options"] = RoutingRequestOptions(
             required_modalities=self.modalities,
-            endpoint_scope=self.endpoint_scope,
+            endpoint_scope=effective_scope,
             affinity=not isinstance(self.router, CloudBackend),
             caller_role=self.caller_role or ctx.get(req_ctx.USER_ROLE) or None,
             model_role_exempt=self.model_role_exempt,
@@ -1202,6 +1252,11 @@ class _RoutedMessagesDispatcher:
             session_id=self.session_id,
         )
 
+    def _scopes_to_try(self) -> list[frozenset[str] | None]:
+        if self._ordered_endpoint_ids is not None:
+            return [frozenset({ep_id}) for ep_id in self._ordered_endpoint_ids]
+        return [self.endpoint_scope]
+
     async def messages(
         self,
         body: dict[str, Any],
@@ -1212,23 +1267,42 @@ class _RoutedMessagesDispatcher:
     ) -> dict[str, Any]:
         """Dispatch a non-streaming Messages call through the selected router."""
         est_body = self._prepare_estimation_body(body, request_id=request_id)
-        oai_messages, oai_params = self._prepare_openai_call(
-            est_body, request_id=request_id, stream=False
-        )
         leaf_executor = self._build_leaf_executor(
             body, request_id=request_id, extra_headers=extra_headers
         )
-        oai_params[LEAF_EXECUTOR_PARAM] = leaf_executor
-        try:
-            with self._lease_ctx():
-                oai_resp = await self.router.chat_completion(
-                    self.canonical, oai_messages, **oai_params
-                )
-        except BaseException as exc:
-            exc_routing = getattr(exc, "_routing", None)
-            if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
-                usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
-            raise
+        scopes = self._scopes_to_try()
+        last_reservation_err: BaseException | None = None
+        oai_resp: Any = None
+        for idx, scope in enumerate(scopes):
+            oai_messages, oai_params = self._prepare_openai_call(
+                est_body,
+                request_id=request_id,
+                stream=False,
+                endpoint_scope_override=scope,
+            )
+            oai_params[LEAF_EXECUTOR_PARAM] = leaf_executor
+            try:
+                with self._lease_ctx():
+                    oai_resp = await self.router.chat_completion(
+                        self.canonical, oai_messages, **oai_params
+                    )
+                break
+            except BaseException as exc:
+                if (
+                    self._ordered_endpoint_ids is not None
+                    and idx + 1 < len(scopes)
+                    and _is_pre_io_reservation_refusal(exc)
+                ):
+                    last_reservation_err = exc
+                    continue
+                exc_routing = getattr(exc, "_routing", None)
+                if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
+                    usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
+                raise
+        else:
+            assert last_reservation_err is not None
+            raise last_reservation_err
+
         if isinstance(oai_resp, dict) and _MESSAGES_RESPONSE_KEY in oai_resp:
             merged_routing: dict[str, Any] | None = None
             merged_routing = _merge_usage_sink(
@@ -1252,92 +1326,111 @@ class _RoutedMessagesDispatcher:
     ) -> AsyncGenerator[bytes, None]:
         """Dispatch a streaming Messages call through the selected router."""
         est_body = self._prepare_estimation_body(body, request_id=request_id)
-        oai_messages, oai_params = self._prepare_openai_call(
-            est_body, request_id=request_id, stream=True
-        )
         leaf_executor = self._build_leaf_executor(
             body, request_id=request_id, extra_headers=extra_headers
         )
-        oai_params[LEAF_EXECUTOR_PARAM] = leaf_executor
-        with self._lease_ctx():
-            raw_upstream = self.router.stream_chat_completion(
-                self.canonical, oai_messages, **oai_params
+        scopes = self._scopes_to_try()
+        last_reservation_err: BaseException | None = None
+
+        for idx, scope in enumerate(scopes):
+            oai_messages, oai_params = self._prepare_openai_call(
+                est_body,
+                request_id=request_id,
+                stream=True,
+                endpoint_scope_override=scope,
             )
-        upstream = (
-            self.lease_scope.wrap_stream(raw_upstream)
-            if self.lease_scope is not None
-            else raw_upstream
-        )
-        merged_routing: dict[str, Any] | None = None
-        active_endpoint_id: str | None = None
-        fallback_translator: OpenAIToAnthropicStreamTranslator | None = None
-        sink_emitted = False
+            oai_params[LEAF_EXECUTOR_PARAM] = leaf_executor
+            with self._lease_ctx():
+                raw_upstream = self.router.stream_chat_completion(
+                    self.canonical, oai_messages, **oai_params
+                )
+            upstream = (
+                self.lease_scope.wrap_stream(raw_upstream)
+                if self.lease_scope is not None
+                else raw_upstream
+            )
+            merged_routing: dict[str, Any] | None = None
+            active_endpoint_id: str | None = None
+            fallback_translator: OpenAIToAnthropicStreamTranslator | None = None
+            sink_emitted = False
+            committed = False
 
-        async with contextlib.aclosing(upstream) as chunks:
             try:
-                async for chunk in chunks:
-                    if isinstance(chunk, bytes):
-                        yield chunk
-                        continue
-                    if isinstance(chunk, dict) and _MESSAGES_SINK_UPDATE_KEY in chunk:
-                        sink_emitted = True
-                        merged_routing = _merge_usage_sink(
-                            usage_sink, chunk[_MESSAGES_SINK_UPDATE_KEY], merged_routing
-                        )
-                        continue
-                    if (
-                        isinstance(chunk, dict)
-                        and isinstance(chunk.get("_routing"), dict)
-                        and not chunk.get("choices")
-                        and "usage" not in chunk
-                        and "_matched_stop" not in chunk
-                    ):
-                        merged_routing, opened = merge_stream_routing_chunk(
-                            merged_routing, chunk["_routing"]
-                        )
-                        ep = merged_routing.get("endpoint_id")
-                        if isinstance(ep, str) and ep:
-                            active_endpoint_id = ep
-                        if usage_sink is not None:
-                            usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
-                            if opened:
-                                usage_sink[ATTEMPT_START_SINK_KEY] = time.time()
-                        continue
-
-                    # Legacy / mock router fallback (bypassed LeafBackend): translate raw OpenAI chunk.
-                    if fallback_translator is None:
-                        tools = oai_params.get("tools")
-                        try:
-                            input_estimate = estimate_prompt_tokens_bounded(
-                                oai_messages,
-                                extra_texts=(json.dumps(tools, ensure_ascii=False),)
-                                if tools
-                                else (),
+                async with contextlib.aclosing(upstream) as chunks:
+                    async for chunk in chunks:
+                        committed = True
+                        if isinstance(chunk, bytes):
+                            yield chunk
+                            continue
+                        if isinstance(chunk, dict) and _MESSAGES_SINK_UPDATE_KEY in chunk:
+                            sink_emitted = True
+                            merged_routing = _merge_usage_sink(
+                                usage_sink, chunk[_MESSAGES_SINK_UPDATE_KEY], merged_routing
                             )
-                        except Exception:
-                            input_estimate = 0
-                        if usage_sink is not None:
-                            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
-                        fallback_translator = OpenAIToAnthropicStreamTranslator(
-                            model=body.get("model", ""),
-                            input_tokens_estimate=input_estimate,
-                            stop_sequences=body.get("stop_sequences"),
-                        )
-                    frames = list(fallback_translator.feed(chunk))
-                    if fallback_translator.routing is not None:
-                        merged_routing, _ = merge_stream_routing_chunk(
-                            merged_routing, fallback_translator.routing
-                        )
-                        if usage_sink is not None:
-                            usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
-                    if (
-                        fallback_translator.attempt_started_at is not None
-                        and usage_sink is not None
-                    ):
-                        usage_sink[ATTEMPT_START_SINK_KEY] = fallback_translator.attempt_started_at
-                    for frame in frames:
-                        yield frame
+                            continue
+                        if (
+                            isinstance(chunk, dict)
+                            and isinstance(chunk.get("_routing"), dict)
+                            and not chunk.get("choices")
+                            and "usage" not in chunk
+                            and "_matched_stop" not in chunk
+                        ):
+                            merged_routing, opened = merge_stream_routing_chunk(
+                                merged_routing, chunk["_routing"]
+                            )
+                            ep = merged_routing.get("endpoint_id")
+                            if isinstance(ep, str) and ep:
+                                active_endpoint_id = ep
+                            if usage_sink is not None:
+                                usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
+                                if opened:
+                                    usage_sink[ATTEMPT_START_SINK_KEY] = time.time()
+                            continue
+
+                        # Legacy / mock router fallback (bypassed LeafBackend): translate raw OpenAI chunk.
+                        if fallback_translator is None:
+                            tools = oai_params.get("tools")
+                            try:
+                                input_estimate = estimate_prompt_tokens_bounded(
+                                    oai_messages,
+                                    extra_texts=(json.dumps(tools, ensure_ascii=False),)
+                                    if tools
+                                    else (),
+                                )
+                            except Exception:
+                                input_estimate = 0
+                            if usage_sink is not None:
+                                usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
+                            fallback_translator = OpenAIToAnthropicStreamTranslator(
+                                model=body.get("model", ""),
+                                input_tokens_estimate=input_estimate,
+                                stop_sequences=body.get("stop_sequences"),
+                            )
+                        frames = list(fallback_translator.feed(chunk))
+                        if fallback_translator.routing is not None:
+                            merged_routing, _ = merge_stream_routing_chunk(
+                                merged_routing, fallback_translator.routing
+                            )
+                            if usage_sink is not None:
+                                usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
+                        if (
+                            fallback_translator.attempt_started_at is not None
+                            and usage_sink is not None
+                        ):
+                            usage_sink[ATTEMPT_START_SINK_KEY] = (
+                                fallback_translator.attempt_started_at
+                            )
+                        for frame in frames:
+                            yield frame
             except BaseException as exc:
+                if (
+                    self._ordered_endpoint_ids is not None
+                    and not committed
+                    and idx + 1 < len(scopes)
+                    and _is_pre_io_reservation_refusal(exc)
+                ):
+                    last_reservation_err = exc
+                    continue
                 if fallback_translator is not None and fallback_translator.routing is not None:
                     merged_routing, _ = merge_stream_routing_chunk(
                         merged_routing, fallback_translator.routing
@@ -1356,18 +1449,22 @@ class _RoutedMessagesDispatcher:
                         yield frame
                 raise
 
-        if fallback_translator is not None:
-            if usage_sink is not None:
-                usage_sink.update(fallback_translator.usage)
-                openai_usage = fallback_translator.openai_usage
-                if openai_usage is not None:
-                    usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage
-            for frame in fallback_translator.finalize():
-                yield frame
-        elif not sink_emitted and active_endpoint_id is not None:
-            _merge_usage_sink(
-                usage_sink, leaf_executor.sink_for(active_endpoint_id), merged_routing
-            )
+            if fallback_translator is not None:
+                if usage_sink is not None:
+                    usage_sink.update(fallback_translator.usage)
+                    openai_usage = fallback_translator.openai_usage
+                    if openai_usage is not None:
+                        usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage
+                for frame in fallback_translator.finalize():
+                    yield frame
+            elif not sink_emitted and active_endpoint_id is not None:
+                _merge_usage_sink(
+                    usage_sink, leaf_executor.sink_for(active_endpoint_id), merged_routing
+                )
+            return
+
+        if last_reservation_err is not None:
+            raise last_reservation_err
 
 
 def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
@@ -4193,6 +4290,215 @@ async def _execute_messages_bound(
             nimbus = bound_bundle.router if isinstance(bound_bundle.router, NimbusRouter) else None
         else:
             nimbus = _nimbus_router(services, canonical)
+
+    def _validate_and_narrow_for_routewise(
+        *,
+        pool_enabled: list[Any],
+        pool_eligible: list[Any],
+        base_scope: frozenset[str] | None,
+        rw_router: RouteWiseRouter | None,
+        pool_has_native: bool,
+        user_role: str,
+    ) -> tuple[
+        list[Any],
+        list[Any],
+        frozenset[str] | None,
+        tuple[str, ...] | None,
+        MessagesError | None,
+    ]:
+        """Enforce Invariant A (pre-reservation validation) & Invariant B (mixed-pool ordering).
+
+        Runs strictly BEFORE RouteWise / RouteWiseCloudBackend can select or
+        consume irreversible quota/concurrency reservations:
+        1. Excludes candidates whose mapped ``effort_contract`` refuses the
+           requested effort (returning 400 if zero enabled routes accept it).
+        2. Validates OpenAI translation (``_anthropic_to_openai``) and parameter
+           shape on admissible OpenAI routes (returning 400 if all fail).
+        3. Validates billing legality: ``unbilled_work_refusal``,
+           ``require_source_pricing`` on every admissible route, and
+           ``require_reference_pricing`` on *rw_router*.
+        4. Computes ``ordered_endpoint_ids`` when ``pool_has_native`` and
+           ``MESSAGES_MIXED_POOL_SELECTION == "preserve_order"`` (default).
+        """
+        admissible_enabled = list(pool_enabled)
+        admissible_eligible = list(pool_eligible)
+        narrowed_scope = base_scope
+        narrowed = False
+
+        # (1) Per-candidate mapped effort_contract admissibility.
+        if resolved is None and admissible_enabled:
+            req_effort = _requested_effort(locked_body)
+            if req_effort is not None:
+                # Special xhigh-lowering compatibility: when xhigh is asked on a
+                # pool containing an unmapped OpenAI route that does not declare
+                # xhigh itself, _apply_reasoning_effort drops xhigh to None for
+                # the OpenAI pool so mapped siblings never receive an undeclared
+                # xhigh and do not raise 400.
+                xhigh_dropped_poolwide = req_effort == "xhigh" and any(
+                    getattr(c, "native_format", "openai") == "openai"
+                    and not effort_contract(getattr(c, "config", None)).mapped
+                    and "xhigh" not in (effort_contract(getattr(c, "config", None)).levels or ())
+                    for c in admissible_enabled
+                )
+                if not xhigh_dropped_poolwide:
+                    kept: list[Any] = []
+                    first_refusal: ReasoningEffortRefused | None = None
+                    for cand in admissible_enabled:
+                        refusal = _undeclared_mapped_effort_level(req_effort, cand)
+                        if refusal is None:
+                            kept.append(cand)
+                        elif first_refusal is None:
+                            first_refusal = refusal
+                    if not kept:
+                        msg = (
+                            first_refusal.message
+                            if first_refusal is not None
+                            else f"Unsupported reasoning effort: {req_effort!r}"
+                        )
+                        return [], [], frozenset(), None, _unroutable(400, msg, "invalid_request")
+                    if len(kept) != len(admissible_enabled):
+                        kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept)
+                        admissible_enabled = kept
+                        admissible_eligible = [
+                            c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
+                        ]
+                        narrowed_scope = (
+                            kept_ids if narrowed_scope is None else (narrowed_scope & kept_ids)
+                        )
+                        narrowed = True
+                        if not admissible_eligible:
+                            return (
+                                [],
+                                [],
+                                frozenset(),
+                                None,
+                                _unroutable(
+                                    503,
+                                    f"No provider is currently available for model '{asked_model_for_gate}'",
+                                    "no_provider_available",
+                                ),
+                            )
+
+        # (2) Pre-reservation OpenAI translation & parameter validity check.
+        openai_enabled = [
+            c for c in admissible_enabled if getattr(c, "native_format", "openai") == "openai"
+        ]
+        if openai_enabled:
+            validation_cache: dict[tuple[bool, Any], BaseException | None] = {}
+            kept_after_oai: list[Any] = []
+            first_oai_error: BaseException | None = None
+            for cand in admissible_enabled:
+                if getattr(cand, "native_format", "openai") != "openai":
+                    kept_after_oai.append(cand)
+                    continue
+                contract = effort_contract(getattr(cand, "config", None))
+                cache_key = (
+                    type(cand)._anthropic_to_openai,
+                    bool(getattr(cand, "_reads_images", lambda: False)()),
+                    contract.forwards,
+                    contract.levels,
+                    (
+                        json.dumps(contract.upstream, sort_keys=True, default=str)
+                        if contract.upstream is not None
+                        else None
+                    ),
+                )
+                if cache_key not in validation_cache:
+                    probe = _copy_of(locked_body)
+                    if probe is None:
+                        return (
+                            [],
+                            [],
+                            frozenset(),
+                            None,
+                            _messages_error(400, _NESTED_TOO_DEEPLY),
+                        )
+                    try:
+                        _prepare_openai_body_for_adapter(
+                            probe,
+                            cand,
+                            request_id=request_id,
+                            resolved=resolved,
+                            intent=intent,
+                            routes=openai_enabled,
+                        )
+                        cand._anthropic_to_openai(probe)
+                        validation_cache[cache_key] = None
+                    except (UntranslatableRequest, ReasoningEffortRefused, ValueError) as exc:
+                        validation_cache[cache_key] = exc
+                err = validation_cache[cache_key]
+                if err is None:
+                    kept_after_oai.append(cand)
+                elif first_oai_error is None:
+                    first_oai_error = err
+            if not kept_after_oai:
+                msg = (
+                    first_oai_error.message
+                    if isinstance(first_oai_error, aiohttp.ClientResponseError)
+                    else str(first_oai_error or "Invalid request")
+                )
+                return [], [], frozenset(), None, _unroutable(400, msg, "invalid_request")
+            if len(kept_after_oai) != len(admissible_enabled):
+                kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept_after_oai)
+                admissible_enabled = kept_after_oai
+                admissible_eligible = [
+                    c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
+                ]
+                narrowed_scope = kept_ids if narrowed_scope is None else (narrowed_scope & kept_ids)
+                narrowed = True
+                if not admissible_eligible:
+                    return (
+                        [],
+                        [],
+                        frozenset(),
+                        None,
+                        _unroutable(
+                            503,
+                            f"No provider is currently available for model '{asked_model_for_gate}'",
+                            "no_provider_available",
+                        ),
+                    )
+
+        # (3) Billing legality before RouteWise reservation: unbilled_work_refusal,
+        #     require_source_pricing on every admissible route, and unconditional
+        #     require_reference_pricing on the RouteWise router.
+        if any(getattr(c, "native_format", None) == "anthropic" for c in admissible_enabled) and (
+            unbillable := unbilled_work_refusal(locked_body, forwarded_headers)
+        ):
+            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            return [], [], frozenset(), None, _unroutable(400, unbillable, "invalid_request")
+
+        admissible_ep_ids = frozenset(endpoint_id_for_adapter(c) for c in admissible_enabled)
+        scope_for_pricing = narrowed_scope if narrowed_scope is not None else admissible_ep_ids
+        try:
+            for cand in admissible_eligible or admissible_enabled:
+                require_source_pricing(cand.config)
+            if rw_router is not None and scope_for_pricing:
+                rw_router.require_reference_pricing(canonical, scope_for_pricing)
+        except HTTPException as exc:
+            return (
+                [],
+                [],
+                frozenset(),
+                None,
+                _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code)),
+            )
+        except ValueError as exc:
+            return [], [], frozenset(), None, _messages_error(400, str(exc))
+
+        final_scope = narrowed_scope if narrowed else base_scope
+
+        # (4) Invariant B: pure-OpenAI pools keep full RouteWise LP selection;
+        #     mixed-protocol pools (any enabled non-OpenAI route) preserve
+        #     route-declaration + key-tier preference order by default unless
+        #     MESSAGES_MIXED_POOL_SELECTION == "routewise".
+        ordered_ep_ids: tuple[str, ...] | None = None
+        if pool_has_native and _mixed_pool_selection_mode() != _MIXED_POOL_ROUTEWISE:
+            ordered_cands = _ordered_candidates_for_role(admissible_enabled, user_role)
+            ordered_ep_ids = tuple(endpoint_id_for_adapter(c) for c in ordered_cands)
+
+        return admissible_enabled, admissible_eligible, final_scope, ordered_ep_ids, None
+
     if nimbus is not None:
         locked_body = _snapshot_locked_body()
         if locked_body is None:
@@ -4332,34 +4638,58 @@ async def _execute_messages_bound(
             cloud_pool = nimbus.cloud_backend
             if cloud_pool is not None and cloud_endpoints:
                 enabled_ep_ids = {endpoint_id_for_adapter(a) for a in enabled_adapters}
-                cloud_candidates = [
+                cloud_enabled = [
                     entry[0]
                     for entry in _route.adapters
                     if endpoint_id_for_adapter(entry[0]) in cloud_endpoints
                     and endpoint_id_for_adapter(entry[0]) in enabled_ep_ids
+                    and adapter_supports_modalities(entry[0], modalities)
                 ]
-                if cloud_candidates:
-                    try:
-                        for cand in cloud_candidates:
-                            require_source_pricing(cand.config)
-                        if (
-                            reasoning_scope is not None
-                            and nimbus.cloud_routewise_router is not None
-                        ):
-                            nimbus.cloud_routewise_router.require_reference_pricing(
-                                canonical, cloud_endpoints
-                            )
-                    except HTTPException as exc:
-                        return _messages_error(
-                            exc.status_code, safe_detail_text(exc.detail, exc.status_code)
-                        )
+                cloud_eligible = [
+                    entry[0]
+                    for entry in effective_router_exec.eligible_adapters(
+                        canonical, endpoint_scope=cloud_endpoints
+                    )
+                    if adapter_supports_modalities(entry[0], modalities)
+                ]
+                # Mixed-pool classification looks at the model's enabled cloud
+                # pool (not just post-gate survivors) so Tier-3 narrowing never
+                # alters the mode for a mixed pool.
+                all_cloud_scope = cloud_pool.dispatch_scope(canonical)
+                cloud_pool_has_native = any(
+                    getattr(a, "native_format", "openai") != "openai"
+                    for a in enabled_adapters
+                    if endpoint_id_for_adapter(a) in all_cloud_scope
+                )
+                if cloud_enabled:
+                    (
+                        admissible_cloud,
+                        eligible_cloud,
+                        final_cloud_scope,
+                        ordered_cloud_eps,
+                        pre_err,
+                    ) = _validate_and_narrow_for_routewise(
+                        pool_enabled=cloud_enabled,
+                        pool_eligible=cloud_eligible,
+                        base_scope=cloud_endpoints,
+                        rw_router=nimbus.cloud_routewise_router,
+                        pool_has_native=cloud_pool_has_native,
+                        user_role=user_role,
+                    )
+                    if pre_err is not None:
+                        return pre_err
+                    rep_cloud = _ordered_candidates_for_role(
+                        eligible_cloud or admissible_cloud, user_role
+                    )[0]
+                    adapter = rep_cloud
                     observation_router = nimbus.cloud_routewise_router
                     dispatcher = _RoutedMessagesDispatcher(
                         router=cloud_pool,
                         canonical=canonical,
-                        representative_adapter=chosen,
+                        representative_adapter=rep_cloud,
                         modalities=modalities,
-                        endpoint_scope=cloud_endpoints,
+                        endpoint_scope=final_cloud_scope,
+                        ordered_endpoint_ids=ordered_cloud_eps,
                         session_id=(
                             declared_session.session_id if declared_session is not None else None
                         ),
@@ -4370,7 +4700,7 @@ async def _execute_messages_bound(
                         resolved=resolved,
                         intent=intent,
                         openai_routes=[
-                            cand for cand in cloud_candidates if cand.native_format == "openai"
+                            cand for cand in admissible_cloud if cand.native_format == "openai"
                         ],
                     )
     elif (
@@ -4414,7 +4744,8 @@ async def _execute_messages_bound(
             route_candidates = [
                 cand
                 for cand in enabled_adapters
-                if gated_scope is None or endpoint_id_for_adapter(cand) in gated_scope
+                if (gated_scope is None or endpoint_id_for_adapter(cand) in gated_scope)
+                and adapter_supports_modalities(cand, modalities)
             ]
             if route_candidates:
                 eligible_for_rw = [
@@ -4424,16 +4755,29 @@ async def _execute_messages_bound(
                     )
                     if adapter_supports_modalities(entry[0], modalities)
                 ]
-                try:
-                    for cand in eligible_for_rw or route_candidates:
-                        require_source_pricing(cand.config)
-                    if reasoning_scope is not None:
-                        top_rw.require_reference_pricing(canonical, gated_scope or reasoning_scope)
-                except HTTPException as exc:
-                    return _messages_error(
-                        exc.status_code, safe_detail_text(exc.detail, exc.status_code)
-                    )
-                rep_adapter = (eligible_for_rw or route_candidates)[0]
+                pool_has_native = any(
+                    getattr(a, "native_format", "openai") != "openai" for a in enabled_adapters
+                )
+                user_role = (user_ctx or {}).get("role", "free")
+                (
+                    admissible_rw,
+                    eligible_rw,
+                    final_rw_scope,
+                    ordered_rw_eps,
+                    pre_err,
+                ) = _validate_and_narrow_for_routewise(
+                    pool_enabled=route_candidates,
+                    pool_eligible=eligible_for_rw,
+                    base_scope=gated_scope,
+                    rw_router=top_rw,
+                    pool_has_native=pool_has_native,
+                    user_role=user_role,
+                )
+                if pre_err is not None:
+                    return pre_err
+                rep_adapter = _ordered_candidates_for_role(eligible_rw or admissible_rw, user_role)[
+                    0
+                ]
                 adapter = rep_adapter
                 observation_router = top_rw
                 dispatcher = _RoutedMessagesDispatcher(
@@ -4441,7 +4785,8 @@ async def _execute_messages_bound(
                     canonical=canonical,
                     representative_adapter=rep_adapter,
                     modalities=modalities,
-                    endpoint_scope=gated_scope,
+                    endpoint_scope=final_rw_scope,
+                    ordered_endpoint_ids=ordered_rw_eps,
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
                     ),
@@ -4453,7 +4798,7 @@ async def _execute_messages_bound(
                     intent=intent,
                     openai_routes=[
                         cand
-                        for cand in (eligible_for_rw or route_candidates)
+                        for cand in (eligible_rw or admissible_rw)
                         if cand.native_format == "openai"
                     ],
                 )

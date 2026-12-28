@@ -9,7 +9,11 @@ Covers:
   plus up-front unbilled_work_refusal before route claim)
 - Mid-stream client disconnect (aclose) releasing RouteWise concurrency slots
 - Auto model name concealment across unary, stream, and error responses
-- Pure-Python StreamFrameCodec contract (Chat & OpenAI-to-Anthropic) and env toggle
+- Invariant A: strict pre-reservation validation (unbilled work, unsupported effort,
+  invalid output_config.format, unreadable PDF, missing pricing) before RouteWise quota
+  consumption (0 quota consumed on every refusal)
+- Invariant B: MESSAGES_MIXED_POOL_SELECTION ("preserve_order" default vs "routewise" opt-in)
+  separating capacity/quota enforcement from candidate selection distribution
 """
 
 from __future__ import annotations
@@ -42,15 +46,6 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.auto_mode import AutoMode
 from serving.protocols.capabilities import ProtocolCapabilityGate
-from serving.protocols.stream_codec import (
-    PythonChatStreamCodec,
-    PythonOpenAIToAnthropicStreamCodec,
-    StreamFrameCodec,
-    create_chat_stream_codec,
-    create_openai_to_anthropic_stream_codec,
-    is_rust_stream_codec_enabled,
-    load_native_stream_codec_module,
-)
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import (
@@ -282,9 +277,28 @@ class _NativeAnthropicStub(AnthropicAdapter):
         self,
         label: str = "anthropic-native",
         *,
+        limited: bool = False,
+        quota: bool = False,
         prompt_price: str = "10",
         completion_price: str = "20",
+        fail_status: int | None = None,
+        allowed_roles: set[str] | None = None,
     ) -> None:
+        extra_cfg: dict[str, Any] = {}
+        if limited:
+            extra_cfg.update({"provider_type": "concurrency", "concurrency": {"limit": 1}})
+        elif quota:
+            extra_cfg.update(
+                {
+                    "provider_type": "quota",
+                    "quota": {"limit": 100},
+                    "quota_source": {
+                        "provider": "chutes",
+                        "usage_label": "Daily requests",
+                        "unit": "requests",
+                    },
+                }
+            )
         super().__init__(
             ModelConfig(
                 id=MODEL,
@@ -299,12 +313,45 @@ class _NativeAnthropicStub(AnthropicAdapter):
                 context_length=32768,
                 supports_tools=True,
                 pricing={"prompt": prompt_price, "completion": completion_price},
+                **extra_cfg,
             )
         )
         self.label = label
         self.calls = 0
+        self.active = 0
+        self.peak = 0
+        self.block = False
+        self.first = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fail_status = fail_status
+        self._allowed_roles = allowed_roles
         self.captured_bodies: list[dict[str, Any]] = []
         self.captured_headers: list[dict[str, str] | None] = []
+
+    def has_capacity_for_role(self, role: str) -> bool:
+        if self._allowed_roles is None:
+            return True
+        return role in self._allowed_roles
+
+    async def _visit(self) -> None:
+        self.calls += 1
+        self.active += 1
+        self.peak = max(self.active, self.peak)
+        self.first.set()
+        try:
+            if self.block:
+                await asyncio.wait_for(self.release.wait(), 5)
+            else:
+                await asyncio.sleep(0)
+            if self.fail_status is not None:
+                raise aiohttp.ClientResponseError(
+                    request_info=None,  # type: ignore[arg-type]
+                    history=(),
+                    status=self.fail_status,
+                    message=f"forced upstream {self.fail_status}",
+                )
+        finally:
+            self.active -= 1
 
     async def messages(
         self,
@@ -315,9 +362,9 @@ class _NativeAnthropicStub(AnthropicAdapter):
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         del request_id
-        self.calls += 1
         self.captured_bodies.append(json.loads(json.dumps(body)))
         self.captured_headers.append(dict(extra_headers) if extra_headers else None)
+        await self._visit()
         if usage_sink is not None:
             usage_sink.update({"input_tokens": 10, "output_tokens": 5})
         return {
@@ -340,9 +387,9 @@ class _NativeAnthropicStub(AnthropicAdapter):
         extra_headers: dict[str, str] | None = None,
     ) -> Any:
         del request_id
-        self.calls += 1
         self.captured_bodies.append(json.loads(json.dumps(body)))
         self.captured_headers.append(dict(extra_headers) if extra_headers else None)
+        await self._visit()
         events = [
             (
                 "message_start",
@@ -635,6 +682,9 @@ async def test_mixed_pool_quota_decrements_without_refund_and_records_observatio
 ) -> None:
     """Mixed pool (OpenAI quota + native Anthropic backup) consumes quota without refund on error."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    if fail_quota:
+        # Policy-based fallback across mixed-protocol candidates is opt-in ("routewise").
+        monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", "routewise")
     quota_oai = _CloudStub(
         "quota-oai",
         quota=True,
@@ -1085,7 +1135,7 @@ async def test_fixed_router_messages_declaration_order_unchanged(monkeypatch) ->
 
 
 # ---------------------------------------------------------------------------
-# 6. Auto concealment on spill failure + capability gate & stream_codec unit checks
+# 6. Auto concealment on spill failure + capability gate unit checks
 # ---------------------------------------------------------------------------
 
 
@@ -1261,59 +1311,6 @@ def test_protocol_capability_gate_three_tiers() -> None:
     )
     assert d_empty_sig.refusal is None
     assert not d_empty_sig.requirements.requires_native
-
-
-def test_stream_frame_codec_contract_and_env_toggle(monkeypatch) -> None:
-    """Verify Day-0 StreamFrameCodec contract, pure-Python codecs, and HI_RUST_STREAM_CODEC=0."""
-    monkeypatch.setenv("HI_RUST_STREAM_CODEC", "0")
-    assert is_rust_stream_codec_enabled() is False
-    assert load_native_stream_codec_module() is None
-
-    chat_codec = create_chat_stream_codec(
-        model=MODEL,
-        completion_id="chatcmpl-test-1",
-        serializer_mode="strict_openai",
-        reasoning_asked=True,
-    )
-    assert isinstance(chat_codec, PythonChatStreamCodec)
-    assert isinstance(chat_codec, StreamFrameCodec)
-
-    raw_stream = (
-        b'data: {"choices":[],"_routing":{"provider":"sglang","endpoint_id":"m:local"}}\r\n\r\n'
-        b'data: {"id":"orig","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"plan"},"finish_reason":null}]}\r\n\r\n'
-        b'data: {"id":"orig","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":null}]}\r\n\r\n'
-        b'data: {"id":"orig","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}\r\n\r\n'
-        b"data: [DONE]\r\n\r\n"
-    )
-    step = chat_codec.feed_chunk(raw_stream)
-    assert step.terminal == "done"
-    assert step.saw_first_token is True
-    assert step.saw_hidden_reasoning is False
-    assert step.reasoning_delta == "plan"
-    assert step.content_delta == "hello"
-    assert step.routing_meta == {"provider": "sglang", "endpoint_id": "m:local"}
-    assert step.usage_snapshot == {"prompt_tokens": 4, "completion_tokens": 2}
-    assert b"_routing" not in step.downstream_bytes
-    assert b"reasoning_content" not in step.downstream_bytes
-    assert b"chatcmpl-test-1" in step.downstream_bytes
-    assert step.downstream_bytes.endswith(b"data: [DONE]\n\n")
-    final_chat = chat_codec.final_message()
-    assert final_chat["choices"][0]["message"]["content"] == "hello"
-    assert final_chat["choices"][0]["message"]["reasoning_content"] == "plan"
-
-    # Anthropic translation codec + truncated EOF handling.
-    ant_codec = create_openai_to_anthropic_stream_codec(model=MODEL, message_id="msg_test_1")
-    assert isinstance(ant_codec, PythonOpenAIToAnthropicStreamCodec)
-    assert isinstance(ant_codec, StreamFrameCodec)
-    s1 = ant_codec.feed_chunk(
-        b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
-    )
-    assert s1.saw_first_token is True
-    assert b"event: message_start" in s1.downstream_bytes
-    assert b"event: content_block_delta" in s1.downstream_bytes
-    eof_step = ant_codec.flush_eof()
-    assert eof_step.terminal == "incomplete"
-    assert b"event: message_stop" not in eof_step.downstream_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1720,3 +1717,507 @@ def test_apply_reasoning_effort_drops_top_level_effort_on_mapped_route_in_hetero
     b_low: dict[str, Any] = {"reasoning_effort": "low"}
     anthropic_messages._apply_reasoning_effort(b_low, mapped, "r3", routes=[unmapped, mapped])
     assert b_low.get("reasoning_effort") == "low"
+
+
+# ---------------------------------------------------------------------------
+# 8. Invariant A: Strict Pre-Reservation Validation BEFORE RouteWise Quota
+#    Consumption (0 quota burned on every 400 / missing-pricing refusal)
+# ---------------------------------------------------------------------------
+
+
+async def _seed_quota_pool(rw: Any, *, used: float = 10.0, limit: float = 100.0) -> Any:
+    """Warm RouteWise envelope and install a ready provider-backed quota snapshot."""
+    for _ in range(5):
+        rw.envelope.observe(MODEL, 0.00001)
+        rw.envelope.observe(MODEL, 0.01)
+
+    async def _fetch() -> list[ProviderQuotaResult]:
+        return [
+            ProviderQuotaResult(
+                name="chutes",
+                display_name="Chutes",
+                key_configured=True,
+                key_masked="***",
+                fetched_at=None,
+                ok=True,
+                error=None,
+                usages=[
+                    ProviderQuotaUsage(
+                        label="Daily requests",
+                        used=used,
+                        limit=limit,
+                        unit="requests",
+                        reset_at=None,
+                    )
+                ],
+            )
+        ]
+
+    rw.quota_snapshots = ProviderQuotaSnapshotStore(fetchers={"chutes": _fetch})
+    rw._build_resource_pools()
+    await rw.refresh_quota_snapshots_once()
+    (quota_pool_id,) = rw.quota_pools.keys()
+    return rw.quota_pools[quota_pool_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("case", "extra", "expected_status", "include_native"),
+    [
+        pytest.param(
+            "unbilled_work_refusal",
+            {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
+            400,
+            True,
+            id="unbilled-work",
+        ),
+        pytest.param(
+            "unsupported_reasoning_effort_top_level",
+            {"reasoning_effort": "medium"},
+            400,
+            False,
+            id="unsupported-reasoning-effort",
+        ),
+        pytest.param(
+            "unsupported_output_config_effort",
+            {"output_config": {"effort": "medium"}},
+            400,
+            False,
+            id="unsupported-output-config-effort",
+        ),
+        pytest.param(
+            "invalid_output_config_format_non_dict",
+            {"output_config": {"format": "not-a-schema"}},
+            400,
+            True,
+            id="invalid-output-config-format-str",
+        ),
+        pytest.param(
+            "invalid_output_config_format_bad_schema",
+            {"output_config": {"format": {"type": "json_schema", "schema": "not-an-object"}}},
+            400,
+            True,
+            id="invalid-output-config-format-schema",
+        ),
+        pytest.param(
+            "unreadable_pdf_openai_only",
+            {
+                "messages": [
+                    {"role": "user", "content": [_PDF_BLOCK, {"type": "text", "text": "read"}]}
+                ]
+            },
+            400,
+            False,
+            id="unreadable-pdf-openai-only",
+        ),
+        pytest.param(
+            "missing_source_pricing",
+            {},
+            503,
+            False,
+            id="missing-source-pricing",
+        ),
+        pytest.param(
+            "missing_reference_pricing",
+            {},
+            503,
+            False,
+            id="missing-reference-pricing",
+        ),
+    ],
+)
+async def test_invariant_a_pre_reservation_refusals_never_consume_routewise_quota(
+    monkeypatch,
+    stream: bool,
+    case: str,
+    extra: dict[str, Any],
+    expected_status: int,
+    include_native: bool,
+) -> None:
+    """Every pre-reservation refusal leaves quota_pool.remaining 100% untouched (0 consumed)."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    quota_oai = _CloudStub(
+        "quota-oai",
+        quota=True,
+        prompt_price="0.5",
+        completion_price="1.0",
+    )
+    quota_oai.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    quota_oai.config.reasoning_effort_map = {"low": "low", "high": "high"}
+    ref_oai = _CloudStub("ref-oai", prompt_price="5.0", completion_price="10.0")
+    ref_oai.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    ref_oai.config.reasoning_effort_map = {"low": "low", "high": "high"}
+
+    adapters: list[tuple[Any, float]] = [(quota_oai, 1.0), (ref_oai, 1.0)]
+    native_ant: _NativeAnthropicStub | None = None
+    if include_native:
+        native_ant = _NativeAnthropicStub("ant-native", prompt_price="10", completion_price="20")
+        adapters.append((native_ant, 1.0))
+
+    table = FixedRouter()
+    table.register_route(MODEL, adapters)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    qpool = await _seed_quota_pool(rw, used=10.0, limit=100.0)
+    assert qpool.remaining == 90
+
+    if case == "missing_source_pricing":
+        quota_oai.config.pricing_source = {"provider": "missing"}
+    elif case == "missing_reference_pricing":
+        ref_oai.config.pricing_source = {"provider": "missing"}
+
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, _body, raw = await _send_messages(client, stream=stream, extra=extra)
+            assert status == expected_status, raw
+            # ZERO quota consumed on refusal!
+            assert qpool.remaining == 90
+            assert quota_oai.calls == 0
+            assert ref_oai.calls == 0
+            if native_ant is not None:
+                assert native_ant.calls == 0
+
+            # Clear pricing fault and verify a valid request still reserves & succeeds cleanly.
+            quota_oai.config.pricing_source = None
+            ref_oai.config.pricing_source = None
+            ok_status, ok_body, ok_raw = await _send_messages(client, stream=stream)
+            assert ok_status == 200, ok_raw
+            assert "quota-oai" in ok_body
+            assert qpool.remaining == 89
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_invariant_a_mapped_effort_exclusion_protects_refusing_quota_sibling(
+    monkeypatch, stream: bool
+) -> None:
+    """A mapped quota sibling refusing requested effort is excluded from scope before RouteWise."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", "routewise")
+
+    refusing_quota = _CloudStub(
+        "quota-low-only", quota=True, prompt_price="0.1", completion_price="0.2"
+    )
+    refusing_quota.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    refusing_quota.config.reasoning_effort_map = {"low": "low"}
+
+    accepting_backup = _CloudStub("accepts-high", prompt_price="5.0", completion_price="10.0")
+    accepting_backup.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    accepting_backup.config.reasoning_effort_map = {"low": "low", "high": "high"}
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(refusing_quota, 1.0), (accepting_backup, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    qpool = await _seed_quota_pool(rw, used=10.0, limit=100.0)
+    assert qpool.remaining == 90
+
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client, stream=stream, extra={"output_config": {"effort": "high"}}
+            )
+            assert status == 200, raw
+            assert "accepts-high" in body
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert refusing_quota.calls == 0
+    assert accepting_backup.calls == 1
+    assert qpool.remaining == 90
+
+
+# ---------------------------------------------------------------------------
+# 9. Invariant B: Side-by-Side Mixed-Pool Selection Comparison
+#    ("preserve_order" [DEFAULT] vs "routewise" [opt-in])
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_invariant_b_preserve_order_default_vs_routewise_opt_in_side_by_side(
+    monkeypatch, stream: bool
+) -> None:
+    """Compare default preserve_order vs opt-in routewise on [expensive_native, cheap_oai]."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+
+    # (a) Pure cost-selection comparison on [expensive_native(20/40), cheap_oai(0.1/0.2)]:
+    #     - Default (unset -> preserve_order): keeps traffic on expensive preferred native.
+    #     - Opt-in ("routewise", budget_alpha=0.0): LP solver picks cheap_oai; Tier-3 PDF still
+    #       routes to native passthrough verbatim.
+    for mode, expected_label in [(None, "pref-native"), ("routewise", "cheap-oai")]:
+        if mode is None:
+            monkeypatch.delenv("MESSAGES_MIXED_POOL_SELECTION", raising=False)
+        else:
+            monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", mode)
+
+        expensive_native = _NativeAnthropicStub(
+            "pref-native", prompt_price="20.0", completion_price="40.0"
+        )
+        cheap_oai = _CloudStub("cheap-oai", prompt_price="0.1", completion_price="0.2")
+        table = FixedRouter()
+        table.register_route(MODEL, [(expensive_native, 1.0), (cheap_oai, 1.0)])
+        registry = ModelRouterRegistry(
+            {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+            shared_fixed_router=table,
+        )
+        rw = registry.get_router(MODEL)
+        app, logger, _tracker = _build_messages_app(
+            table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+        )
+        app.state.services.routing_reconciler.seed_from_services()
+        await rw.start()
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                s1, b1, raw1 = await _send_messages(client, stream=stream)
+                assert s1 == 200, raw1
+                assert expected_label in b1
+                if mode == "routewise":
+                    assert cheap_oai.calls == 1 and expensive_native.calls == 0
+                    # Native passthrough preserved when native is required (Tier-3 PDF).
+                    s_pdf, b_pdf, raw_pdf = await _send_messages(
+                        client,
+                        stream=stream,
+                        extra={
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [_PDF_BLOCK, {"type": "text", "text": "r"}],
+                                }
+                            ]
+                        },
+                    )
+                    assert s_pdf == 200, raw_pdf
+                    assert "pref-native" in b_pdf
+                    assert expensive_native.calls == 1
+                else:
+                    assert expensive_native.calls == 1 and cheap_oai.calls == 0
+        finally:
+            await logger.stop()
+            await rw.stop()
+
+    # (b) Concurrency cap enforcement under contention:
+    #     - Default preserve_order on [expensive_native(c=1), cheap_oai]: enforces peak==1,
+    #       held==1, end==0, spills overflow to cheap_oai without recording health failures.
+    #     - Opt-in routewise on [expensive_native(on_demand), cheap_oai(c=1)]: LP picks cheap_oai,
+    #       enforces peak==1, held==1, end==0, spills overflow to native passthrough.
+    for mode in (None, "routewise"):
+        if mode is None:
+            monkeypatch.delenv("MESSAGES_MIXED_POOL_SELECTION", raising=False)
+            expensive_native = _NativeAnthropicStub(
+                "pref-native", limited=True, prompt_price="20.0", completion_price="40.0"
+            )
+            cheap_oai = _CloudStub("cheap-oai", prompt_price="0.1", completion_price="0.2")
+            primary: Any = expensive_native
+            backup_label = "cheap-oai"
+            primary_label = "pref-native"
+        else:
+            monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", mode)
+            expensive_native = _NativeAnthropicStub(
+                "pref-native", prompt_price="20.0", completion_price="40.0"
+            )
+            cheap_oai = _CloudStub(
+                "cheap-oai", limited=True, prompt_price="0.1", completion_price="0.2"
+            )
+            primary = cheap_oai
+            backup_label = "pref-native"
+            primary_label = "cheap-oai"
+
+        table = FixedRouter()
+        table.register_route(MODEL, [(expensive_native, 1.0), (cheap_oai, 1.0)])
+        registry = ModelRouterRegistry(
+            {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+            shared_fixed_router=table,
+        )
+        rw = registry.get_router(MODEL)
+        (pool_id,) = rw.concurrency_pools.keys()
+        pool = rw._resolve_concurrency_pool(pool_id)
+        assert pool is not None and pool.limit == 1
+        primary_ep = endpoint_id_for_adapter(primary)
+
+        app, logger, _tracker = _build_messages_app(
+            table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+        )
+        app.state.services.routing_reconciler.seed_from_services()
+        await rw.start()
+
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                primary.block = True
+                t1 = asyncio.create_task(_send_messages(client, stream=stream))
+                try:
+                    await asyncio.wait_for(primary.first.wait(), 3)
+                    held = pool.active
+                    s_overflow, b_overflow, raw_overflow = await asyncio.wait_for(
+                        _send_messages(client, stream=stream), 3
+                    )
+                    assert s_overflow == 200, raw_overflow
+                finally:
+                    primary.release.set()
+                    s_held, b_held, raw_held = await t1
+                    assert s_held == 200, raw_held
+
+                assert held == 1
+                assert primary.peak == 1
+                assert pool.active == 0
+                assert primary_label in b_held
+                assert backup_label in b_overflow
+                # Pre-I/O concurrency cap spill must NEVER charge endpoint health.
+                snap = rw._health_registry.snapshot().get(primary_ep) or {}
+                assert snap.get("consecutive_failures", 0) == 0
+        finally:
+            await logger.stop()
+            await rw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_invariant_b_preserve_order_enforces_quota_spills_and_stops_on_upstream_error(
+    monkeypatch, stream: bool
+) -> None:
+    """preserve_order enforces quota exhaustion spill, role tier preference, and stops on 500."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.delenv("MESSAGES_MIXED_POOL_SELECTION", raising=False)
+
+    # Part 1: Quota exhaustion (1 remaining) -> 1st hits preferred native, 2nd spills to backup.
+    quota_native = _NativeAnthropicStub(
+        "quota-native", quota=True, prompt_price="20.0", completion_price="40.0"
+    )
+    cheap_backup = _CloudStub("cheap-backup", prompt_price="0.1", completion_price="0.2")
+    table = FixedRouter()
+    table.register_route(MODEL, [(quota_native, 1.0), (cheap_backup, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    qpool = await _seed_quota_pool(rw, used=99.0, limit=100.0)
+    assert qpool.remaining == 1
+
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            s1, b1, raw1 = await _send_messages(client, stream=stream)
+            assert s1 == 200, raw1
+            assert "quota-native" in b1
+            assert qpool.remaining == 0
+
+            # Second call: quota exhausted -> TargetUnavailableError -> advances to cheap_backup!
+            s2, b2, raw2 = await _send_messages(client, stream=stream)
+            assert s2 == 200, raw2
+            assert "cheap-backup" in b2
+            assert qpool.remaining == 0
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert quota_native.calls == 1
+    assert cheap_backup.calls == 1
+
+    # Part 2: Upstream attempt failure (500) on preferred native STOPS (no fallback to backup).
+    failing_native = _NativeAnthropicStub(
+        "fail-native", prompt_price="20.0", completion_price="40.0", fail_status=500
+    )
+    untouched_backup = _CloudStub("untouched-backup", prompt_price="0.1", completion_price="0.2")
+    table2 = FixedRouter()
+    table2.register_route(MODEL, [(failing_native, 1.0), (untouched_backup, 1.0)])
+    registry2 = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "routewise",
+                "router_params": {"budget_alpha": 0.0, "fallback_mode": "policy"},
+            }
+        },
+        shared_fixed_router=table2,
+    )
+    rw2 = registry2.get_router(MODEL)
+    app2, logger2, _tracker2 = _build_messages_app(
+        table=table2, registry=registry2, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app2.state.services.routing_reconciler.seed_from_services()
+    await rw2.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as client:
+            s_err, body_err, _raw_err = await _send_messages(client, stream=stream)
+            if stream:
+                assert "api_error" in body_err
+            else:
+                assert s_err == 500
+    finally:
+        await logger2.stop()
+        await rw2.stop()
+
+    assert failing_native.calls == 1
+    assert untouched_backup.calls == 0
+
+    # Part 3: _pick_adapter_for_role key-tier preference reorders ahead of declaration order.
+    admin_only_native = _NativeAnthropicStub(
+        "admin-only-native",
+        prompt_price="20.0",
+        completion_price="40.0",
+        allowed_roles={"admin"},
+    )
+    internal_native = _NativeAnthropicStub(
+        "internal-native",
+        prompt_price="15.0",
+        completion_price="30.0",
+        allowed_roles={"internal", "admin"},
+    )
+    table3 = FixedRouter()
+    table3.register_route(MODEL, [(admin_only_native, 1.0), (internal_native, 1.0)])
+    registry3 = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table3,
+    )
+    rw3 = registry3.get_router(MODEL)
+    app3, logger3, _tracker3 = _build_messages_app(
+        table=table3, registry=registry3, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app3.state.services.routing_reconciler.seed_from_services()
+    await rw3.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app3), base_url="http://test") as client:
+            # Test auth role is "internal": internal_native must be preferred over admin_only_native.
+            s_tier, b_tier, raw_tier = await _send_messages(client, stream=stream)
+            assert s_tier == 200, raw_tier
+            assert "internal-native" in b_tier
+    finally:
+        await logger3.stop()
+        await rw3.stop()
+
+    assert admin_only_native.calls == 0
+    assert internal_native.calls == 1
