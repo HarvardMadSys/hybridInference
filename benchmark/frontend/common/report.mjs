@@ -25,7 +25,6 @@ const SCENARIOS = {
     typingPhases: ['weightTyping', 'dialogTyping'],
   },
 };
-
 const sizes = ['sharedBytes', 'initialBytes', 'asyncBytes'];
 
 function scenarioOf(manifest) {
@@ -54,8 +53,7 @@ function range(values) {
 
 export function metrics({ manifest, bundles, samples }) {
   const { runs } = manifest.config;
-  const scenario = scenarioOf(manifest);
-  const spec = SCENARIOS[scenario];
+  const spec = SCENARIOS[scenarioOf(manifest)];
   if (samples.length !== runs) throw new Error('Sample count does not match the manifest');
   const rows = {};
   if (runs) {
@@ -83,18 +81,20 @@ export function metrics({ manifest, bundles, samples }) {
     }
     for (const phase of spec.typingPhases) {
       const agg = aggregateTypingSamples(samples.map((s) => s.typing?.[phase]));
-      rows[`${phase} totalKeys`] = agg.totalKeys;
-      rows[`${phase} unreported <16ms`] = agg.unreportedLt16;
-      rows[`${phase} 16–24ms`] = agg.bucket16to24;
-      rows[`${phase} >=32ms`] = agg.ge32Count;
-      rows[`${phase} >=32ms (%)`] = agg.ge32Pct;
-      rows[`${phase} keydown max (ms)`] = agg.maxDurationMs;
-      rows[`${phase} keydown proc median (ms)`] = agg.medianProcessingMs;
-      rows[`${phase} input->rAF median (ms)`] = agg.rafMedianMs;
-      rows[`${phase} input->rAF max (ms)`] = agg.rafMaxMs;
-      rows[`${phase} LoAF count`] = agg.loafCount;
-      rows[`${phase} LoAF max (ms)`] = agg.maxLoafMs;
-      rows[`${phase} LoAF totalBlocking (ms)`] = agg.totalBlockingMs;
+      Object.assign(rows, {
+        [`${phase} totalKeys`]: agg.totalKeys,
+        [`${phase} unreported <16ms`]: agg.unreportedLt16,
+        [`${phase} 16–24ms`]: agg.bucket16to24,
+        [`${phase} >=32ms`]: agg.ge32Count,
+        [`${phase} >=32ms (%)`]: agg.ge32Pct,
+        [`${phase} keydown max (ms)`]: agg.maxDurationMs,
+        [`${phase} keydown proc median (reported >=16ms only, ms)`]: agg.medianProcessingMs,
+        [`${phase} input->rAF median (ms)`]: agg.rafMedianMs,
+        [`${phase} input->rAF max (ms)`]: agg.rafMaxMs,
+        [`${phase} LoAF count`]: agg.loafCount,
+        [`${phase} LoAF max (ms)`]: agg.maxLoafMs,
+        [`${phase} LoAF totalBlocking (ms)`]: agg.totalBlockingMs,
+      });
     }
     for (const phase of spec.requestGroups) {
       const batch = samples.map((s) => s.requests.filter((r) => r.phase === phase));
@@ -117,17 +117,13 @@ export function metrics({ manifest, bundles, samples }) {
 
 const show = (v) => (typeof v === 'number' ? +v.toFixed(2) : (v ?? '—'));
 
-function diffConfigKeys(left, right) {
-  const keys = new Set([...Object.keys(left ?? {}), ...Object.keys(right ?? {})]);
-  return [...keys].filter((key) => !isDeepStrictEqual(left?.[key], right?.[key])).sort();
-}
-
 export function summary(base, candidate) {
   const { manifest } = base;
   if (candidate && !isDeepStrictEqual(manifest.config, candidate.manifest.config)) {
-    const mismatch = diffConfigKeys(manifest.config, candidate.manifest.config);
+    const keys = new Set([...Object.keys(manifest.config), ...Object.keys(candidate.manifest.config)]);
+    const diff = [...keys].filter((k) => !isDeepStrictEqual(manifest.config[k], candidate.manifest.config[k])).sort();
     throw new Error(
-      `Different benchmark configurations (${mismatch.join(', ')}). Check the two manifest.json files.`,
+      `Different benchmark configurations (${diff.join(', ')}). Check the two manifest.json files.`,
     );
   }
   const scenario = scenarioOf(manifest);
@@ -144,34 +140,32 @@ export function summary(base, candidate) {
     fixture,
   } = manifest.config;
   const revision = (m) => m.commit.slice(0, 10) + (m.dirty ? ' (modified)' : '');
-  const runMeta = [];
-  if (runs) {
-    runMeta.push(
-      `Scenario ${scenario} · Chromium ${browser} · ${warmup} warm-ups · ${runs} measured runs`,
-    );
-    const envBits = [];
-    if (cpuThrottle !== undefined) envBits.push(`CPU ${cpuThrottle}x`);
-    if (netProfile !== undefined) envBits.push(`Network ${netProfile}`);
-    if (fixture?.models && fixture?.routes) {
-      envBits.push(
-        `Fixture ${fixture.models} models / ${fixture.routes} routes (target ${fixture.targetRoutes})`,
-      );
-    }
-    if (strictSingleModelRefresh) envBits.push('strict single-model refresh');
-    if (envBits.length) runMeta.push(envBits.join(' · '));
-  }
+  const envLine = [
+    cpuThrottle !== undefined && `CPU ${cpuThrottle}x`,
+    netProfile !== undefined && `Network ${netProfile}`,
+    fixture?.models && `Fixture ${fixture.models} models / ${fixture.routes} routes (target ${fixture.targetRoutes})`,
+    strictSingleModelRefresh && 'strict single-model refresh',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const report = [
     '# Frontend benchmark',
     '',
     revision(manifest) + (candidate ? ' → ' + revision(candidate.manifest) : ''),
     '',
     `Node ${node} · ${machine.cpu} · CPUs ${machine.affinity ?? 'default'}`,
-    ...runMeta,
+    ...(runs
+      ? [`Scenario ${scenario} · Chromium ${browser} · ${warmup} warm-ups · ${runs} measured runs`]
+      : []),
+    ...(runs && envLine ? [envLine] : []),
     '',
     'Network sizes are raw JSON bytes. Gzip sizes count each JS file once per page. Initial includes shared JS.',
+    ...(runs > 0 && runs < 20
+      ? [`With ${runs} measured run${runs === 1 ? '' : 's'} (< 20), nearest-rank p95 equals the sample max.`]
+      : []),
     ...(runs && scenario === 'admin-routing-stress'
       ? [
-          'Event Timing keydown buckets use durationThreshold=16ms (8ms rounding) normalized by total dispatched keys; single keydown duration is a diagnostic signal, not page-level INP. LoAF uses native entry.blockingDuration.',
+          'Event Timing keydown buckets use durationThreshold=16ms (8ms rounding) normalized by total dispatched keys; single keydown duration is a diagnostic signal, not page-level INP. keydown proc median covers reported >=16ms entries only (not all keystrokes). LoAF uses native entry.blockingDuration.',
         ]
       : []),
     '',
@@ -201,15 +195,12 @@ export function summary(base, candidate) {
   };
   if (runs) {
     if (spec.typingPhases.length) {
-      const isTypingMetric = (k) =>
+      const isTyping = (k) =>
         spec.typingPhases.some(
-          (phase) =>
-            k.startsWith(phase + ' ') &&
-            !k.endsWith(' requests') &&
-            !k.endsWith(' response bytes'),
+          (p) => k.startsWith(p + ' ') && !k.endsWith(' requests') && !k.endsWith(' response bytes'),
         );
-      table(`${spec.heading} — Typing & Frame Metrics`, isTypingMetric);
-      table(`${spec.heading} — Navigation, Dialog & Requests`, (k) => !k.startsWith('/') && !isTypingMetric(k));
+      table(`${spec.heading} — Typing & Frame Metrics`, isTyping);
+      table(`${spec.heading} — Navigation, Dialog & Requests`, (k) => !k.startsWith('/') && !isTyping(k));
     } else {
       table(spec.heading, (k) => !k.startsWith('/'));
     }
@@ -245,8 +236,7 @@ export async function readReport(dir) {
   const read = async (file) => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const manifest = await read('manifest.json');
   if (manifest.version !== 1) throw new Error('Unsupported frontend report version');
-  const scenario = scenarioOf(manifest);
   const bundles = await read('bundle-sizes.json');
-  const samples = manifest.config.runs ? await read(`scenarios/${scenario}.json`) : [];
+  const samples = manifest.config.runs ? await read(`scenarios/${scenarioOf(manifest)}.json`) : [];
   return { manifest, bundles, samples };
 }

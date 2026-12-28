@@ -52,17 +52,17 @@ test('unknown requests and invalid writes cannot masquerade as a successful tria
   );
 });
 
-test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparison) and async dialog endpoints', async (t) => {
+test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparison) and dialog endpoints', async (t) => {
   const gateway = await startMockGateway({
     fixture: 'admin-routing-stress',
-    previewDelayMs: 30,
-    openRouterDelayMs: 40,
+    providerKeysDelayMs: 30,
   });
   t.after(gateway.close);
 
   const routesResp = await fetch(gateway.url + routesPath);
   assert.equal(routesResp.status, 200);
-  const routesBody = await routesResp.json();
+  const routesText = await routesResp.text();
+  const routesBody = JSON.parse(routesText);
   assert.equal(routesBody.routes.length, 470);
   const byModel = new Map();
   for (const row of routesBody.routes) {
@@ -74,14 +74,23 @@ test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparis
     if (modelId !== routingStress.model) assert.equal(count, 10);
   }
   assert.equal(new Set(routesBody.routes.map((r) => r.endpoint_id)).size, 470);
+  // Fixture-specific provider key label/prefix must come only from /admin/provider-keys.
+  const editRoute = routesBody.routes.find((r) => r.endpoint_id === routingStress.editEndpoint);
+  assert.equal(editRoute.api_key_id, routingStress.editApiKeyId);
+  assert.equal(routesText.includes(routingStress.editApiKeyLabel), false);
+  assert.equal(routesText.includes(routingStress.editApiKeyPrefix), false);
 
+  const tKeys = performance.now();
   const keysResp = await fetch(gateway.url + '/admin/provider-keys?provider=openrouter');
   assert.equal(keysResp.status, 200);
+  assert.ok(performance.now() - tKeys >= 20);
   const keysBody = await keysResp.json();
   assert.equal(keysBody.provider, 'openrouter');
-  assert.ok(keysBody.keys.length >= 1);
+  assert.equal(keysBody.keys.length, 1);
+  assert.equal(keysBody.keys[0].id, routingStress.editApiKeyId);
+  assert.equal(keysBody.keys[0].label, routingStress.editApiKeyLabel);
+  assert.equal(keysBody.keys[0].key_prefix, routingStress.editApiKeyPrefix);
 
-  const t0 = performance.now();
   const presetResp = await fetch(gateway.url + '/admin/routing/reasoning-effort-preset', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -89,12 +98,9 @@ test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparis
       provider: 'openrouter',
       provider_model_id: 'bench/bench-02-test',
       base_url: 'https://openrouter.ai/api/v1',
-      openrouter_provider: null,
-      model_route_path: `${routingStress.model}/${routingStress.editEndpoint}`,
     }),
   });
   assert.equal(presetResp.status, 200);
-  assert.ok(performance.now() - t0 >= 20);
   const presetBody = await presetResp.json();
   assert.match(presetBody.label, /bench\/bench-02-test/);
   assert.deepEqual(presetBody.reasoning_effort_map, { high: 'high', low: 'low' });
@@ -106,32 +112,14 @@ test('stress fixture exposes 40 models, 470 routes (80 on target, 10 on comparis
   });
   assert.equal(badPreset.status, 400);
 
-  const t1 = performance.now();
   const orResp = await fetch(
     gateway.url + '/admin/routing/openrouter-providers?provider_model_id=bench%2Fbench-02-test',
   );
   assert.equal(orResp.status, 200);
-  assert.ok(performance.now() - t1 >= 30);
   const orBody = await orResp.json();
   assert.equal(orBody.provider_model_id, 'bench/bench-02-test');
   assert.ok(orBody.providers.length >= 2);
 
   const badOr = await fetch(gateway.url + '/admin/routing/openrouter-providers');
   assert.equal(badOr.status, 400);
-});
-
-test('gateway.reset cancels in-flight delayed requests without polluting the next trial', async (t) => {
-  const gateway = await startMockGateway({
-    fixture: 'admin-routing-stress',
-    openRouterDelayMs: 500,
-  });
-  t.after(gateway.close);
-
-  const inFlight = fetch(
-    gateway.url + '/admin/routing/openrouter-providers?provider_model_id=bench%2Fslow',
-  ).catch(() => null);
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  gateway.reset();
-  await inFlight;
-  assert.equal(gateway.requests.length, 0);
 });

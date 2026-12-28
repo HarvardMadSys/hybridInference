@@ -16,7 +16,6 @@ import { runAdminRoutingStress } from './scenarios/admin-routing-stress.mjs';
 import { runAdminRouting } from './scenarios/admin-routing.mjs';
 
 export const SCENARIOS = Object.freeze(['admin-routing', 'admin-routing-stress']);
-
 export const HARNESS_FILES = Object.freeze([
   'bundle-size.mjs',
   'common/build-and-serve.mjs',
@@ -56,29 +55,24 @@ export function parseRunOptions(argv = process.argv.slice(2)) {
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
-
   if (args.help) return { help: true };
-
-  const scenario = args.scenario;
-  if (!SCENARIOS.includes(scenario)) {
+  if (!SCENARIOS.includes(args.scenario)) {
     throw new Error(`--scenario must be one of: ${SCENARIOS.join(', ')}`);
   }
   const bundleOnly = Boolean(args['bundle-only']);
   const runs = bundleOnly ? 0 : parseCount(args.runs, 'runs', 1);
   const warmup = runs ? parseCount(args.warmup, 'warmup', 0) : 0;
-  const defaultThrottle = scenario === 'admin-routing-stress' ? 4 : 1;
+  const defaultThrottle = args.scenario === 'admin-routing-stress' ? 4 : 1;
   const cpuThrottle = bundleOnly ? 1 : parseCpuThrottle(args['cpu-throttle'], defaultThrottle);
   const netProfile = bundleOnly ? 'loopback' : parseNetProfile(args['net-profile']);
   const strictSingleModelRefresh = Boolean(args['strict-single-model-refresh']);
-
-  if (strictSingleModelRefresh && scenario !== 'admin-routing') {
+  if (strictSingleModelRefresh && args.scenario !== 'admin-routing') {
     throw new Error('--strict-single-model-refresh is only supported with --scenario admin-routing');
   }
-
   return {
     help: false,
     bundleOnly,
-    scenario,
+    scenario: args.scenario,
     cpus: args.cpus,
     cpuThrottle,
     netProfile,
@@ -94,45 +88,29 @@ export async function computeHarnessDigests(baseUrl = import.meta.url) {
   const harnessFiles = {};
   for (const name of HARNESS_FILES) {
     const bytes = await readFile(new URL(name, baseUrl));
-    const fileDigest = createHash('sha256').update(bytes).digest('hex');
-    harnessFiles[name] = fileDigest;
+    harnessFiles[name] = createHash('sha256').update(bytes).digest('hex');
     combined.update(name + '\0');
     combined.update(bytes);
   }
-  return {
-    harnessSha256: combined.digest('hex'),
-    harnessFiles,
-  };
+  return { harnessSha256: combined.digest('hex'), harnessFiles };
 }
 
 function logTrial(prefix, scenario, sample) {
-  if (scenario === 'admin-routing-stress') {
-    const w = sample.typing.weightTyping;
-    const d = sample.typing.dialogTyping;
-    console.log(prefix, {
-      ...sample.timings,
-      weightGe32: `${w.ge32Count}/${w.totalKeys}`,
-      weightRafMedMs: w.rafMedianMs !== null ? +w.rafMedianMs.toFixed(2) : null,
-      dialogGe32: `${d.ge32Count}/${d.totalKeys}`,
-      dialogRafMedMs: d.rafMedianMs !== null ? +d.rafMedianMs.toFixed(2) : null,
-      loaf: w.loafCount + d.loafCount,
-    });
-    return;
-  }
-  console.log(prefix, sample.timings);
+  if (scenario !== 'admin-routing-stress') return console.log(prefix, sample.timings);
+  const { weightTyping: w, dialogTyping: d } = sample.typing;
+  console.log(prefix, {
+    ...sample.timings,
+    weightGe32: `${w.ge32Count}/${w.totalKeys}`,
+    weightRafMedMs: w.rafMedianMs !== null ? +w.rafMedianMs.toFixed(2) : null,
+    dialogGe32: `${d.ge32Count}/${d.totalKeys}`,
+    dialogRafMedMs: d.rafMedianMs !== null ? +d.rafMedianMs.toFixed(2) : null,
+    loaf: w.loafCount + d.loafCount,
+  });
 }
 
 async function run(options, signal) {
-  const {
-    scenario,
-    runs,
-    warmup,
-    cpus,
-    cpuThrottle,
-    netProfile,
-    strictSingleModelRefresh,
-    output,
-  } = options;
+  const { scenario, runs, warmup, cpus, cpuThrottle, netProfile, strictSingleModelRefresh, output } =
+    options;
   const host = machine(cpus);
   const git = (...cmd) =>
     execFileSync('git', cmd, { cwd: import.meta.dirname, encoding: 'utf8' }).trim();
@@ -208,17 +186,12 @@ async function run(options, signal) {
   }
 }
 
-const USAGE = [
-  'node run.mjs [--scenario admin-routing|admin-routing-stress]',
-  '             [--output NEW_DIR] [--runs 20] [--warmup 2] [--cpus 0,2]',
-  '             [--cpu-throttle RATE] [--net-profile loopback|realistic]',
-  '             [--strict-single-model-refresh] [--bundle-only]',
-].join('\n');
-
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const options = parseRunOptions();
   if (options.help) {
-    console.log(USAGE);
+    console.log(
+      'node run.mjs [--scenario admin-routing|admin-routing-stress] [--output NEW_DIR] [--runs 20] [--warmup 2] [--cpus 0,2] [--cpu-throttle RATE] [--net-profile loopback|realistic] [--strict-single-model-refresh] [--bundle-only]',
+    );
   } else {
     const controller = new AbortController();
     for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => controller.abort());

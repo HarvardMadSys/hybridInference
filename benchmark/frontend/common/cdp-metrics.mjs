@@ -34,9 +34,7 @@ export async function attachCdpSession(page, { cpuThrottle = 1, netProfile = 'lo
   const rate = parseCpuThrottle(cpuThrottle, 1);
   const profile = parseNetProfile(netProfile);
   const cdp = await page.context().newCDPSession(page);
-  if (rate !== 1) {
-    await cdp.send('Emulation.setCPUThrottlingRate', { rate });
-  }
+  if (rate !== 1) await cdp.send('Emulation.setCPUThrottlingRate', { rate });
   if (profile !== 'loopback') {
     await cdp.send('Network.enable');
     await cdp.send('Network.emulateNetworkConditions', { ...NET_PROFILES[profile] });
@@ -45,21 +43,17 @@ export async function attachCdpSession(page, { cpuThrottle = 1, netProfile = 'lo
     cdp,
     cpuThrottle: rate,
     netProfile: profile,
-    async detach() {
-      await cdp.detach().catch(() => {});
-    },
+    detach: () => cdp.detach().catch(() => {}),
   };
 }
 
-// Runs inside the page before application scripts via page.addInitScript.
-// Captures keydown Event Timing (durationThreshold=16), input->rAF latency,
-// and native Long Animation Frames (LoAF) using entry.blockingDuration.
+// Runs inside the page via page.addInitScript. Captures keydown Event Timing
+// (durationThreshold=16), input->rAF latency, and native LoAF blockingDuration.
 export function browserMetricsInitScript() {
   if (window.__benchCdpMetrics) return;
   const keydownEntries = [];
   const inputRafSamples = [];
   const loafEntries = [];
-
   const supported =
     typeof PerformanceObserver !== 'undefined' && Array.isArray(PerformanceObserver.supportedEntryTypes)
       ? PerformanceObserver.supportedEntryTypes
@@ -67,44 +61,38 @@ export function browserMetricsInitScript() {
   const eventTimingSupported = supported.includes('event');
   const loafSupported = supported.includes('long-animation-frame');
 
-  let eventObserver = null;
-  let loafObserver = null;
-
-  function recordEventList(entries) {
-    for (const entry of entries) {
-      if (entry.name !== 'keydown') continue;
+  const pushEvents = (entries) => {
+    for (const e of entries) {
+      if (e.name !== 'keydown') continue;
       keydownEntries.push({
-        startTime: entry.startTime,
-        duration: entry.duration,
-        processingStart: entry.processingStart,
-        processingEnd: entry.processingEnd,
-        processingMs: Math.max(0, entry.processingEnd - entry.processingStart),
-        interactionId: entry.interactionId ?? 0,
+        startTime: e.startTime,
+        duration: e.duration,
+        processingMs: Math.max(0, e.processingEnd - e.processingStart),
       });
     }
-  }
-
-  function recordLoafList(entries) {
-    for (const entry of entries) {
+  };
+  const pushLoaf = (entries) => {
+    for (const e of entries) {
       loafEntries.push({
-        startTime: entry.startTime,
-        duration: entry.duration,
-        blockingDuration: entry.blockingDuration,
+        startTime: e.startTime,
+        duration: e.duration,
+        blockingDuration: e.blockingDuration,
       });
     }
-  }
+  };
 
+  let eventObserver = null;
   if (eventTimingSupported) {
-    eventObserver = new PerformanceObserver((list) => recordEventList(list.getEntries()));
+    eventObserver = new PerformanceObserver((list) => pushEvents(list.getEntries()));
     eventObserver.observe({ type: 'event', durationThreshold: 16, buffered: true });
   }
-
+  let loafObserver = null;
   if (loafSupported) {
-    loafObserver = new PerformanceObserver((list) => recordLoafList(list.getEntries()));
+    loafObserver = new PerformanceObserver((list) => pushLoaf(list.getEntries()));
     loafObserver.observe({ type: 'long-animation-frame', buffered: true });
   }
 
-  // Capture phase on window runs before React's root delegation so input->rAF
+  // Capture on window runs before React's root delegation so input->rAF
   // covers React state update, commit, and scheduling through the next rAF.
   window.addEventListener(
     'input',
@@ -112,23 +100,18 @@ export function browserMetricsInitScript() {
       const tag = event.target?.tagName;
       if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
       const startTime = performance.now();
-      requestAnimationFrame(() => {
-        inputRafSamples.push({
-          startTime,
-          rafMs: Math.max(0, performance.now() - startTime),
-        });
-      });
+      requestAnimationFrame(() =>
+        inputRafSamples.push({ startTime, rafMs: Math.max(0, performance.now() - startTime) }),
+      );
     },
     true,
   );
 
   window.__benchCdpMetrics = {
-    startWindow() {
-      return performance.now();
-    },
+    startWindow: () => performance.now(),
     collectWindow(startTime, endTime = performance.now()) {
-      if (eventObserver) recordEventList(eventObserver.takeRecords());
-      if (loafObserver) recordLoafList(loafObserver.takeRecords());
+      if (eventObserver) pushEvents(eventObserver.takeRecords());
+      if (loafObserver) pushLoaf(loafObserver.takeRecords());
       const inRange = (item) => item.startTime >= startTime && item.startTime <= endTime;
       return {
         eventTimingSupported,
@@ -141,23 +124,21 @@ export function browserMetricsInitScript() {
   };
 }
 
-function midpointMedian(values) {
-  const sorted = values.toSorted((a, b) => a - b);
-  const n = sorted.length;
-  if (!n) return null;
-  return (sorted[(n - 1) >> 1] + sorted[n >> 1]) / 2;
-}
+const median = (values) => {
+  if (!values.length) return null;
+  const s = values.toSorted((a, b) => a - b);
+  return (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2;
+};
 
-function assertNonNegativeFinite(value, label) {
+const nonNeg = (value, label) => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     throw new Error(`Invalid ${label}: ${value}`);
   }
   return value;
-}
+};
 
-// Normalize Event Timing keydown entries against the TOTAL dispatched key count
-// (never compute P95 over reported >=16ms entries alone, and never mislabel
-// single keydown duration as page-level INP).
+// Normalize Event Timing keydown buckets against totalKeys (never compute P95
+// over reported >=16ms entries alone or mislabel single keydown duration as INP).
 export function summarizeTypingMetrics({
   totalKeys,
   keydownEntries = [],
@@ -179,52 +160,40 @@ export function summarizeTypingMetrics({
   let bucket16to24 = 0;
   let ge32Count = 0;
   let maxDurationMs = null;
-  const processingValues = [];
-
-  for (const entry of keydownEntries) {
-    const duration = assertNonNegativeFinite(entry?.duration, 'keydown duration');
-    const processingMs =
-      entry?.processingMs !== undefined
-        ? assertNonNegativeFinite(entry.processingMs, 'keydown processingMs')
-        : assertNonNegativeFinite(
-            Math.max(0, entry?.processingEnd - entry?.processingStart),
-            'keydown processingMs',
-          );
+  const procValues = [];
+  for (const e of keydownEntries) {
+    const duration = nonNeg(e?.duration, 'keydown duration');
+    const proc =
+      e?.processingMs !== undefined
+        ? nonNeg(e.processingMs, 'keydown processingMs')
+        : nonNeg(Math.max(0, e?.processingEnd - e?.processingStart), 'keydown processingMs');
     if (duration >= 32) ge32Count += 1;
     else if (duration >= 16) bucket16to24 += 1;
     if (maxDurationMs === null || duration > maxDurationMs) maxDurationMs = duration;
-    processingValues.push(processingMs);
+    procValues.push(proc);
   }
 
-  const rafValues = inputRafSamples.map((sample) =>
-    assertNonNegativeFinite(typeof sample === 'number' ? sample : sample?.rafMs, 'input->rAF'),
+  const rafValues = inputRafSamples.map((s) =>
+    nonNeg(typeof s === 'number' ? s : s?.rafMs, 'input->rAF'),
   );
-
   let maxLoafMs = 0;
   let totalBlockingMs = 0;
-  for (const entry of loafEntries) {
-    const duration = assertNonNegativeFinite(entry?.duration, 'LoAF duration');
-    const blockingDuration = assertNonNegativeFinite(
-      entry?.blockingDuration,
-      'LoAF blockingDuration',
-    );
+  for (const e of loafEntries) {
+    const duration = nonNeg(e?.duration, 'LoAF duration');
     if (duration > maxLoafMs) maxLoafMs = duration;
-    totalBlockingMs += blockingDuration;
+    totalBlockingMs += nonNeg(e?.blockingDuration, 'LoAF blockingDuration');
   }
-
-  const reportedKeys = keydownEntries.length;
-  const unreportedLt16 = totalKeys - reportedKeys;
 
   return {
     totalKeys,
-    reportedKeys,
-    unreportedLt16,
+    reportedKeys: keydownEntries.length,
+    unreportedLt16: totalKeys - keydownEntries.length,
     bucket16to24,
     ge32Count,
     maxDurationMs,
-    medianProcessingMs: midpointMedian(processingValues),
+    medianProcessingMs: median(procValues),
     rafSamples: rafValues.length,
-    rafMedianMs: midpointMedian(rafValues),
+    rafMedianMs: median(rafValues),
     rafMaxMs: rafValues.length ? Math.max(...rafValues) : null,
     loafCount: loafEntries.length,
     maxLoafMs,
@@ -237,74 +206,63 @@ export function aggregateTypingSamples(samples) {
     throw new Error('aggregateTypingSamples requires at least one sample');
   }
   let totalKeys = 0;
-  let reportedKeys = 0;
   let unreportedLt16 = 0;
   let bucket16to24 = 0;
   let ge32Count = 0;
   let maxDurationMs = null;
-  const processingMedians = [];
-  const rafMedians = [];
   let rafMaxMs = null;
   let loafCount = 0;
   let maxLoafMs = 0;
   let totalBlockingMs = 0;
+  const procMedians = [];
+  const rafMedians = [];
 
-  for (const sample of samples) {
-    if (!sample || typeof sample !== 'object') throw new Error('Invalid typing sample');
-    if (!Number.isSafeInteger(sample.totalKeys) || sample.totalKeys < 1) {
-      throw new Error('Invalid typing sample totalKeys');
+  for (const s of samples) {
+    if (!s || !Number.isSafeInteger(s.totalKeys) || s.totalKeys < 1) {
+      throw new Error('Invalid typing sample');
     }
-    const sampleUnreported = assertNonNegativeFinite(sample.unreportedLt16, 'unreportedLt16');
-    const sample16to24 = assertNonNegativeFinite(sample.bucket16to24, 'bucket16to24');
-    const sampleGe32 = assertNonNegativeFinite(sample.ge32Count, 'ge32Count');
+    const u = nonNeg(s.unreportedLt16, 'unreportedLt16');
+    const b = nonNeg(s.bucket16to24, 'bucket16to24');
+    const g = nonNeg(s.ge32Count, 'ge32Count');
     if (
-      !Number.isSafeInteger(sampleUnreported) ||
-      !Number.isSafeInteger(sample16to24) ||
-      !Number.isSafeInteger(sampleGe32) ||
-      sampleUnreported + sample16to24 + sampleGe32 > sample.totalKeys
+      !Number.isSafeInteger(u) ||
+      !Number.isSafeInteger(b) ||
+      !Number.isSafeInteger(g) ||
+      u + b + g > s.totalKeys
     ) {
       throw new Error('Invalid typing bucket counts');
     }
-    totalKeys += sample.totalKeys;
-    reportedKeys += sample.totalKeys - sampleUnreported;
-    unreportedLt16 += sampleUnreported;
-    bucket16to24 += sample16to24;
-    ge32Count += sampleGe32;
-
-    if (sample.maxDurationMs !== null) {
-      const value = assertNonNegativeFinite(sample.maxDurationMs, 'maxDurationMs');
-      if (maxDurationMs === null || value > maxDurationMs) maxDurationMs = value;
+    totalKeys += s.totalKeys;
+    unreportedLt16 += u;
+    bucket16to24 += b;
+    ge32Count += g;
+    if (s.maxDurationMs !== null) {
+      const v = nonNeg(s.maxDurationMs, 'maxDurationMs');
+      if (maxDurationMs === null || v > maxDurationMs) maxDurationMs = v;
     }
-    if (sample.medianProcessingMs !== null) {
-      processingMedians.push(
-        assertNonNegativeFinite(sample.medianProcessingMs, 'medianProcessingMs'),
-      );
+    if (s.medianProcessingMs !== null) procMedians.push(nonNeg(s.medianProcessingMs, 'medianProcessingMs'));
+    if (s.rafMedianMs !== null) rafMedians.push(nonNeg(s.rafMedianMs, 'rafMedianMs'));
+    if (s.rafMaxMs !== null) {
+      const v = nonNeg(s.rafMaxMs, 'rafMaxMs');
+      if (rafMaxMs === null || v > rafMaxMs) rafMaxMs = v;
     }
-    if (sample.rafMedianMs !== null) {
-      rafMedians.push(assertNonNegativeFinite(sample.rafMedianMs, 'rafMedianMs'));
-    }
-    if (sample.rafMaxMs !== null) {
-      const value = assertNonNegativeFinite(sample.rafMaxMs, 'rafMaxMs');
-      if (rafMaxMs === null || value > rafMaxMs) rafMaxMs = value;
-    }
-    const sampleLoafCount = assertNonNegativeFinite(sample.loafCount, 'loafCount');
-    if (!Number.isSafeInteger(sampleLoafCount)) throw new Error('Invalid loafCount');
-    loafCount += sampleLoafCount;
-    const sampleMaxLoaf = assertNonNegativeFinite(sample.maxLoafMs, 'maxLoafMs');
-    if (sampleMaxLoaf > maxLoafMs) maxLoafMs = sampleMaxLoaf;
-    totalBlockingMs += assertNonNegativeFinite(sample.totalBlockingMs, 'totalBlockingMs');
+    const lc = nonNeg(s.loafCount, 'loafCount');
+    if (!Number.isSafeInteger(lc)) throw new Error('Invalid loafCount');
+    loafCount += lc;
+    maxLoafMs = Math.max(maxLoafMs, nonNeg(s.maxLoafMs, 'maxLoafMs'));
+    totalBlockingMs += nonNeg(s.totalBlockingMs, 'totalBlockingMs');
   }
 
   return {
     totalKeys,
-    reportedKeys,
+    reportedKeys: totalKeys - unreportedLt16,
     unreportedLt16,
     bucket16to24,
     ge32Count,
     ge32Pct: (ge32Count / totalKeys) * 100,
     maxDurationMs,
-    medianProcessingMs: midpointMedian(processingMedians),
-    rafMedianMs: midpointMedian(rafMedians),
+    medianProcessingMs: median(procMedians),
+    rafMedianMs: median(rafMedians),
     rafMaxMs,
     loafCount,
     maxLoafMs,

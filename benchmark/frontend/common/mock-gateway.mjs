@@ -32,10 +32,9 @@ const openRouterProvidersPath = '/admin/routing/openrouter-providers';
 const providerKeysPath = '/admin/provider-keys';
 const encode = (value) => Buffer.from(JSON.stringify(value));
 
-const defaultOpenRouterProviders = [
+const openRouterProviders = [
   { provider: 'deepinfra', label: 'DeepInfra' },
   { provider: 'together', label: 'Together' },
-  { provider: 'fireworks', label: 'Fireworks' },
 ];
 
 // Generate and serialize snapshot states outside the timed path. A trial only
@@ -110,21 +109,8 @@ function responses(fixture, saved) {
   };
 }
 
-async function waitDelay(ms, signal) {
-  if (!ms || ms <= 0) return true;
-  try {
-    await delay(ms, undefined, { signal });
-    return true;
-  } catch (error) {
-    if (error?.name === 'AbortError') return false;
-    throw error;
-  }
-}
-
 export async function startMockGateway({
   fixture = 'admin-routing',
-  previewDelayMs = 250,
-  openRouterDelayMs = 350,
   providerKeysDelayMs = 0,
 } = {}) {
   if (fixture !== 'admin-routing' && fixture !== 'admin-routing-stress') {
@@ -133,38 +119,30 @@ export async function startMockGateway({
   const isStress = fixture === 'admin-routing-stress';
   const initial = responses(fixture, false);
   const saved = isStress ? initial : responses(fixture, true);
-  const saveWeight = initial.saveWeight;
   let state = initial.data;
   const requests = [];
-  let generation = 0;
-  let abort = new AbortController();
 
   const server = createServer(async (req, res) => {
-    const reqGeneration = generation;
-    const signal = abort.signal;
     const { pathname: path, searchParams } = new URL(req.url, 'http://127.0.0.1');
     const record = { method: req.method, path, status: 0, bytes: 0 };
     if (path === '/admin/nimbus/instances') record.modelId = searchParams.get('model_id');
     const key = `${req.method} ${path}`;
-
     let status = 404;
     let data;
 
     if (req.method === 'GET' && path === providerKeysPath) {
-      const ok = await waitDelay(providerKeysDelayMs, signal);
-      if (!ok) {
-        if (!res.writableEnded) res.destroy();
-        return;
-      }
+      if (providerKeysDelayMs > 0) await delay(providerKeysDelayMs);
       const provider =
-        searchParams.get('provider') || (isStress ? routingStress.editProvider : routing.siblingProvider);
+        searchParams.get('provider') ||
+        (isStress ? routingStress.editProvider : routing.siblingProvider);
+      const isEditProvider = isStress && provider === routingStress.editProvider;
       const keys = isStress
         ? [
             {
-              id: `bench-key-${provider}`,
+              id: isEditProvider ? routingStress.editApiKeyId : `bench-key-${provider}`,
               provider,
-              key_prefix: 'sk-bench',
-              label: 'Benchmark key',
+              key_prefix: isEditProvider ? routingStress.editApiKeyPrefix : 'sk-bench',
+              label: isEditProvider ? routingStress.editApiKeyLabel : 'Benchmark key',
               source: 'database',
               status: 'active',
               created_at: '2026-01-01T00:00:00Z',
@@ -180,45 +158,27 @@ export async function startMockGateway({
       const valid =
         body &&
         typeof body.provider === 'string' &&
-        body.provider.trim().length > 0 &&
-        modelId.length > 0 &&
+        body.provider.trim() &&
+        modelId &&
         typeof body.base_url === 'string' &&
-        body.base_url.trim().length > 0;
-      if (!valid) {
-        status = 400;
-        data = encode({ detail: 'Invalid reasoning-effort-preset payload' });
-      } else {
-        const ok = await waitDelay(previewDelayMs, signal);
-        if (!ok) {
-          if (!res.writableEnded) res.destroy();
-          return;
-        }
-        status = 200;
-        data = encode({
-          label: `Bench preset (${modelId})`,
-          reasoning_effort_map: { high: 'high', low: 'low' },
-        });
-      }
+        body.base_url.trim();
+      status = valid ? 200 : 400;
+      data = encode(
+        valid
+          ? { label: `Bench preset (${modelId})`, reasoning_effort_map: { high: 'high', low: 'low' } }
+          : { detail: 'Invalid reasoning-effort-preset payload' },
+      );
     } else if (req.method === 'GET' && path === openRouterProvidersPath) {
       const modelId = searchParams.get('provider_model_id')?.trim() ?? '';
-      if (!modelId) {
-        status = 400;
-        data = encode({ detail: 'Missing provider_model_id' });
-      } else {
-        const ok = await waitDelay(openRouterDelayMs, signal);
-        if (!ok) {
-          if (!res.writableEnded) res.destroy();
-          return;
-        }
-        status = 200;
-        data = encode({
-          provider_model_id: modelId,
-          providers: defaultOpenRouterProviders,
-        });
-      }
+      status = modelId ? 200 : 400;
+      data = encode(
+        modelId
+          ? { provider_model_id: modelId, providers: openRouterProviders }
+          : { detail: 'Missing provider_model_id' },
+      );
     } else {
       status = state.has(key) ? 200 : 404;
-      if (saveWeight && key === saveWeight) {
+      if (initial.saveWeight && key === initial.saveWeight) {
         const body = await json(req).catch(() => null);
         if (body?.weight === 0) state = saved.data;
         else status = 400;
@@ -229,8 +189,7 @@ export async function startMockGateway({
 
     record.status = status;
     record.bytes = data.length;
-    if (reqGeneration === generation) requests.push(record);
-    if (res.writableEnded || res.destroyed) return;
+    requests.push(record);
     res.writeHead(status, {
       'content-type': 'application/json',
       'content-length': data.length,
@@ -246,14 +205,10 @@ export async function startMockGateway({
     fixture,
     requests,
     reset() {
-      abort.abort();
-      abort = new AbortController();
-      generation += 1;
       state = initial.data;
       requests.length = 0;
     },
     close() {
-      abort.abort();
       return new Promise((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
       );
