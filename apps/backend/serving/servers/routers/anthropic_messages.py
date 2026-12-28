@@ -4901,7 +4901,8 @@ async def _execute_messages_bound(
                         close_source = messages_stream if messages_stream is not None else upstream
                         if pending_next is not None:
                             pending_next.cancel()
-                            await await_cancelled_reader(pending_next, close_source)
+                            with contextlib.suppress(Exception):
+                                await await_cancelled_reader(pending_next, close_source)
                         if reader_task is not None:
                             reader_task.cancel()
                             await await_cancelled_reader(reader_task, close_source)

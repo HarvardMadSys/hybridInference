@@ -78,7 +78,6 @@ from serving.stream import (
     make_role_chunk,
     new_completion_id,
     pump_stream,
-    start_in_context,
 )
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db, is_caller_error_status
@@ -861,127 +860,174 @@ class StreamSession:
             keepalive_timer: ReusableTimeout | None = None
             upstream_exhausted = False
             saw_non_routing = False
-            try:
-                # --- Phase A: pre-commit pull with non-cancelling keepalive ---
-                while not (self._yielded_first_chunk and saw_non_routing):
-                    if pending_next is None:
-                        try:
-                            completed_sync, sync_or_task = start_in_context(
-                                next_upstream(), stream_context
-                            )
-                        except StopAsyncIteration:
-                            upstream_exhausted = True
-                            break
-                        if completed_sync:
-                            chunk = sync_or_task
-                        else:
-                            pending_next = sync_or_task
-                    if pending_next is not None:
-                        done, _ = await asyncio.wait({pending_next}, timeout=_KEEPALIVE_INTERVAL)
-                        if not done:
-                            if not self._yielded_first_chunk:
-                                role_frame = _commit()
-                                yield (
-                                    format_sse_frame_bytes(role_frame)
-                                    if self._wire_bytes_batching
-                                    else role_frame
-                                )
-                            else:
-                                if debug_enabled:
-                                    logger.debug(
-                                        f"Emitting SSE keepalive (no chunk in "
-                                        f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
-                                    )
-                                yield (
-                                    b": keepalive\n\n"
-                                    if self._wire_bytes_batching
-                                    else ": keepalive\n\n"
-                                )
-                            last_client_yield = time.monotonic()
-                            continue
+            phase_a_buf: list[Any] = []
 
-                        finished_task = pending_next
-                        pending_next = None
-                        if finished_task.cancelled():
-                            cur_task = asyncio.current_task()
-                            if cur_task is None or cur_task.cancelling() == 0:
-                                upstream_exhausted = True
-                                break
-                            raise asyncio.CancelledError
-                        try:
-                            chunk = finished_task.result()
-                        except StopAsyncIteration:
-                            upstream_exhausted = True
-                            break
+            def _is_routing_only(item: Any) -> bool:
+                return (
+                    isinstance(item, dict)
+                    and "_routing" in item
+                    and not item.get("choices")
+                    and item.get("usage") is None
+                )
 
+            def _drain_phase_a_routing_only() -> None:
+                while phase_a_buf and _is_routing_only(phase_a_buf[0]):
+                    r_chunk = phase_a_buf.pop(0)
                     self._chunk_count += 1
                     if not self._upstream_named:
                         stream_context.run(self._adopt_provider_from_ctx)
                     if debug_enabled and (self._chunk_count <= 10 or self._chunk_count % 10 == 0):
                         logger.debug(
-                            f"Chunk {self._chunk_count} received from adapter: {repr(chunk)[:200]}"
+                            f"Chunk {self._chunk_count} received from adapter: {repr(r_chunk)[:200]}"
                         )
+                    _prepare_dict_chunk(r_chunk)
 
-                    if isinstance(chunk, dict):
-                        out_item: Any = _prepare_dict_chunk(chunk)
-                        if out_item is None:
-                            if keepalive_state.active_readers > 0:
-                                saw_non_routing = True
-                            now = time.monotonic()
-                            if now - last_client_yield >= _KEEPALIVE_INTERVAL:
-                                if not self._yielded_first_chunk:
-                                    role_frame = _commit()
-                                    yield (
-                                        format_sse_frame_bytes(role_frame)
-                                        if self._wire_bytes_batching
-                                        else role_frame
-                                    )
-                                else:
-                                    if debug_enabled:
-                                        logger.debug(
-                                            f"Sending keepalive instead of "
-                                            f"reasoning chunk {self._chunk_count} "
-                                            f"for model={self._model}"
-                                        )
-                                    yield (
-                                        b": keepalive\n\n"
-                                        if self._wire_bytes_batching
-                                        else ": keepalive\n\n"
-                                    )
-                                last_client_yield = now
-                            continue
-                        is_dict_out = True
-                    else:
-                        if debug_enabled:
-                            logger.debug(
-                                f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
+            async def _pull_until_visible() -> bool:
+                """Pull pre-commit items inside one child task until a visible chunk or EOF.
+
+                Running every pre-commit ``next_upstream()`` step from step 0 in a
+                dedicated child task ensures router timers such as
+                ``FixedRouter._await_first_token`` (``asyncio.timeout``) bind strictly
+                to this child task and never cancel the client request task, while
+                coalescing leading synthetic ``_routing`` chunks with the first token
+                in one task hop.
+                """
+                while True:
+                    try:
+                        item = await next_upstream()
+                    except StopAsyncIteration:
+                        return True
+                    phase_a_buf.append(item)
+                    if not _is_routing_only(item):
+                        return False
+
+            try:
+                # --- Phase A: pre-commit pull in one child task with non-cancelling keepalive ---
+                while not (self._yielded_first_chunk and saw_non_routing):
+                    if pending_next is None:
+                        pending_next = asyncio.create_task(
+                            _pull_until_visible(), context=stream_context
+                        )
+                    done, _ = await asyncio.wait({pending_next}, timeout=_KEEPALIVE_INTERVAL)
+                    if not done:
+                        _drain_phase_a_routing_only()
+                        if not self._yielded_first_chunk:
+                            role_frame = _commit()
+                            yield (
+                                format_sse_frame_bytes(role_frame)
+                                if self._wire_bytes_batching
+                                else role_frame
                             )
-                        out_item = chunk
-                        is_dict_out = False
+                        else:
+                            if debug_enabled:
+                                logger.debug(
+                                    f"Emitting SSE keepalive (no chunk in "
+                                    f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
+                                )
+                            yield (
+                                b": keepalive\n\n"
+                                if self._wire_bytes_batching
+                                else ": keepalive\n\n"
+                            )
+                        last_client_yield = time.monotonic()
+                        continue
 
-                    saw_non_routing = True
-                    if not self._yielded_first_chunk:
-                        role_frame = _commit()
-                        yield (
-                            format_sse_frame_bytes(role_frame)
-                            if self._wire_bytes_batching
-                            else role_frame
-                        )
-                        # Keep the first post-commit item unbatched for immediate TTFT.
-                        if self._wire_bytes_batching:
+                    finished_task = pending_next
+                    pending_next = None
+                    if finished_task.cancelled():
+                        _drain_phase_a_routing_only()
+                        cur_task = asyncio.current_task()
+                        if cur_task is None or cur_task.cancelling() == 0:
+                            upstream_exhausted = True
+                            break
+                        raise asyncio.CancelledError
+
+                    try:
+                        reached_eof = finished_task.result()
+                    except BaseException:
+                        # Preserve any leading routing metadata emitted before the error.
+                        _drain_phase_a_routing_only()
+                        raise
+
+                    pulled = list(phase_a_buf)
+                    phase_a_buf.clear()
+                    for chunk in pulled:
+                        self._chunk_count += 1
+                        if not self._upstream_named:
+                            stream_context.run(self._adopt_provider_from_ctx)
+                        if debug_enabled and (
+                            self._chunk_count <= 10 or self._chunk_count % 10 == 0
+                        ):
+                            logger.debug(
+                                f"Chunk {self._chunk_count} received from adapter: "
+                                f"{repr(chunk)[:200]}"
+                            )
+
+                        if isinstance(chunk, dict):
+                            out_item: Any = _prepare_dict_chunk(chunk)
+                            if out_item is None:
+                                if keepalive_state.active_readers > 0:
+                                    saw_non_routing = True
+                                now = time.monotonic()
+                                if now - last_client_yield >= _KEEPALIVE_INTERVAL:
+                                    if not self._yielded_first_chunk:
+                                        role_frame = _commit()
+                                        yield (
+                                            format_sse_frame_bytes(role_frame)
+                                            if self._wire_bytes_batching
+                                            else role_frame
+                                        )
+                                    else:
+                                        if debug_enabled:
+                                            logger.debug(
+                                                f"Sending keepalive instead of "
+                                                f"reasoning chunk {self._chunk_count} "
+                                                f"for model={self._model}"
+                                            )
+                                        yield (
+                                            b": keepalive\n\n"
+                                            if self._wire_bytes_batching
+                                            else ": keepalive\n\n"
+                                        )
+                                    last_client_yield = now
+                                continue
+                            is_dict_out = True
+                        else:
+                            if debug_enabled:
+                                logger.debug(
+                                    f"Yielding chunk {self._chunk_count} to client: "
+                                    f"{repr(chunk)[:150]}"
+                                )
+                            out_item = chunk
+                            is_dict_out = False
+
+                        saw_non_routing = True
+                        if not self._yielded_first_chunk:
+                            role_frame = _commit()
+                            yield (
+                                format_sse_frame_bytes(role_frame)
+                                if self._wire_bytes_batching
+                                else role_frame
+                            )
+                            # Keep the first post-commit item unbatched for immediate TTFT.
+                            if self._wire_bytes_batching:
+                                yield _encode_wire_frame(out_item)
+                                last_client_yield = time.monotonic()
+                            else:
+                                yield out_item
+                                if is_dict_out:
+                                    last_client_yield = time.monotonic()
+                        elif self._wire_bytes_batching:
                             yield _encode_wire_frame(out_item)
                             last_client_yield = time.monotonic()
                         else:
                             yield out_item
                             if is_dict_out:
                                 last_client_yield = time.monotonic()
-                    elif self._wire_bytes_batching:
-                        yield _encode_wire_frame(out_item)
-                        last_client_yield = time.monotonic()
-                    else:
-                        yield out_item
-                        if is_dict_out:
-                            last_client_yield = time.monotonic()
+
+                    if reached_eof:
+                        upstream_exhausted = True
+                        break
 
                 # --- Phase B (Fast Path): single-task direct pull with in-band keepalive ---
                 if not upstream_exhausted and keepalive_state.active_readers > 0:
@@ -1263,7 +1309,9 @@ class StreamSession:
                     keepalive_timer.close()
                 if pending_next is not None:
                     pending_next.cancel()
-                    await await_cancelled_reader(pending_next, adapter_chunks)
+                    with suppress(Exception):
+                        await await_cancelled_reader(pending_next, adapter_chunks)
+                    _drain_phase_a_routing_only()
                 if reader_task is not None:
                     reader_task.cancel()
                     await await_cancelled_reader(reader_task, adapter_chunks)

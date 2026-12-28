@@ -529,38 +529,3 @@ async def test_await_in_context_propagates_cancellation_and_close_in_same_contex
     with pytest.raises(asyncio.CancelledError):
         await task
     assert unwound == ["stream-ctx"]
-
-
-@pytest.mark.asyncio
-async def test_start_in_context_sync_and_async_paths():
-    """``start_in_context`` returns synchronously with zero tasks when ready, else a task in ``ctx``."""
-    import contextvars
-
-    from serving.stream import start_in_context
-
-    var: contextvars.ContextVar[str] = contextvars.ContextVar("test_sse6_start", default="unset")
-    gate = asyncio.Event()
-
-    async def immediate():
-        return var.get()
-
-    async def suspended():
-        first = var.get()
-        await gate.wait()
-        return f"{first}:{var.get()}"
-
-    tok = var.set("captured")
-    try:
-        ctx = contextvars.copy_context()
-    finally:
-        var.reset(tok)
-
-    done, value = start_in_context(immediate(), ctx)
-    assert done is True
-    assert value == "captured"
-
-    done2, task = start_in_context(suspended(), ctx)
-    assert done2 is False
-    assert isinstance(task, asyncio.Task)
-    gate.set()
-    assert await task == "captured:captured"

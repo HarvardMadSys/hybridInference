@@ -147,57 +147,6 @@ def await_in_context(awaitable: Any, ctx: Context) -> Any:
     return _AwaitInContext(awaitable, ctx)
 
 
-class _ResumeIterAwaitable:
-    """Awaitable that resumes an already-stepped coroutine iterator from its first yielded Future."""
-
-    __slots__ = ("_first", "_it")
-
-    def __init__(self, it: Any, first: Any) -> None:
-        self._it = it
-        self._first = first
-
-    def __await__(self) -> Any:
-        it = self._it
-        send = it.send
-        throw = it.throw
-        yielded = self._first
-        while True:
-            try:
-                sent = yield yielded
-            except GeneratorExit:
-                it.close()
-                raise
-            except BaseException as exc:
-                try:
-                    yielded = throw(exc)
-                except StopIteration as stop:
-                    return stop.value
-            else:
-                try:
-                    yielded = send(sent)
-                except StopIteration as stop:
-                    return stop.value
-
-
-async def _drive_resumed(it: Any, first: Any) -> Any:
-    return await _ResumeIterAwaitable(it, first)
-
-
-def start_in_context(awaitable: Any, ctx: Context) -> tuple[bool, Any]:
-    """Step *awaitable* once synchronously inside *ctx*.
-
-    Returns ``(True, result)`` when *awaitable* completed without suspending
-    (zero task allocation, zero extra event-loop ticks), or ``(False, task)``
-    with a task running the remainder inside *ctx* when it suspended on I/O.
-    """
-    it = awaitable.__await__()
-    try:
-        first = ctx.run(it.send, None)
-    except StopIteration as stop:
-        return True, stop.value
-    return False, asyncio.create_task(_drive_resumed(it, first), context=ctx)
-
-
 class PreparedSSEEvent:
     """An already-framed SSE event carrying parsed metadata for in-process accounting.
 

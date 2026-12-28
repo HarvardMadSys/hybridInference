@@ -665,3 +665,361 @@ async def test_custom_async_iterable_closes_returned_iterator_in_phase_b(
     await wire_iter.__anext__()
     await wire_iter.aclose()
     assert iterator_closed is True
+
+
+class _EngineWaitAdapter:
+    """Minimal slow-primary / backup adapter for ``FixedRouter`` first-token offload tests."""
+
+    def __init__(
+        self,
+        provider: str,
+        *,
+        route_id: str | None = None,
+        answered: bool = False,
+        prelude: bool = True,
+        started_event: asyncio.Event | None = None,
+    ) -> None:
+        from serving.adapters.base import BaseAdapter
+
+        class _Impl(BaseAdapter):
+            def __init__(self, outer: _EngineWaitAdapter) -> None:
+                super().__init__(
+                    ModelConfig(
+                        id="m",
+                        name="m",
+                        provider=provider,
+                        base_url="http://localhost:8000/v1",
+                        provider_model_id="m",
+                        endpoint_id=f"m:{provider}-api",
+                        route_metadata={"route_id": route_id} if route_id else {},
+                    )
+                )
+                self._outer = outer
+
+            async def chat_completion(
+                self, messages: list[dict[str, Any]], **params: Any
+            ) -> dict[str, Any]:
+                raise NotImplementedError
+
+            async def stream_chat_completion(
+                self, messages: list[dict[str, Any]], **params: Any
+            ) -> Any:
+                from serving.adapters.upstream_limiter import upstream_slot
+
+                self._outer.calls += 1
+                if self._outer.started_event is not None:
+                    self._outer.started_event.set()
+                async with upstream_slot(
+                    self.config.provider, "shared-key", base_url=self.config.base_url
+                ):
+                    try:
+                        if self._outer.prelude:
+                            yield {
+                                "id": "chatcmpl-prelude",
+                                "object": "chat.completion.chunk",
+                                "created": 1700000000,
+                                "model": "m",
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"role": "assistant"},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        await self._outer.gate.wait()
+                    except (asyncio.CancelledError, GeneratorExit):
+                        self._outer.cancelled += 1
+                        raise
+                    yield {
+                        "id": "chatcmpl-tok",
+                        "object": "chat.completion.chunk",
+                        "created": 1700000000,
+                        "model": "m",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": self.config.provider},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield "data: [DONE]"
+
+        self.gate = asyncio.Event()
+        if answered:
+            self.gate.set()
+        self.prelude = prelude
+        self.started_event = started_event
+        self.calls = 0
+        self.cancelled = 0
+        self.adapter = _Impl(self)
+
+
+def _make_offload_router(routes: list[tuple[Any, float]], *, wait_seconds: float) -> Any:
+    from routing.offload import OffloadPolicy
+    from routing.routers import FixedRouter
+
+    class _Policies:
+        def get_offload_policy(self, model_id: str) -> OffloadPolicy | None:
+            return (
+                OffloadPolicy(route_id="offload", wait_seconds=wait_seconds)
+                if model_id == "m"
+                else None
+            )
+
+    router = FixedRouter(offload_policy_resolver=_Policies())
+    router.register_route("m", routes)
+    return router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_wire_frames", [False, True])
+async def test_fixed_router_first_token_timeout_offloads_cleanly_through_chat_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    use_wire_frames: bool,
+):
+    """Phase A child task binds ``FirstTokenWatch`` to the child task so slow primary offloads cleanly."""
+    import random
+
+    from serving.adapters.upstream_limiter import (
+        UpstreamConcurrencyLimiter,
+        reset_upstream_limiter,
+    )
+
+    reset_upstream_limiter(
+        UpstreamConcurrencyLimiter(initial_limit=8, max_limit=8, acquire_timeout=10.0)
+    )
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    try:
+        primary = _EngineWaitAdapter("engine")
+        backup = _EngineWaitAdapter("reserved", route_id="offload", answered=True)
+        router = _make_offload_router(
+            [(primary.adapter, 1.0), (backup.adapter, 1.0)], wait_seconds=0.03
+        )
+        source = router.stream_chat_completion("m", [{"role": "user", "content": "hi"}])
+        session = _make_session()
+        chat_stream = ChatStream(
+            session=session,
+            adapter_chunks=source,
+            buffered=False,
+            request_id="req-offload",
+            model="m",
+            request_headers={},
+            provider_header=None,
+        )
+        async with asyncio.timeout(2.0):
+            await chat_stream.prime()
+            it = chat_stream.wire_frames() if use_wire_frames else chat_stream.frames()
+            frames = [x async for x in it]
+
+        assert primary.calls == 1
+        assert primary.cancelled == 1
+        assert backup.calls == 1
+        assert session._final_text == "reserved"
+        assert len(frames) >= 2
+    finally:
+        reset_upstream_limiter()
+
+
+@pytest.mark.asyncio
+async def test_fixed_router_client_cancellation_during_phase_a_and_phase_b(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Client cancellation during Phase A or Phase B tears down upstream cleanly with 499 and zero leaks."""
+    import random
+
+    from serving.adapters.upstream_limiter import (
+        UpstreamConcurrencyLimiter,
+        reset_upstream_limiter,
+    )
+
+    limiter = UpstreamConcurrencyLimiter(initial_limit=8, max_limit=8, acquire_timeout=10.0)
+    reset_upstream_limiter(limiter)
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+    try:
+        # Part 1: Client cancels during Phase A (pre-first-token wait).
+        primary_started = asyncio.Event()
+        primary = _EngineWaitAdapter("engine", started_event=primary_started)
+        backup = _EngineWaitAdapter("reserved", route_id="offload", answered=True)
+        router = _make_offload_router(
+            [(primary.adapter, 1.0), (backup.adapter, 1.0)], wait_seconds=5.0
+        )
+        completions_logger = MagicMock()
+        session = _make_session(completions_logger=completions_logger)
+        source = router.stream_chat_completion("m", [{"role": "user", "content": "hi"}])
+        chat_stream = ChatStream(
+            session=session,
+            adapter_chunks=source,
+            buffered=False,
+            request_id="req-cancel-a",
+            model="m",
+            request_headers={},
+            provider_header=None,
+        )
+        prime_task = asyncio.create_task(chat_stream.prime())
+        await asyncio.wait_for(primary_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.01)
+        prime_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prime_task
+
+        assert primary.calls == 1
+        assert primary.cancelled == 1
+        assert backup.calls == 0
+        completions_logger.schedule_log.assert_called_once()
+        assert completions_logger.schedule_log.call_args.args[1]["status_code"] == 499
+
+        # Part 2: Client cancels via Task.cancel() during Phase B on real FixedRouter + StreamReader.
+        reader = _make_reader(loop)
+        adapter, resp = _make_adapter(reader)
+        reader.feed_data(_sse_chunk("First"))
+        router_b = _make_offload_router([(adapter, 1.0)], wait_seconds=5.0)
+        logger_b = MagicMock()
+        session_b = _make_session(completions_logger=logger_b)
+        source_b = router_b.stream_chat_completion("m", [{"role": "user", "content": "hi"}])
+        chat_b = ChatStream(
+            session=session_b,
+            adapter_chunks=source_b,
+            buffered=False,
+            request_id="req-cancel-b",
+            model="m",
+            request_headers={},
+            provider_header=None,
+        )
+        await chat_b.prime()
+        wire_iter = chat_b.wire_frames()
+        await wire_iter.__anext__()
+        await wire_iter.__anext__()
+
+        pull_task = asyncio.create_task(wire_iter.__anext__())
+        await asyncio.sleep(0.02)
+        pull_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull_task
+        await wire_iter.aclose()
+
+        assert resp.closed is True
+        assert session_b._final_text == "First"
+        logger_b.schedule_log.assert_called_once()
+        assert logger_b.schedule_log.call_args.args[1]["status_code"] == 499
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        reset_upstream_limiter()
+
+
+@pytest.mark.asyncio
+async def test_fixed_router_timeout_offload_race_with_simultaneous_client_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Simultaneous client cancel during ``FixedRouter`` offload leaves zero leaked tasks or exceptions."""
+    import random
+
+    from serving.adapters.upstream_limiter import (
+        UpstreamConcurrencyLimiter,
+        reset_upstream_limiter,
+    )
+
+    reset_upstream_limiter(
+        UpstreamConcurrencyLimiter(initial_limit=8, max_limit=8, acquire_timeout=10.0)
+    )
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+    try:
+        # Case 1: Deterministic race — cancel immediately after primary times out and backup starts.
+        backup_started = asyncio.Event()
+        primary = _EngineWaitAdapter("engine")
+        backup = _EngineWaitAdapter(
+            "reserved",
+            route_id="offload",
+            answered=False,
+            prelude=False,
+            started_event=backup_started,
+        )
+        router = _make_offload_router(
+            [(primary.adapter, 1.0), (backup.adapter, 1.0)], wait_seconds=0.025
+        )
+        session = _make_session()
+        source = router.stream_chat_completion("m", [{"role": "user", "content": "hi"}])
+        chat_stream = ChatStream(
+            session=session,
+            adapter_chunks=source,
+            buffered=False,
+            request_id="req-race-det",
+            model="m",
+            request_headers={},
+            provider_header=None,
+        )
+        task = asyncio.create_task(chat_stream.prime())
+        await asyncio.wait_for(backup_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await chat_stream.aclose()
+
+        assert primary.calls == 1
+        assert primary.cancelled == 1
+        assert backup.calls == 1
+        assert backup.cancelled == 1
+
+        # Case 2: Boundary timing sweep right across the 0.025s offload threshold.
+        for delay in (0.020, 0.025, 0.030):
+            p2 = _EngineWaitAdapter("engine")
+            b2 = _EngineWaitAdapter("reserved", route_id="offload", answered=False, prelude=False)
+            r2 = _make_offload_router([(p2.adapter, 1.0), (b2.adapter, 1.0)], wait_seconds=0.025)
+            s2 = _make_session()
+            cs2 = ChatStream(
+                session=s2,
+                adapter_chunks=r2.stream_chat_completion("m", [{"role": "user", "content": "hi"}]),
+                buffered=False,
+                request_id=f"req-race-{delay}",
+                model="m",
+                request_headers={},
+                provider_header=None,
+            )
+            t2 = asyncio.create_task(cs2.prime())
+            await asyncio.sleep(delay)
+            t2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t2
+            await cs2.aclose()
+            assert p2.cancelled == p2.calls
+            assert b2.cancelled == b2.calls
+
+        # Case 3: Backup emits a prelude chunk right as prime() completes, then client leaves
+        # before body iteration (unstarted primed stream closed via ChatStream.aclose()).
+        p3 = _EngineWaitAdapter("engine")
+        b3 = _EngineWaitAdapter("reserved", route_id="offload", answered=False, prelude=True)
+        r3 = _make_offload_router([(p3.adapter, 1.0), (b3.adapter, 1.0)], wait_seconds=0.025)
+        s3 = _make_session()
+        cs3 = ChatStream(
+            session=s3,
+            adapter_chunks=r3.stream_chat_completion("m", [{"role": "user", "content": "hi"}]),
+            buffered=False,
+            request_id="req-race-unstarted-aclose",
+            model="m",
+            request_headers={},
+            provider_header=None,
+        )
+        await asyncio.wait_for(cs3.prime(), timeout=1.0)
+        await cs3.aclose()
+        assert p3.calls == 1
+        assert p3.cancelled == 1
+        assert b3.calls == 1
+        assert b3.cancelled == 1
+
+        # Let any scheduled callbacks settle and verify zero unhandled task exceptions.
+        await asyncio.sleep(0.02)
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        reset_upstream_limiter()
