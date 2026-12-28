@@ -88,6 +88,26 @@ LANDED_WINDOW_SECONDS = 300.0
 _RETRY_FIRST_SECONDS = 0.5
 _RETRY_MAX_SECONDS = 30.0
 
+#: Coalescing window applied after a counter write completes so bursts fold
+#: multiple requests into one ``increment_user_costs`` statement instead of
+#: flushing one request at a time. An idle ledger still starts its first write
+#: immediately, and :meth:`SpendLedger.flush` (including graceful shutdown) or
+#: reaching :data:`_WRITE_BATCH_MAX_REQUESTS` wakes a waiting writer immediately.
+#:
+#: Trade-offs (at the 20 ms default):
+#: - Cross-worker visibility in ``local`` spend mode: completed spend stays in
+#:   this process's in-memory ``_unconfirmed`` map for up to ~20 ms (until the
+#:   next batch commits) before peer workers observe it in PostgreSQL; this
+#:   process's own admission sees it immediately. ``shared`` spend mode checks
+#:   and reserves synchronously in PostgreSQL and is unaffected.
+#: - Hard-crash (``SIGKILL`` / OOM) exposure: ``_WRITE_COALESCE_WINDOW_S``
+#:   (20 ms) and ``_WRITE_BATCH_MAX_REQUESTS`` (64) are flush-trigger thresholds
+#:   for healthy writes, not a hard cap when PostgreSQL writes are blocked or
+#:   stalled. Under healthy writes at most one batch window is unconfirmed on
+#:   abrupt process death; graceful ``SIGTERM`` drains via :meth:`SpendLedger.flush`.
+_WRITE_COALESCE_WINDOW_S = 0.020
+_WRITE_BATCH_MAX_REQUESTS = 64
+
 #: The most one request adds to the counters. No real request comes near it:
 #: $1,000 pays for two million tokens at $500 per million, past the largest
 #: context window and the dearest price of any model served today. A larger
@@ -472,6 +492,11 @@ class SpendLedger:
         self._writer: asyncio.Task[None] | None = None
         self._retry: asyncio.TimerHandle | None = None
         self._retry_delay = 0.0
+        self._coalesce_timer: asyncio.TimerHandle | None = None
+        self._last_write_finished_at: float | None = None
+        self._pending_requests = 0
+        self._flush_waiters = 0
+        self._pool_closed = False
 
     # -- the gate -----------------------------------------------------------
 
@@ -705,21 +730,70 @@ class SpendLedger:
         )
         unconfirmed.cost += cost_usd
         unconfirmed.requests += 1
+        self._pending_requests += 1
         return self._start_write()
+
+    def _mark_pool_closed(self) -> None:
+        """Stop background retries/coalescing for a permanently closed pool without dropping owed spend."""
+        self._pool_closed = True
+        if self._coalesce_timer is not None:
+            self._coalesce_timer.cancel()
+            self._coalesce_timer = None
+        if self._retry is not None:
+            self._retry.cancel()
+            self._retry = None
 
     def _start_write(self) -> asyncio.Task[None] | None:
         if self._writer is not None:
             return self._writer
-        if self._retry is not None or not self._pending:
+        if self._pool_closed or self._retry is not None or not self._pending:
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        store = self._store()
+        if store is not None and _store_pool_closed(store):
+            self._mark_pool_closed()
+            return None
+        if (
+            getattr(store, "atomic_cost_increments", False) is True
+            and self._flush_waiters == 0
+            and self._last_write_finished_at is not None
+            and _WRITE_COALESCE_WINDOW_S > 0
+            and self._pending_requests < _WRITE_BATCH_MAX_REQUESTS
+        ):
+            delay = _WRITE_COALESCE_WINDOW_S - (time.monotonic() - self._last_write_finished_at)
+            if delay > 0:
+                if self._coalesce_timer is None:
+                    self._coalesce_timer = loop.call_later(delay, _fire_coalesce, weakref.ref(self))
+                return None
+        return self._launch_writer()
+
+    def _launch_writer(self) -> asyncio.Task[None] | None:
+        if self._writer is not None:
+            return self._writer
+        if self._pool_closed or self._retry is not None or not self._pending:
+            return None
+        store = self._store()
+        if store is not None and _store_pool_closed(store):
+            self._mark_pool_closed()
             return None
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return None
+        if self._coalesce_timer is not None:
+            self._coalesce_timer.cancel()
+            self._coalesce_timer = None
         task = tracked_task(self._write_pending(), name="cost_increment")
         self._writer = task
         task.add_done_callback(self._write_finished)
         return task
+
+    def _coalesce_now(self) -> None:
+        self._coalesce_timer = None
+        self._launch_writer()
 
     def _write_finished(self, _task: asyncio.Task[None]) -> None:
         self._writer = None
@@ -727,6 +801,7 @@ class SpendLedger:
 
     async def _write_pending(self) -> None:
         batch, self._pending = self._pending, {}
+        self._pending_requests = 0
         if not batch:
             return
         store = self._store()
@@ -734,6 +809,16 @@ class SpendLedger:
             # The store is gone (only a test drops one): nothing to write to.
             for key, amount in batch.items():
                 self._unconfirm(key, amount)
+            return
+        if _store_pool_closed(store):
+            # Restore unwritten entries so unwritten()/handoff_report() remain honest,
+            # while stopping background retry loops on a permanently closed pool.
+            for key, amount in batch.items():
+                self._pending.setdefault(key, _Amount(project_id=amount.project_id)).add(
+                    amount.cost, amount.counted, amount.requests
+                )
+                self._pending_requests += amount.requests
+            self._mark_pool_closed()
             return
         self._writing = batch
         try:
@@ -755,9 +840,21 @@ class SpendLedger:
                 self._pending.setdefault(key, _Amount(project_id=batch[key].project_id)).add(
                     batch[key].cost, batch[key].counted, batch[key].requests
                 )
+                self._pending_requests += batch[key].requests
+            if _store_pool_closed(store) or (
+                outcome.error is not None and _is_pool_closed_error(outcome.error)
+            ):
+                self._mark_pool_closed()
+                logger.warning(
+                    "Cost counter pool is permanently closed; preserving %d unwritten entries",
+                    len(outcome.failed),
+                    extra={"event": "cost_counter_pool_closed", "entries": len(outcome.failed)},
+                )
+                return
             self._schedule_retry()
         else:
             self._retry_delay = 0.0
+            self._last_write_finished_at = time.monotonic()
         if outcome.error is not None:
             logger.warning(
                 "Writing the cost counters failed; %s",
@@ -873,7 +970,7 @@ class SpendLedger:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._retry = loop.call_later(self._retry_delay, self._retry_now)
+        self._retry = loop.call_later(self._retry_delay, _fire_retry, weakref.ref(self))
 
     def _retry_now(self) -> None:
         self._retry = None
@@ -887,23 +984,43 @@ class SpendLedger:
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        while True:
-            remaining = deadline - loop.time()
-            if self._writer is not None:
+        self._flush_waiters += 1
+        if self._coalesce_timer is not None:
+            self._coalesce_timer.cancel()
+            self._coalesce_timer = None
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if self._writer is not None:
+                    if remaining <= 0:
+                        return False
+                    await asyncio.wait({self._writer}, timeout=remaining)
+                    continue
+                if not self._pending:
+                    return True
+                store = self._store()
+                if store is None:
+                    if self._retry is not None:
+                        self._retry.cancel()
+                        self._retry = None
+                    dropped, self._pending = self._pending, {}
+                    self._pending_requests = 0
+                    for key, amount in dropped.items():
+                        self._unconfirm(key, amount)
+                    return True
+                if self._pool_closed or _store_pool_closed(store):
+                    self._mark_pool_closed()
+                    return False
                 if remaining <= 0:
                     return False
-                await asyncio.wait({self._writer}, timeout=remaining)
-                continue
-            if not self._pending:
-                return True
-            if remaining <= 0:
-                return False
-            if self._retry is not None:
-                self._retry.cancel()
-                self._retry = None
-                await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
-                continue
-            self._start_write()
+                if self._retry is not None:
+                    self._retry.cancel()
+                    self._retry = None
+                    await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                    continue
+                self._start_write()
+        finally:
+            self._flush_waiters -= 1
 
     def handoff_report(self) -> dict[str, Any]:
         """What this ledger still has to write, and what it never will, for a release handoff.
@@ -942,7 +1059,16 @@ class SpendLedger:
             "unconfirmed_usd": round(float(policy.as_usd(unconfirmed_cost)), 6),
             "unconfirmed_requests": sum(a.requests for a in unconfirmed),
             "finished": not owed and self._writer is None,
-            "confirmed": not unconfirmed,
+            "confirmed": (
+                not unconfirmed
+                and not (
+                    bool(owed)
+                    and (
+                        self._pool_closed
+                        or ((store := self._store()) is not None and _store_pool_closed(store))
+                    )
+                )
+            ),
             **native,
         }
 
@@ -1129,6 +1255,42 @@ def _refused(exc: Exception) -> bool:
     return _sqlstate_class(exc) in _REFUSED_SQLSTATE_CLASSES or isinstance(
         exc, ValueError | ArithmeticError
     )
+
+
+def _fire_coalesce(ref: weakref.ref[SpendLedger]) -> None:
+    """Invoke ``_coalesce_now`` without letting the timer strongly pin *SpendLedger*."""
+    ledger = ref()
+    if ledger is not None:
+        ledger._coalesce_now()
+
+
+def _fire_retry(ref: weakref.ref[SpendLedger]) -> None:
+    """Invoke ``_retry_now`` without letting the retry timer strongly pin *SpendLedger*."""
+    ledger = ref()
+    if ledger is not None:
+        ledger._retry_now()
+
+
+def _store_pool_closed(store: Any) -> bool:
+    """Return True when *store*'s underlying asyncpg pool is permanently closing or closed."""
+    pool = getattr(store, "_pool", None)
+    if pool is None:
+        return False
+    is_closing = getattr(pool, "is_closing", None)
+    if callable(is_closing):
+        try:
+            return is_closing() is True
+        except Exception:
+            return False
+    return getattr(pool, "_closed", False) is True or getattr(pool, "_closing", False) is True
+
+
+def _is_pool_closed_error(exc: BaseException) -> bool:
+    """Return True when *exc* is asyncpg's permanent closed-pool ``InterfaceError``."""
+    if type(exc).__name__ != "InterfaceError":
+        return False
+    msg = str(exc).lower()
+    return "pool is closed" in msg or "pool is closing" in msg
 
 
 def _unavailable(exc: Exception) -> bool:

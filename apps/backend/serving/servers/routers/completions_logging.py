@@ -60,8 +60,11 @@ _LOG_WORKERS = 4
 # (``PostgresLogStore.batch_log_requests``). One collector coalesces queued
 # rows for up to ``_LOG_BATCH_WINDOW_S`` (skipped immediately when a full
 # batch arrives or ``stop()`` starts) before handing the batch to PostgreSQL.
+# Keeping the window at 20 ms captures most persistent-disk fsync amortization
+# while bounding abrupt-crash (``SIGKILL``) log-queue exposure and dashboard
+# visibility delay; graceful shutdown drains synchronously via ``stop()``.
 _LOG_BATCH_MAX_SIZE = 64
-_LOG_BATCH_WINDOW_S = 0.010
+_LOG_BATCH_WINDOW_S = 0.020
 _UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
 _LOG_DRAIN_TIMEOUT_S = 10.0
 _LOG_DROP_WARN_EVERY = 100

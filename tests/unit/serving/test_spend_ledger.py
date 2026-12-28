@@ -606,3 +606,179 @@ async def test_recorded_costs_count_a_write_confirmed_after_the_read(clock):
     clock.now += 1
     # A read taken after the write landed has the cost in the counters already.
     assert ledger.recorded_costs(_check(ledger, read_at=clock.now)) == (0.0,) * 6
+
+
+async def test_post_write_burst_coalesces_and_flush_wakes_immediately(monkeypatch):
+    monkeypatch.setattr(spend_ledger, "_WRITE_COALESCE_WINDOW_S", 3600.0)
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    # First idle write fires immediately without waiting for the coalesce window.
+    first = ledger.record("u1", 0.1, api_key_id=7)
+    assert first is not None
+    await asyncio.wait_for(first, timeout=1.0)
+    assert len(store.batches) == 1
+
+    # Subsequent burst waits inside the post-write coalesce window and folds into one batch.
+    for idx in range(5):
+        ledger.record("u1", 0.02, api_key_id=7)
+        ledger.record(f"u-{idx}", 0.01)
+    from serving.observability.tracked_tasks import pending_tracked_tasks
+
+    await asyncio.sleep(0)
+    assert len(store.batches) == 1
+    assert pending_tracked_tasks().get("cost_increment", 0) == 0
+
+    # flush() wakes the waiting writer immediately rather than waiting out the window.
+    assert await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=1.0)
+    assert len(store.batches) == 2
+    assert store.totals()[("u1", 7, utc_day())] == (Decimal("0.200000"), 6)
+
+
+async def test_coalescing_writer_flushes_early_at_batch_request_threshold(monkeypatch):
+    monkeypatch.setattr(spend_ledger, "_WRITE_COALESCE_WINDOW_S", 3600.0)
+    monkeypatch.setattr(spend_ledger, "_WRITE_BATCH_MAX_REQUESTS", 4)
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    first = ledger.record("u1", 0.1)
+    assert first is not None
+    await asyncio.wait_for(first, timeout=1.0)
+    assert len(store.batches) == 1
+
+    for _ in range(4):
+        task = ledger.record("u1", 0.05)
+    assert task is not None
+    await asyncio.wait_for(task, timeout=1.0)
+    assert len(store.batches) == 2
+    assert store.totals()[("u1", None, utc_day())] == (Decimal("0.300000"), 5)
+
+
+@pytest.mark.asyncio
+async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirmed(
+    caplog, monkeypatch
+):
+    """A permanently closed asyncpg pool stops retries without hanging and preserves owed spend."""
+    import asyncpg
+
+    class _FakeClosedPool:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+    class _PoolStore:
+        atomic_cost_increments = True
+
+        def __init__(self) -> None:
+            self._pool = _FakeClosedPool()
+            self.calls = 0
+
+        async def increment_user_costs(self, increments) -> None:
+            self.calls += 1
+            if self._pool.closed:
+                raise asyncpg.InterfaceError("pool is closed")
+
+    store = _PoolStore()
+    ledger = SpendLedger(store)
+    t1 = ledger.record("u-closed", 0.01)
+    assert t1 is not None
+    await t1
+    assert store.calls == 1
+
+    # Second burst sits in 20ms coalesce timer; pool then closes before timer fires.
+    ledger.record("u-closed", 0.02)
+    assert ledger._coalesce_timer is not None
+    assert ledger.unwritten() == (0.02, 1)
+    store._pool.closed = True
+
+    # flush() returns False immediately without hanging, cancels timers, and preserves owed spend.
+    ok = await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5)
+    assert ok is False
+    assert store.calls == 1
+    assert ledger._coalesce_timer is None
+    assert ledger._retry is None
+    assert ledger.unwritten() == (0.02, 1)
+    report = ledger.handoff_report()
+    assert report["owed_usd"] == 0.02
+    assert report["owed_requests"] == 1
+    assert report["finished"] is False
+    assert report["confirmed"] is False
+
+    # Even if InterfaceError("pool is closed") surfaces mid-write before is_closing flips,
+    # the failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
+    class _RaceClosedStore:
+        atomic_cost_increments = True
+
+        async def increment_user_costs(self, increments) -> None:
+            raise asyncpg.InterfaceError("pool is closed")
+
+    race_store = _RaceClosedStore()
+    race_ledger = SpendLedger(race_store)
+    task = race_ledger.record("u-race", 0.03)
+    assert task is not None
+    await asyncio.wait_for(task, timeout=0.5)
+    assert race_ledger._retry is None
+    assert race_ledger.unwritten() == (0.03, 1)
+    race_report = race_ledger.handoff_report()
+    assert race_report["owed_usd"] == 0.03
+    assert race_report["owed_requests"] == 1
+    assert race_report["finished"] is False
+    assert race_report["confirmed"] is False
+    assert await asyncio.wait_for(race_ledger.flush(timeout=1.0), timeout=0.5) is False
+
+    # flush_all() returns promptly without hanging and logs the unwritten shutdown warning.
+    import weakref
+
+    from serving import spend_ledger as sl_mod
+
+    monkeypatch.setattr(sl_mod, "_LEDGERS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(sl_mod, "_PINNED", {})
+
+    pin_store = _PoolStore()
+    pin_ledger = sl_mod.ledger_for(pin_store)
+    t_pin = pin_ledger.record("u-pin", 0.01)
+    assert t_pin is not None
+    await t_pin
+    pin_ledger.record("u-pin", 0.02)
+    pin_store._pool.closed = True
+    caplog.clear()
+    await asyncio.wait_for(sl_mod.flush_all(timeout=1.0), timeout=0.5)
+    assert pin_ledger.unwritten() == (0.02, 1)
+    assert any(
+        "Shutting down with cost not written to the counters" in rec.message
+        for rec in caplog.records
+    )
+
+
+async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushes_on_unblock():
+    """20ms and 64-request thresholds trigger flushes; a blocked write still tracks full backlog."""
+
+    class _BlockedStore:
+        atomic_cost_increments = True
+
+        def __init__(self) -> None:
+            self.block = asyncio.Event()
+            self.started = asyncio.Event()
+            self.calls = 0
+
+        async def increment_user_costs(self, increments) -> None:
+            self.calls += 1
+            self.started.set()
+            await self.block.wait()
+
+    store = _BlockedStore()
+    ledger = SpendLedger(store)
+    ledger.record("u-blocked", 0.01)
+    await store.started.wait()
+    for _ in range(100):
+        ledger.record("u-blocked", 0.01)
+    await asyncio.sleep(0.050)
+    report = ledger.handoff_report()
+    assert report["owed_requests"] == 101
+    assert report["finished"] is False
+    store.block.set()
+    assert await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5) is True
+    assert ledger.unwritten() == (0, 0)
+    assert store.calls == 2
