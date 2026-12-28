@@ -2,7 +2,7 @@
 
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -17,7 +17,6 @@ import {
   deleteProviderRouteCandidate,
   listModelProviderRoutes,
   listOffloadRoutes,
-  listProviderKeys,
   listProviderRoutes,
   listRouteWeights,
   removeProviderRoute,
@@ -38,13 +37,9 @@ import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { Select } from '@/components/ui/Select';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
 
-import type {
-  CreateProviderRouteDialogProps,
-  PerformRouteSave,
-  PrefetchedProviderKeys,
-} from './CreateProviderRouteDialog';
-import type { EditProviderRouteDialogProps } from './EditProviderRouteDialog';
+import { CreateProviderRouteDialog, type PerformRouteSave } from './CreateProviderRouteDialog';
 import { DecisionDisclosure } from './DecisionTimeline';
+import { EditProviderRouteDialog } from './EditProviderRouteDialog';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -62,11 +57,9 @@ import {
   canEditConcurrencyLimit,
   catalogRouterHeld,
   catalogRouterNote,
-  createProviderOptionsFor,
   formatWeight,
   isSwitchableRouteStrategy,
   openRouterProviderOptionsFor,
-  optionFor,
   parseWeightDraft,
   primaryProviderOptions,
   routeErrorMessage,
@@ -75,7 +68,7 @@ import {
   usesNimbusAdmission,
   withModelLevels,
 } from './providerRouteHelpers';
-import { routePrimaryUpstreamProvider, routeTargetLabel } from './routeTargetLabel';
+import { routeTargetLabel } from './routeTargetLabel';
 import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
@@ -88,70 +81,11 @@ const RoutewiseDecisionsPanel = dynamic(
   { ssr: false, loading: () => <DecisionsLoading /> },
 );
 
-// Route dialogs pull in RouteCapabilityFields, RouteDeploymentField and validation
-// code that the table does not need until an administrator opens one. Load them via
-// direct dynamic import() with a module-level cache rather than React.lazy/Suspense
-// (next/dynamic) so the first open avoids React 18's 300ms Suspense fallback throttle
-// while keeping the dialogs code-split out of the initial /dashboard/admin/routing chunk.
-let cachedCreateDialog: ComponentType<CreateProviderRouteDialogProps> | null = null;
-let createDialogPromise: Promise<ComponentType<CreateProviderRouteDialogProps>> | null = null;
-let cachedEditDialog: ComponentType<EditProviderRouteDialogProps> | null = null;
-let editDialogPromise: Promise<ComponentType<EditProviderRouteDialogProps>> | null = null;
-
-function loadCreateProviderRouteDialog(): Promise<ComponentType<CreateProviderRouteDialogProps>> {
-  if (cachedCreateDialog) return Promise.resolve(cachedCreateDialog);
-  createDialogPromise ??= import('./CreateProviderRouteDialog')
-    .then((m) => {
-      cachedCreateDialog = m.CreateProviderRouteDialog;
-      return cachedCreateDialog;
-    })
-    .catch((err) => {
-      createDialogPromise = null;
-      throw err;
-    });
-  return createDialogPromise;
-}
-
-function loadEditProviderRouteDialog(): Promise<ComponentType<EditProviderRouteDialogProps>> {
-  if (cachedEditDialog) return Promise.resolve(cachedEditDialog);
-  editDialogPromise ??= import('./EditProviderRouteDialog')
-    .then((m) => {
-      cachedEditDialog = m.EditProviderRouteDialog;
-      return cachedEditDialog;
-    })
-    .catch((err) => {
-      editDialogPromise = null;
-      throw err;
-    });
-  return editDialogPromise;
-}
-
-function preloadCreateDialogQuiet() {
-  void loadCreateProviderRouteDialog().catch(() => undefined);
-}
-
-function preloadEditDialogQuiet() {
-  void loadEditProviderRouteDialog().catch(() => undefined);
-}
-
-/** Preload the lazy route dialog chunks (used by tests to avoid async first-open waits). */
-export function preloadRouteDialogs() {
-  return Promise.all([loadCreateProviderRouteDialog(), loadEditProviderRouteDialog()]);
-}
-
 const SWITCHABLE_STRATEGY_OPTIONS = [
   { value: 'nimbus', label: 'Nimbus' },
   { value: 'routewise', label: STRATEGY_LABELS.routewise },
   { value: 'fixed', label: STRATEGY_LABELS.fixed },
 ];
-
-function prefetchProviderKeys(provider: string): PrefetchedProviderKeys | null {
-  if (!provider) return null;
-  const promise = listProviderKeys(provider);
-  // Prevent unhandled rejections if the dialog closes before consuming the prefetch.
-  void promise.catch(() => undefined);
-  return { provider, promise };
-}
 
 const MemoOffloadRoutePanel = memo(OffloadRoutePanel);
 
@@ -185,21 +119,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [unlistedModel, setUnlistedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
-  const [editKeysPrefetch, setEditKeysPrefetch] = useState<PrefetchedProviderKeys | null>(null);
   const [addingRoute, setAddingRoute] = useState(false);
   const [creatingModel, setCreatingModel] = useState(false);
-  const [createKeysPrefetch, setCreateKeysPrefetch] = useState<PrefetchedProviderKeys | null>(null);
-  const [CreateDialogComponent, setCreateDialogComponent] =
-    useState<ComponentType<CreateProviderRouteDialogProps> | null>(() => cachedCreateDialog);
-  const [EditDialogComponent, setEditDialogComponent] =
-    useState<ComponentType<EditProviderRouteDialogProps> | null>(() => cachedEditDialog);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
   const confirmation = useConfirmAction();
   const { perform: confirmPerform, request: confirmRequest } = confirmation;
   // A save that sends a provider's keys to a new host is confirmed in a
@@ -455,102 +376,33 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     void loadOffloadRoutes();
   }, [loadOffloadRoutes]);
 
-  const ensureCreateDialogLoaded = useCallback(
-    (keysPrefetch: PrefetchedProviderKeys | null) => {
-      if (cachedCreateDialog) {
-        setCreateDialogComponent(() => cachedCreateDialog);
-        return;
-      }
-      void loadCreateProviderRouteDialog()
-        .then((Loaded) => {
-          if (mountedRef.current) setCreateDialogComponent(() => Loaded);
-        })
-        .catch((err) => {
-          if (!mountedRef.current) return;
-          setAddingRoute(false);
-          setCreatingModel(false);
-          setCreateKeysPrefetch((current) => (current === keysPrefetch ? null : current));
-          toast.error(`Failed to load route dialog: ${routeErrorMessage(err)}`);
-        });
-    },
-    [toast],
-  );
-
   const openAddForm = useCallback(() => {
-    const firstProvider = createProviderOptionsFor(
-      providerSelectBaseOptions,
-      'on_demand',
-      modelRoutes,
-    )[0];
-    const keyProvider = firstProvider ? (firstProvider.key_provider ?? firstProvider.provider) : '';
-    const keysPrefetch = prefetchProviderKeys(keyProvider);
-    setCreateKeysPrefetch(keysPrefetch);
     setAddingRoute(true);
     setCreatingModel(false);
     setEditingRoute(null);
-    setEditKeysPrefetch(null);
-    ensureCreateDialogLoaded(keysPrefetch);
-  }, [ensureCreateDialogLoaded, modelRoutes, providerSelectBaseOptions]);
+  }, []);
 
   const openCreateModelForm = useCallback(() => {
-    const firstProvider = createProviderOptionsFor(
-      providerSelectBaseOptions,
-      'on_demand',
-      EMPTY_PROVIDER_ROUTES,
-    )[0];
-    const keyProvider = firstProvider ? (firstProvider.key_provider ?? firstProvider.provider) : '';
-    const keysPrefetch = prefetchProviderKeys(keyProvider);
-    setCreateKeysPrefetch(keysPrefetch);
     setCreatingModel(true);
     setAddingRoute(false);
     setEditingRoute(null);
-    setEditKeysPrefetch(null);
-    ensureCreateDialogLoaded(keysPrefetch);
-  }, [ensureCreateDialogLoaded, providerSelectBaseOptions]);
+  }, []);
 
-  const handleEditRoute = useCallback(
-    (route: ProviderRoute) => {
-      const targetKey = routeKey(route);
-      const upstreamProvider = routePrimaryUpstreamProvider(route);
-      const keyProvider =
-        optionFor(providerSelectBaseOptions, upstreamProvider)?.key_provider ?? upstreamProvider;
-      const keysPrefetch = prefetchProviderKeys(keyProvider);
-      setEditKeysPrefetch(keysPrefetch);
-      setEditingRoute(route);
-      setAddingRoute(false);
-      setCreatingModel(false);
-      setCreateKeysPrefetch(null);
-      if (cachedEditDialog) {
-        setEditDialogComponent(() => cachedEditDialog);
-      } else {
-        void loadEditProviderRouteDialog()
-          .then((Loaded) => {
-            if (mountedRef.current) setEditDialogComponent(() => Loaded);
-          })
-          .catch((err) => {
-            if (!mountedRef.current) return;
-            setEditingRoute((current) =>
-              current && routeKey(current) === targetKey ? null : current,
-            );
-            setEditKeysPrefetch((current) => (current === keysPrefetch ? null : current));
-            toast.error(`Failed to load route editor: ${routeErrorMessage(err)}`);
-          });
-      }
-    },
-    [providerSelectBaseOptions, toast],
-  );
+  const handleEditRoute = useCallback((route: ProviderRoute) => {
+    setEditingRoute(route);
+    setAddingRoute(false);
+    setCreatingModel(false);
+  }, []);
 
   const closeRouteEdit = useCallback(() => {
     if (confirmation.busy) return;
     setEditingRoute(null);
-    setEditKeysPrefetch(null);
   }, [confirmation.busy]);
 
   const closeCreateForm = useCallback(() => {
     if (confirmation.busy) return;
     setAddingRoute(false);
     setCreatingModel(false);
-    setCreateKeysPrefetch(null);
   }, [confirmation.busy]);
 
   // Both route dialogs stay open on a backdrop click, but Escape dismisses them
@@ -644,7 +496,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       dropConcurrencyDraft(routeKey(target));
       dropConcurrencyDraft(routeKey(updated));
       setEditingRoute(null);
-      setEditKeysPrefetch(null);
       toast.success('Provider route updated');
     },
     [dropConcurrencyDraft, refreshAfterRouteChange, toast, updateRoute],
@@ -661,7 +512,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       }
       setAddingRoute(false);
       setCreatingModel(false);
-      setCreateKeysPrefetch(null);
       toast.success(isNewModel ? 'Model created' : 'Provider route added');
     },
     [resetInlineDrafts, router, toast],
@@ -1306,7 +1156,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
         onDiscardConcurrencyLimit={discardConcurrencyLimit}
         onSaveConcurrencyLimit={saveConcurrencyLimit}
         onEdit={handleEditRoute}
-        onEditPrefetch={preloadEditDialogQuiet}
         onToggleState={setRouteDisabled}
         onToggleBatch={setRouteBatch}
         onResetYaml={confirmResetYaml}
@@ -1330,10 +1179,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               setUnlistedModel(null);
               resetInlineDrafts();
               setEditingRoute(null);
-              setEditKeysPrefetch(null);
               setAddingRoute(false);
               setCreatingModel(false);
-              setCreateKeysPrefetch(null);
             }}
             options={modelSelectOptions}
             placeholder={models.length === 0 ? '(no models loaded)' : 'Choose a model'}
@@ -1403,8 +1250,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
             <button
               type="button"
               onClick={openAddForm}
-              onPointerEnter={preloadCreateDialogQuiet}
-              onFocus={preloadCreateDialogQuiet}
               disabled={addProviderDisabled}
               className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -1414,8 +1259,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           <button
             type="button"
             onClick={openCreateModelForm}
-            onPointerEnter={preloadCreateDialogQuiet}
-            onFocus={preloadCreateDialogQuiet}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
             className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -1574,8 +1417,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               <button
                 type="button"
                 onClick={openAddForm}
-                onPointerEnter={preloadCreateDialogQuiet}
-                onFocus={preloadCreateDialogQuiet}
                 disabled={addProviderDisabled}
                 className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -1668,8 +1509,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
         />
       )}
 
-      {createFormOpen && CreateDialogComponent && (
-        <CreateDialogComponent
+      {createFormOpen && (
+        <CreateProviderRouteDialog
           key={creatingModel ? 'create-model' : `add-route:${selectedModel}`}
           mode={creatingModel ? 'model' : 'route'}
           selectedModel={selectedModel}
@@ -1684,15 +1525,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
-          initialKeysFetch={createKeysPrefetch}
           performRouteSave={performRouteSave}
           onClose={closeCreateForm}
           onCreated={handleRouteCreated}
         />
       )}
 
-      {editingRoute && EditDialogComponent && (
-        <EditDialogComponent
+      {editingRoute && (
+        <EditProviderRouteDialog
           key={routeKey(editingRoute)}
           route={editingRoute}
           selectedRoutes={selectedRoutes}
@@ -1700,7 +1540,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
-          initialKeysFetch={editKeysPrefetch}
           performRouteSave={performRouteSave}
           onClose={closeRouteEdit}
           onSaved={handleRouteSaved}

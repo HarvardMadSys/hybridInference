@@ -9,7 +9,7 @@ import {
   within,
 } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
@@ -20,7 +20,7 @@ import {
   saveNimbusModel,
   type NimbusInstances,
 } from '@/lib/api/nimbus';
-import { ProviderRoutesTab, preloadRouteDialogs } from './ProviderRoutesTab';
+import { ProviderRoutesTab } from './ProviderRoutesTab';
 import * as providerRouteHelpersModule from './providerRouteHelpers';
 import * as leaveGuardModule from './useLeaveGuard';
 
@@ -59,10 +59,6 @@ const emptyNimbus: NimbusInstances = {
     engines: [],
   },
 };
-beforeAll(async () => {
-  await preloadRouteDialogs();
-});
-
 beforeEach(() => {
   vi.mocked(getNimbusModel).mockResolvedValue(emptyNimbus);
 });
@@ -5252,7 +5248,7 @@ describe('route dialog state colocation and async guards', () => {
   });
 });
 
-describe('ProviderRouteRow memoization and parallel dialog key prefetch', () => {
+describe('ProviderRouteRow memoization and synchronous dialog mounting', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     cleanup();
@@ -5391,50 +5387,44 @@ describe('ProviderRouteRow memoization and parallel dialog key prefetch', () => 
     ]);
   });
 
-  it('prefetches provider keys in parallel on dialog open without duplicate fetches, and refetches on provider changes', async () => {
+  it('mounts Create model, Add provider, and Edit modal dialogs synchronously on click without an async loading gap', async () => {
+    const pendingKeys = deferred<ListProviderApiKeysResponse>();
+    vi.mocked(listProviderKeys).mockReturnValue(pendingKeys.promise);
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
       openrouter_provider_options: openRouterProviderOptions,
-      routes: [route],
+      routes: [makeRowRoute(1)],
     });
     render(<ProviderRoutesTab />);
 
-    const editButton = await screen.findByRole('button', { name: 'Edit' });
-    fireEvent.click(editButton);
+    const modelSelector = await screen.findByLabelText('Selected model');
+    const createModelButton = screen.getByRole('button', { name: 'Create model' });
 
-    // Prefetched synchronously in the click handler, and reused once by EditProviderRouteDialog.
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
-    expect(listProviderKeys).toHaveBeenLastCalledWith('featherless');
-
-    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
-    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
-
-    // Switching away and back triggers fresh fetches for each provider change.
-    chooseValue(within(editDialog).getByLabelText('Override provider'), 'openrouter');
-    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('openrouter'));
-    expect(listProviderKeys).toHaveBeenCalledTimes(2);
-
-    chooseValue(within(editDialog).getByLabelText('Override provider'), 'featherless');
-    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledTimes(3));
-    expect(listProviderKeys).toHaveBeenLastCalledWith('featherless');
-
-    fireEvent.click(within(editDialog).getByRole('button', { name: 'Close' }));
-
-    // Add provider and Create model also prefetch once without duplicating the initial fetch.
-    vi.mocked(listProviderKeys).mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
-    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
-    await waitFor(() => expect(within(addDialog).getByLabelText('API key')).toBeEnabled());
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
-    fireEvent.click(within(addDialog).getByRole('button', { name: 'Close' }));
-
-    vi.mocked(listProviderKeys).mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'Create model' }));
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    // Create model mounts its modal backdrop & dialog on the exact click render before any async resolution.
+    fireEvent.click(createModelButton);
     const createDialog = screen.getByRole('dialog', { name: 'Create model' });
-    await waitFor(() => expect(within(createDialog).getByLabelText('API key')).toBeEnabled());
-    expect(listProviderKeys).toHaveBeenCalledTimes(1);
+    expect(createDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Add provider mounts synchronously on click as well.
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
+    expect(addDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Edit mounts synchronously on click while provider keys are still in flight.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    expect(editDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+
+    pendingKeys.resolve(providerKeysResponse('featherless'));
+    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
   });
 });

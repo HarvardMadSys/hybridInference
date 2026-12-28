@@ -26,7 +26,7 @@ import {
 } from '@/lib/api/admin';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 
-import type { PerformRouteSave, PrefetchedProviderKeys } from './CreateProviderRouteDialog';
+import type { PerformRouteSave } from './CreateProviderRouteDialog';
 import {
   RouteCapabilityFields,
   capabilityChanges,
@@ -79,14 +79,13 @@ import {
   type RouteForm,
 } from './providerRouteHelpers';
 
-export interface EditProviderRouteDialogProps {
+interface EditProviderRouteDialogProps {
   route: ProviderRoute;
   selectedRoutes: ProviderRoute[];
   providerOptions: ProviderRouteOption[];
   providerSelectBaseOptions: ProviderRouteOption[];
   openRouterProviderOptions: OpenRouterProviderOption[];
   confirmationBusy: boolean;
-  initialKeysFetch?: PrefetchedProviderKeys | null;
   performRouteSave: PerformRouteSave;
   onClose: () => void;
   onSaved: (updated: ProviderRoute, target: ProviderRoute) => void;
@@ -126,13 +125,11 @@ export function EditProviderRouteDialog({
   providerSelectBaseOptions,
   openRouterProviderOptions,
   confirmationBusy,
-  initialKeysFetch = null,
   performRouteSave,
   onClose,
   onSaved,
 }: EditProviderRouteDialogProps) {
   const toast = useAccountToast();
-  const initialKeysFetchRef = useRef<PrefetchedProviderKeys | null>(initialKeysFetch);
 
   const [form, setForm] = useState<RouteForm>(() => initialEditForm(route));
   // The edited route's capability fields as typed, saved with its other fields.
@@ -497,14 +494,7 @@ export function EditProviderRouteDialog({
     }
     let cancelled = false;
     setKeysLoading(true);
-    const prefetched =
-      initialKeysFetchRef.current?.provider === keyProvider
-        ? initialKeysFetchRef.current.promise
-        : null;
-    if (!prefetched) {
-      initialKeysFetchRef.current = null;
-    }
-    (prefetched ?? listProviderKeys(keyProvider))
+    listProviderKeys(keyProvider)
       .then((resp) => {
         if (!cancelled) setKeyOptions(resp.keys.filter((key) => key.id));
       })

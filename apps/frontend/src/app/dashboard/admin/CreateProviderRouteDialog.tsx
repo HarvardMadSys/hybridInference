@@ -4,7 +4,6 @@ import { FormEvent, useEffect, useMemo, useRef, useState, type ReactNode } from 
 
 import { Select } from '@/components/ui/Select';
 import {
-  ListProviderApiKeysResponse,
   OpenRouterProviderOption,
   ProviderApiKeyItem,
   ProviderRoute,
@@ -86,15 +85,9 @@ export type PerformRouteSave = (
   prompt?: RouteSavePrompt,
 ) => Promise<string | null>;
 
-/** An in-flight provider-key request started alongside a lazy dialog chunk load. */
-export interface PrefetchedProviderKeys {
-  provider: string;
-  promise: Promise<ListProviderApiKeysResponse>;
-}
-
 export type CreateRouteDialogMode = 'route' | 'model';
 
-export interface CreateProviderRouteDialogProps {
+interface CreateProviderRouteDialogProps {
   mode: CreateRouteDialogMode;
   selectedModel: string;
   models: string[];
@@ -108,7 +101,6 @@ export interface CreateProviderRouteDialogProps {
   providerSelectBaseOptions: ProviderRouteOption[];
   openRouterProviderOptions: OpenRouterProviderOption[];
   confirmationBusy: boolean;
-  initialKeysFetch?: PrefetchedProviderKeys | null;
   performRouteSave: PerformRouteSave;
   onClose: () => void;
   onCreated: (created: ProviderRoute, isNewModel: boolean) => void;
@@ -200,7 +192,6 @@ export function CreateProviderRouteDialog({
   providerSelectBaseOptions,
   openRouterProviderOptions,
   confirmationBusy,
-  initialKeysFetch = null,
   performRouteSave,
   onClose,
   onCreated,
@@ -208,7 +199,6 @@ export function CreateProviderRouteDialog({
   const creatingModel = mode === 'model';
   const money = useMoney();
   const toast = useAccountToast();
-  const initialKeysFetchRef = useRef<PrefetchedProviderKeys | null>(initialKeysFetch);
 
   const [createForm, setCreateForm] = useState<CreateRouteForm>(() =>
     initialCreateForm({
@@ -471,14 +461,7 @@ export function CreateProviderRouteDialog({
     if (!createKeyProvider) return undefined;
     let cancelled = false;
     setCreateKeysLoading(true);
-    const prefetched =
-      initialKeysFetchRef.current?.provider === createKeyProvider
-        ? initialKeysFetchRef.current.promise
-        : null;
-    if (!prefetched) {
-      initialKeysFetchRef.current = null;
-    }
-    (prefetched ?? listProviderKeys(createKeyProvider))
+    listProviderKeys(createKeyProvider)
       .then((resp) => {
         if (!cancelled) setCreateKeyOptions(resp.keys.filter((key) => key.id));
       })
