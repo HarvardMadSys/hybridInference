@@ -764,6 +764,7 @@ class _SpillCarry:
     auto_selection: AutoSelection | None = None
     client_request: dict[str, Any] | None = None
     reroute_info: dict[str, Any] | None = None
+    alias_input: str | None = None
 
 
 def _nimbus_router(services: MessagesServices, canonical: str) -> NimbusRouter | None:
@@ -831,6 +832,32 @@ def _enabled_adapters_for(
     return [adapter for adapter, weight in route.adapters if weight > 0]
 
 
+def _translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
+    """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
+    if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
+        return
+    output_cfg = attempt_body.get("output_config")
+    if not isinstance(output_cfg, dict):
+        return
+    fmt = output_cfg.get("format")
+    if (
+        isinstance(fmt, dict)
+        and fmt.get("type") == "json_schema"
+        and isinstance(fmt.get("schema"), dict)
+    ):
+        json_schema: dict[str, Any] = {
+            "name": fmt.get("name")
+            if isinstance(fmt.get("name"), str) and fmt["name"]
+            else "response",
+            "strict": bool(fmt.get("strict", True)),
+            "schema": fmt["schema"],
+        }
+        attempt_body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": json_schema,
+        }
+
+
 def _prepare_openai_body_for_adapter(
     attempt_body: dict[str, Any],
     adapter: Any,
@@ -853,6 +880,7 @@ def _prepare_openai_body_for_adapter(
     else:
         attempt_body["reasoning_effort"] = resolved.level
         attempt_body["_resolved_reasoning"] = resolved
+    _translate_output_config_format(attempt_body, adapter)
     dropped = _sanitize_for_openai_backend(attempt_body)
     if intent.mode == "off" and "reasoning_effort" not in attempt_body:
         attempt_body["thinking"] = {"type": "disabled"}
@@ -938,10 +966,9 @@ class _MessagesLeafExecutor:
     ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
         attempt_body = self._fresh_body()
         effort_routes = self._openai_routes if self._openai_routes else [adapter]
-        effort_adapter = effort_routes[0]
         _prepare_openai_body_for_adapter(
             attempt_body,
-            effort_adapter,
+            adapter,
             request_id=self._request_id,
             resolved=self._resolved,
             intent=self._intent,
@@ -1028,9 +1055,15 @@ class _MessagesLeafExecutor:
                     usage_sink=attempt_sink,
                     extra_headers=self._extra_headers,
                 )
+                whole = WholeEvents()
                 async with contextlib.aclosing(raw_stream) as frames:
                     async for frame in frames:
-                        yield frame.encode("utf-8") if isinstance(frame, str) else frame
+                        raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else frame
+                        chunk = whole.feed(raw_bytes)
+                        if chunk:
+                            yield chunk
+                if residue := whole.flush():
+                    yield residue
                 if attempt_sink:
                     yield {_MESSAGES_SINK_UPDATE_KEY: dict(attempt_sink)}
 
@@ -2026,7 +2059,20 @@ def _apply_reasoning_effort(
     if contract.mapped:
         # A route with a reasoning_effort_map is strict: the adapter translates
         # a level it declares and refuses any other with a 400, so nothing is
-        # dropped here.
+        # dropped here -- except in a heterogeneous RouteWise pool where at
+        # least one sibling route does not refuse this effort (so the up-front
+        # all-refused check admitted the request), in which case dropping an
+        # undeclared level avoids a spurious 400 on a route that runs without it.
+        if (
+            len(routes) > 1
+            and _undeclared_mapped_effort(body, adapter) is not None
+            and any(_undeclared_mapped_effort(body, cand) is None for cand in routes)
+        ):
+            logger.info(
+                f"[{request_id}] Dropped reasoning effort {effort!r}: mapped route "
+                f"{endpoint_id_for_adapter(adapter)!r} in heterogeneous pool does not declare it"
+            )
+            return None
         body["reasoning_effort"] = effort
         return None
     if not contract.forwards:
@@ -4108,11 +4154,10 @@ async def _execute_messages_bound(
 
     # A nimbus model's request goes to the admission process beside its engine
     # first, and to the cloud when the process declines it (routing/nimbus.py).
-    # This surface picks its own adapter, so it asks the model's router where,
-    # by the router's own rule, tells the process what the router would, and
-    # serves a declined request once more on the cloud. Not for an auto or
-    # rerouted request, which a second pass could serve under another model,
-    # nor for a batch item, which is served as written on its own routes.
+    # Auto-selected and small-call-rerouted requests participate too: their
+    # resolved model and rewritten body are locked into _SpillCarry so the
+    # cloud second pass cannot re-select or re-reroute. Only batch items and
+    # experiment shadows stay on their explicitly bound targets.
     offload_reason = carry.offload if carry is not None else None
     admission_spill: _Spill | None = None
     # What the process is told goes with the dispatch to its route.
@@ -4425,6 +4470,11 @@ async def _execute_messages_bound(
             if isinstance(fork_source, MessagesStream)
             else fork_source.fork_child_execution()
         )
+        resolved_alias_input = (
+            carry.alias_input
+            if carry is not None
+            else (model_id if model_id != canonical else None)
+        )
         spill_snapshot = _copy_of(locked_body) if locked_body is not None else None
         handed = _SpillCarry(
             request_id=request_id,
@@ -4437,6 +4487,7 @@ async def _execute_messages_bound(
             auto_selection=auto_selection,
             client_request=request_payload_for_log,
             reroute_info=reroute_info,
+            alias_input=resolved_alias_input,
         )
         try:
             outcome = await execute_messages(
@@ -4695,8 +4746,8 @@ async def _execute_messages_bound(
         "user_id": user_ctx.get("user_id"),
         "surface": "anthropic_messages",
         "alias_input": (
-            reroute_info["from"]
-            if (carry is not None and reroute_info is not None)
+            carry.alias_input
+            if carry is not None
             else (model_id if model_id != canonical else None)
         ),
         "reroute": reroute_info,

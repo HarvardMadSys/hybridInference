@@ -398,12 +398,8 @@ class PythonChatStreamCodec:
                 self._usage_snapshot = {**(self._usage_snapshot or {}), **result.usage_data}
                 batch_usage = dict(self._usage_snapshot)
             if isinstance(result.routing_info, dict) and result.routing_info:
-                self._routing_meta, opens_new_attempt = _merge_routing_meta(
-                    self._routing_meta, result.routing_info
-                )
+                self._routing_meta, _ = _merge_routing_meta(self._routing_meta, result.routing_info)
                 batch_routing = dict(self._routing_meta)
-                if opens_new_attempt and not self._saw_first_token:
-                    self._saw_first_token = False
 
             if content_piece:
                 self._content.append(content_piece)

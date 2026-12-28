@@ -1314,3 +1314,381 @@ def test_stream_frame_codec_contract_and_env_toggle(monkeypatch) -> None:
     eof_step = ant_codec.flush_eof()
     assert eof_step.terminal == "incomplete"
     assert b"event: message_stop" not in eof_step.downstream_bytes
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit regression checks: native SSE framing/errors, heterogeneous effort,
+#    structured-output translation, top-level reasoning_effort, and alias_input
+# ---------------------------------------------------------------------------
+
+
+def test_has_non_empty_content_anthropic_sse_edge_cases() -> None:
+    """event: error, empty deltas, and framing events must NOT count as generated content."""
+    from routing.streaming import has_non_empty_content
+
+    assert (
+        has_non_empty_content(
+            b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event:error\ndata: {"type":"error","error":{"type":"api_error","message":"boom"}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        )
+        is False
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"bash","input":{}}}\n\n'
+        )
+        is True
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_stream_error_event_does_not_record_routewise_success(monkeypatch) -> None:
+    """Streaming message_start followed by event: error must NOT invoke _on_success."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    err_ant = _NativeAnthropicStub("err-ant", prompt_price="1", completion_price="2")
+
+    async def _err_stream(body, *, request_id, usage_sink=None, extra_headers=None):
+        del body, request_id, usage_sink, extra_headers
+        yield (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_e","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        )
+        yield (
+            b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
+        )
+
+    monkeypatch.setattr(err_ant, "stream_messages", _err_stream)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(err_ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    success_calls: list[str] = []
+    orig_on_success = rw._on_success
+
+    def _spy_success(ep: str, **kw: Any) -> None:
+        success_calls.append(ep)
+        orig_on_success(ep, **kw)
+
+    monkeypatch.setattr(rw, "_on_success", _spy_success)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, _raw = await _send_messages(client, stream=True)
+            assert status == 200
+            assert "overloaded_error" in body
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert success_calls == []
+
+
+@pytest.mark.asyncio
+async def test_native_stream_fragmented_message_start_records_real_ttft(monkeypatch) -> None:
+    """Fragmented message_start chunks must be framed via WholeEvents so TTFT measures first token."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    slow_ant = _NativeAnthropicStub("slow-ant", prompt_price="1", completion_price="2")
+    delay_s = 0.2
+
+    async def _fragmented_stream(body, *, request_id, usage_sink=None, extra_headers=None):
+        del body, request_id, extra_headers
+        # Split message_start across two raw reads (like aiohttp iter_any).
+        yield b'event: message_start\ndata: {"type":"message_'
+        yield b'start","message":{"id":"msg_frag","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        await asyncio.sleep(delay_s)
+        yield b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
+        yield b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        yield b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":4,"output_tokens":1}}\n\n'
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        if usage_sink is not None:
+            usage_sink.update({"input_tokens": 4, "output_tokens": 1})
+
+    monkeypatch.setattr(slow_ant, "stream_messages", _fragmented_stream)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(slow_ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(client, stream=True)
+            assert status == 200, raw
+            assert '"hi"' in body
+            await asyncio.wait_for(logged.wait(), 3)
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    row = log_store.log_request.call_args.kwargs
+    attempt_ttft = row["metadata"]["routewise"]["attempt_ttft_ms"]
+    assert attempt_ttft is not None and attempt_ttft >= 150.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("first_efforts", "second_efforts", "expected_sent"),
+    [
+        pytest.param(None, ["low", "high", "max"], "high", id="second-supports-first-lacks"),
+        pytest.param(["low", "high", "max"], ["low"], None, id="first-supports-second-lacks"),
+    ],
+)
+async def test_heterogeneous_openai_pool_applies_selected_adapter_reasoning_effort(
+    monkeypatch,
+    stream: bool,
+    first_efforts: list[str] | None,
+    second_efforts: list[str] | None,
+    expected_sent: str | None,
+) -> None:
+    """_MessagesLeafExecutor must evaluate reasoning_effort against the selected adapter."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    first = _CloudStub("first-expensive", prompt_price="10", completion_price="20")
+    second = _CloudStub("second-cheap", prompt_price="0.5", completion_price="1.0")
+    if first_efforts is not None:
+        first.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+        first.config.reasoning_efforts = first_efforts
+    else:
+        first.config.supported_params = ["max_tokens", "stream"]
+    if second_efforts is not None:
+        second.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+        second.config.reasoning_efforts = second_efforts
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(first, 1.0), (second, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client, stream=stream, extra={"output_config": {"effort": "high"}}
+            )
+            assert status == 200, raw
+            assert "second-cheap" in body
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert first.calls == 0
+    assert second.calls == 1
+    _msgs, sent_params = second.captured_chat_calls[0]
+    assert sent_params.get("reasoning_effort") == expected_sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_mixed_pool_output_config_format_translates_to_openai_response_format(
+    monkeypatch, stream: bool
+) -> None:
+    """output_config.format JSON schema translates into OpenAI response_format on supports_structured_output route."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    oai_so = _CloudStub(
+        "oai-so", prompt_price="0.5", completion_price="1.0", supports_structured_output=True
+    )
+    native_ant = _NativeAnthropicStub("ant-native", prompt_price="10", completion_price="20")
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(oai_so, 1.0), (native_ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client,
+                stream=stream,
+                extra={"output_config": {"format": {"type": "json_schema", "schema": schema}}},
+            )
+            assert status == 200, raw
+            assert "oai-so" in body
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert oai_so.calls == 1
+    assert native_ant.calls == 0
+    _msgs, sent_params = oai_so.captured_chat_calls[0]
+    assert sent_params["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "strict": True, "schema": schema},
+    }
+
+
+@pytest.mark.asyncio
+async def test_mixed_pool_top_level_reasoning_effort_routes_to_openai_while_unbilled_still_400(
+    monkeypatch,
+) -> None:
+    """Top-level reasoning_effort routes to OpenAI in mixed pools; genuine unbilled work still 400s."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    oai = _CloudStub("oai-eff", prompt_price="0.5", completion_price="1.0")
+    oai.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+    oai.config.reasoning_efforts = ["low", "high"]
+    native_ant = _NativeAnthropicStub("ant-native", prompt_price="10", completion_price="20")
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(oai, 1.0), (native_ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for stream in (False, True):
+                status, body, raw = await _send_messages(
+                    client, stream=stream, extra={"reasoning_effort": "high"}
+                )
+                assert status == 200, raw
+                assert "oai-eff" in body
+
+            # Genuine unbilled work still refused 400 up front.
+            s_speed, b_speed, _ = await _send_messages(
+                client, stream=False, extra={"speed": "fast"}
+            )
+            assert s_speed == 400 and "speed" in b_speed
+
+            s_beta, b_beta, _ = await _send_messages(
+                client,
+                stream=False,
+                headers={"anthropic-beta": "context-1m-2025-08-07"},
+            )
+            assert s_beta == 400 and "context-1m-2025-08-07" in b_beta
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert oai.calls == 2
+    assert native_ant.calls == 0
+    assert all(p.get("reasoning_effort") == "high" for _, p in oai.captured_chat_calls)
+
+
+@pytest.mark.asyncio
+async def test_plain_alias_preserves_alias_input_across_nimbus_cloud_spill(monkeypatch) -> None:
+    """A plain Anthropic alias keeps metadata.alias_input intact after Nimbus local decline."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    local = _ObservedLocal()
+    cloud = _CloudStub("cloud-alias", prompt_price="0.5", completion_price="1.0")
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    monkeypatch.setattr(
+        anthropic_messages,
+        "resolve_anthropic_alias",
+        lambda name: MODEL if name == "glm-anthropic-alias" else name,
+    )
+
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus = registry.get_router(MODEL)
+    logged = asyncio.Event()
+    log_store = AsyncMock()
+    log_store.log_request.side_effect = lambda *a, **kw: logged.set()
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client, stream=False, model="glm-anthropic-alias"
+            )
+            assert status == 200, raw
+            assert "cloud-alias" in body
+            await asyncio.wait_for(logged.wait(), 3)
+    finally:
+        await logger.stop()
+        await nimbus.stop()
+
+    row = log_store.log_request.call_args.kwargs
+    assert row["metadata"]["alias_input"] == "glm-anthropic-alias"
+    assert row["metadata"]["offload"] == "declined_at_cutoff"

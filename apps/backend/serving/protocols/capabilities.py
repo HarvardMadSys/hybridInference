@@ -147,6 +147,19 @@ def has_output_config_format(body: Mapping[str, Any]) -> bool:
     return isinstance(output_cfg, dict) and output_cfg.get("format") is not None
 
 
+def _is_translatable_output_format(body: Mapping[str, Any]) -> bool:
+    """Return whether ``output_config.format`` can be translated to OpenAI ``response_format``."""
+    output_cfg = body.get("output_config")
+    if not isinstance(output_cfg, dict):
+        return False
+    fmt = output_cfg.get("format")
+    return (
+        isinstance(fmt, dict)
+        and fmt.get("type") == "json_schema"
+        and isinstance(fmt.get("schema"), dict)
+    )
+
+
 def _citations_enabled(value: Any) -> bool:
     if value is None or value is False:
         return False
@@ -364,11 +377,12 @@ class ProtocolCapabilityGate:
             eligible_pool = eligible_mod
 
         if reqs.requires_structured_output:
+            translatable_schema = _is_translatable_output_format(body)
 
             def _supports_schema(adapter: Any) -> bool:
                 if getattr(adapter, "native_format", "openai") != "openai":
                     return True
-                return bool(
+                return translatable_schema and bool(
                     getattr(getattr(adapter, "config", None), "supports_structured_output", False)
                 )
 
@@ -399,6 +413,36 @@ class ProtocolCapabilityGate:
                 )
             enabled_pool = enabled_so
             eligible_pool = eligible_so
+            narrowed = True
+
+        # Top-level ``reasoning_effort`` is an OpenAI-dialect gateway alias not
+        # accepted by native Anthropic passthrough (not in ``_FORWARDED_FIELDS``).
+        # When no Tier-3 native-only feature requires native and OpenAI routes
+        # are enabled in a mixed pool, narrow to OpenAI routes rather than
+        # failing with native Anthropic's unbilled-field 400.
+        if (
+            not reqs.requires_native
+            and body.get("reasoning_effort") is not None
+            and any(getattr(a, "native_format", "openai") == "openai" for a in enabled_pool)
+        ):
+            enabled_oai = [
+                a for a in enabled_pool if getattr(a, "native_format", "openai") == "openai"
+            ]
+            eligible_oai = [
+                a for a in eligible_pool if getattr(a, "native_format", "openai") == "openai"
+            ]
+            if not eligible_oai:
+                return CapabilityDecision(
+                    requirements=reqs,
+                    endpoint_scope=frozenset(),
+                    refusal=CapabilityRefusal(
+                        status=503,
+                        message=f"No provider is currently available for model '{model_id}'",
+                        error_code="no_provider_available",
+                    ),
+                )
+            enabled_pool = enabled_oai
+            eligible_pool = eligible_oai
             narrowed = True
 
         # Up-front unbilled-work check whenever any native Anthropic route is in play.
