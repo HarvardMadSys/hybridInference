@@ -121,6 +121,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
   const [addingRoute, setAddingRoute] = useState(false);
   const [creatingModel, setCreatingModel] = useState(false);
+  const createTriggerRef = useRef<HTMLElement | null>(null);
+  const editTriggerRef = useRef<HTMLElement | null>(null);
   const confirmation = useConfirmAction();
   const { perform: confirmPerform, request: confirmRequest } = confirmation;
   // A save that sends a provider's keys to a new host is confirmed in a
@@ -376,19 +378,25 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     void loadOffloadRoutes();
   }, [loadOffloadRoutes]);
 
-  const openAddForm = useCallback(() => {
+  const openAddForm = useCallback((trigger?: HTMLElement | null) => {
+    createTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setAddingRoute(true);
     setCreatingModel(false);
     setEditingRoute(null);
   }, []);
 
-  const openCreateModelForm = useCallback(() => {
+  const openCreateModelForm = useCallback((trigger?: HTMLElement | null) => {
+    createTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setCreatingModel(true);
     setAddingRoute(false);
     setEditingRoute(null);
   }, []);
 
-  const handleEditRoute = useCallback((route: ProviderRoute) => {
+  const handleEditRoute = useCallback((route: ProviderRoute, trigger?: HTMLElement | null) => {
+    editTriggerRef.current =
+      trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setEditingRoute(route);
     setAddingRoute(false);
     setCreatingModel(false);
@@ -404,26 +412,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     setAddingRoute(false);
     setCreatingModel(false);
   }, [confirmation.busy]);
-
-  // Both route dialogs stay open on a backdrop click, but Escape dismisses them
-  // like the confirmation dialog that can sit on top.
-  useEffect(() => {
-    if (!createFormOpen && !editingRoute) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || confirmation.busy || confirmation.open) return;
-      if (createFormOpen) closeCreateForm();
-      else closeRouteEdit();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    closeCreateForm,
-    closeRouteEdit,
-    confirmation.busy,
-    confirmation.open,
-    createFormOpen,
-    editingRoute,
-  ]);
 
   /**
    * Save a route, with `save(password)` making the write. When the gateway asks
@@ -1249,7 +1237,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           {!showNimbus && (
             <button
               type="button"
-              onClick={openAddForm}
+              onClick={(event) => openAddForm(event.currentTarget)}
               disabled={addProviderDisabled}
               className="inline-flex h-9 items-center rounded-lg border border-gray-900 bg-gray-900 px-3 text-[13px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -1258,7 +1246,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           )}
           <button
             type="button"
-            onClick={openCreateModelForm}
+            onClick={(event) => openCreateModelForm(event.currentTarget)}
             disabled={loading || providerOptions.length === 0 || modelLocked}
             title={modelLocked ? HELD_FOR_DRAFTS : undefined}
             className="inline-flex h-9 items-center rounded-lg border border-gray-200 bg-white px-3 text-[13px] font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
@@ -1416,7 +1404,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
               </div>
               <button
                 type="button"
-                onClick={openAddForm}
+                onClick={(event) => openAddForm(event.currentTarget)}
                 disabled={addProviderDisabled}
                 className="rounded-lg border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -1525,6 +1513,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
+          confirmationOpen={confirmation.open}
+          restoreFocusRef={createTriggerRef}
           performRouteSave={performRouteSave}
           onClose={closeCreateForm}
           onCreated={handleRouteCreated}
@@ -1540,6 +1530,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           providerSelectBaseOptions={providerSelectBaseOptions}
           openRouterProviderOptions={openRouterProviderOptions}
           confirmationBusy={confirmation.busy}
+          confirmationOpen={confirmation.open}
+          restoreFocusRef={editTriggerRef}
           performRouteSave={performRouteSave}
           onClose={closeRouteEdit}
           onSaved={handleRouteSaved}

@@ -120,7 +120,7 @@ export interface ProviderRouteRowProps {
   ) => void;
   onDiscardConcurrencyLimit: (route: ProviderRoute) => void;
   onSaveConcurrencyLimit: (route: ProviderRoute, draft: string | undefined) => void;
-  onEdit: (route: ProviderRoute) => void;
+  onEdit: (route: ProviderRoute, trigger?: HTMLElement | null) => void;
   onToggleState: (route: ProviderRoute, disabled: boolean) => void;
   onToggleBatch: (route: ProviderRoute, allowed: boolean | null) => void;
   onResetYaml: (route: ProviderRoute) => void;
@@ -422,7 +422,7 @@ function ProviderRouteRowInner({
         )}
         <button
           type="button"
-          onClick={() => onEdit(route)}
+          onClick={(event) => onEdit(route, event.currentTarget)}
           disabled={confirmationBusy}
           className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
         >

@@ -1,6 +1,14 @@
 'use client';
 
-import { FormEvent, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 
 import { Select } from '@/components/ui/Select';
 import {
@@ -21,6 +29,7 @@ import {
   verifyProviderRouteModel,
 } from '@/lib/api/admin';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { useMoney } from '@/lib/hooks/useMoney';
 
 import {
@@ -101,6 +110,8 @@ interface CreateProviderRouteDialogProps {
   providerSelectBaseOptions: ProviderRouteOption[];
   openRouterProviderOptions: OpenRouterProviderOption[];
   confirmationBusy: boolean;
+  confirmationOpen?: boolean;
+  restoreFocusRef?: RefObject<HTMLElement | null>;
   performRouteSave: PerformRouteSave;
   onClose: () => void;
   onCreated: (created: ProviderRoute, isNewModel: boolean) => void;
@@ -192,6 +203,8 @@ export function CreateProviderRouteDialog({
   providerSelectBaseOptions,
   openRouterProviderOptions,
   confirmationBusy,
+  confirmationOpen = false,
+  restoreFocusRef,
   performRouteSave,
   onClose,
   onCreated,
@@ -199,6 +212,21 @@ export function CreateProviderRouteDialog({
   const creatingModel = mode === 'model';
   const money = useMoney();
   const toast = useAccountToast();
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useDialogFocusTrap({
+    containerRef: dialogRef,
+    inertContainerRef: overlayRef,
+    escapeDisabled: confirmationBusy || confirmationOpen,
+    focusKey: mode,
+    getInitialFocus: () =>
+      dialogRef.current?.querySelector<HTMLElement>(
+        creatingModel ? '#new-model-id' : '#new-route-provider',
+      ),
+    getRestoreFocus: () => restoreFocusRef?.current,
+    onEscape: onClose,
+  });
 
   const [createForm, setCreateForm] = useState<CreateRouteForm>(() =>
     initialCreateForm({
@@ -744,12 +772,14 @@ export function CreateProviderRouteDialog({
   };
 
   return (
-    <div className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
+    <div ref={overlayRef} className="fixed inset-0 !m-0 z-50 overflow-y-auto bg-black/50 px-4 py-8">
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="create-provider-route-title"
-        className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl"
+        tabIndex={-1}
+        className="mx-auto w-full max-w-5xl rounded-lg border border-gray-200 bg-white p-4 shadow-xl focus:outline-none"
       >
         <form onSubmit={(event) => void onCreateSubmit(event)}>
           <div className="mb-4 flex items-start justify-between gap-3">
