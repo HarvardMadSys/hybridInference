@@ -14,10 +14,15 @@ import asyncio
 import contextlib
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 from serving.shared_spend.ledger import SharedSpendLedger, SpendAdmissionUnavailable
-from serving.storage.pools import history_read_connection, request_connection
+from serving.storage.pools import (
+    _RequestPoolConnection,
+    history_read_connection,
+    request_connection,
+)
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres, shared_spend_postgres as ss
 
@@ -344,3 +349,149 @@ async def test_shared_spend_admission_cancel_and_timeout_preserve_pool_and_billi
         await _close(watch)
         await _close(request_pool)
         await _close(general_pool)
+
+
+async def test_request_pool_connection_skips_reset_all_but_still_rolls_back_transactions():
+    """_RequestPoolConnection skips RESET ALL on clean release yet still rolls back."""
+    pool = await postgres.create_pool(
+        min_size=1,
+        max_size=1,
+        command_timeout=5,
+        connection_class=_RequestPoolConnection,
+    )
+    watch = await postgres.create_pool(min_size=1, max_size=1)
+    logged: list[str] = []
+    try:
+        # 1. Clean release runs zero RESET ALL / pg_advisory_unlock_all queries.
+        async with request_connection(pool, timeout=2) as conn:
+            assert conn.get_reset_query() == ""
+            conn.add_query_logger(lambda rec: logged.append(rec.query))
+            default_lock_timeout = await conn.fetchval("SHOW lock_timeout")
+            assert await conn.fetchval("SELECT 1") == 1
+        assert not any("RESET ALL" in q or "pg_advisory_unlock_all" in q for q in logged), logged
+
+        # 2. An open transaction with SET LOCAL and a transaction-scoped advisory lock
+        #    is still rolled back on release by asyncpg Connection._reset().
+        lock_key = 999123456
+        async with request_connection(pool, timeout=2) as conn:
+            await conn.execute("BEGIN")
+            await conn.execute("SET LOCAL lock_timeout = '123ms'")
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", lock_key)
+            assert conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == "123ms"
+
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == default_lock_timeout
+        async with watch.acquire() as wconn, wconn.transaction():
+            assert await wconn.fetchval("SELECT pg_try_advisory_xact_lock($1)", lock_key) is True
+
+        # 3. An aborted transaction is also rolled back cleanly before reuse.
+        async with request_connection(pool, timeout=2) as conn:
+            await conn.execute("BEGIN")
+            with pytest.raises(asyncpg.DivisionByZeroError):
+                await conn.fetchval("SELECT 1 / 0")
+            assert conn.is_in_transaction()
+
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SELECT 42") == 42
+    finally:
+        await _close(pool)
+        await _close(watch)
+
+
+async def test_request_pool_connection_zero_leaked_state_across_failures_and_xact_locks():
+    """Immediately subsequent checkout sees zero leaked state after cancel, timeout, txn error, and xact locks."""
+    pool = await postgres.create_pool(
+        min_size=1,
+        max_size=1,
+        command_timeout=5,
+        connection_class=_RequestPoolConnection,
+    )
+    watch = await postgres.create_pool(min_size=1, max_size=1)
+    try:
+        async with request_connection(pool, timeout=2) as conn:
+            default_lock_timeout = await conn.fetchval("SHOW lock_timeout")
+            default_stmt_timeout = await conn.fetchval("SHOW statement_timeout")
+
+        # (a) Mid-query Task.cancel() inside a transaction with SET LOCAL.
+        started = asyncio.Event()
+
+        async def _cancelled_query() -> None:
+            async with request_connection(pool, timeout=2) as conn:
+                await conn.execute("BEGIN")
+                await conn.execute("SET LOCAL lock_timeout = '77ms'")
+                started.set()
+                await conn.fetchval("SELECT pg_sleep(10)")
+
+        task = asyncio.create_task(_cancelled_query())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == default_lock_timeout
+            assert await conn.fetchval("SELECT 1") == 1
+
+        # (b) Statement QueryCanceledError / timeout inside a transaction with SET LOCAL.
+        with pytest.raises((asyncpg.QueryCanceledError, TimeoutError)):
+            async with request_connection(pool, timeout=2) as conn:
+                await conn.execute("BEGIN")
+                await conn.execute("SET LOCAL statement_timeout = '50ms'")
+                await conn.fetchval("SELECT pg_sleep(5)")
+
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW statement_timeout") == default_stmt_timeout
+            assert await conn.fetchval("SELECT 2") == 2
+
+        # (c) Raised SQL error inside conn.transaction() (aborted txn rollback).
+        with pytest.raises(asyncpg.DivisionByZeroError):
+            async with request_connection(pool, timeout=2) as conn, conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '88ms'")
+                await conn.fetchval("SELECT 1 / 0")
+
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == default_lock_timeout
+            assert await conn.fetchval("SELECT 3") == 3
+
+        # (d) SET LOCAL + pg_advisory_xact_lock_shared inside a transaction (commit & rollback).
+        shared_key = 888444222
+        async with request_connection(pool, timeout=2) as conn, conn.transaction():
+            await conn.execute("SET LOCAL lock_timeout = '99ms'")
+            await conn.execute("SELECT pg_advisory_xact_lock_shared($1)", shared_key)
+            # While inside the transaction, an exclusive lock from another session must not succeed.
+            async with watch.acquire() as wconn, wconn.transaction():
+                assert (
+                    await wconn.fetchval("SELECT pg_try_advisory_xact_lock($1)", shared_key)
+                    is False
+                )
+
+        # Immediately after commit, the shared xact lock and SET LOCAL GUC are both gone.
+        async with watch.acquire() as wconn, wconn.transaction():
+            assert await wconn.fetchval("SELECT pg_try_advisory_xact_lock($1)", shared_key) is True
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == default_lock_timeout
+
+        # Same guarantee on rollback inside conn.transaction().
+        with pytest.raises(RuntimeError, match="abort-shared-lock"):
+            async with request_connection(pool, timeout=2) as conn, conn.transaction():
+                await conn.execute("SET LOCAL lock_timeout = '111ms'")
+                await conn.execute("SELECT pg_advisory_xact_lock_shared($1)", shared_key)
+                raise RuntimeError("abort-shared-lock")
+
+        async with watch.acquire() as wconn, wconn.transaction():
+            assert await wconn.fetchval("SELECT pg_try_advisory_xact_lock($1)", shared_key) is True
+        async with request_connection(pool, timeout=2) as conn:
+            assert not conn.is_in_transaction()
+            assert await conn.fetchval("SHOW lock_timeout") == default_lock_timeout
+            assert await conn.fetchval("SELECT 4") == 4
+    finally:
+        await _close(pool)
+        await _close(watch)

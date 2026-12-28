@@ -672,7 +672,7 @@ _KEY_SPEND_JOIN = (
 #: quota of the account, which the platform administrator sets, and what the
 #: organization has for the member -- the limit it set on the membership
 #: (``om``), else its default (``o``), and nothing for an administrator
-#: (``ou`` is the member's account). An organization so brings a quota down
+#: (``u`` is the joined account row). An organization so brings a quota down
 #: and never above the platform administrator's. Its limits are read here,
 #: with the lookup, and never copied onto the account, so a change of one
 #: reaches its members at once.
@@ -696,12 +696,11 @@ _ACCOUNT_QUOTA_JOIN = (
     "LEFT JOIN account_quotas aq ON aq.user_id = k.user_id "
     "LEFT JOIN org_memberships om ON om.user_id = k.user_id "
     "LEFT JOIN orgs o ON o.id = om.organization_id "
-    "LEFT JOIN users ou ON ou.id = om.user_id "
     + member_quota_join(
         own=(_OWN_MONTHLY_QUOTA, _OWN_MONTHLY_QUOTA_AMOUNT),
         member="om",
         organization="o",
-        account_role="ou.role",
+        account_role="u.role",
     )
 )
 
@@ -726,7 +725,7 @@ _ACCOUNT_QUOTA_JOIN = (
 #: (:data:`_ORGANIZATION_STATUS_COLUMNS`).
 _ORGANIZATION_STATUS_COLUMNS = (
     "o.id AS organization_id, o.name AS organization_name, "
-    f"COALESCE({suspended_for('o', 'ou')}, FALSE) AS organization_suspended"
+    f"COALESCE({suspended_for('o', 'u')}, FALSE) AS organization_suspended"
 )
 _ORGANIZATION_SCOPE_COLUMNS = (
     f"{_ORGANIZATION_STATUS_COLUMNS}, "
@@ -821,6 +820,96 @@ _SCOPE_SPEND_JOIN = (
     "LEFT JOIN spend_counters pm "
     "  ON pm.scope_id = k.project_id "
     " AND pm.period = 'm:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM') "
+)
+
+_AUTH_CONTEXT_BY_KEY_HASH_SQL = (
+    "SELECT k.id, k.user_id, k.user_name, "
+    f"{_PROJECT_SCOPE_COLUMNS}, {_PROJECT_SCOPE_NATIVE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
+    f"{_KEY_NATIVE_COLUMNS}, {_ORGANIZATION_SCOPE_COLUMNS}, "
+    f"{_JOINED_USER_IDENTITY}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
+    "u.max_concurrent_requests, u.research_consent_at, "
+    "ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_AUTH_CONTEXT_WITH_SPEND_SQL = (
+    "SELECT k.id, k.user_id, k.user_name, "
+    f"{_PROJECT_SCOPE_COLUMNS}, am.account_spent_month_usd, "
+    f"{_AUTH_KEY_COLUMNS}, ks.key_spent_today_usd, ks.key_spent_month_usd, "
+    f"{_SCOPE_SPEND_COLUMNS}, "
+    f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+    f"{_KEY_NATIVE_COLUMNS}, am.account_spent_month_amount, "
+    "ks.key_spent_today_amount, ks.key_spent_month_amount, "
+    f"{_ORGANIZATION_COLUMNS}, "
+    f"{_JOINED_USER_IDENTITY}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
+    "u.max_concurrent_requests, u.research_consent_at, "
+    "COALESCE(s.cost_usd, 0) AS cost_usd, "
+    "COALESCE(s.cost_amount, s.cost_usd * $2::numeric, 0) AS cost_amount, "
+    "ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    "LEFT JOIN user_daily_cost s "
+    "  ON s.user_id = k.user_id "
+    " AND s.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_SPEND_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    f"{_ACCOUNT_MONTH_SPEND_JOIN}"
+    f"{_SCOPE_SPEND_JOIN}"
+    f"{_ORGANIZATION_SPEND_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_AUTH_CONTEXT_LIGHTWEIGHT_SQL = (
+    f"SELECT k.user_id, {_JOINED_USER_IDENTITY}, u.role, u.email_verified, "
+    f"{_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, k.allowed_models, "
+    f"{_KEY_APPLICATION_COLUMN}, "
+    "p.allowed_models AS project_allowed_models, ut.tag_policies, "
+    f"{_ORGANIZATION_STATUS_COLUMNS} "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_QUOTA_CONTEXT_FOR_USER_SQL = (
+    "SELECT k.id, k.user_id, p.id AS project_id, "
+    "p.name AS project_name, p.allowed_models AS project_allowed_models, "
+    "p.budget_daily_usd AS project_budget_daily_usd, "
+    "p.budget_monthly_usd AS project_budget_monthly_usd, "
+    "p.max_concurrent_requests AS project_max_concurrent_requests, "
+    f"{_SCOPE_SPEND_COLUMNS}, "
+    f"{_ACCOUNT_QUOTA_COLUMNS}, u.role, "
+    f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+    f"{_ORGANIZATION_COLUMNS}, "
+    "k.accounting_currency, ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_ACCOUNT_QUOTA_JOIN}"
+    "LEFT JOIN projects p "
+    "  ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
+    f"{_SCOPE_SPEND_JOIN.replace('k.project_id', 'p.id')}"
+    f"{_ORGANIZATION_SPEND_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.user_id = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "ORDER BY k.created_at, k.id "
+    "LIMIT 1"
 )
 
 #: Postgres types the project write paths cast their bound
@@ -1285,7 +1374,9 @@ def _coerce_user_row(row: Any) -> Row | None:
         return None
     d = dict(row)
     val = d.get("preferences")
-    if isinstance(val, str):
+    if val == "{}":
+        d["preferences"] = {}
+    elif isinstance(val, str):
         try:
             parsed = json.loads(val)
             d["preferences"] = parsed if isinstance(parsed, dict) else {}
@@ -1296,11 +1387,14 @@ def _coerce_user_row(row: Any) -> Row | None:
     for field in ("allowed_models", "project_allowed_models", "organization_disabled_models"):
         models = d.get(field)
         if isinstance(models, str):
-            try:
-                parsed = json.loads(models)
-            except (json.JSONDecodeError, TypeError):
-                parsed = []
-            d[field] = parsed if isinstance(parsed, list) else []
+            if models == "[]":
+                d[field] = []
+            else:
+                try:
+                    parsed = json.loads(models)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = []
+                d[field] = parsed if isinstance(parsed, list) else []
     return d
 
 
@@ -2743,26 +2837,8 @@ class PostgresOperationalStore(
 
         Returns full projection in a single round-trip.
         """
-        identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT k.id, k.user_id, k.user_name, "
-                f"{_PROJECT_SCOPE_COLUMNS}, {_PROJECT_SCOPE_NATIVE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
-                f"{_KEY_NATIVE_COLUMNS}, {_ORGANIZATION_SCOPE_COLUMNS}, "
-                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
-                "u.research_consent_at, "
-                "ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_BY_KEY_HASH_SQL, key_hash)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_with_spend(self, key_hash: str) -> Row | None:
@@ -2782,41 +2858,9 @@ class PostgresOperationalStore(
         (``account_spent_month_usd``; see ``_ACCOUNT_MONTH_SPEND_JOIN``). Still
         one round-trip.
         """
-        identity = _JOINED_USER_IDENTITY
+        rate = get_accounting_policy().usd_to_currency_rate
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT k.id, k.user_id, k.user_name, "
-                f"{_PROJECT_SCOPE_COLUMNS}, am.account_spent_month_usd, "
-                f"{_AUTH_KEY_COLUMNS}, ks.key_spent_today_usd, ks.key_spent_month_usd, "
-                f"{_SCOPE_SPEND_COLUMNS}, "
-                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
-                f"{_KEY_NATIVE_COLUMNS}, am.account_spent_month_amount, "
-                "ks.key_spent_today_amount, ks.key_spent_month_amount, "
-                f"{_ORGANIZATION_COLUMNS}, "
-                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
-                "u.research_consent_at, "
-                "COALESCE(s.cost_usd, 0) AS cost_usd, "
-                "COALESCE(s.cost_amount, s.cost_usd * $2::numeric, 0) AS cost_amount, "
-                "ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                "LEFT JOIN user_daily_cost s "
-                "  ON s.user_id = k.user_id "
-                " AND s.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_SPEND_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                f"{_ACCOUNT_MONTH_SPEND_JOIN}"
-                f"{_SCOPE_SPEND_JOIN}"
-                f"{_ORGANIZATION_SPEND_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-                get_accounting_policy().usd_to_currency_rate,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_WITH_SPEND_SQL, key_hash, rate)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
@@ -2827,25 +2871,8 @@ class PostgresOperationalStore(
         organization is suspended for it: the join for the project's scope
         reads the organization already.
         """
-        identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                f"SELECT k.user_id, {identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
-                "u.max_concurrent_requests, k.allowed_models, "
-                f"{_KEY_APPLICATION_COLUMN}, "
-                "p.allowed_models AS project_allowed_models, ut.tag_policies, "
-                f"{_ORGANIZATION_STATUS_COLUMNS} "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_LIGHTWEIGHT_SQL, key_hash)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_key_owner_for_audit(self, key_hash: str) -> Row | None:
@@ -4459,36 +4486,9 @@ class PostgresOperationalStore(
         quota (see :func:`_sync_account_quota`), so any one of them answers;
         the oldest is taken so repeated lookups read the same row.
         """
+        rate = get_accounting_policy().usd_to_currency_rate
         async with self._request_connection() as conn:
-            rows = await conn.fetch(
-                "SELECT k.id, k.user_id, p.id AS project_id, "
-                "p.name AS project_name, p.allowed_models AS project_allowed_models, "
-                "p.budget_daily_usd AS project_budget_daily_usd, "
-                "p.budget_monthly_usd AS project_budget_monthly_usd, "
-                "p.max_concurrent_requests AS project_max_concurrent_requests, "
-                f"{_SCOPE_SPEND_COLUMNS}, "
-                f"{_ACCOUNT_QUOTA_COLUMNS}, u.role, "
-                # The native amounts beside them (``$2``: the fixed policy rate).
-                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
-                f"{_ORGANIZATION_COLUMNS}, "
-                "k.accounting_currency, ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_ACCOUNT_QUOTA_JOIN}"
-                "LEFT JOIN projects p "
-                "  ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
-                f"{_SCOPE_SPEND_JOIN.replace('k.project_id', 'p.id')}"
-                f"{_ORGANIZATION_SPEND_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.user_id = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "ORDER BY k.created_at, k.id "
-                "LIMIT 1",
-                user_id,
-                get_accounting_policy().usd_to_currency_rate,
-            )
+            rows = await conn.fetch(_QUOTA_CONTEXT_FOR_USER_SQL, user_id, rate)
         return [tighten_identity(_coerce_user_row(row)) for row in rows]
 
     async def upsert_agent_grant(
