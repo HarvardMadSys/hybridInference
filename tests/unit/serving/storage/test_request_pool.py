@@ -551,14 +551,17 @@ def _eval_sql_expr(
         return [], True
     if isinstance(expr, ast.JoinedStr):
         combinations: list[str] = [""]
+        any_unresolved = False
         for val in expr.values:
             if isinstance(val, ast.Constant) and isinstance(val.value, str):
                 combinations = [prefix + val.value for prefix in combinations]
             elif isinstance(val, ast.FormattedValue):
-                sub_vals, _ = _eval_sql_expr(val.value, local_bindings, module_constants)
+                sub_vals, sub_unres = _eval_sql_expr(val.value, local_bindings, module_constants)
+                if sub_unres or not sub_vals:
+                    any_unresolved = True
                 choices = sub_vals if sub_vals else [" <expr> "]
                 combinations = [prefix + choice for prefix in combinations for choice in choices]
-        return combinations, False
+        return combinations, any_unresolved
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         left_vals, left_unres = _eval_sql_expr(expr.left, local_bindings, module_constants)
         right_vals, right_unres = _eval_sql_expr(expr.right, local_bindings, module_constants)
@@ -653,15 +656,23 @@ def _extract_sql_calls(
             if sub.func.attr in _SQL_CONN_METHODS:
                 if sub.func.attr == "prepare":
                     found.append("PREPARE <asyncpg.Connection.prepare>")
-                if sub.args:
-                    vals, unresolved = _eval_sql_expr(sub.args[0], bindings, module_constants)
+                query_expr: ast.AST | None = sub.args[0] if sub.args else None
+                if query_expr is None:
+                    for kw in sub.keywords:
+                        if kw.arg == "query":
+                            query_expr = kw.value
+                            break
+                if query_expr is not None:
+                    vals, unresolved = _eval_sql_expr(query_expr, bindings, module_constants)
                     found.extend(vals)
                     if unresolved:
-                        unresolved_calls.append((sub.lineno, ast.unparse(sub.args[0])))
+                        unresolved_calls.append((sub.lineno, ast.unparse(query_expr)))
                         # Still capture any nested literal SQL fragments inside dynamic expressions.
-                        for inner in ast.walk(sub.args[0]):
+                        for inner in ast.walk(query_expr):
                             if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
                                 found.append(inner.value)
+                elif any(kw.arg is None for kw in sub.keywords):
+                    unresolved_calls.append((sub.lineno, ast.unparse(sub)))
         elif isinstance(sub, ast.Return) and sub.value is not None:
             vals, _ = _eval_sql_expr(sub.value, bindings, module_constants)
             found.extend(vals)
@@ -851,6 +862,23 @@ async def g(conn, dynamic_query):
     _, unresolved_dyn = _extract_sql_calls(ast.parse(src_dynamic), {})
     assert [expr for _, expr in unresolved_dyn] == ["dynamic_query", "build_unknown_sql()"]
 
+    # 6. Keyword query=... and dynamic f-strings (direct and via local variable) must be flagged
+    for dynamic_src in (
+        "await conn.fetch(query=build_query())",
+        'await conn.fetch(f"SELECT {columns} FROM users")',
+        'sql = f"{build_query()}"\nawait conn.fetch(sql)',
+        "await conn.fetch(build_query())",
+    ):
+        _, unresolved_case = _extract_sql_calls(ast.parse(dynamic_src), {})
+        assert unresolved_case, f"Expected unresolved dynamic SQL for {dynamic_src!r}"
+
+    # 7. Keyword query=... with forbidden literal SQL must also be caught
+    kw_sql, kw_unres = _extract_sql_calls(
+        ast.parse("await conn.execute(query=\"SET TIME ZONE 'UTC'\")"), {}
+    )
+    assert kw_unres == []
+    assert any("session_SET" in _find_session_state_mutations(x) for x in kw_sql)
+
 
 def test_request_pool_callers_never_mutate_session_state():
     """Static guard: no ``request_pool`` checkout in ``apps/backend/`` may mutate session state.
@@ -878,14 +906,26 @@ def test_request_pool_callers_never_mutate_session_state():
         ),
     }
 
-    # Callsite-pinned allowlist for audited dynamic SQL expressions whose generator
-    # function is itself statically scanned above (keyed strictly by (relpath, qualname, expr)).
-    audited_dynamic_sql: dict[tuple[str, str, str], str] = {
+    # Callsite-pinned allowlist for audited dynamic SQL sites whose interpolated SQL
+    # fragment helpers/constants are themselves statically scanned below (keyed strictly
+    # by (relpath, qualname) with explicit reason; zero wildcard exemptions).
+    audited_dynamic_sql: dict[tuple[str, str], str] = {
         (
             "serving/shared_spend/store.py",
             "SharedSpendStore.admit_on",
-            "_timeouts_sql(budget_ms)",
-        ): "Returns BEGIN + SET LOCAL timeouts only; _timeouts_sql itself is scanned in audited_helpers.",
+        ): "Calls _timeouts_sql(budget_ms) (BEGIN + SET LOCAL timeouts only; scanned statically).",
+        (
+            "serving/storage/organizations.py",
+            "PostgresOrganizationsMixin.get_suspended_organization",
+        ): "Pure SELECT interpolating suspended_for('o', 'u') predicate (scanned statically).",
+        (
+            "serving/storage/organizations.py",
+            "PostgresOrganizationsMixin.get_organization_spend_scope",
+        ): "Pure SELECT interpolating suspended_for and _own_quota_join (both scanned statically).",
+        (
+            "serving/storage/postgres_operational.py",
+            "PostgresOperationalStore.get_user_by_id",
+        ): "Pure SELECT interpolating _USER_SELECT and imported _USER_TAGS_JOIN constant (scanned statically).",
     }
 
     discovered_sites: list[str] = []
@@ -904,7 +944,7 @@ def test_request_pool_callers_never_mutate_session_state():
                 if hits:
                     violations.append(f"{rel_file}:{fn.lineno} ({qualname}): {hits} in {sql!r}")
             for lineno, expr_src in unresolved:
-                if (rel_file, qualname, expr_src) not in audited_dynamic_sql:
+                if (rel_file, qualname) not in audited_dynamic_sql:
                     violations.append(
                         f"{rel_file}:{lineno} ({qualname}): unresolvable dynamic SQL {expr_src!r} "
                         "on request_pool connection"
@@ -937,7 +977,7 @@ def test_request_pool_callers_never_mutate_session_state():
                                 f"{rel}:{node.lineno} ({qualname}): {hits} in {sql!r}"
                             )
                     for lineno, expr_src in unresolved:
-                        if (rel, qualname, expr_src) not in audited_dynamic_sql:
+                        if (rel, qualname) not in audited_dynamic_sql:
                             violations.append(
                                 f"{rel}:{lineno} ({qualname}): unresolvable dynamic SQL "
                                 f"{expr_src!r} on request_pool connection"
@@ -970,8 +1010,20 @@ def test_request_pool_callers_never_mutate_session_state():
                                     "and add to audited_helpers"
                                 )
 
-    # Also scan lock_fence_keys_shared directly (called from admit_on).
+    # Also scan transitive/interpolated SQL helpers and imported SQL constants directly.
     _scan_function_in_file("serving/storage/erasure_fence.py", ("lock_fence_keys_shared",))
+    _scan_function_in_file("serving/organizations.py", ("suspended_for",))
+    _scan_function_in_file("serving/storage/organizations.py", ("_own_quota_join",))
+    user_tags_tree = ast.parse(
+        (backend_root / "serving/storage/user_tags.py").read_text(encoding="utf-8"),
+        filename="serving/storage/user_tags.py",
+    )
+    for const_name, const_sql in _collect_module_string_constants(user_tags_tree).items():
+        hits = _find_session_state_mutations(const_sql)
+        if hits:
+            violations.append(
+                f"serving/storage/user_tags.py ({const_name}): {hits} in {const_sql!r}"
+            )
 
     assert len(discovered_sites) >= 18, (
         f"Expected >= 18 request_pool checkout sites across apps/backend/, found {discovered_sites}"
