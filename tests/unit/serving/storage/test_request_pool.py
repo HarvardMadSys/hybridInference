@@ -440,68 +440,237 @@ _SESSION_STATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("DISCARD_RESET", re.compile(r"(?:^|;)\s*(?:DISCARD|RESET)\b", re.IGNORECASE)),
 )
 
+_SET_CONFIG_CALL_RE = re.compile(r"\bset_config\s*\(", re.IGNORECASE)
+_LITERAL_SQL_TRUE = frozenset({"true", "'t'", "'true'", "1", "'1'"})
+_SQL_CONN_METHODS = frozenset(
+    {"execute", "executemany", "fetch", "fetchrow", "fetchval", "prepare"}
+)
+
+
+def _split_top_level_sql_args(arg_str: str) -> list[str]:
+    """Split SQL function arguments at top-level commas, respecting quotes and nested parens."""
+    args: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_single_quote = False
+    i = 0
+    n = len(arg_str)
+    while i < n:
+        ch = arg_str[i]
+        if in_single_quote:
+            cur.append(ch)
+            if ch == "'":
+                if i + 1 < n and arg_str[i + 1] == "'":
+                    cur.append("'")
+                    i += 1
+                else:
+                    in_single_quote = False
+        elif ch == "'":
+            in_single_quote = True
+            cur.append(ch)
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail or args:
+        args.append(tail)
+    return args
+
+
+def _has_non_local_set_config(cleaned_sql: str) -> bool:
+    """Return True if *cleaned_sql* calls ``set_config(...)`` without a literal true 3rd arg."""
+    for match in _SET_CONFIG_CALL_RE.finditer(cleaned_sql):
+        start = match.end()
+        depth = 1
+        in_single_quote = False
+        i = start
+        n = len(cleaned_sql)
+        while i < n and depth > 0:
+            ch = cleaned_sql[i]
+            if in_single_quote:
+                if ch == "'":
+                    if i + 1 < n and cleaned_sql[i + 1] == "'":
+                        i += 1
+                    else:
+                        in_single_quote = False
+            elif ch == "'":
+                in_single_quote = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            return True
+        inner = cleaned_sql[start : i - 1]
+        args = _split_top_level_sql_args(inner)
+        if len(args) != 3:
+            return True
+        if args[2].strip().lower() not in _LITERAL_SQL_TRUE:
+            return True
+    return False
+
 
 def _find_session_state_mutations(sql: str) -> list[str]:
     """Return labels of any PostgreSQL session-state mutations found in *sql*."""
-    # Strip SQL line comments so prose never causes false positives or hides statements.
-    cleaned = re.sub(r"--[^\n]*", " ", sql)
+    # Strip SQL line and block comments so prose never causes false positives or hides statements.
+    cleaned = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
+    cleaned = re.sub(r"--[^\n]*", " ", cleaned)
     hits: list[str] = []
     for label, pattern in _SESSION_STATE_PATTERNS:
         if pattern.search(cleaned):
             hits.append(label)
+    if _has_non_local_set_config(cleaned):
+        hits.append("session_set_config")
     return hits
 
 
-def _extract_sql_strings(node: ast.AST, module_constants: dict[str, str]) -> list[str]:
-    """Extract literal, f-string, and referenced module-constant SQL strings from *node*."""
-    found: list[str] = []
+def _eval_sql_expr(
+    expr: ast.AST,
+    local_bindings: dict[str, tuple[list[str], bool]],
+    module_constants: dict[str, str],
+) -> tuple[list[str], bool]:
+    """Evaluate a SQL AST expression into ``(candidate_sql_strings, is_unresolved)``."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return [expr.value], False
+    if isinstance(expr, ast.Name):
+        if expr.id in local_bindings:
+            vals, unresolved = local_bindings[expr.id]
+            return list(vals), unresolved
+        if expr.id in module_constants:
+            return [module_constants[expr.id]], False
+        return [], True
+    if isinstance(expr, ast.JoinedStr):
+        combinations: list[str] = [""]
+        for val in expr.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                combinations = [prefix + val.value for prefix in combinations]
+            elif isinstance(val, ast.FormattedValue):
+                sub_vals, _ = _eval_sql_expr(val.value, local_bindings, module_constants)
+                choices = sub_vals if sub_vals else [" <expr> "]
+                combinations = [prefix + choice for prefix in combinations for choice in choices]
+        return combinations, False
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left_vals, left_unres = _eval_sql_expr(expr.left, local_bindings, module_constants)
+        right_vals, right_unres = _eval_sql_expr(expr.right, local_bindings, module_constants)
+        if left_vals and right_vals:
+            return [lv + rv for lv in left_vals for rv in right_vals], (left_unres or right_unres)
+        if left_vals:
+            return [lv + " <expr> " for lv in left_vals], True
+        if right_vals:
+            return [" <expr> " + rv for rv in right_vals], True
+        return [], True
+    if isinstance(expr, ast.IfExp):
+        body_vals, body_unres = _eval_sql_expr(expr.body, local_bindings, module_constants)
+        else_vals, else_unres = _eval_sql_expr(expr.orelse, local_bindings, module_constants)
+        return [*body_vals, *else_vals], (body_unres or else_unres)
+    return [], True
 
-    def _eval_expr(expr: ast.AST) -> str | None:
-        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            return expr.value
-        if isinstance(expr, ast.Name) and expr.id in module_constants:
-            return module_constants[expr.id]
-        if isinstance(expr, ast.JoinedStr):
-            parts: list[str] = []
-            for val in expr.values:
-                if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                    parts.append(val.value)
-                elif isinstance(val, ast.FormattedValue):
-                    resolved = _eval_expr(val.value)
-                    parts.append(resolved if resolved is not None else " <expr> ")
-            return "".join(parts)
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            left = _eval_expr(expr.left)
-            right = _eval_expr(expr.right)
-            if left is not None or right is not None:
-                return (left or "") + (right or "")
-        return None
+
+def _collect_local_string_bindings(
+    node: ast.AST,
+    module_constants: dict[str, str],
+) -> dict[str, tuple[list[str], bool]]:
+    """Collect local variable string assignments inside *node* (multi-step + branches)."""
+    bindings: dict[str, tuple[list[str], bool]] = {}
+
+    def _record(name: str, vals: list[str], unresolved: bool) -> None:
+        prev_vals, prev_unres = bindings.get(name, ([], False))
+        merged = list(prev_vals)
+        for v in vals:
+            if v not in merged:
+                merged.append(v)
+        bindings[name] = (merged, prev_unres or unresolved)
+
+    # Fixed-point over local assignments so multi-step bindings (a = ...; b = a + ...) resolve.
+    for _ in range(4):
+        before = {k: (list(v[0]), v[1]) for k, v in bindings.items()}
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assign):
+                vals, unres = _eval_sql_expr(sub.value, bindings, module_constants)
+                for target in sub.targets:
+                    if isinstance(target, ast.Name):
+                        _record(target.id, vals, unres)
+            elif (
+                isinstance(sub, ast.AnnAssign)
+                and isinstance(sub.target, ast.Name)
+                and sub.value is not None
+            ):
+                vals, unres = _eval_sql_expr(sub.value, bindings, module_constants)
+                _record(sub.target.id, vals, unres)
+            elif (
+                isinstance(sub, ast.AugAssign)
+                and isinstance(sub.target, ast.Name)
+                and isinstance(sub.op, ast.Add)
+            ):
+                prev_vals, prev_unres = bindings.get(sub.target.id, ([], True))
+                add_vals, add_unres = _eval_sql_expr(sub.value, bindings, module_constants)
+                if prev_vals and add_vals:
+                    _record(
+                        sub.target.id,
+                        [pv + av for pv in prev_vals for av in add_vals],
+                        prev_unres or add_unres,
+                    )
+                else:
+                    _record(sub.target.id, add_vals, True)
+        if bindings == before:
+            break
+    return bindings
+
+
+def _extract_sql_calls(
+    node: ast.AST,
+    module_constants: dict[str, str],
+    *,
+    local_bindings: dict[str, tuple[list[str], bool]] | None = None,
+) -> tuple[list[str], list[tuple[int, str]]]:
+    """Return ``(resolved_sql_strings, unresolved_calls)`` for SQL calls inside *node*.
+
+    Resolves string literals, f-strings, string concatenations, module-level
+    constants, and function-local variable bindings. Any SQL argument passed to
+    ``conn.execute`` / ``fetch*`` / ``executemany`` that cannot be resolved
+    statically is reported in ``unresolved_calls`` as ``(lineno, ast.unparse(arg))``.
+    """
+    bindings = (
+        local_bindings
+        if local_bindings is not None
+        else _collect_local_string_bindings(node, module_constants)
+    )
+    found: list[str] = []
+    unresolved_calls: list[tuple[int, str]] = []
 
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
-            if sub.func.attr in (
-                "execute",
-                "executemany",
-                "fetch",
-                "fetchrow",
-                "fetchval",
-                "prepare",
-            ):
+            if sub.func.attr in _SQL_CONN_METHODS:
                 if sub.func.attr == "prepare":
                     found.append("PREPARE <asyncpg.Connection.prepare>")
                 if sub.args:
-                    sql = _eval_expr(sub.args[0])
-                    if sql is not None:
-                        found.append(sql)
-                    else:
-                        # Also capture any nested string constants inside helper call arguments.
+                    vals, unresolved = _eval_sql_expr(sub.args[0], bindings, module_constants)
+                    found.extend(vals)
+                    if unresolved:
+                        unresolved_calls.append((sub.lineno, ast.unparse(sub.args[0])))
+                        # Still capture any nested literal SQL fragments inside dynamic expressions.
                         for inner in ast.walk(sub.args[0]):
                             if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
                                 found.append(inner.value)
         elif isinstance(sub, ast.Return) and sub.value is not None:
-            sql = _eval_expr(sub.value)
-            if sql is not None:
-                found.append(sql)
+            vals, _ = _eval_sql_expr(sub.value, bindings, module_constants)
+            found.extend(vals)
+    return found, unresolved_calls
+
+
+def _extract_sql_strings(node: ast.AST, module_constants: dict[str, str]) -> list[str]:
+    """Extract literal, f-string, local-variable, and module-constant SQL strings from *node*."""
+    found, _ = _extract_sql_calls(node, module_constants)
     return found
 
 
@@ -571,6 +740,25 @@ def _uses_request_pool(context_expr: ast.AST) -> bool:
     )
 
 
+def _iter_enclosing_functions(
+    tree: ast.AST,
+) -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
+    """Return ``(qualname, func_node)`` pairs for all functions/methods in *tree*."""
+    out: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+
+    def _visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                _visit(child, f"{prefix}{child.name}.")
+            elif isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                qual = f"{prefix}{child.name}"
+                out.append((qual, child))
+                _visit(child, f"{qual}.")
+
+    _visit(tree, "")
+    return out
+
+
 def test_session_state_mutation_detector_catches_forbidden_and_allows_safe_sql():
     """Verify the SQL anti-contamination scanner catches every forbidden mutation and allows safe SQL."""
     forbidden_samples = [
@@ -579,6 +767,12 @@ def test_session_state_mutation_detector_catches_forbidden_and_allows_safe_sql()
         ("SET TIME ZONE 'UTC'", "session_SET"),
         ("SET ROLE other_role", "session_SET"),
         ("BEGIN; SET statement_timeout = '1s'", "session_SET"),
+        ("SELECT set_config('TimeZone', 'UTC', false)", "session_set_config"),
+        ("SELECT set_config('statement_timeout', '50ms', 'f')", "session_set_config"),
+        ("SELECT set_config('statement_timeout', '50ms', 'false')", "session_set_config"),
+        ("SELECT set_config('statement_timeout', '50ms', 0)", "session_set_config"),
+        ("SELECT set_config('statement_timeout', '50ms', $3)", "session_set_config"),
+        ("SELECT set_config('statement_timeout', '50ms')", "session_set_config"),
         ("SELECT pg_advisory_lock(123)", "session_advisory_lock"),
         ("SELECT pg_advisory_lock_shared(123)", "session_advisory_lock"),
         ("SELECT pg_try_advisory_lock(123)", "session_advisory_lock"),
@@ -605,6 +799,10 @@ def test_session_state_mutation_detector_catches_forbidden_and_allows_safe_sql()
             "SET LOCAL statement_timeout = '500ms'; "
             "SET LOCAL idle_in_transaction_session_timeout = '500ms'"
         ),
+        "SELECT set_config('statement_timeout', '50ms', true)",
+        "SELECT set_config('lock_timeout', '500ms', 'true')",
+        "SELECT set_config('lock_timeout', '500ms', 't')",
+        "SELECT set_config('lock_timeout', '500ms', 1)",
         "SELECT pg_advisory_xact_lock($1, $2)",
         "SELECT pg_advisory_xact_lock_shared($1)",
         "UPDATE users SET status = 'active' WHERE id = $1",
@@ -615,15 +813,55 @@ def test_session_state_mutation_detector_catches_forbidden_and_allows_safe_sql()
         assert _find_session_state_mutations(sql) == [], f"Unexpected hit on safe SQL: {sql!r}"
 
 
+def test_ast_guard_resolves_local_variables_and_flags_unresolvable_dynamic_sql():
+    """Guard resolves local SQL bindings (including multi-step/branch) and flags dynamic SQL."""
+    # 1. Direct literal SET TIME ZONE
+    s1 = _extract_sql_strings(ast.parse("await conn.execute(\"SET TIME ZONE 'UTC'\")"), {})
+    assert any("session_SET" in _find_session_state_mutations(x) for x in s1)
+
+    # 2. Direct set_config(..., false)
+    s2 = _extract_sql_strings(
+        ast.parse("await conn.fetchval(\"SELECT set_config('TimeZone', 'UTC', false)\")"), {}
+    )
+    assert any("session_set_config" in _find_session_state_mutations(x) for x in s2)
+
+    # 3. Local variable binding + multi-step concatenation
+    src_local = """
+async def f(conn):
+    prefix = "SET TIME "
+    sql = prefix + "ZONE 'UTC'"
+    await conn.execute(sql)
+"""
+    resolved_local, unresolved_local = _extract_sql_calls(ast.parse(src_local), {})
+    assert unresolved_local == []
+    assert any("session_SET" in _find_session_state_mutations(x) for x in resolved_local)
+
+    # 4. Single-step local variable (top-level snippet, as used by static probes)
+    s_top = _extract_sql_strings(
+        ast.parse("sql = \"SET TIME ZONE 'UTC'\"\nawait conn.execute(sql)"), {}
+    )
+    assert any("session_SET" in _find_session_state_mutations(x) for x in s_top)
+
+    # 5. Unresolvable dynamic SQL (parameter or arbitrary helper call) must be flagged
+    src_dynamic = """
+async def g(conn, dynamic_query):
+    await conn.execute(dynamic_query)
+    await conn.fetchval(build_unknown_sql())
+"""
+    _, unresolved_dyn = _extract_sql_calls(ast.parse(src_dynamic), {})
+    assert [expr for _, expr in unresolved_dyn] == ["dynamic_query", "build_unknown_sql()"]
+
+
 def test_request_pool_callers_never_mutate_session_state():
     """Static guard: no ``request_pool`` checkout in ``apps/backend/`` may mutate session state.
 
     ``_RequestPoolConnection.get_reset_query()`` returns ``""`` to eliminate the
     per-checkout ``RESET ALL`` round-trip. This test scans every ``request_pool``
     / ``_request_connection`` call site across ``apps/backend/`` (including
-    transitive ``shared_spend`` and ``erasure_fence`` helpers) so any future
-    session-level ``SET``, session advisory lock, ``LISTEN``, ``PREPARE``,
-    temp table, or ``WITH HOLD`` cursor fails CI immediately.
+    transitive ``shared_spend`` and ``erasure_fence`` helpers), resolves module
+    constants and function-local SQL variables, and fails on any forbidden
+    session mutation OR any unresolvable dynamic SQL not pinned in the audited
+    callsite allowlist.
     """
     backend_root = Path(__file__).resolve().parents[4] / "apps" / "backend"
     assert backend_root.is_dir(), backend_root
@@ -640,6 +878,16 @@ def test_request_pool_callers_never_mutate_session_state():
         ),
     }
 
+    # Callsite-pinned allowlist for audited dynamic SQL expressions whose generator
+    # function is itself statically scanned above (keyed strictly by (relpath, qualname, expr)).
+    audited_dynamic_sql: dict[tuple[str, str, str], str] = {
+        (
+            "serving/shared_spend/store.py",
+            "SharedSpendStore.admit_on",
+            "_timeouts_sql(budget_ms)",
+        ): "Returns BEGIN + SET LOCAL timeouts only; _timeouts_sql itself is scanned in audited_helpers.",
+    }
+
     discovered_sites: list[str] = []
     violations: list[str] = []
 
@@ -647,14 +895,20 @@ def test_request_pool_callers_never_mutate_session_state():
         src_path = backend_root / rel_file
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         consts = _collect_module_string_constants(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name in func_names:
-                for sql in _extract_sql_strings(node, consts):
-                    hits = _find_session_state_mutations(sql)
-                    if hits:
-                        violations.append(
-                            f"{rel_file}:{node.lineno} ({node.name}): {hits} in {sql!r}"
-                        )
+        for qualname, fn in _iter_enclosing_functions(tree):
+            if fn.name not in func_names:
+                continue
+            sqls, unresolved = _extract_sql_calls(fn, consts)
+            for sql in sqls:
+                hits = _find_session_state_mutations(sql)
+                if hits:
+                    violations.append(f"{rel_file}:{fn.lineno} ({qualname}): {hits} in {sql!r}")
+            for lineno, expr_src in unresolved:
+                if (rel_file, qualname, expr_src) not in audited_dynamic_sql:
+                    violations.append(
+                        f"{rel_file}:{lineno} ({qualname}): unresolvable dynamic SQL {expr_src!r} "
+                        "on request_pool connection"
+                    )
 
     for py_file in sorted(backend_root.rglob("*.py")):
         rel = py_file.relative_to(backend_root).as_posix()
@@ -663,46 +917,58 @@ def test_request_pool_callers_never_mutate_session_state():
             continue
         tree = ast.parse(src, filename=str(py_file))
         consts = _collect_module_string_constants(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.AsyncWith):
-                continue
-            for item in node.items:
-                if not _uses_request_pool(item.context_expr):
+        for qualname, fn in _iter_enclosing_functions(tree):
+            fn_locals = _collect_local_string_bindings(fn, consts)
+            for node in ast.walk(fn):
+                if not isinstance(node, ast.AsyncWith):
                     continue
-                discovered_sites.append(f"{rel}:{node.lineno}")
-                conn_name = (
-                    item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
-                )
-                for sql in _extract_sql_strings(node, consts):
-                    hits = _find_session_state_mutations(sql)
-                    if hits:
-                        violations.append(f"{rel}:{node.lineno}: {hits} in {sql!r}")
-                # Check any helper function/method called with ``conn`` inside the block.
-                if conn_name is not None:
-                    for sub in ast.walk(node):
-                        if not isinstance(sub, ast.Call):
-                            continue
-                        passes_conn = any(
-                            isinstance(arg, ast.Name) and arg.id == conn_name
-                            for arg in [*sub.args, *(kw.value for kw in sub.keywords)]
-                        )
-                        if not passes_conn:
-                            continue
-                        callee = (
-                            sub.func.attr
-                            if isinstance(sub.func, ast.Attribute)
-                            else sub.func.id
-                            if isinstance(sub.func, ast.Name)
-                            else "<dynamic>"
-                        )
-                        if callee in audited_helpers:
-                            helper_file, helper_funcs = audited_helpers[callee]
-                            _scan_function_in_file(helper_file, helper_funcs)
-                        else:
+                for item in node.items:
+                    if not _uses_request_pool(item.context_expr):
+                        continue
+                    discovered_sites.append(f"{rel}:{node.lineno}")
+                    conn_name = (
+                        item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
+                    )
+                    sqls, unresolved = _extract_sql_calls(node, consts, local_bindings=fn_locals)
+                    for sql in sqls:
+                        hits = _find_session_state_mutations(sql)
+                        if hits:
                             violations.append(
-                                f"{rel}:{sub.lineno}: unaudited helper {callee!r} receives request_pool conn; "
-                                "audit for session-state safety and add to audited_helpers"
+                                f"{rel}:{node.lineno} ({qualname}): {hits} in {sql!r}"
                             )
+                    for lineno, expr_src in unresolved:
+                        if (rel, qualname, expr_src) not in audited_dynamic_sql:
+                            violations.append(
+                                f"{rel}:{lineno} ({qualname}): unresolvable dynamic SQL "
+                                f"{expr_src!r} on request_pool connection"
+                            )
+                    # Check any helper function/method called with ``conn`` inside the block.
+                    if conn_name is not None:
+                        for sub in ast.walk(node):
+                            if not isinstance(sub, ast.Call):
+                                continue
+                            passes_conn = any(
+                                isinstance(arg, ast.Name) and arg.id == conn_name
+                                for arg in [*sub.args, *(kw.value for kw in sub.keywords)]
+                            )
+                            if not passes_conn:
+                                continue
+                            callee = (
+                                sub.func.attr
+                                if isinstance(sub.func, ast.Attribute)
+                                else sub.func.id
+                                if isinstance(sub.func, ast.Name)
+                                else "<dynamic>"
+                            )
+                            if callee in audited_helpers:
+                                helper_file, helper_funcs = audited_helpers[callee]
+                                _scan_function_in_file(helper_file, helper_funcs)
+                            else:
+                                violations.append(
+                                    f"{rel}:{sub.lineno} ({qualname}): unaudited helper {callee!r} "
+                                    "receives request_pool conn; audit for session-state safety "
+                                    "and add to audited_helpers"
+                                )
 
     # Also scan lock_fence_keys_shared directly (called from admit_on).
     _scan_function_in_file("serving/storage/erasure_fence.py", ("lock_fence_keys_shared",))
