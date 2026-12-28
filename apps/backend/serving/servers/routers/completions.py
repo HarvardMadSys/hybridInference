@@ -213,6 +213,17 @@ class _FastChatRequest:
     response_format: None = None
 
 
+def _to_finite_float(value: Any) -> float | None:
+    """Convert a JSON int/float to a finite ``float``, or ``None`` on bool/non-number/overflow."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 def _fast_parse_chat_request(
     body: Any,
 ) -> tuple[_FastChatRequest, list[dict[str, Any]]] | None:
@@ -247,27 +258,15 @@ def _fast_parse_chat_request(
 
     temperature = body.get("temperature")
     if temperature is not None:
-        if (
-            isinstance(temperature, bool)
-            or not isinstance(temperature, int | float)
-            or not math.isfinite(temperature)
-            or temperature < 0.0
-            or temperature > 2.0
-        ):
+        temperature = _to_finite_float(temperature)
+        if temperature is None or temperature < 0.0 or temperature > 2.0:
             return None
-        temperature = float(temperature)
 
     top_p = body.get("top_p")
     if top_p is not None:
-        if (
-            isinstance(top_p, bool)
-            or not isinstance(top_p, int | float)
-            or not math.isfinite(top_p)
-            or top_p < 0.0
-            or top_p > 1.0
-        ):
+        top_p = _to_finite_float(top_p)
+        if top_p is None or top_p < 0.0 or top_p > 1.0:
             return None
-        top_p = float(top_p)
 
     top_k = body.get("top_k")
     if top_k is not None and (type(top_k) is not int or top_k < 0):
@@ -275,15 +274,9 @@ def _fast_parse_chat_request(
 
     min_p = body.get("min_p")
     if min_p is not None:
-        if (
-            isinstance(min_p, bool)
-            or not isinstance(min_p, int | float)
-            or not math.isfinite(min_p)
-            or min_p < 0.0
-            or min_p > 1.0
-        ):
+        min_p = _to_finite_float(min_p)
+        if min_p is None or min_p < 0.0 or min_p > 1.0:
             return None
-        min_p = float(min_p)
 
     max_tokens = body.get("max_tokens")
     if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
@@ -318,23 +311,15 @@ def _fast_parse_chat_request(
 
     frequency_penalty = body.get("frequency_penalty")
     if frequency_penalty is not None:
-        if (
-            isinstance(frequency_penalty, bool)
-            or not isinstance(frequency_penalty, int | float)
-            or not math.isfinite(frequency_penalty)
-        ):
+        frequency_penalty = _to_finite_float(frequency_penalty)
+        if frequency_penalty is None:
             return None
-        frequency_penalty = float(frequency_penalty)
 
     presence_penalty = body.get("presence_penalty")
     if presence_penalty is not None:
-        if (
-            isinstance(presence_penalty, bool)
-            or not isinstance(presence_penalty, int | float)
-            or not math.isfinite(presence_penalty)
-        ):
+        presence_penalty = _to_finite_float(presence_penalty)
+        if presence_penalty is None:
             return None
-        presence_penalty = float(presence_penalty)
 
     logprobs = body.get("logprobs")
     if logprobs is not None and not isinstance(logprobs, bool):

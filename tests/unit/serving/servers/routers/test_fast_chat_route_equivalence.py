@@ -1465,3 +1465,30 @@ async def test_native_fastapi_deps_yield_lifecycle_and_single_call_factory_cachi
         )
         assert r_chat.status_code == 200
         assert chat_events == ["enter", "exit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field_name",
+    ["temperature", "top_p", "min_p", "frequency_penalty", "presence_penalty"],
+)
+async def test_equivalence_400_huge_integer_float_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+    field_name: str,
+) -> None:
+    """Huge integers (``10**400``) that overflow ``float()`` fall back to Pydantic 400, never 500."""
+    fast_app, native_app = _build_app_pair()
+    fast_resp, native_resp = await _run_dual(
+        monkeypatch,
+        fast_app,
+        native_app,
+        headers={"Authorization": f"Bearer {_VALID_KEY}"},
+        json_body={
+            "model": "demo-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            field_name: 10**400,
+        },
+        expect_mode="fast",
+    )
+    _assert_equivalent(fast_resp, native_resp)
+    assert fast_resp.status_code == 400
