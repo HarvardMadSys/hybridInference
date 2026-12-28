@@ -66,4 +66,28 @@ def has_non_empty_content(chunk: Any) -> bool:
             return True
     if isinstance(chunk, str) and "[DONE]" in chunk:
         return False
-    return not (isinstance(chunk, bytes) and b"[DONE]" in chunk)
+    if isinstance(chunk, bytes):
+        if b"[DONE]" in chunk:
+            return False
+        stripped = chunk.strip()
+        if not stripped:
+            return False
+        if stripped.startswith(b":") and b"\nevent:" not in stripped and b"\ndata:" not in stripped:
+            return False
+        if b"event: content_block_delta" in chunk:
+            return True
+        return not (
+            b"event: " in chunk
+            and any(
+                marker in chunk
+                for marker in (
+                    b"event: message_start",
+                    b"event: ping",
+                    b"event: content_block_start",
+                    b"event: content_block_stop",
+                    b"event: message_delta",
+                    b"event: message_stop",
+                )
+            )
+        )
+    return True
