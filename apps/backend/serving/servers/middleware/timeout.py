@@ -22,27 +22,55 @@ from serving.servers.streaming_state import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 _DEFAULT_TIMEOUT_S = 120.0
 _DEFAULT_STREAM_TIMEOUT_S = 3600.0
 
 
+_UNSET_RAW = object()
+_timeout_cache: tuple[object, float] = (_UNSET_RAW, _DEFAULT_TIMEOUT_S)
+_stream_timeout_cache: tuple[object, float | None] = (_UNSET_RAW, _DEFAULT_STREAM_TIMEOUT_S)
+
+
 def _parse_timeout_env() -> float:
     """Read ``REQUEST_TIMEOUT_SECONDS``, falling back to the default on bad input."""
-    return _parse_positive_timeout_env("REQUEST_TIMEOUT_SECONDS", _DEFAULT_TIMEOUT_S)
+    global _timeout_cache
+    raw = config_value("REQUEST_TIMEOUT_SECONDS")
+    if raw == _timeout_cache[0]:
+        return _timeout_cache[1]
+    if raw is None or raw.strip() == "":
+        parsed = _DEFAULT_TIMEOUT_S
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            parsed = _DEFAULT_TIMEOUT_S
+        else:
+            parsed = value if value > 0 else _DEFAULT_TIMEOUT_S
+    _timeout_cache = (raw, parsed)
+    return parsed
 
 
 def _parse_stream_timeout_env() -> float | None:
     """Read the stream cap; non-positive values intentionally disable the cap."""
+    global _stream_timeout_cache
     raw = config_value("STREAM_REQUEST_TIMEOUT_SECONDS")
+    if raw == _stream_timeout_cache[0]:
+        return _stream_timeout_cache[1]
     if raw is None or raw.strip() == "":
-        return _DEFAULT_STREAM_TIMEOUT_S
-    try:
-        value = float(raw)
-    except ValueError:
-        return _DEFAULT_STREAM_TIMEOUT_S
-    return value if value > 0 else None
+        parsed: float | None = _DEFAULT_STREAM_TIMEOUT_S
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            parsed = _DEFAULT_STREAM_TIMEOUT_S
+        else:
+            parsed = value if value > 0 else None
+    _stream_timeout_cache = (raw, parsed)
+    return parsed
 
 
 def longest_request_seconds() -> float | None:
@@ -116,23 +144,25 @@ class TimeoutMiddleware:
             # only when this deadline fired, i.e. not on client disconnects.
             scope.setdefault("state", {})[REQUEST_TIMEOUT_SCOPE_STATE_KEY] = scope_deadline
 
-            async def send_wrapper(message: dict) -> None:
+            def send_wrapper(message: dict) -> Awaitable[None]:
                 nonlocal response_started
                 if message["type"] == "http.response.start":
                     response_started = True
-                    headers = []
+                    raw_headers = message.get("headers") or ()
                     state = scope.get("state") or {}
                     is_streaming = bool(state.get(STREAMING_RESPONSE_SCOPE_STATE_KEY))
-                    for name, value in message.get("headers") or []:
+                    strip_marker = False
+                    for name, value in raw_headers:
                         lower_name = name.lower()
                         if lower_name == STREAMING_RESPONSE_MARKER_HEADER:
                             is_streaming = True
-                            continue
-                        if lower_name == b"content-type" and value.lower().startswith(
-                            b"text/event-stream"
+                            strip_marker = True
+                        elif (
+                            not is_streaming
+                            and lower_name == b"content-type"
+                            and value.lower().startswith(b"text/event-stream")
                         ):
                             is_streaming = True
-                        headers.append((name, value))
                     if is_streaming:
                         # Streams are legitimately long-lived, but not immortal:
                         # give them a separate cap so stuck bodies can't occupy
@@ -144,8 +174,14 @@ class TimeoutMiddleware:
                             if stream_timeout_s is None
                             else anyio.current_time() + stream_timeout_s
                         )
-                    message = {**message, "headers": headers}
-                await send(message)
+                    if strip_marker:
+                        headers = [
+                            (name, value)
+                            for name, value in raw_headers
+                            if name.lower() != STREAMING_RESPONSE_MARKER_HEADER
+                        ]
+                        message = {**message, "headers": headers}
+                return send(message)
 
             await self.app(scope, receive, send_wrapper)
             return

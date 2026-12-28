@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from contextlib import aclosing, nullcontext
@@ -291,6 +292,7 @@ def asks_for_reasoning(payload: Mapping[str, Any], *, by_default: bool = False) 
 # unaffected (they set their own timeout).
 _DEFAULT_COMPLETION_TIMEOUT_S = 600.0
 _COMPLETION_TIMEOUT_S = _DEFAULT_COMPLETION_TIMEOUT_S
+_COMPLETION_TIMEOUT = aiohttp.ClientTimeout(total=_DEFAULT_COMPLETION_TIMEOUT_S)
 
 
 def _load_completion_timeout() -> None:
@@ -1298,7 +1300,10 @@ class OpenAICompatAdapter(BaseAdapter):
         for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
-                headers = {**self._build_headers(), **(request_headers or {})}
+                base_headers = self._build_headers()
+                headers = (
+                    base_headers if not request_headers else {**base_headers, **request_headers}
+                )
                 try:
                     slot = await self._acquire_upstream_slot(self.config.api_key)
                 except UpstreamSaturated as exc:
@@ -1313,7 +1318,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         url=url,
                         json=payload,
                         headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                        timeout=_COMPLETION_TIMEOUT
+                        if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                        else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
                         **limit,
                     )
                 except (TimeoutError, aiohttp.ClientError) as e:
@@ -1408,10 +1415,10 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         continue
 
-                    headers = {
-                        **self._build_headers(api_key_override=api_key),
-                        **(request_headers or {}),
-                    }
+                    base_headers = self._build_headers(api_key_override=api_key)
+                    headers = (
+                        base_headers if not request_headers else {**base_headers, **request_headers}
+                    )
                     try:
                         req_ctx.validate_upstream_send(self, api_key=api_key)
                     except BaseException as policy_exc:
@@ -1440,7 +1447,9 @@ class OpenAICompatAdapter(BaseAdapter):
                             url=url,
                             json=payload,
                             headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                            timeout=_COMPLETION_TIMEOUT
+                            if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                            else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
                             **limit,
                         )
                     except (TimeoutError, aiohttp.ClientError) as e:
@@ -1985,19 +1994,20 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Make request
         url = self._build_url()
-        logger.debug(
-            f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
-        )
-        _log_payload = get_settings().log_full_payload
-        try:
-            from serving.config.runtime_settings import get_runtime_settings_instance
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
+            )
+            _log_payload = get_settings().log_full_payload
+            try:
+                from serving.config.runtime_settings import get_runtime_settings_instance
 
-            rs = get_runtime_settings_instance()
-            _log_payload = await rs.get_bool("log_full_payload")
-        except (RuntimeError, KeyError):
-            pass
-        if _log_payload:
-            logger.debug(f"[OpenAICompat] Payload: {payload}")
+                rs = get_runtime_settings_instance()
+                _log_payload = await rs.get_bool("log_full_payload")
+            except (RuntimeError, KeyError):
+                pass
+            if _log_payload:
+                logger.debug(f"[OpenAICompat] Payload: {payload}")
 
         # Passed only when an adapter has some: the other kinds' call is unchanged.
         extra = self._request_headers(messages)
