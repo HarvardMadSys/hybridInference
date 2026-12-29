@@ -258,6 +258,16 @@ msgstr ""
 "时会得到一个新账号。"
 
 #: ../operator/api-key-authorization.md:122
+msgid ""
+"Such an account has no email and no password. An application can offer its "
+"user to open it: the user then accepts the terms on the console's `/open-"
+"account` page and gives the account both. This needs `FRONTEND_URL`, and a "
+"mail service to confirm the email. Public sign-up can stay off."
+msgstr ""
+"这样的账号没有邮箱，也没有密码。应用可以让用户启用它：用户在控制台的 `/open-account` 页面接受条款，并为账号设置邮箱和密码。这需要配置 "
+"`FRONTEND_URL`，以及用于确认邮箱的邮件服务。公开注册可以保持关闭。"
+
+#: ../operator/api-key-authorization.md:122
 msgid "Link an account the user already has"
 msgstr "关联用户已有的账号"
 

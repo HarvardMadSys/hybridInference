@@ -942,6 +942,14 @@ _APPLICATION_ACCOUNT_SQL = (
 )
 
 
+#: Whether the account ``u`` has no way in that is its user's: a password alone is none, as
+#: nobody could reset it.
+_UNOPENED_SQL = (
+    "(u.email IS NULL AND u.phone IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id))"
+)
+
+
 async def _lock_application_accounts(conn: Any, application: str) -> None:
     """Hold *application*'s bindings until the transaction ends."""
     await conn.execute(
@@ -4254,7 +4262,9 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM password_reset_tokens WHERE user_id = $1", user_id)
 
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*; see the base class.
 
         The account row is locked before any link is read under a lock, as the
@@ -4273,6 +4283,10 @@ class PostgresOperationalStore(
             if owner is None:
                 return ResetRedemption("invalid")
             if await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner) is None:
+                return ResetRedemption("invalid")
+            if unopened and not await conn.fetchval(
+                f"SELECT {_UNOPENED_SQL} FROM users u WHERE u.id = $1", owner
+            ):
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
                 "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
@@ -4472,6 +4486,21 @@ class PostgresOperationalStore(
                 user_id,
             )
         return user_id, True
+
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The account made for *application*'s handle, while nobody signs in to it."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT u.id FROM application_accounts a JOIN users u ON u.id = a.user_id "
+                "WHERE a.application = $1 AND a.handle_hash = $2 "
+                f"AND {_UNOPENED_SQL} "
+                "AND NOT EXISTS (SELECT 1 FROM application_account_links l "
+                "WHERE l.application = a.application AND l.handle_hash = a.handle_hash)",
+                application,
+                handle_hash,
+            )
 
     async def link_application_account(
         self, *, application: str, handle_hash: str, user_id: str

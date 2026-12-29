@@ -2134,7 +2134,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*, all in one transaction.
 
         When the link is live, the account's password becomes *password_hash*,
@@ -2145,6 +2147,9 @@ class OperationalStore(ABC):
         exactly one resets the password, and a failure leaves the link, the
         password and the sessions as they were. A caching layer forgets the
         account's cached user row and session liveness after a reset.
+
+        With *unopened*, only for an account nobody can sign in to yet, as
+        :meth:`unopened_application_account` says; any other answers ``"invalid"``.
         """
 
     # -- identity authorization codes ----------------------------------------
@@ -2241,6 +2246,16 @@ class OperationalStore(ABC):
         Raises:
             ApplicationAccountLimitReachedError: *application* made *per_hour*
                 accounts in the last hour.
+        """
+
+    @abstractmethod
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The account *application* made for a handle, while nobody signs in to it.
+
+        ``None`` once it has an email, a phone or an identity at a provider, and
+        for a handle that stands for an account its owner linked.
         """
 
     @abstractmethod

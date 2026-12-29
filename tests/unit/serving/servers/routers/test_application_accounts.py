@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from serving.auth.mail_links import hash_opening_token
 from serving.config.settings import get_settings
 from serving.exceptions import (
     AccountKeysExpiredError,
@@ -163,6 +164,7 @@ class FakeStore:
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
         self.audit_rows: list[dict[str, Any]] = []
+        self.reset_links: dict[str, str] = {}
         self.unlinked: list[tuple[str, str]] = []
 
     async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
@@ -196,6 +198,15 @@ class FakeStore:
         self.bindings[(application, handle_hash)] = user_id
         self.made.append(application)
         return user_id, True
+
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        user_id = self.bindings.get((application, handle_hash))
+        return user_id if user_id and not self.users[user_id].get("email") else None
+
+    async def create_reset_token(self, *, token_hash: str, user_id: str, expires_at: Any) -> None:
+        self.reset_links[token_hash] = user_id
 
     async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
         self.unlinked.append((application, handle_hash))
@@ -684,3 +695,39 @@ def test_nothing_is_linked_where_the_application_signs_nobody_in(client, store) 
     refused = _link(client, "any")
     assert refused.status_code == 400
     assert store.bindings == {}
+
+
+# ---------------------------------------------------------------------------
+# Opening an account made here
+# ---------------------------------------------------------------------------
+
+
+def _open(client: TestClient, *, secret: str = SECRET) -> Any:
+    return client.post(
+        "/v1/auth/application-accounts/open",
+        json={"application": APP, "handle": HANDLE},
+        headers={SECRET_HEADER: secret},
+    )
+
+
+def test_a_made_account_is_opened_through_a_one_time_address(client, store, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "frontend_url", "https://console.example.org/")
+    _ask(client)
+
+    response = _open(client)
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    address, token = response.json()["url"].split("?token=")
+    assert address == "https://console.example.org/open-account"
+    assert store.reset_links == {hash_opening_token(token): _bound(store)}
+    assert _open(client, secret=OTHER_SECRET).status_code == 401
+
+
+def test_only_an_account_nobody_signs_in_to_is_opened(client, store, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "frontend_url", "https://console.example.org")
+    assert _open(client).json()["error"] == "no_account"
+    _ask(client)
+    store.users[_bound(store)]["email"] = "me@example.org"
+    assert _open(client).json()["error"] == "already_open"
+    assert store.reset_links == {}

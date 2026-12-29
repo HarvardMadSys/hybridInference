@@ -30,3 +30,13 @@ def new_link_token() -> tuple[str, str]:
 def hash_link_token(token: str) -> str:
     """Return the stored form of a link token: its SHA-256, in lowercase hex."""
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def hash_opening_token(token: str) -> str:
+    """The stored form of the token that opens an account an application made.
+
+    Kept beside the reset links' and never equal to one's: no text encodes to a
+    byte 0xff, so ``POST /auth/reset-password``, which takes a new password for
+    any account, finds nothing under a token an application was given.
+    """
+    return hashlib.sha256(b"\xffopen-account\xff" + token.encode()).hexdigest()

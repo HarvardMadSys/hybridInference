@@ -117,13 +117,25 @@ A `200` returns `{"key": "<API key>"}`, an ordinary key labelled with your
 application, so it reaches your reserved models. Each request revokes your
 application's earlier keys on that account, leaving only the newest.
 
-These accounts have no email, password or phone, so nobody signs in to them.
+These accounts have no email, password or phone, so nobody signs in to them
+until their user opens them.
 If the operator suspends or deletes one, you get no key for its handle; once
 it's permanently deleted, the handle gets a new account.
 
 If your application also signs users in with this gateway, the answer carries
 `identity_token` too: the RS256 token that signing in to that account would
 return, so you can record which account your user has.
+
+### Let the user open their account
+
+`POST /v1/auth/application-accounts/open`, with the same body and header,
+returns `{"url": "..."}`: a one-time address on the console, valid for 30
+minutes, where your user accepts the terms and gives the account an email and a
+password. Request it when the user clicks, and redirect them at once. You can
+request another until an email is confirmed. After that, or for an account the
+user linked, the answer is a `409` with `already_open`; send the user to the
+console to sign in. A `409` with `no_account` means the handle never asked for a
+key.
 
 ### Use an account the user already has
 
