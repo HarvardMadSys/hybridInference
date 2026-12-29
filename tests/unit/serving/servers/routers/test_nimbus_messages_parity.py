@@ -3290,3 +3290,93 @@ async def test_auto_mode_conceals_served_model_in_native_sse_errors_not_content(
         await logger.stop()
         if mode != "fixed":
             await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["unterminated_stop", "unterminated_pre_content_error", "unterminated_post_delta_error"],
+)
+async def test_native_stream_eof_residue_without_trailing_blank_line(
+    monkeypatch, case: str
+) -> None:
+    """EOF residue lacking trailing \\n\\n must be fed to SSE parser before deciding success/failure."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("ant-residue")
+
+    async def _native(body, **kw):
+        del body, kw
+        yield (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_r","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        )
+        if case == "unterminated_stop":
+            yield b'event: message_stop\ndata: {"type":"message_stop"}\n'
+        elif case == "unterminated_pre_content_error":
+            yield (
+                b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n'
+            )
+        else:
+            yield (
+                b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+            )
+            yield (
+                b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"boom"}}\n'
+            )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+    health = table.endpoint_health_registry
+    ep = endpoint_id_for_adapter(ant)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(
+                    type(health),
+                    "record_failure",
+                    autospec=True,
+                    side_effect=type(health).record_failure,
+                ) as fail_spy,
+                patch.object(
+                    type(health),
+                    "record_success",
+                    autospec=True,
+                    side_effect=type(health).record_success,
+                ) as ok_spy,
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                failures = sum(c.args[1] == ep for c in fail_spy.call_args_list)
+                successes = sum(c.args[1] == ep for c in ok_spy.call_args_list)
+                log_status = log_spy.call_args.kwargs.get("status_code")
+                charge = log_spy.call_args.kwargs.get("charge")
+                if case == "unterminated_stop":
+                    assert failures == 0
+                    assert log_status == 200
+                    assert charge is True
+                    assert raw.count("event: error") == 0
+                    assert "message_stop" in raw
+                else:
+                    assert failures == 1
+                    assert successes == 0
+                    assert log_status == 529
+                    assert charge is False
+                    assert raw.count("event: error") == 1
+                    assert "overloaded_error" in raw
+    finally:
+        await logger.stop()
+        await rw.stop()

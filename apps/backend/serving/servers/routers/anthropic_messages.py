@@ -1137,13 +1137,14 @@ class _MessagesLeafExecutor:
                             _inspect_events(sse.feed(block))
                             yield block
 
-                complete = _inspect_events(sse.flush())
+                residue = whole.flush()
+                tail_events = sse.feed(residue) if residue else []
+                tail_events.extend(sse.flush())
+                complete = _inspect_events(tail_events)
                 if complete or message_ended:
-                    residue = whole.flush() + (b"\n\n" if complete else b"")
-                    if residue:
-                        yield residue
-                else:
-                    whole.flush()
+                    out = residue + (b"\n\n" if complete else b"")
+                    if out:
+                        yield out
                 if not message_ended:
                     raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
                 if attempt_sink:
