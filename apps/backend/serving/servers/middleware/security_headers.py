@@ -44,10 +44,15 @@ class NoSniffMiddleware:
         def send_with_header(message: Message) -> Awaitable[None]:
             if message["type"] == "http.response.start":
                 headers = message.get("headers") or ()
+                materialized = not isinstance(headers, list | tuple)
+                if materialized:
+                    headers = list(headers)
                 if not any(name.lower() == _NAME for name, _ in headers):
                     updated = list(headers)
                     updated.append((_NAME, _VALUE))
                     message = {**message, "headers": updated}
+                elif materialized:
+                    message = {**message, "headers": headers}
             return send(message)
 
         await self.app(scope, receive, send_with_header)
