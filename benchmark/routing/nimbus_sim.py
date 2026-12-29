@@ -74,12 +74,21 @@ _STAT_COUNTER_KEYS = (
 
 
 def _stable_request_ordinal(bench_id: str, fallback_ordinal: int) -> int:
-    """Derive a deterministic integer sequence from ``bench_id`` independent of arrival order."""
+    """Derive a deterministic integer sequence from ``bench_id`` independent of arrival order.
+
+    Applies a Gray-code / half-rate bit mix on extracted integer tokens so
+    ``decline_50`` stays balanced within each worker even when loadgen assigns
+    workers by ``(slot + seq - 1) % 2`` or ``(seq + (seq // keys) * stride) % 2``.
+    """
     if not bench_id:
         return fallback_ordinal
     _, sep, tail = bench_id.partition("-")
     nums = [int(tok) for tok in _INT_TOKEN_RE.findall(tail if sep else bench_id)]
-    return sum(nums) if nums else (zlib.crc32(bench_id.encode("utf-8")) & 0xFFFFFFFF)
+    if len(nums) >= 2:
+        return (nums[0] ^ (nums[0] >> 1)) + (nums[1] >> 1) + sum(nums[2:])
+    if len(nums) == 1:
+        return nums[0] ^ (nums[0] >> 1)
+    return zlib.crc32(bench_id.encode("utf-8")) & 0xFFFFFFFF
 
 
 def _extract_bench_id_from_messages(messages: list[dict[str, Any]] | None) -> str:

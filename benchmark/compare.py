@@ -64,6 +64,17 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("runtime.event_loop_class", ("runtime", "event_loop_class")),
     ("runtime.configured_http", ("runtime", "configured_http")),
     ("runtime.gc_enabled", ("runtime", "gc_enabled")),
+    (
+        "runtime.upstream_concurrency_initial_limit",
+        ("runtime", "upstream_concurrency_initial_limit"),
+    ),
+    (
+        "runtime.upstream_concurrency_max_limit",
+        ("runtime", "upstream_concurrency_max_limit"),
+    ),
+    ("runtime.gc_freeze_env", ("runtime", "gc_freeze_env")),
+    ("runtime.gc_thresholds_env", ("runtime", "gc_thresholds_env")),
+    ("runtime.gc_thresholds", ("runtime", "gc_thresholds")),
     ("database.durability", ("database", "durability")),
     ("engine.source_matches", ("engine", "source_matches")),
     ("engine.current_source_sha256", ("engine", "current_source_sha256")),

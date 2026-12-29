@@ -409,6 +409,7 @@ def _check_worker_probes(ctx: _EvalCtx) -> dict[str, Any]:
         "worker_candidate_counts": {},
         "worker_activity_counts": {},
         "worker_routewise_commits": {},
+        "worker_routewise_solves": {},
         "worker_probe_ok_by_endpoint": {},
         "worker_normalized_weights": {},
         "worker_domain_scopes": {},
@@ -660,6 +661,8 @@ def _check_worker_probes(ctx: _EvalCtx) -> dict[str, Any]:
             ws["worker_activity_counts"][wid] = w_solves or 0
         if w_commits is not None:
             ws["worker_routewise_commits"][wid] = w_commits
+        if w_solves is not None:
+            ws["worker_routewise_solves"][wid] = w_solves
         if w_act is not None and w_act != 0:
             ctx.failures.append(f"routewise_leaked_reservations:{wid}={w_act}")
         if w_unmatched is not None and w_unmatched != 0:
@@ -938,6 +941,7 @@ def _check_client_and_attempts(ctx: _EvalCtx, ml: Mapping[str, Any]) -> dict[str
     )
     return {
         "client_winner_by_id": client_winner_by_id,
+        "client_worker_by_id": client_worker_by_id,
         "routed_client_ids": routed_client_ids,
         "client_ok_ids": client_ok_ids,
         "multi_stats": multi_stats,
@@ -1199,6 +1203,11 @@ def _check_nimbus_evidence(
     biz_by_id, logs_by_client = ml["business_attempts_by_id"], ml["logs_by_client"]
     local_hits = int(ml["domain_hits"].get("self_hosted", 0))
     dom_map = ctx.alias_to_deployment_type
+    client_worker_by_id = ca["client_worker_by_id"]
+    worker_workload_route_counts: dict[str, dict[str, dict[str, int]]] = {
+        wid: {"long": {"local": 0, "cloud": 0}, "short": {"local": 0, "cloud": 0}}
+        for wid in ctx.expected_worker_ids
+    }
 
     if nimbus_events is None:
         ctx.missing.append("missing_nimbus_simulator_events")
@@ -1222,6 +1231,48 @@ def _check_nimbus_evidence(
                 (dup_bids, "nimbus_duplicate_acquire_bench_ids"),
             ],
         )
+
+        # Cross-tabulate worker x workload (long/short) x route (local/cloud) and enforce
+        # per-worker RouteWise cloud commit/solve alignment when client worker IDs are available.
+        declined_by_worker: Counter[str] = Counter()
+        unattributed_declined = 0
+        for bid, nev in ev_by_bid.items():
+            wid = client_worker_by_id.get(bid)
+            if wid is None and len(ctx.expected_worker_ids) == 1:
+                wid = ctx.expected_worker_ids[0]
+            admitted_flag = nev.get("admitted")
+            if admitted_flag is False:
+                if wid is None:
+                    unattributed_declined += 1
+                else:
+                    declined_by_worker[wid] += 1
+            if wid is not None and isinstance(admitted_flag, bool):
+                bucket = worker_workload_route_counts.setdefault(
+                    wid,
+                    {"long": {"local": 0, "cloud": 0}, "short": {"local": 0, "cloud": 0}},
+                )
+                wl_kind = "long" if "-L-" in bid else "short"
+                bucket[wl_kind]["local" if admitted_flag else "cloud"] += 1
+
+        if via_routewise and ctx.client_records is not None and ev_by_bid:
+            if len(ctx.expected_worker_ids) > 1 and unattributed_declined > 0:
+                ctx.missing.append(
+                    f"missing_client_worker_attribution_for_nimbus_declined={unattributed_declined}"
+                )
+            elif unattributed_declined == 0:
+                w_commits_map = ws["worker_routewise_commits"]
+                w_solves_map = ws["worker_routewise_solves"]
+                for wid in ctx.expected_worker_ids:
+                    if wid not in w_commits_map and wid not in w_solves_map:
+                        continue
+                    exp_dec = declined_by_worker.get(wid, 0)
+                    w_c = w_commits_map.get(wid)
+                    w_s = w_solves_map.get(wid)
+                    if (w_c is not None and w_c != exp_dec) or (w_s is not None and w_s < exp_dec):
+                        ctx.failures.append(
+                            f"nimbus_worker_cloud_routewise_commit_mismatch:{wid}"
+                            f"(expected_declined={exp_dec},commits={w_c},solves={w_s})"
+                        )
 
         expected_ids = (
             ca["routed_client_ids"]
@@ -1289,6 +1340,8 @@ def _check_nimbus_evidence(
             seen_leases: set[str] = set()
             seen_rids: set[str] = set()
             bc: Counter[str] = Counter()
+            events_completed = 0
+            events_released = 0
             for bid, nev in ev_by_bid.items():
                 evs = biz_by_id.get(bid, [])
                 loc = [e for e in evs if dom_map.get(str(e.get("endpoint_alias"))) == "self_hosted"]
@@ -1311,6 +1364,10 @@ def _check_nimbus_evidence(
                         bool(nev.get("released")),
                         bool(nev.get("aborted")),
                     )
+                    if is_comp:
+                        events_completed += 1
+                    if is_rel:
+                        events_released += 1
                     if is_comp == is_rel:
                         bc["nimbus_invalid_lease_terminal_state"] += 1
                     if (
@@ -1328,6 +1385,10 @@ def _check_nimbus_evidence(
                                 bc["nimbus_admitted_rid_mismatch"] += 1
                         if cld:
                             bc["nimbus_admitted_requests_hit_cloud"] += 1
+                    if ctx.logs is not None:
+                        row = logs_by_client.get(bid) or {}
+                        if row.get("offload"):
+                            bc["nimbus_admitted_requests_unexpected_offload_reason"] += 1
                 elif nev.get("admitted") is False:
                     if nev.get("lease_id") is not None:
                         bc["nimbus_declined_minted_lease"] += 1
@@ -1358,6 +1419,12 @@ def _check_nimbus_evidence(
                             bc["nimbus_declined_requests_missing_offload_reason"] += 1
                 else:
                     bc["nimbus_invalid_lease_terminal_state"] += 1
+            if completed != events_completed or released != events_released:
+                ctx.failures.append(
+                    f"nimbus_{mode}_lease_terminal_summary_mismatch"
+                    f"(stats_completed={completed},events_completed={events_completed},"
+                    f"stats_released={released},events_released={events_released})"
+                )
             ctx.failures.extend(f"{k}={v}" for k, v in sorted(bc.items()))
 
         elif mode == "tool_bypass":
@@ -1383,6 +1450,13 @@ def _check_nimbus_evidence(
                         bad_st += 1
                     if isinstance(rec.get("stream"), bool):
                         stream_modes.add(rec["stream"])
+                    if (wid := c["worker_id"]) is None and len(ctx.expected_worker_ids) == 1:
+                        wid = ctx.expected_worker_ids[0]
+                    if wid is not None:
+                        worker_workload_route_counts.setdefault(
+                            wid,
+                            {"long": {"local": 0, "cloud": 0}, "short": {"local": 0, "cloud": 0}},
+                        )["short"]["cloud"] += 1
                     if ctx.mock_events is not None:
                         evs = biz_by_id.get(bid, [])
                         if len(evs) != 1 or not (
@@ -1425,6 +1499,7 @@ def _check_nimbus_evidence(
         },
         **parsed,
         "route_problems": ws["nimbus_route_problems"],
+        "worker_workload_route_counts": worker_workload_route_counts,
     }
 
 

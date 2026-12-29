@@ -333,9 +333,15 @@ def _run_forced_tool_choice_batch(
         "source_tags": [],
         "spliced": False,
     }
+    num_workers = len(worker_urls)
     for idx in range(count):
-        w_idx, acc_idx = idx % len(worker_urls), idx % len(api_keys)
-        bid, use_stream = f"{prefix}-TB-{idx}", (idx % 2) == 1
+        w_idx, acc_idx = idx % num_workers, idx % len(api_keys)
+        use_stream = (
+            ((idx // num_workers) % 2) == 1
+            if (num_workers % 2 == 0 and count >= 2 * num_workers)
+            else ((idx % 2) == 1)
+        )
+        bid = f"{prefix}-TB-{idx}"
         payload: dict[str, Any] = {
             "model": model_id,
             "stream": use_stream,

@@ -94,6 +94,40 @@ def resolve_stream_codec_runtime() -> dict[str, Any]:
     }
 
 
+def _parse_optional_pos_int(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val >= 1 else None
+
+
+def _resolve_runtime_repro_config() -> dict[str, Any]:
+    """Capture upstream concurrency limits and GC tuning for manifest reproducibility."""
+    init_lim = _parse_optional_pos_int(os.environ.get("UPSTREAM_CONCURRENCY_INITIAL_LIMIT"))
+    max_lim = _parse_optional_pos_int(os.environ.get("UPSTREAM_CONCURRENCY_MAX_LIMIT"))
+    if init_lim is None or max_lim is None:
+        try:
+            from serving.config.settings import get_settings
+
+            settings = get_settings()
+            if init_lim is None:
+                init_lim = int(settings.upstream_concurrency_initial_limit)
+            if max_lim is None:
+                max_lim = int(settings.upstream_concurrency_max_limit)
+        except Exception:
+            pass
+    return {
+        "upstream_concurrency_initial_limit": init_lim,
+        "upstream_concurrency_max_limit": max_lim,
+        "gc_freeze_env": os.environ.get("HI_GC_FREEZE"),
+        "gc_thresholds_env": os.environ.get("HI_GC_THRESHOLDS"),
+        "gc_thresholds": [int(x) for x in gc.get_threshold()],
+    }
+
+
 class _LatencyHistogram:
     """Uncapped, fixed-memory latency histogram (zero per-sample boxed floats)."""
 
@@ -661,6 +695,7 @@ class _BenchTelemetry:
         q_obj = getattr(clogger, "_queue", None) if clogger else None
         conn = getattr(getattr(AsyncHTTPClient._shared, "_session", None), "connector", None)
         codec_rt = resolve_stream_codec_runtime()
+        repro_rt = _resolve_runtime_repro_config()
         return {
             "worker": self.worker_identity(),
             "runtime": {
@@ -671,6 +706,7 @@ class _BenchTelemetry:
                 "batch_codec_enabled": codec_rt["batch_codec_enabled"],
                 "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
                 "msgspec_json_enabled": codec_rt["msgspec_json_enabled"],
+                **repro_rt,
             },
             "event_loop_lag_ms": self._lag_hist.summary(),
             "event_loop_lag_histogram": self._lag_hist.sparse_histogram(),

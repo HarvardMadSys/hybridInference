@@ -3859,3 +3859,456 @@ def test_go_mock_probe_prompt_pin_and_short_stream_nimbus_scoping(tmp_path: Path
         assert by_bid["nimbus-ep-short"]["frames_sent"] == 1
         assert by_bid["nimbus-rid-short"]["frames_sent"] == 1
         assert by_bid["nimbus-explicit-short"]["frames_sent"] == 3
+
+
+@pytest.mark.unit
+def test_nimbus_decline_50_gray_code_decorrelates_w2_workers() -> None:
+    """Gray-code ordinal decorrelates decline_50 from W=2 Go loadgen worker assignment."""
+    sim = NimbusLeaseSimulator(mode="decline_50")
+
+    def _go_worker_idx(seq: int, workers: int, keys: int) -> int:
+        # Mirrors engine.go targetWorkerIndex with cycleStrideForWorkers(2, 128) == 1.
+        return (seq + (seq // keys)) % workers
+
+    # 1. Long streams: 64 slots x 4 sequences under W=2, 128 long keys.
+    long_counts: dict[tuple[int, str], int] = {
+        (0, "local"): 0,
+        (0, "cloud"): 0,
+        (1, "local"): 0,
+        (1, "cloud"): 0,
+    }
+    long_ids: list[str] = []
+    for slot in range(64):
+        base_w = _go_worker_idx(slot, 2, 128)
+        for seq in range(1, 5):
+            wid = (base_w + (seq - 1)) % 2
+            bid = f"rt1-L-w{slot}-s{seq}"
+            long_ids.append(bid)
+            declined = sim._should_decline(_stable_request_ordinal(bid, 0))
+            long_counts[(wid, "cloud" if declined else "local")] += 1
+    assert long_counts[(0, "local")] == 64 and long_counts[(0, "cloud")] == 64
+    assert long_counts[(1, "local")] == 64 and long_counts[(1, "cloud")] == 64
+
+    # 2. Short requests: both 40-req small window and 1600-req high-load window (128 keys).
+    for total in (40, 1600):
+        short_counts: dict[tuple[int, str], int] = {
+            (0, "local"): 0,
+            (0, "cloud"): 0,
+            (1, "local"): 0,
+            (1, "cloud"): 0,
+        }
+        for j in range(total):
+            wid = _go_worker_idx(j, 2, 128)
+            bid = f"rt1-S-0-{j}"
+            declined = sim._should_decline(_stable_request_ordinal(bid, 0))
+            short_counts[(wid, "cloud" if declined else "local")] += 1
+        quarter = total // 4
+        assert short_counts == {
+            (0, "local"): quarter,
+            (0, "cloud"): quarter,
+            (1, "local"): quarter,
+            (1, "cloud"): quarter,
+        }
+
+    # 3. Single-integer IDs split 50/50 on every aligned pair and both even/odd subsequences.
+    single_decs = [
+        sim._should_decline(_stable_request_ordinal(f"rt1-S-{i}", 999)) for i in range(256)
+    ]
+    assert sum(single_decs[0::2]) == 64 and sum(single_decs[1::2]) == 64
+    assert all(single_decs[2 * k] != single_decs[2 * k + 1] for k in range(128))
+
+    # 4. Deterministic regardless of arrival order.
+    fwd = {b: sim._should_decline(_stable_request_ordinal(b, i)) for i, b in enumerate(long_ids)}
+    rev = {
+        b: sim._should_decline(_stable_request_ordinal(b, i))
+        for i, b in enumerate(reversed(long_ids))
+    }
+    assert fwd == rev
+
+
+@pytest.mark.unit
+def test_tool_bypass_decorrelates_stream_mode_across_even_workers() -> None:
+    """Forced tool_choice batch covers both JSON and SSE on every worker when W is even."""
+    from benchmark.routing.run import _run_forced_tool_choice_batch
+
+    seen_by_worker: dict[int, list[bool]] = {0: [], 1: []}
+
+    def _make_server(worker_idx: int) -> ThreadingHTTPServer:
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                is_stream = bool(body.get("stream"))
+                seen_by_worker[worker_idx].append(is_stream)
+                if is_stream:
+                    payload = (
+                        b'data: {"choices":[{"delta":{"content":"{src:cloud}[000000]"}}]}\n\n'
+                        b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":1}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                else:
+                    payload = json.dumps(
+                        {
+                            "choices": [{"message": {"content": "{src:cloud}[000000]"}}],
+                            "usage": {"prompt_tokens": 16, "completion_tokens": 1},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+
+    s0, s1 = _make_server(0), _make_server(1)
+    t0 = threading.Thread(target=s0.serve_forever, daemon=True)
+    t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+    t0.start()
+    t1.start()
+    try:
+        u0 = f"http://127.0.0.1:{s0.server_address[1]}"
+        u1 = f"http://127.0.0.1:{s1.server_address[1]}"
+        recs = _run_forced_tool_choice_batch(
+            worker_urls=[u0, u1],
+            api_keys=["k0", "k1"],
+            model_id=BENCH_MODEL_ID,
+            prefix="tb-w2",
+            count=12,
+        )
+        assert len(recs) == 12 and all(r["result"] == "ok" for r in recs)
+        assert seen_by_worker[0].count(False) == 3 and seen_by_worker[0].count(True) == 3
+        assert seen_by_worker[1].count(False) == 3 and seen_by_worker[1].count(True) == 3
+    finally:
+        s0.shutdown()
+        s1.shutdown()
+        s0.server_close()
+        s1.server_close()
+
+
+@pytest.mark.unit
+def test_nimbus_assertions_close_blind_spots_and_crosstab() -> None:
+    """Verify per-worker RouteWise commit check, terminal summary parity, local offload rejection, and crosstab."""
+    import copy
+
+    case = build_nimbus_case("differentiated", mode="decline_50", use_cloud_routewise=True)
+    ep_map = {"m:0": "nimbus-local-sglang", "m:1": "nimbus-cloud-0", "m:2": "nimbus-cloud-1"}
+    dom_map = {
+        "nimbus-local-sglang": "self_hosted",
+        "nimbus-cloud-0": "provider_api",
+        "nimbus-cloud-1": "provider_api",
+    }
+
+    def _w_probe(wid: str, pid: int, *, rw_commits: int, nb_plans: int) -> dict[str, Any]:
+        return _worker_probe(
+            wid,
+            pid,
+            "NimbusRouter",
+            ep_map,
+            dom_map,
+            extra_model={
+                "nimbus": {
+                    "local_scope": ["m:0"],
+                    "cloud_scope": ["m:1", "m:2"],
+                    "scopes_disjoint": True,
+                    "uses_cloud_routewise": True,
+                    "route_problems": [],
+                    "cloud_routewise": {
+                        "candidate_endpoints": ["m:1", "m:2"],
+                        "active_concurrency_slots": 0,
+                    },
+                }
+            },
+            counters={
+                "nimbus": {
+                    "plans": nb_plans,
+                    "cloud_steps": rw_commits,
+                    "offload_reasons": {"declined_at_arrival": rw_commits},
+                },
+                "routewise": {
+                    "solves": rw_commits,
+                    "commits": rw_commits,
+                    "terminal_releases": rw_commits,
+                    "active_reservations": 0,
+                    "unmatched_releases": 0,
+                },
+            },
+        )
+
+    # w0: 5 reqs (1L local, 2L cloud, 1S local, 1S cloud -> 3 declined)
+    # w1: 5 reqs (2L local, 1L cloud, 1S local, 1S cloud -> 2 declined)
+    spec_rows = [
+        ("rt-L-w0-s1", 0, True),
+        ("rt-L-w0-s2", 0, False),
+        ("rt-L-w2-s1", 0, False),
+        ("rt-S-0-0", 0, True),
+        ("rt-S-0-2", 0, False),
+        ("rt-L-w1-s1", 1, True),
+        ("rt-L-w3-s1", 1, True),
+        ("rt-L-w1-s2", 1, False),
+        ("rt-S-0-1", 1, True),
+        ("rt-S-0-3", 1, False),
+    ]
+    nimbus_events: list[dict[str, Any]] = []
+    mock_events: list[dict[str, Any]] = []
+    logs: list[dict[str, Any]] = []
+    client_records: list[dict[str, Any]] = []
+    for idx, (bid, w_idx, admitted) in enumerate(spec_rows):
+        if admitted:
+            rid = f"sim-rid-001-{idx:06d}"
+            nimbus_events.append(
+                {
+                    "bench_id": bid,
+                    "admitted": True,
+                    "lease_id": f"sim-lease-001-{idx:06d}",
+                    "rid": rid,
+                    "completed": True,
+                    "released": False,
+                    "aborted": False,
+                }
+            )
+            mock_events.append(_mock_ev(bid, "nimbus-local-sglang", rid_present=True, rid=rid))
+            logs.append({"client": bid, "endpoint_id": "m:0", "offload": None})
+            winner = "nimbus-local-sglang"
+        else:
+            nimbus_events.append(
+                {"bench_id": bid, "admitted": False, "decision": "declined_at_arrival"}
+            )
+            mock_events.append(_mock_ev(bid, "nimbus-cloud-0"))
+            logs.append(
+                {
+                    "client": bid,
+                    "endpoint_id": "m:1",
+                    "offload": "declined_at_arrival",
+                    "routewise_meta": {"final_endpoint": "m:1"},
+                }
+            )
+            winner = "nimbus-cloud-0"
+        client_records.append(
+            {
+                "id": bid,
+                "worker_index": w_idx,
+                "status": 200,
+                "result": "ok",
+                "winner_source": winner,
+            }
+        )
+
+    base_inp: dict[str, Any] = {
+        "case": case,
+        "model_id": BENCH_MODEL_ID,
+        "endpoint_id_to_alias": ep_map,
+        "alias_to_deployment_type": dom_map,
+        "expected_worker_ids": ["w0", "w1"],
+        "routing_probes_by_worker": {
+            "w0": _w_probe("w0", 2001, rw_commits=3, nb_plans=5),
+            "w1": _w_probe("w1", 2002, rw_commits=2, nb_plans=5),
+        },
+        "mock_events": mock_events,
+        "mock_stats": {"active_streams": 0, "in_flight": 0},
+        "logs": logs,
+        "client_records": client_records,
+        "routed_logical_requests": 10,
+        "audit": {"accounted": True, "issues": {}, "missing_evidence": []},
+        "nimbus_stats": {
+            "mode": "decline_50",
+            "tokenizer_mode": "chars",
+            "is_real_tokenizer": False,
+            "tokenizer_capacity_valid": False,
+            "acquires_total": 10,
+            "admitted_total": 5,
+            "declined_total": 5,
+            "completed_total": 5,
+            "released_total": 0,
+            "active_leases": 0,
+            "disconnected_leaked_leases": 0,
+            "dropped_events": 0,
+        },
+        "nimbus_events": nimbus_events,
+    }
+
+    ctl = evaluate_routing_case(**base_inp)
+    assert ctl["verified"] is True, ctl
+    assert ctl["nimbus"]["worker_workload_route_counts"] == {
+        "w0": {"long": {"local": 1, "cloud": 2}, "short": {"local": 1, "cloud": 1}},
+        "w1": {"long": {"local": 2, "cloud": 1}, "short": {"local": 1, "cloud": 1}},
+    }
+
+    # 1. Swapping w0/w1 RouteWise counters (same cluster sum) must fail per-worker check.
+    swapped = copy.deepcopy(base_inp)
+    (
+        swapped["routing_probes_by_worker"]["w0"]["counters"]["routewise"],
+        swapped["routing_probes_by_worker"]["w1"]["counters"]["routewise"],
+    ) = (
+        swapped["routing_probes_by_worker"]["w1"]["counters"]["routewise"],
+        swapped["routing_probes_by_worker"]["w0"]["counters"]["routewise"],
+    )
+    res_swap = evaluate_routing_case(**swapped)
+    assert res_swap["verified"] is False
+    assert any(
+        "nimbus_worker_cloud_routewise_commit_mismatch:w0" in f for f in res_swap["failures"]
+    )
+    assert any(
+        "nimbus_worker_cloud_routewise_commit_mismatch:w1" in f for f in res_swap["failures"]
+    )
+
+    # 2. All-released stats contradicting all-complete events must fail terminal summary check.
+    rel_mismatch = copy.deepcopy(base_inp)
+    rel_mismatch["nimbus_stats"].update(completed_total=0, released_total=5)
+    res_term = evaluate_routing_case(**rel_mismatch)
+    assert res_term["verified"] is False
+    assert any(
+        "nimbus_decline_50_lease_terminal_summary_mismatch" in f for f in res_term["failures"]
+    )
+
+    # 3. Non-empty offload on a locally admitted request must fail.
+    bad_offload = copy.deepcopy(base_inp)
+    bad_offload["logs"][0]["offload"] = "declined_at_arrival"
+    res_off = evaluate_routing_case(**bad_offload)
+    assert res_off["verified"] is False
+    assert "nimbus_admitted_requests_unexpected_offload_reason=1" in res_off["failures"]
+
+
+@pytest.mark.unit
+def test_gateway_runner_runtime_repro_fields_and_compare_detects_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify runtime reproducibility metadata in gateway_runner and comparability gating in compare_runs."""
+    import gc
+
+    monkeypatch.setenv("UPSTREAM_CONCURRENCY_INITIAL_LIMIT", "256")
+    monkeypatch.setenv("UPSTREAM_CONCURRENCY_MAX_LIMIT", "512")
+    monkeypatch.setenv("HI_GC_FREEZE", "1")
+    monkeypatch.setenv("HI_GC_THRESHOLDS", "50000,20,20")
+
+    app = FastAPI()
+    app.state.services = SimpleNamespace(live_routing_table=None)
+    tel = _BenchTelemetry(configured_loop="asyncio", configured_http="h11")
+
+    async def _snap_rt() -> dict[str, Any]:
+        return tel.snapshot(app)["runtime"]
+
+    rt = asyncio.run(_snap_rt())
+    assert rt["upstream_concurrency_initial_limit"] == 256
+    assert rt["upstream_concurrency_max_limit"] == 512
+    assert rt["gc_freeze_env"] == "1"
+    assert rt["gc_thresholds_env"] == "50000,20,20"
+    assert rt["gc_thresholds"] == list(gc.get_threshold())
+
+    def _write_rt_bundle(dst: Path, runtime_patch: dict[str, Any]) -> None:
+        s = RunSpec(
+            experiment=ExperimentSpec(scenario="mixed", ramp_sec=1.0, duration_sec=3.0),
+            deployment=DeploymentSpec(workers=1, topology="single"),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                rates=(6,),
+                mixed=MixedSpec(streams=(2,), rates=(6,), long_frames=20, long_ttft_ms=50.0),
+            ),
+            data=DataSpec(db_mode="private-tmpfs", accounts=16),
+            routing=RoutingSpec(router="nimbus", nimbus_mode="decline_50"),
+        )
+        mf = build_manifest(
+            spec=s,
+            allocation=validate_run_spec(s),
+            engine=_fake_engine_info(),
+            database={"db_mode": "private-tmpfs", "durability": {}},
+            runtime={
+                "event_loop_class": "uvloop.Loop",
+                "configured_http": "httptools",
+                "gc_enabled": True,
+                "upstream_concurrency_initial_limit": 8,
+                "upstream_concurrency_max_limit": 64,
+                "gc_freeze_env": "0",
+                "gc_thresholds_env": "default",
+                "gc_thresholds": [700, 10, 10],
+                **runtime_patch,
+            },
+        )
+        trial = {
+            "trial_id": "t1",
+            "repeat_index": 1,
+            "scenario": "mixed",
+            "key": {"streams": 2, "target_rps": 6, "long_pattern": "smooth", "role": "mixed"},
+            "streaming": {
+                "active": True,
+                "delivered_frames_per_sec": 20.0,
+                "added_ttft_ms": {"count": 4, "p99": 10.0},
+                "itl_ms": {"p99": 12.0},
+                "max_silence_ms": 15.0,
+            },
+            "short": {
+                "active": True,
+                "complete_rps": 6.0,
+                "goodput": 6.0,
+                "e2e_ms": {"p99": 25.0},
+            },
+            "verdict": {
+                "valid": True,
+                "delivery_pass": True,
+                "accounted": True,
+                "routing_verified": True,
+                "target_pass": None,
+                "reasons": [],
+            },
+        }
+        write_run_bundle(dst, mf, [trial])
+
+    b_dir, lim_dir, gc_dir = tmp_path / "base", tmp_path / "lim512", tmp_path / "gc_tuned"
+    _write_rt_bundle(b_dir, {})
+    _write_rt_bundle(
+        lim_dir,
+        {"upstream_concurrency_initial_limit": 512, "upstream_concurrency_max_limit": 512},
+    )
+    _write_rt_bundle(
+        gc_dir,
+        {
+            "gc_freeze_env": "1",
+            "gc_thresholds_env": "50000,20,20",
+            "gc_thresholds": [50000, 20, 20],
+        },
+    )
+
+    cmp_lim = compare_runs(b_dir, lim_dir)
+    assert cmp_lim["compatible"] is False
+    assert {m["field"] for m in cmp_lim["mismatches"]} == {
+        "runtime.upstream_concurrency_initial_limit",
+        "runtime.upstream_concurrency_max_limit",
+    }
+    assert (
+        compare_runs(
+            b_dir,
+            lim_dir,
+            allow_diff={
+                "git.commit",
+                "runtime.upstream_concurrency_initial_limit",
+                "runtime.upstream_concurrency_max_limit",
+            },
+        )["compatible"]
+        is True
+    )
+
+    cmp_gc = compare_runs(b_dir, gc_dir)
+    assert cmp_gc["compatible"] is False
+    assert {m["field"] for m in cmp_gc["mismatches"]} == {
+        "runtime.gc_freeze_env",
+        "runtime.gc_thresholds_env",
+        "runtime.gc_thresholds",
+    }
+    assert (
+        compare_runs(
+            b_dir,
+            gc_dir,
+            allow_diff={
+                "git.commit",
+                "runtime.gc_freeze_env",
+                "runtime.gc_thresholds_env",
+                "runtime.gc_thresholds",
+            },
+        )["compatible"]
+        is True
+    )
