@@ -46,6 +46,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     experiment,
     fake_adapter,
+    fake_config,
     frames,
 )
 
@@ -629,3 +630,119 @@ def test_a_messages_target_tells_an_admission_process_the_experiments_session():
         == {}
     )
     assert len(asked) == calls
+
+
+async def test_engine_dispatch_before_dispatch_aborts_before_upstream_and_skips_observations():
+    """``before_dispatch`` guards non-streaming, route-stream and router-stream dispatches."""
+    import asyncio
+
+    # 1. Non-streaming chat_completion aborts before hitting upstream.
+    upstream = _upstream("chat-b:candidate")
+    stop = [True]
+
+    def guard() -> None:
+        if stop[0]:
+            raise asyncio.CancelledError("experiments_off")
+
+    dispatch = EngineDispatch(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch.chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
+    assert dispatch.calls == 0
+    assert upstream.calls == []
+
+    # 2. Route stream: guard trips inside _route_stream even if flipped after stream_chat_completion().
+    stop[0] = False
+    dispatch = EngineDispatch(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    stream = dispatch.stream_chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
+    stop[0] = True
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in stream:
+            pass
+    assert dispatch.calls == 0
+    assert upstream.calls == []
+
+    # 3. Router stream: guard trips inside _router_stream and suppresses record_observation().
+    class _TargetRouter:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+            self.observations: list[object] = []
+
+        async def stream_chat_completion(self, model_id, messages, **params):
+            self.calls.append((model_id, params))
+            yield {"choices": []}
+
+        def record_observation(self, obs) -> None:
+            self.observations.append(obs)
+
+    target_router = _TargetRouter()
+    stop[0] = False
+    router_dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=target_router),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=guard,
+    )
+    router_stream = router_dispatch.stream_chat_completion(
+        "chat-a", [{"role": "user", "content": "Hi"}]
+    )
+    stop[0] = True
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in router_stream:
+            pass
+    assert router_dispatch.calls == 0
+    assert target_router.calls == []
+    router_dispatch.record_observation(SimpleNamespace(model_id="chat-a"))
+    assert target_router.observations == []
+
+
+async def test_messages_target_before_dispatch_aborts_before_messages_and_stream():
+    """``MessagesTarget`` checks ``before_dispatch`` right before Messages upstream calls."""
+    import asyncio
+
+    class _MessagesUpstream:
+        def __init__(self) -> None:
+            self.config = fake_config(endpoint_id="chat-b:candidate", provider="provider-b")
+            self.native_format = "openai"
+            self.calls: list[str] = []
+
+        async def messages(self, *args, **kwargs):
+            self.calls.append("messages")
+            return {"id": "msg_1"}
+
+        async def stream_messages(self, *args, **kwargs):
+            self.calls.append("stream_messages")
+            yield b"data: ok\n\n"
+
+    upstream = _MessagesUpstream()
+    stop = [True]
+
+    def guard() -> None:
+        if stop[0]:
+            raise asyncio.CancelledError("experiments_off")
+
+    target = MessagesTarget(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    assert target.adapter.config is upstream.config
+    assert target.adapter.native_format == "openai"
+
+    with pytest.raises(asyncio.CancelledError):
+        await target.adapter.messages({"messages": []})
+    assert upstream.calls == []
+
+    # Flipped before stream_messages() call.
+    with pytest.raises(asyncio.CancelledError):
+        target.adapter.stream_messages({"messages": []})
+    assert upstream.calls == []
+
+    # Flipped after stream_messages() returned iterator, before first read.
+    stop[0] = False
+    stream = target.adapter.stream_messages({"messages": []})
+    stop[0] = True
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in stream:
+            pass
+    assert upstream.calls == []

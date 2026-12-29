@@ -70,6 +70,24 @@ describe('siteFromForm', () => {
     expect(on.features).toEqual({ experiments: true });
     const off = apply(JSON.stringify(on), withFeature('experiments', false)).document;
     expect(off).toEqual({ schema_version: 1, distribution: { id: 'neutral' } });
+    expect(off.features).toBeUndefined();
+  });
+
+  it('toggling experiments from true back to false omits the key alongside other features', () => {
+    const text = JSON.stringify({
+      schema_version: 1,
+      distribution: { id: 'team' },
+      features: { routers: ['fixed'], rag: false, experiments: true },
+    });
+    const { document } = apply(text, withFeature('experiments', false));
+    expect(document).toEqual({
+      schema_version: 1,
+      distribution: { id: 'team' },
+      features: { routers: ['fixed'], rag: false },
+    });
+    const features = document.features as Record<string, unknown>;
+    expect('experiments' in features).toBe(false);
+    expect(features.experiments).toBeUndefined();
   });
 
   it('keeps the keys the form does not edit', () => {

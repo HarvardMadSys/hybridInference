@@ -26,6 +26,16 @@ configuration sets ``features.experiments: true``, their routes answer 404 and
 no request is copied.
 """
 
-from serving.experiments.feature import DISABLED_DETAIL, feature_enabled, require_feature_enabled
+from serving.experiments.feature import (
+    DISABLED_DETAIL,
+    feature_enabled,
+    require_feature_enabled,
+    site_config_stale,
+)
 
-__all__ = ["DISABLED_DETAIL", "feature_enabled", "require_feature_enabled"]
+__all__ = [
+    "DISABLED_DETAIL",
+    "feature_enabled",
+    "require_feature_enabled",
+    "site_config_stale",
+]

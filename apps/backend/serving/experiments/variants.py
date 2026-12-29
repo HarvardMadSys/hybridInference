@@ -91,7 +91,7 @@ from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 
     from routing.route_scope import CanonicalEndpointIds
     from serving.config.experiments import EngineTarget, Experiment
@@ -796,6 +796,7 @@ class EngineDispatch:
         registry: Any = None,
         bundle_lease: Any | None = None,
         live_table: Any | None = None,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> None:
         """Dispatch to *plan*'s target; *registry* plans an admission process's terms."""
         if plan.decline is not None or (plan.route is None) == (plan.router is None):
@@ -807,6 +808,8 @@ class EngineDispatch:
         self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         self._target_router: Any = plan.router
         self._live_table = live_table
+        self._before_dispatch = before_dispatch
+        self._aborted = False
         self._sync_router_from_lease(bundle_lease)
         self._leaf = (
             None
@@ -863,12 +866,23 @@ class EngineDispatch:
         if lease is not None:
             lease.release()
 
+    def _check_before_dispatch(self) -> None:
+        """Run the optional pre-dispatch guard, marking this dispatch aborted if it raises."""
+        if self._before_dispatch is None:
+            return
+        try:
+            self._before_dispatch()
+        except BaseException:
+            self._aborted = True
+            raise
+
     # -- the router protocol the replay calls -----------------------------------
 
     async def chat_completion(
         self, model_id: str, messages: list[dict[str, Any]], **params: Any
     ) -> Any:
         """Send one non-streaming call to the target."""
+        self._check_before_dispatch()
         self.calls += 1
         target_router = self._target_router
         if target_router is not None:
@@ -905,7 +919,7 @@ class EngineDispatch:
         self, model_id: str, messages: list[dict[str, Any]], **params: Any
     ) -> AsyncIterator[Any]:
         """Open one streaming call to the target, which starts when first read."""
-        self.calls += 1
+        self._check_before_dispatch()
         if self._target_router is not None:
             return self._router_stream(messages, params)
         return self._route_stream(messages, params)
@@ -916,7 +930,7 @@ class EngineDispatch:
         In route and model mode no router chose the route, so none learns from it.
         """
         target_router = self._target_router
-        if target_router is None:
+        if self._aborted or target_router is None:
             return
         target_router.record_observation(
             dataclasses.replace(observation, model_id=self._plan.target_model)
@@ -927,6 +941,8 @@ class EngineDispatch:
     async def _route_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
+        self._check_before_dispatch()
+        self.calls += 1
         assert self._leaf is not None
         leaf_params = self._leaf_params(params)
         routing = self._routing()
@@ -1074,6 +1090,8 @@ class EngineDispatch:
     async def _router_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
+        self._check_before_dispatch()
+        self.calls += 1
         target_router = self._target_router
         with req_ctx.push_bundle_lease(self._bundle_lease):
             raw_stream = target_router.stream_chat_completion(
@@ -1152,6 +1170,38 @@ class ShadowHealth:
             self.target_error = RuntimeError(detail or reason)
 
 
+class _GuardedMessagesAdapter:
+    """Adapter wrapper that runs ``before_dispatch`` immediately before Messages upstream calls."""
+
+    __slots__ = ("_adapter", "_before_dispatch")
+
+    def __init__(self, adapter: Any, before_dispatch: Callable[[], None]) -> None:
+        self._adapter = adapter
+        self._before_dispatch = before_dispatch
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._adapter, name)
+
+    async def messages(self, *args: Any, **kwargs: Any) -> Any:
+        """Invoke the pre-dispatch guard, then forward the non-streaming Messages call."""
+        self._before_dispatch()
+        return await self._adapter.messages(*args, **kwargs)
+
+    def stream_messages(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        """Invoke the pre-dispatch guard, then open the streaming Messages call when iterated."""
+        self._before_dispatch()
+        return self._stream(*args, **kwargs)
+
+    async def _stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        self._before_dispatch()
+        stream = self._adapter.stream_messages(*args, **kwargs)
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await _aclose(stream)
+
+
 class MessagesTarget:
     """Where a Messages shadow of an engine variant goes: its planned route, with records of its own.
 
@@ -1163,8 +1213,10 @@ class MessagesTarget:
     """
 
     __slots__ = (
+        "_before_dispatch",
         "_bundle_lease",
         "_experiment_id",
+        "_guarded_adapter",
         "_leased_bundle",
         "_live_table",
         "_plan",
@@ -1181,6 +1233,7 @@ class MessagesTarget:
         registry: Any = None,
         bundle_lease: Any | None = None,
         live_table: Any | None = None,
+        before_dispatch: Callable[[], None] | None = None,
     ) -> None:
         """Send to *plan*'s route; *registry* plans an admission process's terms."""
         if plan.decline is not None or plan.route is None:
@@ -1191,6 +1244,12 @@ class MessagesTarget:
         self._bundle_lease = bundle_lease
         self._leased_bundle: Any | None = getattr(bundle_lease, "bundle", None)
         self._live_table = live_table
+        self._before_dispatch = before_dispatch
+        self._guarded_adapter = (
+            None
+            if before_dispatch is None
+            else _GuardedMessagesAdapter(plan.route.adapter, before_dispatch)
+        )
         #: The health registry the execution claims and reports through.
         self.health = ShadowHealth()
         #: The prefill accounting the execution charges, apart from every router's.
@@ -1229,6 +1288,8 @@ class MessagesTarget:
     @property
     def adapter(self) -> Any:
         """The planned route's adapter, which the execution sends the request to."""
+        if self._guarded_adapter is not None:
+            return self._guarded_adapter
         route = self._plan.route
         assert route is not None
         return route.adapter

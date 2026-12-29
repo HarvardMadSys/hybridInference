@@ -249,6 +249,13 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(false);
     expect(buildTimeSiteConfig.features.experiments).toBe(false);
     expect(() => withFeature('true')).toThrow(SiteConfigLoadError);
+    // Strict /site-config features parsing keeps rejecting unknown sibling flags.
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, unknown_feature: true },
+      }),
+    ).toThrow(SiteConfigLoadError);
   });
 
   it('preserves build-time branding exactly when v1 branding is null', () => {

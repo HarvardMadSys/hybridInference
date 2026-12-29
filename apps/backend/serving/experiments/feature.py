@@ -4,27 +4,53 @@ Experiments are opt-in. Until a deployment sets ``features.experiments: true``
 in ``SITE_CONFIGURATION``, Admin -> Experiments and the research experiment API
 answer 404 (:func:`require_feature_enabled`), and the runner copies no request,
 whatever the ``experiments_enabled`` kill switch and the stored experiments say
-(:meth:`serving.experiments.runner.ExperimentRunner.watching`). Turning the
-feature off at runtime cancels the shadows in flight within the watch interval.
+(:meth:`serving.experiments.runner.ExperimentRunner.watching`).
+
+Turning the feature off at runtime takes effect immediately on the worker that
+handles the save (cancelling its in-flight shadows within the ~1s watch
+interval). Other replicas observe the change on their ``SITE_CONFIGURATION``
+refresh (up to ~10s, :data:`serving.config.app_config.REFRESH_INTERVAL_SECONDS`)
+plus the ~1s watch interval. If a database-backed worker cannot refresh
+``app_config`` within :data:`~serving.config.experiments.STALE_AFTER_SECONDS`
+(60s), :func:`site_config_stale` becomes ``True`` and :func:`feature_enabled`
+fails closed (``False``).
 """
 
 from __future__ import annotations
 
 from fastapi import HTTPException
 
+from serving.config import app_config
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
+from serving.config.experiments import STALE_AFTER_SECONDS
 
 #: What a route of experiments answers while the deployment has them off.
 DISABLED_DETAIL = "Experiments are not enabled on this deployment."
 
 
+def site_config_stale() -> bool:
+    """Whether ``app_config`` is attached to a database and has gone stale.
+
+    Returns ``False`` when no database store is attached (environment-only
+    configuration, which cannot go stale), and ``True`` when a store is
+    attached and has never been read (``math.inf``) or has not refreshed within
+    :data:`~serving.config.experiments.STALE_AFTER_SECONDS`.
+    """
+    age = app_config.seconds_since_read()
+    return age is not None and age > STALE_AFTER_SECONDS
+
+
 def feature_enabled() -> bool:
     """Whether the deployment offers experiments (``features.experiments``).
 
-    Off unless the site configuration says ``true``. A site document that does
-    not validate keeps them off: a request is never copied on a restriction the
-    gateway cannot read.
+    Off unless the site configuration says ``true`` and is not stale
+    (:func:`site_config_stale`). A site document that does not validate, or a
+    database-backed configuration that cannot be confirmed current within
+    :data:`~serving.config.experiments.STALE_AFTER_SECONDS`, keeps them off: a
+    request is never copied on a restriction the gateway cannot read.
     """
+    if site_config_stale():
+        return False
     try:
         distribution = get_active_distribution_config()
     except DistributionConfigError:

@@ -33,9 +33,32 @@ console, turn on the **Experiments** switch under **Admin → Settings → Gener
 Until then the **Experiments** tab is hidden, every `/admin/experiments` route
 and the research platform's `/internal/research` API return 404, and no
 request is copied, whatever `experiments_enabled` and the stored experiments
-say. Turning the feature off again cancels the shadows in flight within about a
-second and keeps every experiment and result. With the feature on,
+say. Turning the feature off again takes effect immediately on the worker that
+handles the save (cancelling its shadows in flight within about a second on
+the watch loop) and propagates to other replicas on the `SITE_CONFIGURATION`
+refresh (up to about ten seconds) plus the one-second watch loop, while
+keeping every experiment and result. If a worker cannot refresh
+`SITE_CONFIGURATION`, runtime settings, or stored experiments from the
+database for 60 seconds, it fails closed, stops copying new requests, and
+cancels shadows in flight with `config_stale`. With the feature on,
 `experiments_enabled` is the kill switch ([An experiment](#an-experiment)).
+
+### Rolling upgrades and rollback
+
+Pre-flag gateway and console releases validate `SITE_CONFIGURATION.features`
+and `/site-config`'s `features` strictly (`extra="forbid"`):
+
+- **Upgrading**: roll out the updated backend and frontend releases across all
+  replicas first before setting `features.experiments: true` in
+  `SITE_CONFIGURATION`. Deployments that do not use experiments leave
+  `features.experiments` unset (off by default), which stays compatible with
+  both pre-flag and updated replicas.
+- **Rolling back**: before rolling back to a pre-flag release, remove
+  `features.experiments` from `SITE_CONFIGURATION` so that neither `true` nor
+  `false` remains (toggling the **Experiments** switch from on back to off in
+  the form omits the key; confirm in the **JSON** view if it was ever written
+  explicitly as `false`) and wait for `SITE_CONFIGURATION` refresh to
+  propagate across replicas (about ten seconds).
 
 ## Variants
 
@@ -160,7 +183,8 @@ With N processes, in-flight caps allow N times as many shadows. Daily caps sum
 all processes' shadows from the results table, read every minute, so they can
 overshoot by what other processes run meanwhile. A save applies at once in its
 own process and within about ten seconds in the others. A process that can't
-reload experiments for a minute treats them all as stopped.
+reload site configuration, runtime settings, or experiments for a minute fails
+closed and treats them all as stopped.
 
 ## Engine targets
 
@@ -326,11 +350,14 @@ A shadow that ran ends with one of these statuses:
 | `not_sent` | The gateway wouldn't send it, for a reason in the request itself: its media, keys kept for roles above its caller's, or a prompt with no place for a prompt variant's change (`prompt_not_editable`). The target isn't backed off |
 | `cancelled` | The gateway stopped it; `error_class` says why: `experiment_stopped`, `experiment_expired`, `experiment_deleted`, `experiments_off`, `config_stale`, `draining` or `shutdown` |
 
-Shadows stop within about a second when their experiment is stopped, expires
-or is deleted, when experiments are switched off, or when the process hasn't
-reloaded experiments for a minute. A draining process copies nothing more and
-cancels shadows still running after five seconds (two on shutdown); the
-release waits until every shadow has ended and its row is written
+Shadows stop within about a second on the worker that handles the change (and
+after settings refresh, up to about ten seconds, plus the one-second watch
+loop on other replicas) when their experiment is stopped, expires or is
+deleted, when `features.experiments` or `experiments_enabled` is switched off,
+or when the process hasn't reloaded site configuration, runtime settings, or
+experiments for a minute (`config_stale`). A draining process copies nothing
+more and cancels shadows still running after five seconds (two on shutdown);
+the release waits until every shadow has ended and its row is written
 (`experiments_unwritten`), except rows that were dropped.
 
 ### What a shadow can change for users

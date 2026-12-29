@@ -24,11 +24,12 @@ copy point says when the request is over (:meth:`ExperimentRunner.primary_ended`
 The pair registry (:mod:`serving.experiments.pairs`) completes each row and the
 results writer (:mod:`serving.experiments.writer`) stores it.
 
-A watch loop cancels shadows within about a second of their experiment
-stopping or experiments being switched off, and writes the samples whose
-user's arm never came. A refresh loop re-reads the route inventory every 10
-seconds and the day's spend every minute, while experiments are on and one
-runs.
+A watch loop cancels shadows within about a second on the worker that handles a
+stop or switch-off (and after settings refresh, up to ~10 seconds, plus the
+~1-second watch loop on other replicas, failing closed after 60 seconds if
+database refresh fails), and writes the samples whose user's arm never came. A
+refresh loop re-reads the route inventory every 10 seconds and the day's spend
+every minute, while experiments are on and one runs.
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
     MAX_IN_FLIGHT_KEY,
     SHARED_CAPACITY_MAX_IN_FLIGHT,
+    STALE_AFTER_SECONDS,
     SURFACE_MESSAGES,
     PromptVariant,
     inactive_reason,
@@ -65,7 +67,7 @@ from serving.experiments.context import (
     shadow_context,
     shadow_priority,
 )
-from serving.experiments.feature import feature_enabled
+from serving.experiments.feature import feature_enabled, site_config_stale
 from serving.experiments.filters import (
     DEFAULT_ROLE,
     RequestFeatures,
@@ -253,20 +255,50 @@ class ExperimentRunner:
 
     # -- settings ---------------------------------------------------------------
 
+    def _settings_stale(self) -> bool:
+        """Whether ``runtime_settings`` has gone stale past :data:`STALE_AFTER_SECONDS`."""
+        seconds_since_refresh = getattr(self._settings, "seconds_since_refresh", None)
+        if not callable(seconds_since_refresh):
+            return False
+        age = seconds_since_refresh()
+        return age is not None and age > STALE_AFTER_SECONDS
+
+    def _config_stale(self) -> bool:
+        """Whether site configuration or runtime settings have gone stale."""
+        return site_config_stale() or self._settings_stale()
+
     def _enabled(self) -> bool:
         """Whether experiments are on: the deployment offers them and the kill switch is on.
 
-        Off while ``features.experiments`` is not ``true`` (:func:`feature_enabled`),
-        whatever the kill switch says; else the kill switch as last loaded, off
-        until it was loaded.
+        Off while site configuration or runtime settings are stale
+        (:meth:`_config_stale`), or while ``features.experiments`` is not ``true``
+        (:func:`feature_enabled`), whatever the kill switch says; else the kill
+        switch as last loaded, off until it was loaded.
         """
-        if not feature_enabled():
+        if self._config_stale() or not feature_enabled():
             return False
         get_cached = getattr(self._settings, "get_cached", None)
         if not callable(get_cached):
             return False
         found, value = get_cached(EXPERIMENTS_ENABLED_KEY)
         return bool(found) and value is True
+
+    def _stop_reason(self, experiment_id: str, *, now: datetime | None = None) -> str | None:
+        """Why *experiment_id* must not run a shadow now, or ``None`` while it may."""
+        if self._config_stale() or not self._resolver.ready():
+            return "config_stale"
+        if not self._enabled():
+            return "experiments_off"
+        record = self._resolver.get_record(experiment_id)
+        if record is None:
+            return "experiment_deleted"
+        if is_research_id(experiment_id) and (
+            site_reports().research_platform is None
+            or not record.experiment.filters.research_consent_only
+        ):
+            return "experiments_off"
+        inactive = inactive_reason(record.experiment, now or datetime.now(UTC))
+        return None if inactive is None else f"experiment_{inactive}"
 
     def _max_in_flight(self) -> int:
         get_cached = getattr(self._settings, "get_cached", None)
@@ -451,6 +483,8 @@ class ExperimentRunner:
             # A body its own execution refuses: the request has no answer to compare.
             self.counts["unreadable_body"] += 1
             return None
+        if not self._accepting() or self._stop_reason(experiment.experiment_id) is not None:
+            return None
         prompt = experiment.variant if isinstance(experiment.variant, PromptVariant) else None
         prompt_decline: str | None = None
         if prompt is not None:
@@ -490,6 +524,8 @@ class ExperimentRunner:
             # The user's request may be served by another model, which a
             # shadow of this one would not compare with.
             reason = "rerouted"
+        if not self._accepting() or self._stop_reason(experiment.experiment_id) is not None:
+            return None
         if reason is None and self._backoff.remaining(plan.target_key) > 0:
             reason = "backoff"
         if reason is None:
@@ -560,6 +596,22 @@ class ExperimentRunner:
 
         dispatch: EngineDispatch | MessagesTarget | None = None
         pair_opened = False
+        job: _Shadow | None = None
+        task_ref: list[asyncio.Task[None]] = []
+
+        def _before_dispatch() -> None:
+            stop_reason = self._stop_reason(experiment.experiment_id)
+            if stop_reason is None:
+                return
+            if job is not None:
+                job.cancel_reason = job.cancel_reason or stop_reason
+            current: asyncio.Task[Any] | None = None
+            with contextlib.suppress(RuntimeError):
+                current = asyncio.current_task()
+            if task_ref and not task_ref[0].done() and current is not task_ref[0]:
+                task_ref[0].cancel()
+            raise asyncio.CancelledError(stop_reason)
+
         try:
             dispatch = (
                 MessagesTarget(
@@ -568,6 +620,7 @@ class ExperimentRunner:
                     registry=self._registry,
                     bundle_lease=target_lease,
                     live_table=active_table,
+                    before_dispatch=_before_dispatch,
                 )
                 if capture.surface == SURFACE_MESSAGES
                 else EngineDispatch(
@@ -576,6 +629,7 @@ class ExperimentRunner:
                     registry=self._registry,
                     bundle_lease=target_lease,
                     live_table=active_table,
+                    before_dispatch=_before_dispatch,
                 )
             )
             target_lease = None
@@ -641,6 +695,7 @@ class ExperimentRunner:
                 target_lease.release()
             self._in_flight.release(experiment.experiment_id, plan.target_key)
             raise
+        task_ref.append(task)
         dispatch.bind_task(task)
         self._shadows[task] = job
         task.add_done_callback(self._shadow_done)
@@ -754,6 +809,11 @@ class ExperimentRunner:
 
     async def _run(self, job: _Shadow) -> None:
         """Replay the request in shadow, read all of it, and record how it ended."""
+        reason = self._stop_reason(job.experiment.experiment_id)
+        if reason is not None:
+            job.cancel_reason = job.cancel_reason or reason
+            self._settle(job, asyncio.CancelledError(reason))
+            return
         timeout = asyncio.timeout(job.experiment.caps.timeout_s)
         try:
             async with timeout:
@@ -765,7 +825,10 @@ class ExperimentRunner:
         except Exception as exc:
             self._finish(job, timeout, exc)
         else:
-            self._finish(job, timeout, None)
+            if job.cancel_reason is not None:
+                self._finish(job, timeout, asyncio.CancelledError(job.cancel_reason))
+            else:
+                self._finish(job, timeout, None)
 
     def _finish(
         self, job: _Shadow, timeout: asyncio.Timeout, failure: BaseException | None
@@ -992,19 +1055,14 @@ class ExperimentRunner:
     def watch_once(self) -> None:
         """Cancel shadows whose experiment no longer runs, and write overdue samples."""
         if self._shadows:
-            if not self._enabled():
-                self._cancel_all("experiments_off")
-            elif not self._resolver.ready():
+            if self._config_stale() or not self._resolver.ready():
                 self._cancel_all("config_stale")
+            elif not self._enabled():
+                self._cancel_all("experiments_off")
             else:
                 now = datetime.now(UTC)
                 for task, job in list(self._shadows.items()):
-                    record = self._resolver.get_record(job.experiment.experiment_id)
-                    if record is None:
-                        reason: str | None = "experiment_deleted"
-                    else:
-                        inactive = inactive_reason(record.experiment, now)
-                        reason = None if inactive is None else f"experiment_{inactive}"
+                    reason = self._stop_reason(job.experiment.experiment_id, now=now)
                     if reason is not None and not task.done():
                         job.cancel_reason = job.cancel_reason or reason
                         task.cancel()

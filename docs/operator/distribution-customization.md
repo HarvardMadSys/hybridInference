@@ -85,7 +85,7 @@ switch for each feature; its **JSON** view shows the whole document.
 | `features.rag_public: true` | Lets visitors who aren't signed in ask the docs assistant, at a limited rate; see [Docs RAG Assistant](rag-chat.md#letting-visitors-ask-without-an-account) |
 | `features.organizations: false` | Turns off **Admin → Organizations**, the organization console and their API routes, which return 404. Refused while an organization exists; see [Turn organizations off](organizations.md#turn-organizations-off) |
 | `features.openinfra: true` | Publishes at `/openinfra` the GPU fleet and engine metrics that OpenInfra reporters collect. The `OPENINFRA_INGEST_TOKEN` setting controls collection; see [OpenInfra](openinfra.md) |
-| `features.experiments: true` | Turns on shadow traffic experiments: **Admin → Experiments**, the research experiment API and request shadow sampling. Without it their routes return 404 and no request is copied; see [Turn experiments on](experiments.md#turn-experiments-on) |
+| `features.experiments: true` | Turns on shadow traffic experiments: **Admin → Experiments**, the research experiment API and request shadow sampling. Without it their routes return 404 and no request is copied. Upgrade all backend and frontend replicas before enabling it, and remove the key completely (neither `true` nor `false`) and wait ~10 seconds for propagation before rolling back to a pre-flag release; see [Turn experiments on](experiments.md#turn-experiments-on) |
 | `features.public_stats: true` | Allows publication under an installed policy. See [Public usage statistics](#public-usage-statistics). |
 | `accounting.currency` | `USD` by default. Switching to `CNY` needs an offline ledger migration first, and Admin refuses it once the gateway runs on a ledger; see [Accounting Currency](accounting.md) |
 
@@ -105,9 +105,11 @@ Use `--weeks N` to limit the chart window. Without a stored model catalog the sn
 
 ### Activating a manifest
 
-Save the form or document in Admin Settings. It applies when backend settings
-refresh, normally within ten seconds. Old YAML manifests aren't imported; store
-their settings as this document, as
+Save the form or document in Admin Settings. It applies immediately on the
+worker handling the save and when backend settings refresh on other replicas,
+normally within ten seconds (experiments also fail closed after 60 seconds if
+database refresh fails). Old YAML manifests aren't imported; store their
+settings as this document, as
 [the upgrade notes](configuration.md#model-and-routing-documents-in-the-database)
 describe. If the stored document stops validating, the gateway ignores it until
 an administrator fixes it: explicit `SITE_*` settings and then neutral defaults

@@ -376,6 +376,9 @@ class RuntimeSettings:
         # an administrator just replaced.
         self._versions: dict[str, int] = {}
         self._refresh_task: asyncio.Task[None] | None = None
+        #: ``time.monotonic()`` of the last successful :meth:`refresh` (or
+        #: :meth:`start_refresh` before the first loop tick).
+        self._last_refresh_at: float | None = None
 
     def _coerce(self, raw: str | None, value_type: str) -> Any:
         if raw is None:
@@ -458,12 +461,19 @@ class RuntimeSettings:
         attr_val = getattr(get_settings(), key, _SENTINEL)
         return attr_val if attr_val is not _SENTINEL else entry["default"]
 
+    def seconds_since_refresh(self) -> float | None:
+        """Seconds since the last successful :meth:`refresh`, or ``None`` if refresh has not run."""
+        if self._last_refresh_at is None:
+            return None
+        return time.monotonic() - self._last_refresh_at
+
     async def refresh(self) -> None:
         """Reload every registered setting with one query.
 
         A row that does not parse keeps the setting's previous cached value, and
         is logged rather than raised so it cannot stall the other settings.
         """
+        read_started = time.monotonic()
         versions = dict(self._versions)
         rows = await self._store.list_settings()
         by_key = {row.get("key"): row for row in rows}
@@ -483,6 +493,7 @@ class RuntimeSettings:
                 )
                 continue
             self._cache[key] = (now, value)
+        self._last_refresh_at = read_started
 
     async def _refresh_loop(self, interval_seconds: float) -> None:
         while True:
@@ -496,6 +507,8 @@ class RuntimeSettings:
         """Reload every setting every *interval_seconds* until :meth:`stop_refresh`."""
         if self._refresh_task is not None and not self._refresh_task.done():
             return
+        if self._last_refresh_at is None:
+            self._last_refresh_at = time.monotonic()
         self._refresh_task = asyncio.create_task(self._refresh_loop(interval_seconds))
 
     async def stop_refresh(self) -> None:
