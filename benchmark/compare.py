@@ -18,6 +18,13 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("protocol", ("run_spec", "traffic", "protocol")),
     ("input_profile", ("run_spec", "traffic", "input_profile")),
     ("router", ("run_spec", "routing", "router")),
+    ("routing.profile", ("run_spec", "routing", "profile")),
+    ("routing.routewise_candidates", ("run_spec", "routing", "routewise_candidates")),
+    ("routing.routewise_hedge", ("run_spec", "routing", "routewise_hedge")),
+    ("routing.nimbus_mode", ("run_spec", "routing", "nimbus_mode")),
+    ("routing.nimbus_cloud", ("run_spec", "routing", "nimbus_cloud")),
+    ("routing.frames_per_flush", ("run_spec", "routing", "frames_per_flush")),
+    ("routing.profile_cpu", ("run_spec", "routing", "profile_cpu")),
     ("workers", ("run_spec", "deployment", "workers")),
     ("topology", ("run_spec", "deployment", "topology")),
     ("loop", ("run_spec", "deployment", "loop")),
@@ -127,6 +134,32 @@ def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float | None:
     return float(sum(workers)) if workers else None
 
 
+def _extract_paired_ttft_p99(trials: list[dict[str, Any]]) -> list[float]:
+    """Return paired added_ttft_ms P99 values, excluding count==0 / unpaired trials."""
+    vals: list[float] = []
+    for t in trials:
+        att = (t.get("streaming") or {}).get("added_ttft_ms")
+        if not isinstance(att, dict):
+            continue
+        cnt = att.get("count")
+        if att.get("unpaired") or (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt == 0):
+            continue
+        p99 = att.get("p99")
+        if isinstance(p99, (int, float)) and not isinstance(p99, bool):
+            vals.append(float(p99))
+    return vals
+
+
+def _diff_paired_ttft(bt: list[dict[str, Any]], ct: list[dict[str, Any]]) -> dict[str, Any]:
+    b_vals = _extract_paired_ttft_p99(bt)
+    c_vals = _extract_paired_ttft_p99(ct)
+    diff = _diff_metric(b_vals, c_vals, direction="lower_is_better", unit="ms")
+    if not b_vals or not c_vals:
+        diff["unpaired"] = True
+        diff["status"] = "unpaired"
+    return diff
+
+
 def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for trial in trials:
@@ -134,7 +167,11 @@ def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[st
         if "streams" in key_obj and "target_rps" in key_obj:
             pat = key_obj.get("long_pattern", "smooth")
             role = key_obj.get("role", "mixed")
-            label = f"C={key_obj['streams']},R={key_obj['target_rps']},{pat},{role}"
+            cid = key_obj.get("case_id")
+            if cid:
+                label = f"{cid},C={key_obj['streams']},R={key_obj['target_rps']},{pat}"
+            else:
+                label = f"C={key_obj['streams']},R={key_obj['target_rps']},{pat},{role}"
         elif "concurrency" in key_obj:
             label = f"C={key_obj['concurrency']}"
         elif "target_rps" in key_obj:
@@ -179,6 +216,16 @@ def compare_runs(
                 "candidate": False,
             }
         )
+    for side, tdoc in (("base", base_trials_doc), ("candidate", cand_trials_doc)):
+        v_obj = tdoc.get("verdict") if isinstance(tdoc.get("verdict"), dict) else {}
+        if "routing_verified" in v_obj and v_obj.get("routing_verified") is not True:
+            mismatches.append(
+                {
+                    "field": f"{side}.verdict.routing_verified",
+                    "base": (base_trials_doc.get("verdict") or {}).get("routing_verified"),
+                    "candidate": (cand_trials_doc.get("verdict") or {}).get("routing_verified"),
+                }
+            )
     for side, mf in (("base", base_manifest), ("candidate", cand_manifest)):
         rt = mf.get("runtime") if isinstance(mf.get("runtime"), dict) else {}
         if rt.get("abort_reason") or rt.get("aborted_remaining_trials"):
@@ -243,12 +290,7 @@ def compare_runs(
                 direction="higher_is_better",
                 unit="fps",
             )
-            metrics["added_ttft_p99_ms"] = _diff_metric(
-                [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in bt],
-                [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in ct],
-                direction="lower_is_better",
-                unit="ms",
-            )
+            metrics["added_ttft_p99_ms"] = _diff_paired_ttft(bt, ct)
             metrics["itl_p99_ms"] = _diff_metric(
                 [float(t["streaming"]["itl_ms"]["p99"]) for t in bt],
                 [float(t["streaming"]["itl_ms"]["p99"]) for t in ct],
@@ -290,12 +332,7 @@ def compare_runs(
                     direction="higher_is_better",
                     unit="fps",
                 )
-                metrics["long_added_ttft_p99_ms"] = _diff_metric(
-                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in bt],
-                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in ct],
-                    direction="lower_is_better",
-                    unit="ms",
-                )
+                metrics["long_added_ttft_p99_ms"] = _diff_paired_ttft(bt, ct)
                 metrics["long_itl_p99_ms"] = _diff_metric(
                     [float(t["streaming"]["itl_ms"]["p99"]) for t in bt],
                     [float(t["streaming"]["itl_ms"]["p99"]) for t in ct],

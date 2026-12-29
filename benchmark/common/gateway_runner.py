@@ -732,13 +732,14 @@ def main() -> None:
         "--disable-gc", action="store_true", help="Diagnostic ablation only (not for production)"
     )
     p.add_argument("--request-probe", choices=("detail", "light", "no-log"))
+    p.add_argument("--routing-probe", action="store_true")
     p.add_argument("--request-pool", type=int)
     p.add_argument("--worker-id", default="w0")
     p.add_argument("--generation", type=int, default=1)
     p.add_argument("--config-version", default="v1")
     args = p.parse_args()
-    if args.request_probe and args.host != "127.0.0.1":
-        p.error("request probes require loopback")
+    if (args.request_probe or args.routing_probe) and args.host != "127.0.0.1":
+        p.error("request and routing probes require loopback")
     if args.request_pool:
         from serving.storage import pools
 
@@ -760,6 +761,14 @@ def main() -> None:
             app,
             args.request_probe != "light",
             args.request_probe == "no-log",
+            worker_id=args.worker_id,
+            generation=args.generation,
+        )
+    if args.routing_probe:
+        from benchmark.routing.probe import install_routing_probe
+
+        install_routing_probe(
+            app,
             worker_id=args.worker_id,
             generation=args.generation,
         )
