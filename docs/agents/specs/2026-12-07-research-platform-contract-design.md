@@ -78,8 +78,8 @@ administrators approve each account) also gets the account's email in its token,
 once verified, as an OpenID Connect ID token's `email` claim: its reviewers
 need to know who applied, and it learns an address only at that account's own
 sign-in. `assert_issuance_configured(client_id)` checks the named client's
-callbacks. The `/authorize` page tells the user about the cloud agent's email
-before they continue.
+callbacks. The `/authorize` page tells the user about the email before they
+continue.
 
 The console's `/authorize` page uses the registered application name. It used to apply the
 Cloud Agent's access policy to every client, which would have refused openEval

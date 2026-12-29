@@ -30,7 +30,7 @@ from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
 from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.setup_state import refresh_setup_state
-from serving.utils.identity_tokens import public_identity_clients
+from serving.utils.identity_tokens import public_email_clients, public_identity_clients
 from serving.utils.sms import is_sms_enabled
 
 router = APIRouter()
@@ -137,6 +137,9 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
     clients = public_identity_clients()
     if clients:
         deployment_state["identity_clients"] = clients
+    email_clients = public_email_clients()
+    if email_clients:
+        deployment_state["identity_email_clients"] = email_clients
     phone_auth_enabled = is_sms_enabled()
     panels = site_reports().panels()
     if panels:

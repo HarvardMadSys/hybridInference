@@ -129,6 +129,11 @@ def public_identity_clients() -> dict[str, str]:
     return {key: label for key, label in _labels.items() if _configured_redirects(_clients[key])}
 
 
+def public_email_clients() -> list[str]:
+    """The configured clients whose tokens carry an email, so the console can say so."""
+    return sorted(key for key in EMAIL_CLIENTS if _configured_redirects(_clients[key]))
+
+
 class IdentityNotConfigured(Exception):
     """Raised when issuance is not configured on this deployment.
 
@@ -323,7 +328,9 @@ def mint_identity_token(
         "exp": now + timedelta(seconds=TOKEN_TTL_SECONDS),
     }
     if email and client_id in EMAIL_CLIENTS:
+        # As an OpenID Connect ID token says it: a consumer may require the second claim.
         claims["email"] = email
+        claims["email_verified"] = True
     return jwt.encode(
         claims,
         signing_key(),

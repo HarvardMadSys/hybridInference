@@ -178,11 +178,13 @@ describe('resolveRuntimeSiteConfig', () => {
       ...runtimeDocument,
       consent_terms: consentTerms,
       identity_clients: { example: 'Example' },
+      identity_email_clients: ['example'],
     };
     expect(resolveRuntimeSiteConfig(document).consentTerms).toBeUndefined();
     const enabled = { ...document, features: { ...document.features, research_consent: true } };
     expect(resolveRuntimeSiteConfig(enabled).consentTerms).toEqual(consentTerms);
     expect(resolveRuntimeSiteConfig(enabled).identityClients).toEqual({ example: 'Example' });
+    expect(resolveRuntimeSiteConfig(enabled).identityEmailClients).toEqual(['example']);
     for (const [surface, confirmations] of [
       ['signup', ['terms', 'study', 'publication']],
       ['sign_in', ['terms', 'study']],

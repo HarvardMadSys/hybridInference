@@ -470,6 +470,7 @@ def test_exchange_refuses_a_vanished_account(
 def extra_client(monkeypatch):
     from serving.config import app_config_registry as registry
 
+    # Registering rebinds the global: setting it to itself has the teardown restore it.
     monkeypatch.setattr(identity_tokens, "EMAIL_CLIENTS", identity_tokens.EMAIL_CLIENTS)
     monkeypatch.setattr(registry, "_EXTENSION_ENTRIES", dict(registry._EXTENSION_ENTRIES))
     try:
@@ -518,6 +519,9 @@ def test_an_extension_declares_its_own_client(extra_client, monkeypatch) -> None
     assert identity_tokens.public_identity_clients() == {}
     monkeypatch.setenv(ENV_EXAMPLE_REDIRECTS, EXAMPLE_REDIRECT)
     assert identity_tokens.public_identity_clients() == {EXAMPLE_CLIENT_ID: "Example"}
+    assert identity_tokens.public_email_clients() == [EXAMPLE_CLIENT_ID]
+    monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, REDIRECT)
+    assert identity_tokens.public_email_clients() == [CLOUD_AGENT_CLIENT_ID, EXAMPLE_CLIENT_ID]
     with pytest.raises(ValueError, match="duplicate"):
         identity_tokens.register_identity_client(
             client_id=CLOUD_AGENT_CLIENT_ID, label="Other", redirects_key="IDENTITY_OTHER_REDIRECTS"
@@ -599,7 +603,8 @@ def test_only_a_client_granted_emails_gets_one(both_clients, monkeypatch) -> Non
 
     assert claims(EXAMPLE_CLIENT_ID)["email"] == "a@b.test"
     assert claims(CLOUD_AGENT_CLIENT_ID)["email"] == "a@b.test"
-    assert "email" not in claims(CLOUD_AGENT_CLIENT_ID, email=None)
+    assert claims(CLOUD_AGENT_CLIENT_ID)["email_verified"] is True
+    assert set(claims(CLOUD_AGENT_CLIENT_ID, email=None)) == {"iss", "aud", "sub", "iat", "exp"}
 
     monkeypatch.setattr(identity_tokens, "EMAIL_CLIENTS", frozenset({CLOUD_AGENT_CLIENT_ID}))
     assert set(claims(EXAMPLE_CLIENT_ID)) == {"iss", "aud", "sub", "iat", "exp"}

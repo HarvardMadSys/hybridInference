@@ -90,7 +90,9 @@ Set its exact callback URLs under Integrations. Each client owns one guarded
 `IDENTITY_*_REDIRECTS` setting. The console learns only configured client ids
 and labels from `identity_clients` on `/site-config`. The server checks callbacks
 and binds the code and token to the client. Only pass `include_email=True`
-for an application authorized to receive the account's verified email.
+for an application authorized to receive the account's verified email. The
+console tells the user so before they continue, from `identity_email_clients`
+on `/site-config`.
 
 To name an external proposer in the admin experiment list, call
 `serving.servers.routers.admin.experiments.register_research_source(label)`

@@ -31,9 +31,6 @@ import type { Translate } from '@/lib/i18n/translate';
 // Only the built-in agent uses the gateway's agent access policy.
 const AGENT_ACCESS_CLIENTS = new Set(['cloud-agent']);
 
-// The gateway puts the account's verified email in this client's token.
-const EMAIL_CLIENTS = new Set(['cloud-agent']);
-
 interface AuthorizeRequest {
   clientId: string;
   clientLabel: string;
@@ -94,7 +91,7 @@ function parseRequest(
 function AuthorizeContent() {
   const t = useT();
   const branding = useBranding();
-  const { identityClients } = useSiteConfig();
+  const { identityClients, identityEmailClients } = useSiteConfig();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -255,7 +252,7 @@ function AuthorizeContent() {
             </div>
           )}
 
-          {EMAIL_CLIENTS.has(request.clientId) && (
+          {identityEmailClients?.includes(request.clientId) && (
             <p className="text-center text-sm text-gray-600">
               {fill(
                 t(

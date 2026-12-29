@@ -152,11 +152,33 @@ describe('the consent step', () => {
 
     expect(screen.getByText(/murphy@example\.test/)).toBeInTheDocument();
     expect(screen.getByText(/agents\.staging\.freeinference\.org/)).toBeInTheDocument();
-    expect(
-      screen.getByText("Cloud Agent will receive this account's email address if it is verified."),
-    ).toBeInTheDocument();
     expect(createCodeMock).not.toHaveBeenCalled();
     expect(navigateToMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['cloud-agent', 'Cloud Agent'],
+    ['example', 'Example App'],
+  ])('says that %s receives the email exactly when the gateway sends it', (clientId, label) => {
+    validQuery({ client_id: clientId });
+    const page = (identityEmailClients?: string[]) => (
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          identityClients: { example: 'Example App' },
+          identityEmailClients,
+        }}
+      >
+        <AuthorizePage />
+      </SiteConfigProvider>
+    );
+    const notice = `${label} will receive this account's email address if it is verified.`;
+
+    const { unmount } = render(page([clientId]));
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    unmount();
+    render(page(['another']));
+    expect(screen.queryByText(/will receive this account/)).not.toBeInTheDocument();
   });
 
   it('mints a code for exactly the requested scope and forwards code + state', async () => {
@@ -297,7 +319,6 @@ describe('several accounts on the browser', () => {
     );
 
     expect(screen.getByText(/Continue to Example App/)).toBeInTheDocument();
-    expect(screen.queryByText(/will receive this account/)).not.toBeInTheDocument();
     expect(screen.queryByText(/No access to this application/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('radio', { name: /user_2@example\.test/ }));
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
