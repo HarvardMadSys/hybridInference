@@ -161,6 +161,12 @@ UPSTREAM_DISPATCH_RECORD = "upstream_dispatch_record"
 # place up for the next request. Only ever pushed, like the watch above.
 UPSTREAM_ENGINE_HOLD = "upstream_engine_hold"
 
+# req_ctx keys carrying opt-in buffer-batched raw-bytes stream codec settings
+# from the HTTP surface down to OpenAI-compatible adapters (only pushed inside
+# the streaming reader task, never written durably).
+CHAT_STREAM_CODEC_CONFIG = "chat_stream_codec_config"
+MESSAGES_STREAM_CODEC_CONFIG = "messages_stream_codec_config"
+
 # req_ctx key holding a callback installed by a dispatch boundary
 # (LeafBackend, Anthropic Messages, or Embeddings) so pooled/queued adapters
 # re-verify RoutingSecurityGate and the selected credential immediately after

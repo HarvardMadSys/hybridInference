@@ -2710,6 +2710,7 @@ async def _execute_chat_bound(
             response_model=response_model,
             spend_check=spend_check_of(user_ctx),
             served_model_id=served_model_id,
+            enable_batch_codec=(not force_streaming and text is None),
         )
 
         logger.debug(f"Creating StreamingResponse for model: {model}")

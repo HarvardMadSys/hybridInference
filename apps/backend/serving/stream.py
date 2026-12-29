@@ -35,6 +35,42 @@ _RAW_BYTES_TYPES = (bytes, bytearray)
 _CONTAINER_TYPES = (dict, list, tuple)
 
 
+class CodecBatch:
+    """Pre-serialized SSE wire bytes plus summary metadata from one upstream TCP read."""
+
+    __slots__ = ("codec", "step", "wire_bytes")
+
+    def __init__(self, wire_bytes: bytes, step: Any, codec: Any = None) -> None:
+        self.wire_bytes = wire_bytes
+        self.step = step
+        self.codec = codec
+
+
+class AnnotatedSSEBytes(bytes):
+    """Serialized SSE wire bytes carrying precomputed content presence.
+
+    Used when a translator already parsed the upstream chunk and serialized an
+    SSE frame so downstream router first-token checks do not re-parse JSON.
+    """
+
+    __slots__ = ()
+    has_content: bool = False
+
+
+class ContentSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry non-empty generated content."""
+
+    __slots__ = ()
+    has_content: bool = True
+
+
+class FramingSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry framing or metadata only."""
+
+    __slots__ = ()
+    has_content: bool = False
+
+
 class StreamText:
     """Text that arrives a piece at a time, kept in one growing buffer.
 
@@ -119,7 +155,13 @@ class StreamQueue(asyncio.Queue):
         if measured < len(self._queue):
             for idx in range(measured, len(self._queue)):
                 item = self._queue[idx]
-                if isinstance(item, _RAW_BYTES_TYPES) or (isinstance(item, str) and item.isascii()):
+                if isinstance(item, CodecBatch):
+                    size = len(item.wire_bytes)
+                    self._sizes.append((size, True))
+                    self._bytes += size
+                elif isinstance(item, _RAW_BYTES_TYPES) or (
+                    isinstance(item, str) and item.isascii()
+                ):
                     size = len(item)
                     self._sizes.append((size, True))
                     self._bytes += size
@@ -220,6 +262,8 @@ def stream_chunk_size(item: object) -> int:
             return _stream_chunk_upper_bound(item)
     if isinstance(item, str):
         return len(item) if item.isascii() else len(item.encode("utf-8", "surrogatepass"))
+    if isinstance(item, CodecBatch):
+        return len(item.wire_bytes)
     if isinstance(item, _RAW_BYTES_TYPES):
         return len(item)
     return 0
@@ -227,6 +271,8 @@ def stream_chunk_size(item: object) -> int:
 
 def format_sse_frame(chunk: Any) -> Any:
     """Serialize a structured stream chunk dict to an SSE data line; pass other items through."""
+    if isinstance(chunk, CodecBatch):
+        return chunk.wire_bytes
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n"
     return chunk

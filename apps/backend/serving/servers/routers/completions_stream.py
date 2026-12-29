@@ -32,6 +32,8 @@ import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
 from routing.endpoint_health import http_status_of
 from routing.routers import drop_tracebacks
 from routing.telemetry import is_uncharged_failure
@@ -55,6 +57,7 @@ from serving.servers.streaming_response import await_cancelled_reader
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
+    CodecBatch,
     ReusableTimeout,
     StreamChunk,
     StreamQueue,
@@ -313,6 +316,7 @@ class StreamSession:
         spend_check: SpendCheck | None = None,
         served_model_id: str | None = None,
         strict_effort: bool = False,
+        enable_batch_codec: bool = False,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -368,6 +372,8 @@ class StreamSession:
                 ``None`` when the request passed no quota gate.
             strict_effort: Whether a routing outage is specific to a resolved
                 reasoning level and should carry the corresponding error code.
+            enable_batch_codec: Opt in to raw-bytes buffer-batched SSE encoding
+                for plain ``/v1/chat/completions`` SSE streams.
             served_model_id: The model behind ``model`` when that is an alias,
                 for ``api_logs.served_model_id``. ``None`` logs ``model``.
         """
@@ -394,6 +400,9 @@ class StreamSession:
         self._timeout_fired_probe = timeout_fired_probe
         self._spend_check = spend_check
         self._served_model_id = served_model_id
+        self._enable_batch_codec = enable_batch_codec
+        self._batch_codec: Any = None
+        self._batch_codec_synced = False
         # spent_now of the gate's reading, taken at the first usage chunk and
         # kept: nothing of this stream is charged before it ends, and a usage
         # block repeated on every chunk must not walk the ledger every time.
@@ -606,11 +615,21 @@ class StreamSession:
             # The reader runs the router, and the adapter under it, in a copy of
             # this context: the record pushed for it is the one the outbound
             # limiter marks when the request leaves the gateway.
-            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: self._dispatch}):
+            reader_ctx: dict[str, Any] = {req_ctx.UPSTREAM_DISPATCH_RECORD: self._dispatch}
+            if self._enable_batch_codec:
+                reader_ctx[req_ctx.CHAT_STREAM_CODEC_CONFIG] = {
+                    "completion_id": self._completion_id,
+                    "serializer_mode": serializer_mode.value,
+                    "response_model": self._response_model,
+                }
+            with req_ctx.push(**reader_ctx):
                 reader_task = asyncio.create_task(
                     pump_stream(adapter_chunks, chunk_queue, end=_SENTINEL)
                 )
             keepalive_timer = ReusableTimeout()
+            raw_codec: Any = None
+            raw_terminal_done = False
+            post_commit_error: Exception | None = None
             try:
                 while True:
                     if not chunk_queue.empty():
@@ -634,6 +653,39 @@ class StreamSession:
                             last_client_yield = time.monotonic()
                             continue
                     if item is _SENTINEL:
+                        if raw_codec is not None and not raw_terminal_done:
+                            eof_step = raw_codec.flush_eof()
+                            self._apply_batch_step_meta(eof_step, raw_codec, direct_raw=True)
+                            if eof_step.terminal == "incomplete":
+                                from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
+
+                                raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+                            if eof_step.terminal == "error":
+                                from serving.adapters.openai_compat import UpstreamStreamError
+                                from serving.adapters.upstream_limiter import refusal_text
+
+                                err_status, err_msg = (
+                                    eof_step.pre_commit_error
+                                    or getattr(raw_codec, "last_error", None)
+                                    or (502, "Upstream reported an error mid-stream")
+                                )
+                                stream_err = UpstreamStreamError(
+                                    err_msg or "Upstream reported an error mid-stream",
+                                    int(err_status) if err_status else 502,
+                                    refusal_text(getattr(raw_codec, "last_error_raw", None)),
+                                )
+                                if eof_step.pre_commit_error is not None:
+                                    raise stream_err
+                                if eof_step.downstream_bytes:
+                                    if not self._yielded_first_chunk:
+                                        yield _commit()
+                                    yield eof_step.downstream_bytes  # type: ignore[misc]
+                                post_commit_error = stream_err
+                                break
+                            if eof_step.downstream_bytes:
+                                if not self._yielded_first_chunk:
+                                    yield _commit()
+                                yield eof_step.downstream_bytes  # type: ignore[misc]
                         break
                     if isinstance(item, Exception):
                         raise item
@@ -646,6 +698,93 @@ class StreamSession:
                         logger.debug(
                             f"Chunk {self._chunk_count} received from adapter: {repr(chunk)[:200]}"
                         )
+
+                    # Raw upstream OpenAI SSE bytes fed directly into StreamSession.
+                    if isinstance(chunk, (bytes, bytearray)):
+                        if raw_codec is None:
+                            from serving.adapters.openai_compat import asks_for_reasoning
+                            from serving.adapters.reasoning_effort import ResolvedReasoning
+                            from serving.protocols.stream_codec import create_chat_stream_codec
+
+                            resolved_r = self._params.get("_resolved_reasoning")
+                            raw_reasoning_asked = (
+                                resolved_r.level != "none"
+                                if isinstance(resolved_r, ResolvedReasoning)
+                                else asks_for_reasoning(self._params)
+                            )
+
+                            def _format_raw_usage(raw_usage: dict[str, Any]) -> dict[str, Any]:
+                                self._usage_data = dict(raw_usage)
+                                return with_billing(
+                                    sanitize_usage(raw_usage, complete=True),
+                                    cost=self._quoted_charge(),
+                                    check=self._spend_before_this_charge(),
+                                )
+
+                            raw_codec = create_chat_stream_codec(
+                                model=self._model,
+                                completion_id=self._completion_id,
+                                serializer_mode=serializer_mode,
+                                response_model=self._response_model,
+                                reasoning_asked=raw_reasoning_asked,
+                                emit_done_sentinel=True,
+                                usage_transformer=_format_raw_usage,
+                            )
+                        step = raw_codec.feed_chunk(bytes(chunk))
+                        chunk = CodecBatch(step.downstream_bytes, step, raw_codec)
+                        if step.terminal == "done":
+                            raw_terminal_done = True
+
+                    # Pre-encoded buffer-batched SSE bytes from StreamFrameCodec.
+                    if isinstance(chunk, CodecBatch):
+                        step = chunk.step
+                        active_codec = chunk.codec
+                        self._apply_batch_step_meta(
+                            step,
+                            active_codec,
+                            direct_raw=(raw_codec is not None and active_codec is raw_codec),
+                        )
+                        if step.terminal == "incomplete":
+                            from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
+
+                            raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+                        if step.terminal == "error":
+                            from serving.adapters.openai_compat import UpstreamStreamError
+                            from serving.adapters.upstream_limiter import refusal_text
+
+                            err_status, err_msg = (
+                                step.pre_commit_error
+                                or getattr(active_codec, "last_error", None)
+                                or (502, "Upstream reported an error mid-stream")
+                            )
+                            stream_err = UpstreamStreamError(
+                                err_msg or "Upstream reported an error mid-stream",
+                                int(err_status) if err_status else 502,
+                                refusal_text(getattr(active_codec, "last_error_raw", None)),
+                            )
+                            if step.pre_commit_error is not None:
+                                raise stream_err
+                            if chunk.wire_bytes:
+                                if not self._yielded_first_chunk:
+                                    yield _commit()
+                                yield chunk.wire_bytes  # type: ignore[misc]
+                            post_commit_error = stream_err
+                            break
+                        wire = chunk.wire_bytes
+                        if not wire:
+                            now = time.monotonic()
+                            if now - last_client_yield >= _KEEPALIVE_INTERVAL:
+                                if not self._yielded_first_chunk:
+                                    yield _commit()
+                                else:
+                                    yield ": keepalive\n\n"
+                                last_client_yield = now
+                            continue
+                        if not self._yielded_first_chunk:
+                            yield _commit()
+                        yield wire  # type: ignore[misc]
+                        last_client_yield = time.monotonic()
+                        continue
 
                     # Structured JSON chunks: sanitize, accumulate state, forward.
                     if isinstance(chunk, dict):
@@ -771,6 +910,18 @@ class StreamSession:
                 keepalive_timer.close()
                 reader_task.cancel()
                 await await_cancelled_reader(reader_task, adapter_chunks)
+
+            if post_commit_error is not None:
+                logger.error(
+                    f"Stream failed for model={self._model} request_id={self._request_id}",
+                    extra={
+                        "event": "stream_failed",
+                        "model": self._model,
+                        "error_type": type(post_commit_error).__name__,
+                    },
+                )
+                await self._finalize_failure(post_commit_error)
+                return
 
             # An upstream that finished without one client-visible chunk still
             # answers with the role chunk, as it always has.
@@ -922,14 +1073,97 @@ class StreamSession:
 
     # -- internal: accumulated output ---------------------------------------
 
+    def _apply_batch_step_meta(self, step: Any, codec: Any, *, direct_raw: bool = False) -> None:
+        """Apply usage, routing, and TTFT metadata from one ``StreamBatchStep``."""
+        if codec is not None:
+            self._batch_codec = codec
+            self._batch_codec_synced = False
+        if step.usage_snapshot:
+            self._usage_data = step.usage_snapshot
+        if direct_raw and step.saw_hidden_reasoning:
+            from serving.utils.tokens import dispatched_output_cap
+
+            adapter_cfg = self._get_adapter_config_for_provider(
+                self._routing.provider,
+                self._routing.base_url,
+            )
+            route_limit = (
+                getattr(adapter_cfg, "max_output_length", None) if adapter_cfg is not None else None
+            )
+            cap = dispatched_output_cap(
+                self._params,
+                "max_tokens",
+                "max_completion_tokens",
+                route_limit=route_limit,
+            )
+            self._dispatch.on_hidden_reasoning(cap)
+        if step.routing_meta:
+            opens_new_attempt = bool(
+                step.routing_meta.get("fallback")
+                and ("provider" in step.routing_meta or "endpoint_id" in step.routing_meta)
+            )
+            incoming_ep = step.routing_meta.get("endpoint_id")
+            prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+            merged_adapter_routing = (
+                dict(step.routing_meta)
+                if opens_new_attempt
+                else {**(self._adapter_routing or {}), **step.routing_meta}
+            )
+            if (
+                not opens_new_attempt
+                and incoming_ep is not None
+                and prev_ep is not None
+                and incoming_ep != prev_ep
+                and "pricing" not in step.routing_meta
+            ):
+                merged_adapter_routing.pop("pricing", None)
+            self._adapter_routing = merged_adapter_routing
+            self._upstream_named = True
+            self._routing = merge_adapter_routing(self._routing, step.routing_meta)
+            if opens_new_attempt:
+                self._ttft.restart(time.time())
+        if (
+            step.saw_first_token
+            or step.content_delta
+            or step.reasoning_delta
+            or step.tool_call_deltas
+        ):
+            self._ttft.maybe_record(True)
+
+    def _sync_batch_codec(self) -> None:
+        """Pull accumulated content/reasoning/tool_calls once from the batch codec."""
+        if self._batch_codec is None or self._batch_codec_synced:
+            return
+        self._batch_codec_synced = True
+        final = self._batch_codec.final_message()
+        choices = final.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                self._text = StreamText(content)
+            reasoning = msg.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                self._reasoning = StreamText(reasoning)
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                acc = ToolCallAccumulator()
+                acc.add(tool_calls)
+                self._tool_calls = acc
+            fr = choices[0].get("finish_reason")
+            if isinstance(fr, str) and fr and self._finish_reason_for_db == "stop":
+                self._finish_reason_for_db = fr
+
     @property
     def _final_text(self) -> str:
         """The content streamed so far."""
+        self._sync_batch_codec()
         return self._text.text
 
     @property
     def _final_reasoning(self) -> str:
         """The reasoning streamed so far."""
+        self._sync_batch_codec()
         return self._reasoning.text
 
     # -- internal: per-chunk handlers ---------------------------------------
@@ -1039,6 +1273,7 @@ class StreamSession:
         ``"tool_calls"`` or ``"stop"`` means the upstream called it complete and
         it was not.
         """
+        self._sync_batch_codec()
         if not self._tool_calls:
             return
         for tool_call, reason in _unparseable_tool_call_arguments(self._tool_calls.to_list()):
@@ -1121,6 +1356,7 @@ class StreamSession:
 
     def _build_response_for_db(self) -> dict[str, Any]:
         """Assemble the synthetic ``chat.completion`` for the api_logs row."""
+        self._sync_batch_codec()
         message_for_db: dict[str, Any] = {
             "role": "assistant",
             "content": self._final_text if self._final_text else None,
@@ -1400,6 +1636,7 @@ class StreamSession:
         from the client (``DispatchRecord.withheld_output``, a stripped
         ``<think>`` block), which the upstream counts as reasoning too.
         """
+        self._sync_batch_codec()
         output_texts = [self._final_text]
         if reasoning:
             output_texts.append(self._final_reasoning)
@@ -1428,6 +1665,7 @@ class StreamSession:
         client's body that no upstream saw. :data:`NO_FLOOR` for any other
         stream, which keeps its estimate.
         """
+        self._sync_batch_codec()
         if not (self._final_text or self._final_reasoning or self._tool_calls):
             return NO_FLOOR
         return self._dispatch.output_floor(hidden_reasoning_rate())

@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import datetime as dt
 import functools
+import gc
+import os
 from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
@@ -117,6 +119,124 @@ _SETTLE_FLUSH_BUDGET_SEC = 10.0
 
 # How long shutdown waits for the background tasks it cancelled.
 _BACKGROUND_STOP_SECONDS = 5.0
+
+# Environment variables controlling startup GC freeze and threshold tuning.
+#
+# ``app.py:lifespan()`` already freezes the ~500k module, schema and route
+# objects loaded before ``bootstrap.initialize()``. After startup loads dotenv
+# and backend extensions -- and before replaceable routers/services are
+# instantiated (so Admin router replacement still collects old routers) --
+# bootstrap freezes newly loaded extension/runtime modules (``HI_GC_FREEZE``,
+# default on) and applies serving GC thresholds (``HI_GC_THRESHOLDS``, default
+# ``50000,20,20``) so high-concurrency bursts of live in-flight requests do not
+# trigger frequent stop-the-world Gen0/Gen1 scans that collect zero cycles.
+# GC is never disabled: zero or negative thresholds are rejected.
+GC_FREEZE_ENV = "HI_GC_FREEZE"
+GC_THRESHOLDS_ENV = "HI_GC_THRESHOLDS"
+DEFAULT_GC_THRESHOLDS: tuple[int, int, int] = (50000, 20, 20)
+_MAX_GC_THRESHOLD0 = 1_000_000
+_MAX_GC_THRESHOLD_OLDER = 10_000
+_FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_DEFAULT_GC_THRESHOLD_SENTINELS = frozenset({"default", "python", "none", "off"})
+
+_SAVED_GC_THRESHOLDS: tuple[int, int, int] | None = None
+_BOOTSTRAP_FROZE_GC = False
+
+
+def _gc_freeze_enabled(raw: str | None) -> bool:
+    """Return whether bootstrap's post-extension ``gc.freeze()`` hook is enabled."""
+    if raw is None:
+        return True
+    normalized = raw.strip().lower()
+    if not normalized or normalized in _TRUE_ENV_VALUES:
+        return True
+    if normalized in _FALSE_ENV_VALUES:
+        return False
+    logger.warning(
+        "Ignoring invalid %s=%r (expected boolean 1/0/true/false); defaulting to enabled",
+        GC_FREEZE_ENV,
+        raw,
+    )
+    return True
+
+
+def _parse_gc_thresholds(raw: str | None) -> tuple[int, int, int] | None:
+    """Parse ``HI_GC_THRESHOLDS`` into a positive 3-tuple, or ``None`` to keep Python defaults."""
+    if raw is None or not raw.strip():
+        return DEFAULT_GC_THRESHOLDS
+    normalized = raw.strip().lower()
+    if normalized in _DEFAULT_GC_THRESHOLD_SENTINELS:
+        return None
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 3:
+        logger.warning(
+            "Ignoring invalid %s=%r (expected 't0,t1,t2' or 'default'); keeping current GC thresholds",
+            GC_THRESHOLDS_ENV,
+            raw,
+        )
+        return None
+    try:
+        t0, t1, t2 = (int(part) for part in parts)
+    except ValueError:
+        logger.warning(
+            "Ignoring non-integer %s=%r; keeping current GC thresholds",
+            GC_THRESHOLDS_ENV,
+            raw,
+        )
+        return None
+    if not (
+        1 <= t0 <= _MAX_GC_THRESHOLD0
+        and 1 <= t1 <= _MAX_GC_THRESHOLD_OLDER
+        and 1 <= t2 <= _MAX_GC_THRESHOLD_OLDER
+    ):
+        logger.warning(
+            "Ignoring out-of-range %s=%r (every generation threshold must be >= 1; GC cannot be "
+            "disabled); keeping current GC thresholds",
+            GC_THRESHOLDS_ENV,
+            raw,
+        )
+        return None
+    return (t0, t1, t2)
+
+
+def configure_serving_gc() -> None:
+    """Freeze post-extension startup modules and apply serving GC thresholds.
+
+    Called during :func:`initialize` after extension and runtime-module imports
+    and before replaceable services/routers are created. Restored cleanly by
+    :func:`restore_serving_gc` on shutdown or startup failure.
+    """
+    global _SAVED_GC_THRESHOLDS, _BOOTSTRAP_FROZE_GC
+
+    if _gc_freeze_enabled(os.environ.get(GC_FREEZE_ENV)):
+        gc.collect()
+        gc.freeze()
+        _BOOTSTRAP_FROZE_GC = True
+
+    thresholds = _parse_gc_thresholds(os.environ.get(GC_THRESHOLDS_ENV))
+    if thresholds is not None:
+        if _SAVED_GC_THRESHOLDS is None:
+            _SAVED_GC_THRESHOLDS = gc.get_threshold()
+        gc.set_threshold(*thresholds)
+        logger.info(
+            "Configured serving GC (freeze=%s, frozen_objects=%d, thresholds=%s)",
+            _BOOTSTRAP_FROZE_GC,
+            gc.get_freeze_count(),
+            gc.get_threshold(),
+        )
+
+
+def restore_serving_gc() -> None:
+    """Restore GC thresholds and freeze state changed by :func:`configure_serving_gc`."""
+    global _SAVED_GC_THRESHOLDS, _BOOTSTRAP_FROZE_GC
+
+    if _SAVED_GC_THRESHOLDS is not None:
+        saved, _SAVED_GC_THRESHOLDS = _SAVED_GC_THRESHOLDS, None
+        gc.set_threshold(*saved)
+    if _BOOTSTRAP_FROZE_GC:
+        _BOOTSTRAP_FROZE_GC = False
+        gc.unfreeze()
 
 
 def _describe_exc(exc: BaseException) -> str:
@@ -1235,13 +1355,36 @@ async def initialize() -> AppServices:
         fence_secret=_alert_history_fence_secret(),
     )
 
+    from serving.routing_runtime.bundle import LiveRoutingTable
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    # Freeze extension/runtime modules loaded since app.py's lifespan freeze
+    # and apply serving GC thresholds *before* constructing replaceable
+    # routers/services so Admin router replacements stay collectable.
+    try:
+        configure_serving_gc()
+        return await _initialize_services(
+            LiveRoutingTable=LiveRoutingTable,
+            RoutingSecurityGate=RoutingSecurityGate,
+            RoutingReconciler=RoutingReconciler,
+        )
+    except BaseException:
+        restore_serving_gc()
+        raise
+
+
+async def _initialize_services(
+    *,
+    LiveRoutingTable: Any,
+    RoutingSecurityGate: Any,
+    RoutingReconciler: Any,
+) -> AppServices:
+    """Construct and start all runtime services after startup validation and GC tuning."""
     endpoint_health_registry = EndpointHealthRegistry(
         alert_sink=ServingHealthAlertSink(),
         task_tracker=detached_tasks.track,
     )
-    from serving.routing_runtime.bundle import LiveRoutingTable
-    from serving.routing_runtime.fence import RoutingSecurityGate
-    from serving.routing_runtime.reconciler import RoutingReconciler
 
     security_gate = RoutingSecurityGate()
     live_routing_table = LiveRoutingTable(security_gate=security_gate)
@@ -2482,6 +2625,13 @@ async def shutdown(services: AppServices) -> None:
     Args:
         services: The services container returned by :func:`initialize`.
     """
+    try:
+        await _shutdown_services(services)
+    finally:
+        restore_serving_gc()
+
+
+async def _shutdown_services(services: AppServices) -> None:
     # Where a release handoff stood, for its record: a process sealed before
     # its stop has nothing in flight (serving/servers/handoff.py).
     from serving.servers import handoff

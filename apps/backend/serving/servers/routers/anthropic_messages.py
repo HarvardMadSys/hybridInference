@@ -176,7 +176,7 @@ from serving.servers.surface_http import (
     timeout_probe,
 )
 from serving.storage.utils import json_safe
-from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
+from serving.stream import CodecBatch, ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import is_caller_error_status
@@ -4332,6 +4332,7 @@ async def _execute_messages_bound(
             ttft_ms: int | None = None
             ttft_buffer = b""
             response_acc: dict | None = None
+            batch_codec: Any = None
             sse_parser = _MessagesSSEParser()
             # The client is sent whole events, so that a heartbeat, or the error
             # that ends the stream, always stands between two of them.
@@ -4493,6 +4494,7 @@ async def _execute_messages_bound(
                             selected_api_key=k,
                         )
                     )
+                stream_ctx_entries[req_ctx.MESSAGES_STREAM_CODEC_CONFIG] = True
                 with req_ctx.push(**stream_ctx_entries):
                     reader_task = asyncio.create_task(
                         pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
@@ -4552,6 +4554,12 @@ async def _execute_messages_bound(
                         # here on.
                         saw_upstream_frame = True
                         if item is _STREAM_SENTINEL:
+                            if batch_codec is not None:
+                                response_acc = batch_codec.final_message()
+                                ended = message_ended or stream_failed or reader_task.cancelled()
+                                if not ended:
+                                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+                                break
                             # Clean end of body. ``_MessagesSSEParser`` only
                             # emits an event once it sees the blank line SSE
                             # delimits events with, so an upstream that closed
@@ -4608,6 +4616,39 @@ async def _execute_messages_bound(
                                 spilled = True
                                 break
                             raise item
+                        if isinstance(item, CodecBatch):
+                            step = item.step
+                            if item.codec is not None:
+                                batch_codec = item.codec
+                            if step.saw_first_token:
+                                if ttft_ms is None:
+                                    attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, start)
+                                    ttft_ms = int(max(0.0, time.time() - attempt_start) * 1000)
+                                if not health_success_recorded:
+                                    health_success_recorded = True
+                                    if owns_endpoint_lifecycle:
+                                        health_registry.record_success(
+                                            dispatch_endpoint_id, caller_id=req_ctx.caller()
+                                        )
+                                        prefill_load.release(prefill_lease, prefill_confirmed=True)
+                            if (
+                                step.usage_snapshot is not None
+                                and step.usage_snapshot.get("completion_tokens") is not None
+                            ):
+                                usage_reported = True
+                            if step.terminal == "done":
+                                message_ended = True
+                            wire = item.wire_bytes
+                            if renamer is not None and wire:
+                                wire = renamer.feed(wire)
+                            if wire:
+                                sent_frames = True
+                                yield wire
+                                last_sent = time.monotonic()
+                            elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
+                                yield b": keepalive\n\n"
+                                last_sent = time.monotonic()
+                            continue
                         chunk = item
                         if isinstance(chunk, str):
                             chunk = chunk.encode("utf-8")
@@ -4792,6 +4833,8 @@ async def _execute_messages_bound(
                     health_registry.end_dispatch(dispatch_claim)
                 latency_ms = int((time.time() - start) * 1000)
                 if not spilled:
+                    if batch_codec is not None and response_acc is None:
+                        response_acc = batch_codec.final_message()
                     final_acc = _finalize_response_acc(response_acc)
                     raw_routing = request_usage.get(ROUTING_SINK_KEY)
                     (
