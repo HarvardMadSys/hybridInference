@@ -14,7 +14,7 @@
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
 <a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise</b></a> |
 <a href="https://github.com/HarvardMadSys/Nimbus"><b>Nimbus</b></a> |
-<a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
+<a href="https://hybridinference.org/slack"><b>Join Slack</b></a>
 </p>
 
 HybridInference is an open-source LLM gateway from the
@@ -136,7 +136,7 @@ If you use HybridInference, RouteWise or Nimbus in your research, please cite:
 
 ## Community
 
-- [Join Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
+- [Join Slack](https://hybridinference.org/slack).
 - Report bugs or request features in [GitHub Issues](https://github.com/HarvardMadSys/hybridInference/issues).
   The [contributing guide](docs/developer/contributing.md) explains what to include.
 
