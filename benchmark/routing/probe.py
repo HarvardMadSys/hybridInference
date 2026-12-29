@@ -161,6 +161,7 @@ _INT_STATE_KEYS = (
     "routewise_terminal_releases",
     "routewise_active_reservations",
     "routewise_unmatched_releases",
+    "routewise_stale_epoch_releases",
     "routewise_hand_offs",
     "routewise_hedge_plans",
     "routewise_hedge_dispatches",
@@ -185,6 +186,16 @@ _COUNTER_STATE_KEYS = (
     "routewise_probe_ok_by_endpoint",
     "nimbus_offload_reasons",
 )
+
+
+def _resolve_msgspec_json_enabled() -> bool | None:
+    """Return ``serving.protocols.json_codec.is_stream_msgspec_enabled()`` when available."""
+    try:
+        from serving.protocols import json_codec  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    fn = getattr(json_codec, "is_stream_msgspec_enabled", None)
+    return bool(fn()) if callable(fn) else None
 
 
 def _patch_method(cls: type[Any], attr: str, wrapper: Any) -> None:
@@ -221,8 +232,10 @@ def install_routing_probe(
 
     state = _ACTIVE_STATE
 
-    def _reset_state() -> None:
+    def _reset_state(*, increment_epoch: bool = False) -> None:
+        next_epoch = int(state.get("reset_epoch", 0)) + 1 if increment_epoch else 0
         state.clear()
+        state["reset_epoch"] = next_epoch
         for k in _INT_STATE_KEYS:
             state[k] = 0
         for k in _LIST_STATE_KEYS:
@@ -230,7 +243,7 @@ def install_routing_probe(
         for k in _COUNTER_STATE_KEYS:
             state[k] = Counter()
 
-    _reset_state()
+    _reset_state(increment_epoch=False)
 
     if not getattr(RouteWiseRouter, "_bench_routing_probe_installed", False):
         orig_select = RouteWiseRouter._select_decision
@@ -268,6 +281,7 @@ def install_routing_probe(
         def _wrapped_commit(self: Any, candidate: Any, *args: Any, **kwargs: Any) -> Any:
             reservation = orig_commit(self, candidate, *args, **kwargs)
             if reservation is not None:
+                commit_epoch = int(state.get("reset_epoch", 0))
                 state["routewise_commits"] += 1
                 state["routewise_active_reservations"] += 1
                 orig_cb = getattr(reservation, "_release_callback", None)
@@ -278,11 +292,15 @@ def install_routing_probe(
                     if released_once:
                         return
                     released_once = True
-                    state["routewise_terminal_releases"] += 1
-                    if state["routewise_active_reservations"] <= 0:
-                        state["routewise_unmatched_releases"] += 1
-                    else:
-                        state["routewise_active_reservations"] -= 1
+                    if "reset_epoch" in state:
+                        if int(state["reset_epoch"]) != commit_epoch:
+                            state["routewise_stale_epoch_releases"] += 1
+                        else:
+                            state["routewise_terminal_releases"] += 1
+                            if state["routewise_active_reservations"] <= 0:
+                                state["routewise_unmatched_releases"] += 1
+                            else:
+                                state["routewise_active_reservations"] -= 1
                     if orig_cb is not None:
                         orig_cb()
 
@@ -425,8 +443,11 @@ def install_routing_probe(
             "worker_id": worker_id,
             "pid": os.getpid(),
             "generation": int(generation),
+            "reset_epoch": int(state.get("reset_epoch", 0)),
+            "routewise_stale_epoch_releases": int(state["routewise_stale_epoch_releases"]),
             "batch_codec_enabled": codec_rt["batch_codec_enabled"],
             "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
+            "msgspec_json_enabled": _resolve_msgspec_json_enabled(),
             "live_routing_table_present": live_table is not None,
             "models": models,
             "inflight_bundle_leases": inflight_leases,
@@ -499,7 +520,7 @@ def install_routing_probe(
         if profiler is not None:
             profiler.disable()
             profiler = None
-        _reset_state()
+        _reset_state(increment_epoch=True)
         if profile_cpu:
             import cProfile
 

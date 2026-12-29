@@ -3545,7 +3545,8 @@ def test_probe_unmatched_releases_and_provider_reservation_released_attr() -> No
     assert snap0["counters"]["routewise"]["hand_offs"] == 1
     handed()
 
-    # Commit a reservation via the real _commit_candidate, reset probe counters, then release.
+    # Commit a reservation via the real _commit_candidate, reset probe counters, then release:
+    # releasing a pre-reset reservation records a stale-epoch release without corrupting new counters.
     dummy_router = object.__new__(RouteWiseRouter)
     dummy_router._health_registry = SimpleNamespace(  # type: ignore[assignment]
         begin_dispatch=lambda _ep: object(),
@@ -3563,9 +3564,28 @@ def test_probe_unmatched_releases_and_provider_reservation_released_attr() -> No
     committed.release()
     snap1 = client.get("/__bench__/routing").json()
     rw_cnt = snap1["counters"]["routewise"]
+    assert snap1["reset_epoch"] == 1
+    assert snap1["routewise_stale_epoch_releases"] == 1
     assert rw_cnt["active_reservations"] == 0
-    assert rw_cnt["terminal_releases"] == 1
-    assert rw_cnt["unmatched_releases"] == 1
+    assert rw_cnt["terminal_releases"] == 0
+    assert rw_cnt["unmatched_releases"] == 0
+    assert rw_cnt["stale_epoch_releases"] == 1
+
+    # Same-epoch release when active_reservations <= 0 records unmatched_releases instead of clamping.
+    from benchmark.routing import probe as probe_mod
+
+    same_epoch_res = dummy_router._commit_candidate(
+        SimpleNamespace(endpoint_id="m:0", provider_type="on_demand")  # type: ignore[arg-type]
+    )
+    assert same_epoch_res is not None
+    probe_mod._ACTIVE_STATE["routewise_active_reservations"] = 0
+    same_epoch_res.release()
+    snap2 = client.get("/__bench__/routing").json()
+    rw_cnt2 = snap2["counters"]["routewise"]
+    assert rw_cnt2["active_reservations"] == 0
+    assert rw_cnt2["terminal_releases"] == 1
+    assert rw_cnt2["unmatched_releases"] == 1
+    assert rw_cnt2["stale_epoch_releases"] == 1
 
     # Assertions fail on unmatched_releases > 0 and flag missing unmatched_releases.
     inp = _clean_w2_hedge_inputs()
