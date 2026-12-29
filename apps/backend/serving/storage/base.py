@@ -2159,9 +2159,11 @@ class OperationalStore(ABC):
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         """Insert a one-time cross-service authorization code.
 
+        *scope* is what the owner allowed beside the sign-in, if anything.
         The code is stored hashed: a read of this table must not yield codes
         that can be exchanged.
         """
@@ -2170,7 +2172,7 @@ class OperationalStore(ABC):
     async def consume_identity_auth_code(self, code_hash: str) -> Row | None:
         """Atomically claim an unused, unexpired authorization code.
 
-        Returns ``client_id, redirect_uri, code_challenge, user_id`` on a
+        Returns ``client_id, redirect_uri, code_challenge, user_id, scope`` on a
         successful claim, or ``None`` when the code is unknown, expired, or
         already used — the caller cannot tell those apart, and should not.
 
@@ -2239,6 +2241,18 @@ class OperationalStore(ABC):
         Raises:
             ApplicationAccountLimitReachedError: *application* made *per_hour*
                 accounts in the last hour.
+        """
+
+    @abstractmethod
+    async def link_application_account(
+        self, *, application: str, handle_hash: str, user_id: str
+    ) -> str | None:
+        """Bind *application*'s handle to an account its owner linked.
+
+        The link replaces the handle's earlier one and the account's earlier one
+        for the application, under the lock :meth:`create_application_account`
+        takes, and comes before the account made for the handle, which stays.
+        Returns the account the handle stood for before, or ``None``.
         """
 
     @abstractmethod

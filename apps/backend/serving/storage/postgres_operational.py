@@ -934,6 +934,23 @@ _COLUMN_CASTS = {
 _ALL_ACCOUNT_KEYS_LOCK = "hashtextextended('hybridinference:api-keys', 0)"
 
 
+#: The account an application's handle stands for: the one its owner linked, else the one made.
+_APPLICATION_ACCOUNT_SQL = (
+    "SELECT COALESCE("
+    "(SELECT user_id FROM application_account_links WHERE application = $1 AND handle_hash = $2), "
+    "(SELECT user_id FROM application_accounts WHERE application = $1 AND handle_hash = $2))"
+)
+
+
+async def _lock_application_accounts(conn: Any, application: str) -> None:
+    """Hold *application*'s bindings until the transaction ends."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock("
+        "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
+        application,
+    )
+
+
 async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
     """Hold off other writes to *account_id*'s keys until this transaction ends.
 
@@ -4322,19 +4339,21 @@ class PostgresOperationalStore(
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         """Insert a one-time cross-service authorization code."""
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO identity_auth_codes "
-                "(code_hash, user_id, client_id, redirect_uri, code_challenge, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6)",
+                "(code_hash, user_id, client_id, redirect_uri, code_challenge, expires_at, scope) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 code_hash,
                 user_id,
                 client_id,
                 redirect_uri,
                 code_challenge,
                 expires_at,
+                scope,
             )
             # Codes live 60 seconds and are written once per sign-in, so the
             # table would grow forever for no reason. Sweeping here keeps it
@@ -4349,7 +4368,7 @@ class PostgresOperationalStore(
             row = await conn.fetchrow(
                 "UPDATE identity_auth_codes SET used_at = NOW() "
                 "WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW() "
-                "RETURNING user_id, client_id, redirect_uri, code_challenge",
+                "RETURNING user_id, client_id, redirect_uri, code_challenge, scope",
                 code_hash,
             )
         return dict(row) if row else None
@@ -4402,8 +4421,7 @@ class PostgresOperationalStore(
         """Return the account bound to *application*'s handle, or ``None`` before one is made."""
         async with self._pool.acquire() as conn:
             return await conn.fetchval(
-                "SELECT user_id FROM application_accounts "
-                "WHERE application = $1 AND handle_hash = $2",
+                _APPLICATION_ACCOUNT_SQL,
                 application,
                 handle_hash,
             )
@@ -4422,14 +4440,9 @@ class PostgresOperationalStore(
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock("
-                "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
-                application,
-            )
+            await _lock_application_accounts(conn, application)
             bound = await conn.fetchval(
-                "SELECT user_id FROM application_accounts "
-                "WHERE application = $1 AND handle_hash = $2",
+                _APPLICATION_ACCOUNT_SQL,
                 application,
                 handle_hash,
             )
@@ -4459,6 +4472,29 @@ class PostgresOperationalStore(
                 user_id,
             )
         return user_id, True
+
+    async def link_application_account(
+        self, *, application: str, handle_hash: str, user_id: str
+    ) -> str | None:
+        """Bind *application*'s handle to an account its owner linked."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _lock_application_accounts(conn, application)
+            before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
+            await conn.execute(
+                "DELETE FROM application_account_links "
+                "WHERE application = $1 AND (handle_hash = $2 OR user_id = $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+            await conn.execute(
+                "INSERT INTO application_account_links (application, handle_hash, user_id) "
+                "VALUES ($1, $2, $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+        return before
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int
