@@ -1572,3 +1572,209 @@ async def test_adversarial_fallback_ttft_restarts_independently_of_from_entry() 
     assert 40 <= row["ttft_ms"] < 200
     assert sess._ttft.from_entry_ms is not None
     assert sess._ttft.from_entry_ms >= row["ttft_ms"] + 150
+
+
+@pytest.mark.asyncio
+async def test_chat_batch_codec_runs_with_nimbus_grant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nimbus-admitted Chat streams use ``_stream_prepared_batched`` and settle leases."""
+    from contextlib import asynccontextmanager
+
+    from serving.adapters import openai_compat as compat_mod
+    from serving.adapters.base import ModelConfig
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+    from serving.stream import CodecBatch
+    from serving.utils import context as req_ctx
+
+    class _FakeGrant:
+        def __init__(self) -> None:
+            self.prompt_tokens = 12
+            self.engine_fields = {"rid": "r-batch-chat"}
+            self.sent_called = 0
+            self.observed: list[int] = []
+            self.total = 0
+            self.completed: list[tuple[int, int | None]] = []
+
+        def sent(self) -> None:
+            self.sent_called += 1
+
+        def observe(self, produced: int = 0) -> int:
+            self.observed.append(produced)
+            self.total += produced
+            return self.total
+
+        def complete(self, output: int, cached: int | None = None) -> None:
+            self.completed.append((output, cached))
+
+    def _wire(delta: dict[str, Any], comp: int | None = None, finish: str | None = None) -> bytes:
+        frame: dict[str, Any] = {
+            "id": "up-1",
+            "object": "chat.completion.chunk",
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        if comp is not None:
+            frame["usage"] = {
+                "prompt_tokens": 12,
+                "completion_tokens": comp,
+                "total_tokens": 12 + comp,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            }
+        return f"data: {json.dumps(frame)}\n\n".encode()
+
+    # Case 1: continuous_usage_stats + intermediate usage stripped + exact lease settlement.
+    grant1 = _FakeGrant()
+
+    @asynccontextmanager
+    async def _fake_lease(_path: str | None, payload: dict[str, Any], _url: str, *, timeout: Any):
+        del timeout
+        payload.update(grant1.engine_fields)
+        yield grant1
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    monkeypatch.setattr(compat_mod, "engine_lease", _fake_lease)
+
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="test-model",
+            name="test-model",
+            provider="local",
+            base_url="http://127.0.0.1:30000/v1",
+            api_key="sk-local",
+            deployment_type="self_hosted",
+            admission="nimbus",
+            admission_lease_socket="/tmp/fake-nimbus.sock",
+        )
+    )
+
+    chunks_raw = [
+        _wire({"role": "assistant"}, 0),
+        _wire({"reasoning_content": "think"}, 3),
+        _wire({"content": "yes"}, 5),
+        _wire({}, 6, "stop"),
+        b"data: [DONE]\n\n",
+    ]
+
+    async def _raw_post(*_args: Any, **_kwargs: Any):
+        for b in chunks_raw:
+            yield b
+
+    monkeypatch.setattr(adapter.http, "stream_post_raw", _raw_post)
+
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "chatcmpl-nimbus",
+                "serializer_mode": "reasoning_passthrough",
+                "response_model": "test-model",
+            }
+        }
+    ):
+        items = [
+            item
+            async for item in adapter.stream_chat_completion(
+                messages=[{"role": "user", "content": "hi"}]
+            )
+        ]
+
+    batches = [it for it in items if isinstance(it, CodecBatch)]
+    assert batches, "expected Nimbus-admitted Chat stream to execute via _stream_prepared_batched"
+    wire_bytes = b"".join(b.wire_bytes for b in batches)
+    assert b'"usage"' not in wire_bytes, "intermediate continuous_usage_stats must be stripped"
+    assert (
+        b'"reasoning_content":"think"' in wire_bytes
+        or b'"reasoning_content": "think"' in wire_bytes
+    )
+    assert b'"content":"yes"' in wire_bytes or b'"content": "yes"' in wire_bytes
+    assert grant1.sent_called == 1
+    assert grant1.observed == [0, 3, 2, 1]
+    assert grant1.completed == [(6, 4)]
+    assert items[-1] == "data: [DONE]\n\n"
+    final_chunk = items[-2]
+    assert isinstance(final_chunk, dict)
+    assert final_chunk["usage"]["completion_tokens"] == 6
+    assert final_chunk["choices"][0]["finish_reason"] == "stop"
+
+    # Case 2: later content token without usage invalidates earlier cumulative total.
+    grant2 = _FakeGrant()
+
+    @asynccontextmanager
+    async def _fake_lease2(_path: str | None, payload: dict[str, Any], _url: str, *, timeout: Any):
+        del timeout
+        payload.update(grant2.engine_fields)
+        yield grant2
+
+    monkeypatch.setattr(compat_mod, "engine_lease", _fake_lease2)
+
+    chunks_raw2 = [
+        _wire({"content": "first"}, 3),
+        _wire({"content": " more"}),
+        _wire({}, finish="stop"),
+        b"data: [DONE]\n\n",
+    ]
+
+    async def _raw_post2(*_args: Any, **_kwargs: Any):
+        for b in chunks_raw2:
+            yield b
+
+    monkeypatch.setattr(adapter.http, "stream_post_raw", _raw_post2)
+
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "chatcmpl-nimbus-2",
+                "serializer_mode": "strict_openai",
+                "response_model": "test-model",
+            }
+        }
+    ):
+        items2 = [
+            item
+            async for item in adapter.stream_chat_completion(
+                messages=[{"role": "user", "content": "hi"}]
+            )
+        ]
+
+    assert grant2.observed == [3, 1]
+    assert grant2.completed == [(4, 4)]
+    assert items2[-2]["usage"]["completion_tokens"] == 4
+    assert items2[-2]["usage"]["total_tokens"] == 16
+
+    # Case 3: mid-stream client disconnect closes stream_iter and never calls grant.complete.
+    grant3 = _FakeGrant()
+    raw_closed = False
+
+    @asynccontextmanager
+    async def _fake_lease3(_path: str | None, payload: dict[str, Any], _url: str, *, timeout: Any):
+        del timeout
+        payload.update(grant3.engine_fields)
+        yield grant3
+
+    monkeypatch.setattr(compat_mod, "engine_lease", _fake_lease3)
+
+    async def _raw_post3(*_args: Any, **_kwargs: Any):
+        nonlocal raw_closed
+        try:
+            yield _wire({"content": "part1"}, 2)
+            yield _wire({"content": "part2"}, 4)
+            yield b"data: [DONE]\n\n"
+        finally:
+            raw_closed = True
+
+    monkeypatch.setattr(adapter.http, "stream_post_raw", _raw_post3)
+
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "chatcmpl-nimbus-3",
+                "serializer_mode": "strict_openai",
+                "response_model": "test-model",
+            }
+        }
+    ):
+        gen = adapter.stream_chat_completion(messages=[{"role": "user", "content": "hi"}])
+        first_item = await anext(gen)
+        assert isinstance(first_item, CodecBatch)
+        await gen.aclose()
+
+    assert raw_closed is True
+    assert grant3.completed == []

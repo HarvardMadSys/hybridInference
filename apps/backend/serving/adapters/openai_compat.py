@@ -2301,7 +2301,7 @@ class OpenAICompatAdapter(BaseAdapter):
             ctx_map = req_ctx.get()
             chat_cfg = ctx_map.get(req_ctx.CHAT_STREAM_CODEC_CONFIG)
             msg_cfg = ctx_map.get(req_ctx.MESSAGES_STREAM_CODEC_CONFIG)
-            if isinstance(msg_cfg, dict) or (isinstance(chat_cfg, dict) and grant is None):
+            if isinstance(msg_cfg, dict) or isinstance(chat_cfg, dict):
                 async with aclosing(
                     self._stream_prepared_batched(
                         url=url,
@@ -2909,7 +2909,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         if step.usage_snapshot
                         else None
                     )
-                    frame_out = getattr(step, "output_frame_count", 0)
+                    frame_out = getattr(step, "output_frame_count", None)
+                    if frame_out is None:
+                        frame_out = 1 if step.downstream_bytes else 0
                     if frame_out and total is None and upstream_usage:
                         upstream_usage.pop("completion_tokens", None)
                         upstream_usage.pop("total_tokens", None)
@@ -2944,7 +2946,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 usage_snapshot=step.usage_snapshot,
                                 routing_meta=step.routing_meta,
                                 terminal="open",
-                                output_frame_count=step.output_frame_count,
+                                output_frame_count=getattr(step, "output_frame_count", 0),
                             )
                         )
                         yield CodecBatch(step.downstream_bytes, pre_step, codec)
@@ -2988,7 +2990,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         if eof_step.usage_snapshot
                         else None
                     )
-                    frame_out = getattr(eof_step, "output_frame_count", 0)
+                    frame_out = getattr(eof_step, "output_frame_count", None)
+                    if frame_out is None:
+                        frame_out = 1 if eof_step.downstream_bytes else 0
                     if frame_out and total is None and upstream_usage:
                         upstream_usage.pop("completion_tokens", None)
                         upstream_usage.pop("total_tokens", None)
@@ -3019,7 +3023,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 usage_snapshot=eof_step.usage_snapshot,
                                 routing_meta=eof_step.routing_meta,
                                 terminal="open",
-                                output_frame_count=eof_step.output_frame_count,
+                                output_frame_count=getattr(eof_step, "output_frame_count", 0),
                             )
                         )
                         yield CodecBatch(eof_step.downstream_bytes, pre_eof_step, codec)
