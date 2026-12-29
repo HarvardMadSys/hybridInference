@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import adapter_supports_modalities
 from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_translator import has_unreadable_document
@@ -301,7 +302,7 @@ class ProtocolCapabilityGate:
         def _in_scope(adapters: Sequence[Any]) -> list[Any]:
             if base_scope is None:
                 return list(adapters)
-            return [a for a in adapters if endpoint_id_for_adapter(a) in base_scope]
+            return [a for a in adapters if adapter_in_endpoint_scope(a, base_scope)]
 
         enabled_pool = _in_scope(enabled_adapters)
         eligible_pool = _in_scope(eligible_adapters)
@@ -313,7 +314,7 @@ class ProtocolCapabilityGate:
         if reqs.requires_structured_output and not _is_valid_output_config_format(body):
             return CapabilityDecision(
                 requirements=reqs,
-                endpoint_scope=frozenset(),
+                endpoint_scope=CanonicalEndpointIds(),
                 refusal=CapabilityRefusal(
                     status=400,
                     message=(
@@ -332,7 +333,7 @@ class ProtocolCapabilityGate:
             if not enabled_native:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=400,
                         message=_native_only_message(model_id, reqs),
@@ -346,7 +347,7 @@ class ProtocolCapabilityGate:
             ):
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=400,
                         message=unbillable,
@@ -359,7 +360,7 @@ class ProtocolCapabilityGate:
             if not eligible_native:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=503,
                         message=f"No provider is currently available for model '{model_id}'",
@@ -378,7 +379,7 @@ class ProtocolCapabilityGate:
             if not enabled_mod:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=400,
                         message=_unsupported_modality_message(model_id, reqs.modalities),
@@ -391,7 +392,7 @@ class ProtocolCapabilityGate:
             if not eligible_mod:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=503,
                         message=f"No provider is currently available for model '{model_id}'",
@@ -415,7 +416,7 @@ class ProtocolCapabilityGate:
             if not enabled_so:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=400,
                         message=(
@@ -429,7 +430,7 @@ class ProtocolCapabilityGate:
             if not eligible_so:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=503,
                         message=f"No provider is currently available for model '{model_id}'",
@@ -459,7 +460,7 @@ class ProtocolCapabilityGate:
             if not eligible_oai:
                 return CapabilityDecision(
                     requirements=reqs,
-                    endpoint_scope=frozenset(),
+                    endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=503,
                         message=f"No provider is currently available for model '{model_id}'",
@@ -476,7 +477,7 @@ class ProtocolCapabilityGate:
         ):
             return CapabilityDecision(
                 requirements=reqs,
-                endpoint_scope=frozenset(),
+                endpoint_scope=CanonicalEndpointIds(),
                 refusal=CapabilityRefusal(
                     status=400,
                     message=unbillable,
@@ -485,8 +486,10 @@ class ProtocolCapabilityGate:
             )
 
         if narrowed:
-            scope = frozenset(endpoint_id_for_adapter(a) for a in enabled_pool)
-            if base_scope is not None:
-                scope = scope & base_scope
+            scope = CanonicalEndpointIds(
+                endpoint_id_for_adapter(a)
+                for a in enabled_pool
+                if base_scope is None or adapter_in_endpoint_scope(a, base_scope)
+            )
             return CapabilityDecision(requirements=reqs, endpoint_scope=scope, refusal=None)
         return CapabilityDecision(requirements=reqs, endpoint_scope=base_scope, refusal=None)
