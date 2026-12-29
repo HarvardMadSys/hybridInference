@@ -396,3 +396,48 @@ async def test_resend_verification_mints_a_link_per_request_and_stores_only_its_
     assert all(kwargs.keys() == {"token_hash", "user_id", "expires_at"} for kwargs in created)
     assert created[-1]["expires_at"] - datetime.now(UTC) > timedelta(hours=23)
     mock_operational_store.delete_user_verification_tokens.assert_not_awaited()
+
+
+MADE_ACCOUNT = {"id": "user123", "email": None, "login_name": "app-1", "status": "active"}
+
+
+async def _open(test_client, **overrides):
+    body = {"token": "one-time", "password": "NewPassword123", "accepted_tos": True, **overrides}
+    return await test_client.post("/auth/open-account", json=body)
+
+
+@pytest.mark.asyncio
+async def test_an_account_an_application_made_gets_its_first_password(
+    test_app, test_client, mock_operational_store
+):
+    mock_operational_store.get_reset_token.return_value = _live_link()
+    mock_operational_store.get_user_by_id.return_value = MADE_ACCOUNT
+    mock_operational_store.redeem_reset_token.return_value = ResetRedemption("reset", "user123")
+
+    response = await _open(test_client)
+
+    assert response.status_code == 200
+    assert response.json() == {"login_name": "app-1"}
+    call = mock_operational_store.redeem_reset_token.await_args
+    assert call.args == (hash_link_token("one-time"),)
+    assert password_utils.verify_password("NewPassword123", call.kwargs["password_hash"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("account", "overrides"),
+    [
+        (MADE_ACCOUNT, {"accepted_tos": False}),
+        (MADE_ACCOUNT, {"password": "short"}),
+        ({**MADE_ACCOUNT, "email": "me@example.org"}, {}),
+        (None, {}),
+    ],
+)
+async def test_nothing_is_opened_without_the_terms_or_an_account_to_open(
+    test_app, test_client, mock_operational_store, account, overrides
+):
+    mock_operational_store.get_reset_token.return_value = _live_link()
+    mock_operational_store.get_user_by_id.return_value = account
+
+    assert (await _open(test_client, **overrides)).status_code == 400
+    mock_operational_store.redeem_reset_token.assert_not_awaited()

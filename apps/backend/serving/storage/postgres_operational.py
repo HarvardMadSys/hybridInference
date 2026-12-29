@@ -4473,6 +4473,22 @@ class PostgresOperationalStore(
             )
         return user_id, True
 
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The account made for *application*'s handle, while nobody signs in to it."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT u.id FROM application_accounts a JOIN users u ON u.id = a.user_id "
+                "WHERE a.application = $1 AND a.handle_hash = $2 AND u.status = 'active' "
+                "AND u.email IS NULL AND u.phone IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id) "
+                "AND NOT EXISTS (SELECT 1 FROM application_account_links l "
+                "WHERE l.application = a.application AND l.handle_hash = a.handle_hash)",
+                application,
+                handle_hash,
+            )
+
     async def link_application_account(
         self, *, application: str, handle_hash: str, user_id: str
     ) -> str | None:

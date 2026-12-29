@@ -64,6 +64,8 @@ from serving.schemas_auth import (
     LoginRequest,
     LoginResponse,
     LogoutResponse,
+    OpenAccountRequest,
+    OpenAccountResponse,
     PasswordResetResponse,
     RefreshResponse,
     ResendVerificationRequest,
@@ -111,7 +113,7 @@ from serving.utils.login_rate_limit import (
     refusal_worth_recording,
 )
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
-from serving.utils.request_ip import ClientIpInfo, get_client_ip_info
+from serving.utils.request_ip import ClientIpInfo, get_client_ip, get_client_ip_info
 from serving.utils.signup_rate_limit import (
     check_and_record_join_code_signup,
     check_and_record_signup,
@@ -1513,31 +1515,23 @@ def _reset_refused(reason: str) -> HTTPException:
     return HTTPException(status_code=400, detail=_RESET_REFUSALS[reason])
 
 
-@router.post("/reset-password", response_model=PasswordResetResponse)
-async def reset_password(
-    body: ResetPasswordRequest,
-    op_store=Depends(get_operational_store),
-) -> PasswordResetResponse:
-    """Reset password using token from email.
+async def _redeem_reset_link(op_store: Any, token: str, new_password: str) -> str:
+    """Spend the link *token* came with on *new_password*; the account's id.
 
-    Validates the reset token and updates the user's password. The link is
-    checked twice: first on its own, so a dead link costs no password hash,
-    then again where it is spent (:meth:`redeem_reset_token`), in the
-    transaction that sets the password, retires every link the account holds
-    and ends its sessions. Only that second check decides: of two requests
-    with one link, or with two links of one account, one resets the password
-    and the other is refused.
+    The link is checked twice: first on its own, so a dead link costs no
+    password hash, then again where it is spent (:meth:`redeem_reset_token`),
+    in the transaction that sets the password, retires every link the account
+    holds and ends its sessions. Only that second check decides: of two
+    requests with one link, or with two links of one account, one sets the
+    password and the other is refused.
     """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
     # Validate password strength
-    is_valid, error_msg = password_utils.validate_password_strength(body.new_password)
+    is_valid, error_msg = password_utils.validate_password_strength(new_password)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
     # Links are stored by the hash of their token (serving.auth.mail_links).
-    token_hash = hash_link_token(body.token)
+    token_hash = hash_link_token(token)
     token_row = await op_store.get_reset_token(token_hash)
 
     if not token_row:
@@ -1549,7 +1543,7 @@ async def reset_password(
     if token_row["expires_at"] < datetime.now(UTC):
         raise _reset_refused("expired")
 
-    password_hash_str = await password_utils.hash_password_async(body.new_password)
+    password_hash_str = await password_utils.hash_password_async(new_password)
     redemption = await op_store.redeem_reset_token(token_hash, password_hash=password_hash_str)
     if redemption.outcome == "sso_only":
         # The link is good; the account became a member of an organization
@@ -1557,12 +1551,63 @@ async def reset_password(
         raise HTTPException(status_code=403, detail=organizations.SSO_ONLY_DETAIL)
     if redemption.outcome != "reset":
         raise _reset_refused(redemption.outcome)
+    return str(redemption.user_id)
 
-    logger.info(f"Password reset completed for user: {redemption.user_id}")
+
+@router.post("/reset-password", response_model=PasswordResetResponse)
+async def reset_password(
+    body: ResetPasswordRequest,
+    op_store=Depends(get_operational_store),
+) -> PasswordResetResponse:
+    """Reset password using token from email.
+
+    Validates the reset token and updates the user's password
+    (:func:`_redeem_reset_link`).
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    user_id = await _redeem_reset_link(op_store, body.token, body.new_password)
+
+    logger.info(f"Password reset completed for user: {user_id}")
 
     return PasswordResetResponse(
         message="Password has been reset successfully. Please login with your new password."
     )
+
+
+@router.post("/open-account", response_model=OpenAccountResponse)
+async def open_account(
+    request: Request,
+    body: OpenAccountRequest,
+    op_store=Depends(get_operational_store),
+) -> OpenAccountResponse:
+    """Give an account an application made its first password.
+
+    The link comes from ``POST /v1/auth/application-accounts/open``. The page
+    then signs in with the answered name and asks to bind the user's email, as
+    any account without one does. An account that has an email was not made by
+    an application, and its reset links are for :func:`reset_password`.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    if not body.accepted_tos:
+        raise HTTPException(
+            status_code=400, detail="You must agree to the Terms of Service to open this account"
+        )
+    link = await op_store.get_reset_token(hash_link_token(body.token))
+    account = await op_store.get_user_by_id(link["user_id"]) if link else None
+    if not account or account.get("email") or not account.get("login_name"):
+        raise _reset_refused("invalid")
+    user_id = await _redeem_reset_link(op_store, body.token, body.password)
+    await log_admin_action(
+        op_store,
+        action="open_application_account",
+        details={"accepted_tos": True},
+        actor=AuditActor.user(user_id, get_client_ip(request)),
+        target=AuditTarget.user(user_id),
+    )
+    return OpenAccountResponse(login_name=account["login_name"])
 
 
 @router.post("/resend-verification", response_model=ResendVerificationResponse)

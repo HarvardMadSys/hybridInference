@@ -153,7 +153,7 @@ const nextConfig = {
       // the Turnstile challenge on the sign-up and phone sign-in forms checks
       // the site it is embedded in. Last, so it replaces the policy above.
       {
-        source: '/:page(reset-password|verify-email)',
+        source: '/:page(reset-password|verify-email|open-account)',
         headers: [{ key: 'Referrer-Policy', value: 'strict-origin' }],
       },
     ];

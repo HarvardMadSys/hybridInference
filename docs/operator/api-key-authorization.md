@@ -119,6 +119,11 @@ application. Suspend or delete such an account like any other, and the
 application gets no key for its handle; after a permanent delete, the handle
 gets a new account next time.
 
+Such an account has no email and no password. An application can offer its
+user to open it: the user then accepts the terms on the console's
+`/open-account` page and gives the account both. This needs `FRONTEND_URL`, and
+a mail service to confirm the email. Public sign-up can stay off.
+
 ### Link an account the user already has
 
 If the application also signs its users in with this gateway, a user can link

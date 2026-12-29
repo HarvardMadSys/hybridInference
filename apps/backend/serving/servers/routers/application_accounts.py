@@ -8,6 +8,8 @@ account is, live in :mod:`serving.utils.application_accounts`.
 
 ``POST /v1/auth/application-accounts/link`` binds the handle to an account its
 owner already has, once they allowed it on the sign-in page (``/authorize``).
+``POST /v1/auth/application-accounts/open`` answers a one-time address where the
+user of an account the application made gives it an email and a password.
 
 It answers in OAuth's error shape (``{"error": ..., "error_description":
 ...}``), as the key exchange does, for the same kind of caller. Every message
@@ -18,13 +20,17 @@ secret, gets one answer, counted against the client address
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
+from serving.auth.mail_links import new_link_token
+from serving.config.settings import get_settings
 from serving.exceptions import (
     AccountKeysExpiredError,
     APIKeyLimitReachedError,
@@ -72,9 +78,14 @@ _NOT_CONFIGURED = "Application accounts are not offered on this deployment."
 _INVALID_CLIENT = "The application is not allowed here, or its secret is wrong."
 _INVALID_GRANT = "The identity token does not allow a key for this application, or it expired."
 _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
+_ALREADY_OPEN = "This account is not one its user has yet to open."
 _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
+
+
+#: The browser goes to the address at once; the form behind it takes a few minutes.
+_OPEN_LIFETIME = timedelta(minutes=30)
 
 
 class ApplicationAccountRequest(BaseModel):
@@ -330,3 +341,54 @@ async def link_application_account(
     )
     response.headers.update(_NO_STORE)
     return {"linked": True}
+
+
+@router.post("/open")
+async def open_application_account(
+    body: ApplicationAccountRequest,
+    request: Request,
+    response: Response,
+    store=Depends(get_operational_store),
+) -> dict[str, str]:
+    """Answer the address where a user takes over the account made for them.
+
+    The address carries a password reset link's token, for :data:`_OPEN_LIFETIME`,
+    and its page has the user accept the terms and give the account a password
+    and an email. The application can ask again until an email is confirmed, so
+    a page closed half-way loses nothing; from then on the account is its
+    owner's alone.
+
+    Args:
+        body: The application's name and the handle.
+        request: The incoming request, for the secret and the client address.
+        response: The outgoing response, for its cache headers.
+        store: Operational store.
+
+    Returns:
+        ``url``, to send the user's browser to at once.
+
+    Raises:
+        HTTPException: As :func:`application_account_key`, and 409
+            ``already_open`` where the handle has no such account.
+    """
+    application, digest = await _authenticated(body, request, store)
+    console = (get_settings().frontend_url or "").strip().rstrip("/")
+    if urlsplit(console).scheme not in ("http", "https"):
+        raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
+    user_id = await store.unopened_application_account(application=application, handle_hash=digest)
+    if user_id is None:
+        raise _error(status.HTTP_409_CONFLICT, "already_open", _ALREADY_OPEN)
+    await _usable_account(store, user_id)
+    token, token_hash = new_link_token()
+    await store.create_reset_token(
+        token_hash=token_hash, user_id=user_id, expires_at=datetime.now(UTC) + _OPEN_LIFETIME
+    )
+    await log_admin_action(
+        store,
+        action="offer_application_account",
+        details={"actor": "application_account", "callback_host": application},
+        actor=AuditActor.user(user_id, get_client_ip(request)),
+        target=AuditTarget.user(user_id),
+    )
+    response.headers.update(_NO_STORE)
+    return {"url": f"{console}/open-account?token={token}"}

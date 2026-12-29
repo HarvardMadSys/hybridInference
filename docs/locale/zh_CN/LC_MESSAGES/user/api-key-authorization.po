@@ -330,6 +330,26 @@ msgstr ""
 "令牌，你可以据此记录用户使用的是哪个账号。"
 
 #: ../user/api-key-authorization.md:128
+msgid "Let the user open their account"
+msgstr "让用户启用自己的账号"
+
+#: ../user/api-key-authorization.md:130
+#, python-brace-format
+msgid ""
+"`POST /v1/auth/application-accounts/open`, with the same body and header, "
+"returns `{\"url\": \"...\"}`: a one-time address on the console, valid for 30"
+" minutes, where your user accepts the terms and gives the account an email "
+"and a password. Request it when the user clicks, and redirect them at once. "
+"You can request another until an email is confirmed. After that, or for an "
+"account the user linked, the answer is a `409` with `already_open`; send the "
+"user to the console to sign in."
+msgstr ""
+"`POST /v1/auth/application-accounts/open` 使用相同的请求体和请求头，返回 `{\"url\": "
+"\"...\"}`：控制台上的一次性地址，30 "
+"分钟内有效，用户在那里接受条款，并为账号设置邮箱和密码。请在用户点击时再请求，并立即跳转。在邮箱得到确认之前，你可以再次请求新的地址。确认之后，或者账号是用户关联的，响应为"
+" `409` 和 `already_open`；此时请让用户到控制台登录。"
+
+#: ../user/api-key-authorization.md:128
 msgid "Use an account the user already has"
 msgstr "使用用户已有的账号"
 

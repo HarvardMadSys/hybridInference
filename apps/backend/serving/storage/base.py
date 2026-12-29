@@ -2244,6 +2244,16 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The active account *application* made for a handle, while nobody signs in to it.
+
+        ``None`` once it has an email, a phone or an identity at a provider, and
+        for a handle that stands for an account its owner linked.
+        """
+
+    @abstractmethod
     async def link_application_account(
         self, *, application: str, handle_hash: str, user_id: str
     ) -> str | None:

@@ -125,6 +125,16 @@ If your application also signs users in with this gateway, the answer carries
 `identity_token` too: the RS256 token that signing in to that account would
 return, so you can record which account your user has.
 
+### Let the user open their account
+
+`POST /v1/auth/application-accounts/open`, with the same body and header,
+returns `{"url": "..."}`: a one-time address on the console, valid for 30
+minutes, where your user accepts the terms and gives the account an email and a
+password. Request it when the user clicks, and redirect them at once. You can
+request another until an email is confirmed. After that, or for an account the
+user linked, the answer is a `409` with `already_open`; send the user to the
+console to sign in.
+
 ### Use an account the user already has
 
 Send the user through the gateway's sign-in with `scope=api_key` added to the

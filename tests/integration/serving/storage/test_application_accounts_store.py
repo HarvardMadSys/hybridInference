@@ -277,3 +277,24 @@ async def test_concurrent_links_leave_one_binding(store) -> None:
             "SELECT COUNT(*) FROM application_account_links WHERE user_id = $1", user_id
         )
     assert bound == 1
+
+
+async def test_an_account_is_unopened_until_someone_can_sign_in_to_it(store) -> None:
+    async def unopened(digest: str = HANDLE) -> str | None:
+        return await store.unopened_application_account(application=APP, handle_hash=digest)
+
+    assert await unopened() is None
+    made, _ = await _make(store, HANDLE)
+    other, _ = await _make(store, OTHER_HANDLE)
+    assert await unopened() == made
+    # A password alone does not close it: nobody could reset it without an email.
+    assert await store.set_user_password(made, "hash")
+    assert await unopened() == made
+    async with store._pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET email = $2 WHERE id = $1", made, f"{made}@example.test"
+        )
+    assert await unopened() is None
+    await store.link_application_account(application=APP, handle_hash=OTHER_HANDLE, user_id=made)
+    assert other
+    assert await unopened(OTHER_HANDLE) is None
