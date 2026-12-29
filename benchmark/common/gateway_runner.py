@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import contextlib
 import gc
+import importlib
 import math
 import os
 import resource
@@ -35,18 +36,34 @@ _B0_END, _B1_END, _HIST_LEN = 1000, 1900, 7800
 _DISABLED_CODEC_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 
-def resolve_stream_codec_runtime() -> dict[str, Any]:
-    """Return actual resolved batch stream codec toggle and backend in effect.
-
-    Reports ``batch_codec_enabled`` (bool) and ``active_stream_codec_backend``
-    (``"stdlib" | "msgspec" | "rust"``). Falls back to ``(False, "stdlib")``
-    when the optional batch stream codec module is absent or disabled via
-    ``HI_STREAM_BATCH_CODEC``.
-    """
+def _resolve_msgspec_json_enabled() -> bool | None:
+    """Return ``serving.protocols.json_codec.is_stream_msgspec_enabled()`` when available."""
     try:
-        from serving.protocols import stream_codec as sc_mod  # type: ignore[import-not-found]
+        jc_mod = importlib.import_module("serving.protocols.json_codec")
     except ImportError:
-        return {"batch_codec_enabled": False, "active_stream_codec_backend": "stdlib"}
+        return None
+    fn = getattr(jc_mod, "is_stream_msgspec_enabled", None)
+    return bool(fn()) if callable(fn) else None
+
+
+def resolve_stream_codec_runtime() -> dict[str, Any]:
+    """Return actual resolved stream codec toggles and backend in effect.
+
+    Reports ``batch_codec_enabled`` (bool), ``active_stream_codec_backend``
+    (``"stdlib" | "msgspec" | "rust"``), and ``msgspec_json_enabled``
+    (``bool | None``). Probes ``serving.protocols.stream_codec`` first and,
+    when absent or disabled, falls back to ``serving.protocols.json_codec`` so
+    manifests explicitly prove ``msgspec`` vs ``stdlib`` execution.
+    """
+    msgspec_json = _resolve_msgspec_json_enabled()
+    try:
+        sc_mod = importlib.import_module("serving.protocols.stream_codec")
+    except ImportError:
+        return {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec" if msgspec_json is True else "stdlib",
+            "msgspec_json_enabled": msgspec_json,
+        }
 
     enabled_fn = getattr(sc_mod, "is_stream_batch_codec_enabled", None)
     if callable(enabled_fn):
@@ -57,7 +74,11 @@ def resolve_stream_codec_runtime() -> dict[str, Any]:
             not in _DISABLED_CODEC_ENV_VALUES
         )
     if not batch_enabled:
-        return {"batch_codec_enabled": False, "active_stream_codec_backend": "stdlib"}
+        return {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec" if msgspec_json is True else "stdlib",
+            "msgspec_json_enabled": msgspec_json,
+        }
 
     backend_fn = getattr(sc_mod, "get_stream_codec_backend", None)
     raw_backend = (
@@ -66,7 +87,11 @@ def resolve_stream_codec_runtime() -> dict[str, Any]:
         else os.environ.get("HI_STREAM_CODEC_BACKEND", "msgspec").strip().lower()
     )
     backend = raw_backend if raw_backend in ("msgspec", "rust") else "stdlib"
-    return {"batch_codec_enabled": True, "active_stream_codec_backend": backend}
+    return {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": backend,
+        "msgspec_json_enabled": msgspec_json,
+    }
 
 
 class _LatencyHistogram:
@@ -645,6 +670,7 @@ class _BenchTelemetry:
                 "gc_enabled": gc.isenabled(),
                 "batch_codec_enabled": codec_rt["batch_codec_enabled"],
                 "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
+                "msgspec_json_enabled": codec_rt["msgspec_json_enabled"],
             },
             "event_loop_lag_ms": self._lag_hist.summary(),
             "event_loop_lag_histogram": self._lag_hist.sparse_histogram(),

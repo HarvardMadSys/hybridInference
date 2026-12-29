@@ -8,6 +8,7 @@ solve/probe/hedge/offload counters, and routing latency without changing product
 
 from __future__ import annotations
 
+import importlib
 import os
 import time
 from collections import Counter
@@ -191,7 +192,7 @@ _COUNTER_STATE_KEYS = (
 def _resolve_msgspec_json_enabled() -> bool | None:
     """Return ``serving.protocols.json_codec.is_stream_msgspec_enabled()`` when available."""
     try:
-        from serving.protocols import json_codec  # type: ignore[import-not-found]
+        json_codec = importlib.import_module("serving.protocols.json_codec")
     except ImportError:
         return None
     fn = getattr(json_codec, "is_stream_msgspec_enabled", None)

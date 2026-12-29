@@ -3610,13 +3610,32 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     import sys
     import types
 
-    # Baseline without serving.protocols.stream_codec reports stdlib + disabled.
+    # Baseline without stream_codec or json_codec reports stdlib + disabled.
     monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", None)
+    monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", None)
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": False,
         "active_stream_codec_backend": "stdlib",
+        "msgspec_json_enabled": None,
     }
 
+    # Stateless json_codec fallback (when stream_codec is absent) proves msgspec vs stdlib.
+    fake_jc = types.ModuleType("serving.protocols.json_codec")
+    fake_jc.is_stream_msgspec_enabled = lambda: True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", fake_jc)
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": False,
+        "active_stream_codec_backend": "msgspec",
+        "msgspec_json_enabled": True,
+    }
+    fake_jc.is_stream_msgspec_enabled = lambda: False  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": False,
+        "active_stream_codec_backend": "stdlib",
+        "msgspec_json_enabled": False,
+    }
+
+    monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", None)
     fake_mod = types.ModuleType("serving.protocols.stream_codec")
     fake_mod.get_stream_codec_backend = lambda: "msgspec"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", fake_mod)
@@ -3624,12 +3643,14 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": True,
         "active_stream_codec_backend": "msgspec",
+        "msgspec_json_enabled": None,
     }
 
     monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": False,
         "active_stream_codec_backend": "stdlib",
+        "msgspec_json_enabled": None,
     }
 
     monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
@@ -3637,18 +3658,21 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": True,
         "active_stream_codec_backend": "stdlib",
+        "msgspec_json_enabled": None,
     }
 
     fake_mod.get_stream_codec_backend = lambda: "rust"  # type: ignore[attr-defined]
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": True,
         "active_stream_codec_backend": "rust",
+        "msgspec_json_enabled": None,
     }
 
     fake_mod.is_stream_batch_codec_enabled = lambda: False  # type: ignore[attr-defined]
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": False,
         "active_stream_codec_backend": "stdlib",
+        "msgspec_json_enabled": None,
     }
 
     fake_mod.is_stream_batch_codec_enabled = lambda: True  # type: ignore[attr-defined]
@@ -3660,6 +3684,7 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     probe_snap = TestClient(app).get("/__bench__/routing").json()
     assert probe_snap["batch_codec_enabled"] is True
     assert probe_snap["active_stream_codec_backend"] == "msgspec"
+    assert probe_snap["msgspec_json_enabled"] is None
 
     tel = _BenchTelemetry(configured_loop="asyncio", configured_http="h11")
 
@@ -3669,6 +3694,7 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     rt_snap = asyncio.run(_snap_runtime())
     assert rt_snap["batch_codec_enabled"] is True
     assert rt_snap["active_stream_codec_backend"] == "msgspec"
+    assert rt_snap["msgspec_json_enabled"] is None
 
 
 @pytest.mark.unit

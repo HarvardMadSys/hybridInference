@@ -116,14 +116,45 @@ def test_probe_cross_reset_reservation_epoch_isolation(monkeypatch: pytest.Monke
         assert snap_epoch2["routewise_stale_epoch_releases"] == 0
         assert snap_epoch2["counters"]["routewise"]["stale_epoch_releases"] == 0
 
-        # Guarded msgspec_json_enabled reports None when absent and bool when available.
-        monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", None)
-        assert client.get("/__bench__/routing").json()["msgspec_json_enabled"] is None
+        # Guarded msgspec_json_enabled reports None when absent (even if parent package
+        # previously bound a json_codec attribute) and bool when available.
+        import serving.protocols as protocols_pkg
+        from benchmark.common.gateway_runner import resolve_stream_codec_runtime
+
+        monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", None)
 
         fake_json_codec = types.ModuleType("serving.protocols.json_codec")
         fake_json_codec.is_stream_msgspec_enabled = lambda: True  # type: ignore[attr-defined]
+        monkeypatch.setattr(protocols_pkg, "json_codec", fake_json_codec, raising=False)
+        monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", None)
+        snap_absent = client.get("/__bench__/routing").json()
+        assert snap_absent["msgspec_json_enabled"] is None
+        assert snap_absent["batch_codec_enabled"] is False
+        assert snap_absent["active_stream_codec_backend"] == "stdlib"
+        assert resolve_stream_codec_runtime() == {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "stdlib",
+            "msgspec_json_enabled": None,
+        }
+
         monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", fake_json_codec)
-        assert client.get("/__bench__/routing").json()["msgspec_json_enabled"] is True
+        snap_msgspec = client.get("/__bench__/routing").json()
+        assert snap_msgspec["msgspec_json_enabled"] is True
+        assert snap_msgspec["batch_codec_enabled"] is False
+        assert snap_msgspec["active_stream_codec_backend"] == "msgspec"
+        assert resolve_stream_codec_runtime() == {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec",
+            "msgspec_json_enabled": True,
+        }
 
         fake_json_codec.is_stream_msgspec_enabled = lambda: False  # type: ignore[attr-defined]
-        assert client.get("/__bench__/routing").json()["msgspec_json_enabled"] is False
+        snap_stdlib = client.get("/__bench__/routing").json()
+        assert snap_stdlib["msgspec_json_enabled"] is False
+        assert snap_stdlib["batch_codec_enabled"] is False
+        assert snap_stdlib["active_stream_codec_backend"] == "stdlib"
+        assert resolve_stream_codec_runtime() == {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "stdlib",
+            "msgspec_json_enabled": False,
+        }
