@@ -932,21 +932,43 @@ def _merge_usage_sink(
     return merged_routing
 
 
-_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\n|\r){2}")
+_SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
+_SSE_BLANK_LINE_SUFFIXES = (b"\n\n", b"\r\n\r\n", b"\r\r", b"\r\n\n", b"\n\r\n", b"\n\r")
 
 
-def _split_complete_sse_events(chunk: bytes) -> list[bytes]:
-    """Split a ``WholeEvents`` chunk into individual complete SSE event blocks."""
+def _ends_with_sse_blank_line(data: bytes) -> bool:
+    """Return whether *data* ends with an SSE blank-line delimiter."""
+    return data.endswith(_SSE_BLANK_LINE_SUFFIXES)
+
+
+def _split_complete_sse_events(chunk: bytes) -> tuple[list[bytes], bytes]:
+    r"""Split a ``WholeEvents`` chunk into complete SSE event blocks and any unclosed tail.
+
+    Consumes ``\r\n`` atomically as one 2-byte line ending (never backtracking
+    into ``\r`` + ``\n``) so a single CRLF between ``event:`` and ``data:`` is
+    never mistaken for a blank line.
+    """
     blocks: list[bytes] = []
-    pos = 0
-    for match in _SSE_BLANK_LINE_RE.finditer(chunk):
-        end = match.end()
-        if end > pos:
-            blocks.append(chunk[pos:end])
-            pos = end
-    if pos < len(chunk):
-        blocks.append(chunk[pos:])
-    return blocks
+    block_start = 0
+    prev_eol_end = -1
+    for match in _SSE_EOL_RE.finditer(chunk):
+        start, end = match.span()
+        if start == prev_eol_end:
+            blocks.append(chunk[block_start:end])
+            block_start = end
+        prev_eol_end = end
+    return blocks, chunk[block_start:]
+
+
+def _parse_complete_sse_block(block: bytes) -> list[tuple[str, str]]:
+    """Parse one complete SSE event block statelessly across LF, CRLF, and CR endings."""
+    text = block.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    frame = text.rstrip("\n")
+    if frame.startswith("\ufeff"):
+        frame = frame[1:]
+    if not frame or frame.isspace():
+        return []
+    return _MessagesSSEParser._to_events([SSEParser._parse_normalized_frame(frame)])
 
 
 class _MessagesLeafExecutor:
@@ -1106,7 +1128,6 @@ class _MessagesLeafExecutor:
                     extra_headers=self._extra_headers,
                 )
                 whole = WholeEvents()
-                sse = _MessagesSSEParser()
                 message_ended = False
 
                 def _inspect_events(events: list[tuple[str, str]]) -> bool:
@@ -1133,16 +1154,22 @@ class _MessagesLeafExecutor:
                         chunk = whole.feed(raw_bytes)
                         if not chunk:
                             continue
-                        for block in _split_complete_sse_events(chunk):
-                            _inspect_events(sse.feed(block))
+                        blocks, passthrough_tail = _split_complete_sse_events(chunk)
+                        for block in blocks:
+                            _inspect_events(_parse_complete_sse_block(block))
                             yield block
+                        if passthrough_tail:
+                            raise aiohttp.ClientError("Upstream SSE frame exceeded maximum size")
 
                 residue = whole.flush()
-                tail_events = sse.feed(residue) if residue else []
-                tail_events.extend(sse.flush())
+                eof_sse = _MessagesSSEParser()
+                tail_events = eof_sse.feed(residue) if residue else []
+                tail_events.extend(eof_sse.flush())
                 complete = _inspect_events(tail_events)
                 if complete or message_ended:
-                    out = residue + (b"\n\n" if complete else b"")
+                    out = residue + (
+                        b"\n\n" if complete and not _ends_with_sse_blank_line(residue) else b""
+                    )
                     if out:
                         yield out
                 if not message_ended:
@@ -3261,6 +3288,10 @@ class _MessagesSSEParser:
                 self._max_frame_chars,
             )
         return self._to_events(messages)
+
+    def resolve_trailing_cr(self) -> list[tuple[str, str]]:
+        """Resolve a held trailing CR as a line end and return any completed event."""
+        return self._to_events(self._parser.resolve_trailing_cr())
 
     def flush(self) -> list[tuple[str, str]]:
         """Flush any unterminated trailing event on a clean end of body."""
@@ -5442,6 +5473,104 @@ async def _execute_messages_bound(
                 else None
             )
             gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
+
+            def _account_events(events: list[tuple[str, str]]) -> bool:
+                """Apply parsed SSE ``events`` to this request's state.
+
+                Shared by the per-chunk path, trailing-CR drain, and end-of-body
+                drain so all paths account an event identically. Does not touch
+                the wire -- the caller owns that.
+
+                Returns whether at least one event was extracted and every
+                event was well-formed JSON, which tells the drain apart from
+                a truncation: a complete event that merely lost its
+                delimiter parses, and an upstream that stopped mid-event
+                does not. A malformed event is skipped before
+                ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
+                a truncation accounts nothing either way; the return exists
+                so the wire and the accounting cannot disagree about what
+                was delivered.
+                """
+                nonlocal response_acc, health_success_recorded, usage_reported
+                nonlocal message_ended
+                nonlocal stream_failed, stream_exception, stream_status_code
+                nonlocal stream_error_message, stream_error_operator
+                well_formed = bool(events)
+                for event_type, data in events:
+                    # Parsed once, here, for all three uses: the
+                    # well-formedness verdict, the accumulator and the
+                    # content check. A malformed event is none of them --
+                    # each skipped it on its own before.
+                    try:
+                        payload = json.loads(data)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        well_formed = False
+                        # Not JSON, but an end: some compatible servers send it.
+                        message_ended = message_ended or "[DONE]" in data.split("\n")
+                        continue
+                    message_ended = message_ended or _is_message_end(event_type, payload)
+                    response_acc = _apply_sse_payload(response_acc, event_type, payload)
+                    if (
+                        event_type == "message_delta"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("usage"), dict)
+                        and "output_tokens" in payload["usage"]
+                    ):
+                        usage_reported = True
+                    if not health_success_recorded and _is_content_delta(event_type, payload):
+                        # Same success signal as
+                        # FixedRouter.stream_chat_completion: the first
+                        # delta that carries content, not the mere fact
+                        # that the upstream accepted the connection.
+                        health_success_recorded = True
+                        if owns_endpoint_lifecycle:
+                            health_registry.record_success(
+                                dispatch_endpoint_id, caller_id=req_ctx.caller()
+                            )
+                            # Prefill is done once content flows; the prompt
+                            # is resident, so the endpoint is decoding and
+                            # its prefix is safe to remember.
+                            prefill_load.release(prefill_lease, prefill_confirmed=True)
+                    if (
+                        not stream_failed
+                        and isinstance(payload, dict)
+                        and "error" in (event_type, payload.get("type"))
+                    ):
+                        # The upstream failed after its 200: a failed
+                        # stream, as on the chat surface. Its event reaches
+                        # the client as sent, so no error event is added.
+                        stream_failed = True
+                        stream_exception = exc = stream_error(payload.get("error"))
+                        stream_status_code, _ = _map_upstream_status(exc.status)
+                        stream_error_message = scrub_error_for_user(
+                            exc if stream_status_code == exc.status else None,
+                            request_id,
+                            stream_status_code,
+                        )
+                        stream_error_operator = operator_safe_error(exc)
+                        logger.warning(
+                            f"[{request_id}] Upstream reported an error inside the "
+                            f"stream, status {exc.status}"
+                        )
+                        _record_dispatch_failure(
+                            dispatch_endpoint_id,
+                            reason="messages_stream_error_event",
+                            detail=stream_error_operator,
+                            exc=exc,
+                        )
+                return well_formed
+
+            def _drain_completed_before_error() -> bytes:
+                """Account and release any completed event held only for a trailing CR."""
+                nonlocal sent_frames
+                _account_events(sse_parser.resolve_trailing_cr())
+                ready = whole_events.flush_complete()
+                if ready and renamer is not None:
+                    ready = renamer.feed(ready)
+                if ready:
+                    sent_frames = True
+                return ready
+
             try:
                 if (
                     owns_endpoint_lifecycle
@@ -5479,92 +5608,6 @@ async def _execute_messages_bound(
                 # full queue nobody drains would never take -- and closes the
                 # upstream, connection included, wherever it was waiting.
                 chunk_queue = StreamQueue()
-
-                def _account_events(events: list[tuple[str, str]]) -> bool:
-                    """Apply parsed SSE ``events`` to this request's state.
-
-                    Shared by the per-chunk path and the end-of-body drain so
-                    both account an event identically. Does not touch the wire --
-                    the caller owns that.
-
-                    Returns whether at least one event was extracted and every
-                    event was well-formed JSON, which tells the drain apart from
-                    a truncation: a complete event that merely lost its
-                    delimiter parses, and an upstream that stopped mid-event
-                    does not. A malformed event is skipped before
-                    ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
-                    a truncation accounts nothing either way; the return exists
-                    so the wire and the accounting cannot disagree about what
-                    was delivered.
-                    """
-                    nonlocal response_acc, health_success_recorded, usage_reported
-                    nonlocal message_ended
-                    nonlocal stream_failed, stream_exception, stream_status_code
-                    nonlocal stream_error_message, stream_error_operator
-                    well_formed = bool(events)
-                    for event_type, data in events:
-                        # Parsed once, here, for all three uses: the
-                        # well-formedness verdict, the accumulator and the
-                        # content check. A malformed event is none of them --
-                        # each skipped it on its own before.
-                        try:
-                            payload = json.loads(data)
-                        except (json.JSONDecodeError, ValueError, RecursionError):
-                            well_formed = False
-                            # Not JSON, but an end: some compatible servers send it.
-                            message_ended = message_ended or "[DONE]" in data.split("\n")
-                            continue
-                        message_ended = message_ended or _is_message_end(event_type, payload)
-                        response_acc = _apply_sse_payload(response_acc, event_type, payload)
-                        if (
-                            event_type == "message_delta"
-                            and isinstance(payload, dict)
-                            and isinstance(payload.get("usage"), dict)
-                            and "output_tokens" in payload["usage"]
-                        ):
-                            usage_reported = True
-                        if not health_success_recorded and _is_content_delta(event_type, payload):
-                            # Same success signal as
-                            # FixedRouter.stream_chat_completion: the first
-                            # delta that carries content, not the mere fact
-                            # that the upstream accepted the connection.
-                            health_success_recorded = True
-                            if owns_endpoint_lifecycle:
-                                health_registry.record_success(
-                                    dispatch_endpoint_id, caller_id=req_ctx.caller()
-                                )
-                                # Prefill is done once content flows; the prompt
-                                # is resident, so the endpoint is decoding and
-                                # its prefix is safe to remember.
-                                prefill_load.release(prefill_lease, prefill_confirmed=True)
-                        if (
-                            not stream_failed
-                            and isinstance(payload, dict)
-                            and "error" in (event_type, payload.get("type"))
-                        ):
-                            # The upstream failed after its 200: a failed
-                            # stream, as on the chat surface. Its event reaches
-                            # the client as sent, so no error event is added.
-                            stream_failed = True
-                            stream_exception = exc = stream_error(payload.get("error"))
-                            stream_status_code, _ = _map_upstream_status(exc.status)
-                            stream_error_message = scrub_error_for_user(
-                                exc if stream_status_code == exc.status else None,
-                                request_id,
-                                stream_status_code,
-                            )
-                            stream_error_operator = operator_safe_error(exc)
-                            logger.warning(
-                                f"[{request_id}] Upstream reported an error inside the "
-                                f"stream, status {exc.status}"
-                            )
-                            _record_dispatch_failure(
-                                dispatch_endpoint_id,
-                                reason="messages_stream_error_event",
-                                detail=stream_error_operator,
-                                exc=exc,
-                            )
-                    return well_formed
 
                 # The adapter runs in the reader's copy of this context.
                 stream_ctx_entries: dict[str, Any] = {
@@ -5620,6 +5663,11 @@ async def _execute_messages_bound(
                                     else _MAX_FIRST_FRAME_IDLE
                                 )
                                 if idle_seconds >= idle_ceiling:
+                                    pending_ready = _drain_completed_before_error()
+                                    if stream_failed:
+                                        if pending_ready:
+                                            yield pending_ready + b"\n\n"
+                                        break
                                     stream_failed = True
                                     stream_status_code = 504
                                     stream_error_message = (
@@ -5642,6 +5690,8 @@ async def _execute_messages_bound(
                                         reason="messages_stream_idle",
                                         detail=stream_error_operator,
                                     )
+                                    if pending_ready:
+                                        yield pending_ready
                                     yield _error_frame("api_error", stream_error_message)
                                     break
                                 # Heartbeat so a slow stream isn't dropped by the client.
@@ -5716,7 +5766,7 @@ async def _execute_messages_bound(
                             chunk = chunk.encode("utf-8")
                         if ttft_ms is None:
                             ttft_buffer += chunk
-                            nl = ttft_buffer.rfind(b"\n")
+                            nl = max(ttft_buffer.rfind(b"\n"), ttft_buffer.rfind(b"\r"))
                             if nl >= 0:
                                 head = ttft_buffer[: nl + 1]
                                 ttft_buffer = ttft_buffer[nl + 1 :]
@@ -5752,32 +5802,41 @@ async def _execute_messages_bound(
                         messages_stream if messages_stream is not None else upstream,
                     )
             except (aiohttp.ClientResponseError, UpstreamStreamError) as exc:
-                stream_failed = True
-                stream_exception = exc
-                # On a 200 SSE stream the error event's `error.type` is the only
-                # signal the client gets to classify the failure, so map the
-                # upstream status to the right Anthropic type (429 ->
-                # rate_limit_error, 503 -> overloaded_error) instead of a flat
-                # api_error. Upstream 401/403 are remapped to api_error so the
-                # client doesn't treat the operator's key failure as its own.
-                client_status, err_type = _map_upstream_status(exc.status)
-                # Log the client-facing status; the true upstream status stays
-                # in stream_error_operator.
-                stream_status_code = client_status
-                scrub_exc = exc if client_status == exc.status else None
-                stream_error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
-                stream_error_operator = operator_safe_error(exc)
-                _log_upstream_status_error(request_id, "Streaming dispatch", exc)
-                # ``exc=`` so the registry can apply its client-error exemption:
-                # a 400 from a malformed request is one caller's mistake and
-                # must not open the circuit for everyone.
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                yield _error_frame(err_type, stream_error_message)
+                pending_ready = _drain_completed_before_error()
+                if stream_failed:
+                    if pending_ready:
+                        yield pending_ready + b"\n\n"
+                else:
+                    stream_failed = True
+                    stream_exception = exc
+                    # On a 200 SSE stream the error event's `error.type` is the only
+                    # signal the client gets to classify the failure, so map the
+                    # upstream status to the right Anthropic type (429 ->
+                    # rate_limit_error, 503 -> overloaded_error) instead of a flat
+                    # api_error. Upstream 401/403 are remapped to api_error so the
+                    # client doesn't treat the operator's key failure as its own.
+                    client_status, err_type = _map_upstream_status(exc.status)
+                    # Log the client-facing status; the true upstream status stays
+                    # in stream_error_operator.
+                    stream_status_code = client_status
+                    scrub_exc = exc if client_status == exc.status else None
+                    stream_error_message = scrub_error_for_user(
+                        scrub_exc, request_id, client_status
+                    )
+                    stream_error_operator = operator_safe_error(exc)
+                    _log_upstream_status_error(request_id, "Streaming dispatch", exc)
+                    # ``exc=`` so the registry can apply its client-error exemption:
+                    # a 400 from a malformed request is one caller's mistake and
+                    # must not open the circuit for everyone.
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    if pending_ready:
+                        yield pending_ready
+                    yield _error_frame(err_type, stream_error_message)
             except KeyPoolExhausted as exc:
                 # A route with no key at all is unavailable until it holds one
                 # again, not rate-limited: 503 overloaded_error, as for an open
@@ -5858,21 +5917,28 @@ async def _execute_messages_bound(
                 # CancelledError and must pass straight through. The client gave
                 # up, the upstream did not fail, and counting it would let a
                 # flaky network open the circuit for every other caller.
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 502
-                stream_error_message = scrub_error_for_user(exc, request_id, 502)
-                stream_error_operator = operator_safe_error(exc)
-                logger.exception(f"[{request_id}] Streaming dispatch failed")
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                # The line end is for a body that is no event stream: it was
-                # passed on as it came and may stop inside a line.
-                yield b"\n" + _error_frame("api_error", stream_error_message)
+                pending_ready = _drain_completed_before_error()
+                if stream_failed:
+                    if pending_ready:
+                        yield pending_ready + b"\n\n"
+                else:
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 502
+                    stream_error_message = scrub_error_for_user(exc, request_id, 502)
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.exception(f"[{request_id}] Streaming dispatch failed")
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    if pending_ready:
+                        yield pending_ready
+                    # The line end is for a body that is no event stream: it was
+                    # passed on as it came and may stop inside a line.
+                    yield b"\n" + _error_frame("api_error", stream_error_message)
             except (asyncio.CancelledError, GeneratorExit):
                 if stream_failed:
                     # Failed before the client left: it keeps that status.

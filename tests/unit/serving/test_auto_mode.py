@@ -284,3 +284,65 @@ def test_a_model_the_request_moves_on_to_is_hidden_too():
         "auto-balance, then auto-balance, then auto-balance"
     )
     req_ctx.reset_request_scope()
+
+
+def test_renamer_handles_multiline_cr_event_only_and_long_frames():
+    """AnthropicStreamModelRenamer handles multiline data:, pure-CR, event-only error, and >64 KiB."""
+    from serving.servers.sse import SSEParser
+
+    # Multiline data: lines in both message_start and error
+    renamer_ml = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    ml_stream = (
+        b"event: message_start\n"
+        b'data: {"type": "message_start",\n'
+        b'data: "message": {"id": "m1", "model": "glm-5.3-flash"}}\n\n'
+        b"event: error\n"
+        b'data: {"type": "error",\n'
+        b'data: "error": {"type": "api_error", "message": "glm-5.3-flash unavailable"}}\n\n'
+    )
+    out_ml = renamer_ml.feed(ml_stream)
+    parsed_ml = [json.loads(m.data) for m in SSEParser().feed(out_ml) if m.data]
+    assert parsed_ml[0]["message"]["model"] == "auto-intelligence"
+    assert "glm-5.3-flash" not in parsed_ml[1]["error"]["message"]
+    assert "auto-intelligence" in parsed_ml[1]["error"]["message"]
+
+    # Pure-CR (\r / \r\r) framing
+    renamer_cr = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    cr_stream = (
+        b'event: message_start\rdata: {"type":"message_start","message":{"id":"m2","model":"glm-5.3-flash"}}\r\r'
+        b'event: error\rdata: {"type":"error","error":{"type":"api_error","message":"glm-5.3-flash failed"}}\r\r'
+    )
+    out_cr = renamer_cr.feed(cr_stream)
+    parser_cr = SSEParser()
+    parsed_cr = [json.loads(m.data) for m in (parser_cr.feed(out_cr) + parser_cr.flush()) if m.data]
+    assert parsed_cr[0]["message"]["model"] == "auto-intelligence"
+    assert "glm-5.3-flash" not in parsed_cr[1]["error"]["message"]
+
+    # event: error omitting JSON "type": "error"
+    renamer_eo = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    eo_event = (
+        b"event: error\n"
+        b'data: {"error": {"type": "api_error", "message": "upstream glm-5.3-flash error"}}\n\n'
+    )
+    out_eo = renamer_eo.feed(eo_event)
+    parsed_eo = [json.loads(m.data) for m in SSEParser().feed(out_eo) if m.data]
+    assert "glm-5.3-flash" not in parsed_eo[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_eo[0]["error"]["message"]
+
+    # >64 KiB message_start frame plus untouched content_block_delta
+    renamer_long = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    long_start = _sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {"id": "m3", "model": "glm-5.3-flash", "pad": "x" * 70_000},
+        },
+    )
+    out_long = renamer_long.feed(long_start)
+    parsed_long = [json.loads(m.data) for m in SSEParser().feed(out_long) if m.data]
+    assert parsed_long[0]["message"]["model"] == "auto-intelligence"
+    delta = _sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "delta": {"text": "glm-5.3-flash"}},
+    )
+    assert renamer_long.feed(delta) == delta

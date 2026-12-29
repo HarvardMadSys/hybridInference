@@ -184,3 +184,73 @@ def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
         assert relay.feed(b"\n") == b""
         assert relay.feed(b"\ndata: 2") == b"data: 1\n\n"
         assert relay.flush() == b"data: 2"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"event: error\ndata: ",
+        b"\xef\xbb\xbfevent: message_start\ndata: ",
+        b"data: ",
+        b": comment\ndata: ",
+    ],
+)
+def test_whole_events_holds_opening_sse_frame_past_64kib(prefix):
+    """Opening SSE frames above 64 KiB stay buffered until their blank line up to MAX_FRAME_CHARS."""
+    relay = WholeEvents()
+    head = prefix + b"x" * (70 * 1024)
+    assert relay.feed(head) == b""
+    assert relay.feed(b"\n\n") == head + b"\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_flush_complete_releases_trailing_cr_and_drops_partial_tail():
+    """flush_complete releases CR-terminated frames without re-emitting partial or sent bytes."""
+    relay = WholeEvents()
+    frame = b'event: ping\rdata: {"ok":true}\r\r'
+    assert relay.feed(frame) == b""
+    assert relay.flush_complete() == frame
+    assert relay.flush() == b""
+
+    relay_lf_cr = WholeEvents()
+    lf_cr = b'event: message_start\ndata: {"type":"message_start"}\n\r'
+    assert relay_lf_cr.feed(lf_cr) == b""
+    assert relay_lf_cr.flush_complete() == lf_cr
+
+    relay_partial = WholeEvents()
+    assert relay_partial.feed(b'event: delta\rdata: {"partial":\r') == b""
+    assert relay_partial.flush_complete() == b""
+
+    # Passthrough mode (>64 KiB non-SSE ending with \r\r) must not re-emit already-sent bytes.
+    relay_pass = WholeEvents()
+    raw = b"x" * (64 * 1024 + 2) + b"\r\r"
+    assert relay_pass.feed(raw) == raw
+    assert relay_pass.flush_complete() == b""
+
+
+@pytest.mark.unit
+def test_sse_parser_resolve_trailing_cr_emits_only_completed_frames():
+    """resolve_trailing_cr emits completed bare-CR/LF+CR events and leaves truncated lines pending."""
+    from serving.servers.sse import SSEMessage
+
+    for raw in (
+        b'event: ping\rdata: {"n":1}\r\r',
+        b'event: ping\ndata: {"n":1}\n\r',
+        b'event: ping\r\ndata: {"n":1}\r\n\r',
+    ):
+        parser = SSEParser()
+        assert parser.feed(raw) == []
+        assert parser.resolve_trailing_cr() == [SSEMessage(data='{"n":1}', event="ping")]
+        assert parser.resolve_trailing_cr() == []
+
+    # A single trailing CR ends a line, not an event.
+    incomplete = SSEParser()
+    assert incomplete.feed(b'event: delta\rdata: {"partial":\r') == []
+    assert incomplete.resolve_trailing_cr() == []
+
+    # Discard mode resolves trailing CR without emitting discarded bytes.
+    discard = SSEParser(max_frame_chars=16, on_frame_too_large="discard")
+    assert discard.feed(b"data: " + b"x" * 32 + b"\r\r") == []
+    assert discard.resolve_trailing_cr() == []
+    assert discard.feed(b'data: {"ok":true}\n\n') == [SSEMessage(data='{"ok":true}')]

@@ -3380,3 +3380,459 @@ async def test_native_stream_eof_residue_without_trailing_blank_line(
     finally:
         await logger.stop()
         await rw.stop()
+
+
+# ---------------------------------------------------------------------------
+# 13. PR #2595 Round-4 regressions: CRLF/CR/LF atomic SSE framing, >64 KiB
+#     opening SSE frames, trailing-CR drain before error, and multiline/CR/
+#     event-only Auto model concealment
+# ---------------------------------------------------------------------------
+
+
+def _mk_native_sse(event: str, payload: dict[str, Any], eol: str, *, blank: bool = True) -> bytes:
+    end = eol * 2 if blank else eol
+    return f"event: {event}{eol}data: {json.dumps(payload)}{end}".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["routewise", "nimbus"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize(
+    "case",
+    ["first_error", "empty_ok", "eof_stop", "start_error", "start_eof", "after_error", "eof_trunc"],
+)
+async def test_native_sse_eol_variants_fallback_and_committed_error_accounting(
+    monkeypatch, mode: str, eol: str, case: str
+) -> None:
+    """LF, CRLF, and bare-CR native SSE streams behave identically across fallback and mid-stream errors."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", "routewise")
+    ant = _NativeAnthropicStub("ant-eol", prompt_price="0.1", completion_price="0.2")
+    oai = _CloudStub("oai-backup", prompt_price="10.0", completion_price="20.0")
+
+    start_ev = _mk_native_sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_eol",
+                "type": "message",
+                "role": "assistant",
+                "model": MODEL,
+                "content": [],
+                "usage": {"input_tokens": 4, "output_tokens": 0},
+            },
+        },
+        eol,
+    )
+    err_ev = _mk_native_sse(
+        "error",
+        {"type": "error", "error": {"type": "api_error", "message": "upstream boom"}},
+        eol,
+    )
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        if case == "first_error":
+            yield err_ev
+            return
+        yield start_ev
+        if case == "empty_ok":
+            yield _mk_native_sse(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 0},
+                },
+                eol,
+            )
+            yield _mk_native_sse("message_stop", {"type": "message_stop"}, eol)
+        elif case == "eof_stop":
+            yield _mk_native_sse("message_stop", {"type": "message_stop"}, eol, blank=False)
+        elif case == "start_error":
+            yield err_ev
+        elif case == "start_eof":
+            return
+        elif case == "after_error":
+            yield _mk_native_sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+                eol,
+            )
+            yield _mk_native_sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "visible"},
+                },
+                eol,
+            )
+            yield err_ev
+        elif case == "eof_trunc":
+            yield f'event: content_block_delta{eol}data: {{"type":"content_block_delta","delta":{{"te'.encode()
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0), (oai, 1.0)]
+    cfg: dict[str, Any] = {"budget_alpha": 0.0, "fallback_mode": "policy"}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}, "routewise": cfg}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await router.start()
+    health = table.endpoint_health_registry
+    ep = endpoint_id_for_adapter(ant)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(
+                    type(health),
+                    "record_failure",
+                    autospec=True,
+                    side_effect=type(health).record_failure,
+                ) as fail_spy,
+                patch.object(
+                    type(health),
+                    "record_success",
+                    autospec=True,
+                    side_effect=type(health).record_success,
+                ) as ok_spy,
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                events = [
+                    name
+                    for name, _data in anthropic_messages._MessagesSSEParser().feed(raw.encode())
+                ]
+                failures = sum(c.args[1] == ep for c in fail_spy.call_args_list)
+                successes = sum(c.args[1] == ep for c in ok_spy.call_args_list)
+                log_status = log_spy.call_args.kwargs.get("status_code")
+                charge = log_spy.call_args.kwargs.get("charge")
+                assert log_spy.call_count == 1
+                if case == "first_error":
+                    assert oai.calls == 1
+                    assert log_status == 200
+                    assert "message_stop" in events
+                    assert "error" not in events
+                    assert failures == 1
+                    assert successes == 0
+                elif case in ("empty_ok", "eof_stop"):
+                    assert oai.calls == 0
+                    assert log_status == 200
+                    assert "message_stop" in events
+                    assert "error" not in events
+                    assert failures == 0
+                    assert successes == 0
+                else:
+                    assert oai.calls == 0
+                    assert failures == 1
+                    assert charge is False
+                    assert events.count("error") == 1
+                    assert "message_start" in events
+                    assert log_status in (500, 502)
+                    if case == "after_error":
+                        assert "content_block_delta" in events
+                        assert successes == 1
+                    else:
+                        assert successes == 0
+    finally:
+        await logger.stop()
+        await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["routewise", "nimbus"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("case", ["comment_error", "ping_error", "long_error", "long_full_error"])
+async def test_native_sse_prefixes_and_long_opening_frames_across_eols(
+    monkeypatch, mode: str, eol: str, case: str
+) -> None:
+    """Comment/ping prefixes and >64 KiB opening SSE error frames stay framed across all EOLs."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", "routewise")
+    ant = _NativeAnthropicStub("ant-pfx", prompt_price="0.1", completion_price="0.2")
+    oai = _CloudStub("oai-pfx-backup", prompt_price="10.0", completion_price="20.0")
+    err_ev = _mk_native_sse(
+        "error",
+        {"type": "error", "error": {"type": "api_error", "message": "upstream boom"}},
+        eol,
+    )
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        if case == "comment_error":
+            yield f": keepalive{eol}{eol}".encode()
+            yield err_ev
+        elif case == "ping_error":
+            yield _mk_native_sse("ping", {"type": "ping"}, eol)
+            yield err_ev
+        elif case == "long_error":
+            # >64 KiB opening error split across two reads without trailing bytes leaked.
+            long_err = _mk_native_sse(
+                "error",
+                {"type": "error", "error": {"type": "api_error", "message": "x" * 70_000}},
+                eol,
+            )
+            yield long_err[: 66 * 1024]
+            yield long_err[66 * 1024 :]
+        else:
+            yield _mk_native_sse(
+                "error",
+                {"type": "error", "error": {"type": "api_error", "message": "y" * 70_000}},
+                eol,
+            )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0), (oai, 1.0)]
+    cfg: dict[str, Any] = {"budget_alpha": 0.0, "fallback_mode": "policy"}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}, "routewise": cfg}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await router.start()
+    health = table.endpoint_health_registry
+    ep = endpoint_id_for_adapter(ant)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(
+                    type(health),
+                    "record_failure",
+                    autospec=True,
+                    side_effect=type(health).record_failure,
+                ) as fail_spy,
+                patch.object(
+                    type(health),
+                    "record_success",
+                    autospec=True,
+                    side_effect=type(health).record_success,
+                ) as ok_spy,
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                events = [
+                    name
+                    for name, _data in anthropic_messages._MessagesSSEParser().feed(raw.encode())
+                ]
+                failures = sum(c.args[1] == ep for c in fail_spy.call_args_list)
+                successes = sum(c.args[1] == ep for c in ok_spy.call_args_list)
+                assert log_spy.call_count == 1
+                assert failures == 1
+                assert successes == 0
+                if case in ("comment_error", "ping_error"):
+                    assert oai.calls == 0
+                    assert raw.count("event: error") == 1
+                    if case == "ping_error":
+                        assert events == ["ping", "error"]
+                else:
+                    # >64 KiB opening error must either fall back cleanly or emit one clean error.
+                    assert (
+                        oai.calls == 1
+                        and raw.count("event: error") == 0
+                        and "message_stop" in events
+                    ) or (oai.calls == 0 and raw.count("event: error") == 1 and events == ["error"])
+    finally:
+        await logger.stop()
+        await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "routewise", "nimbus"])
+@pytest.mark.parametrize("case", ["multiline", "cr", "event_only", "long"])
+async def test_auto_mode_conceals_multiline_cr_event_only_and_long_sse_frames(
+    monkeypatch, mode: str, case: str
+) -> None:
+    """Auto mode renames message_start and conceals served model names across SSE edge encodings."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("native-auto-edge")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        if case == "multiline":
+            yield (
+                b"event: message_start\n"
+                b'data: {"type":"message_start",\n'
+                b'data: "message":{"id":"msg_ml","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+            )
+            yield (
+                b"event: error\n"
+                b'data: {"type":"error",\n'
+                b'data: "error":{"type":"api_error","message":"Model glm-5.3-flash failed"}}\n\n'
+            )
+        elif case == "cr":
+            yield _mk_native_sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_cr",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": MODEL,
+                        "content": [],
+                        "usage": {"input_tokens": 4, "output_tokens": 0},
+                    },
+                },
+                "\r",
+            )
+            yield _mk_native_sse(
+                "error",
+                {
+                    "type": "error",
+                    "error": {"type": "api_error", "message": f"Model {MODEL} failed"},
+                },
+                "\r",
+            )
+        elif case == "event_only":
+            yield _mk_native_sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_eo",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": MODEL,
+                        "content": [],
+                        "usage": {"input_tokens": 4, "output_tokens": 0},
+                    },
+                },
+                "\n",
+            )
+            yield (
+                b"event: error\n"
+                b'data: {"error":{"type":"api_error","message":"Model glm-5.3-flash failed"}}\n\n'
+            )
+        else:
+            long_start = _mk_native_sse(
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_long",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": MODEL,
+                        "pad": "z" * 70_000,
+                        "content": [],
+                        "usage": {"input_tokens": 4, "output_tokens": 0},
+                    },
+                },
+                "\n",
+            )
+            yield long_start[: 66 * 1024]
+            yield long_start[66 * 1024 :]
+            yield _mk_native_sse(
+                "error",
+                {
+                    "type": "error",
+                    "error": {"type": "api_error", "message": f"Model {MODEL} failed"},
+                },
+                "\n",
+            )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0)]
+    cfg: dict[str, Any] = {}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {
+            "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+            "routewise": {"budget_alpha": 0.0},
+        }
+    elif mode == "routewise":
+        cfg = {"budget_alpha": 0.0}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(
+                    client, stream=True, model="auto-intelligence"
+                )
+                assert status == 200
+                parser = anthropic_messages._MessagesSSEParser()
+                parsed = parser.feed(raw.encode()) + parser.flush()
+                names_in_start = [
+                    json.loads(data)["message"]["model"]
+                    for ev, data in parsed
+                    if ev == "message_start" or json.loads(data).get("type") == "message_start"
+                ]
+                err_msgs = [
+                    json.loads(data)["error"]["message"]
+                    for ev, data in parsed
+                    if ev == "error" or json.loads(data).get("type") == "error"
+                ]
+                assert names_in_start == ["auto-intelligence"]
+                assert len(err_msgs) == 1
+                assert MODEL not in err_msgs[0].lower()
+                assert MODEL not in raw.lower()
+                assert log_spy.call_count == 1
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()

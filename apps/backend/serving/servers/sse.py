@@ -19,6 +19,14 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 #: blank line is no event stream.
 _MAX_OPENING_BYTES = 64 * 1024
 
+_SSE_OPENING_PREFIXES = (b"event:", b"data:", b"id:", b"retry:", b":")
+
+
+def _looks_like_sse_opening(buf: bytearray) -> bool:
+    """Return whether *buf* starts with an SSE field or comment prefix."""
+    view = bytes(buf[3:10]) if buf.startswith(b"\xef\xbb\xbf") else bytes(buf[:7])
+    return view.startswith(_SSE_OPENING_PREFIXES)
+
 
 class SSEFrameTooLarge(ValueError):
     """An upstream frame grew past the parser's limit without ending."""
@@ -180,6 +188,31 @@ class SSEParser:
         """Number of unterminated frames discarded in ``discard`` mode."""
         return self._oversized_frames_dropped
 
+    def resolve_trailing_cr(self) -> list[SSEMessage]:
+        r"""Resolve a held trailing CR as a line end and emit a completed frame if any.
+
+        ``feed`` holds a final ``\r`` in case the next chunk opens with ``\n``
+        to form CRLF. When the stream aborts right after a bare-CR blank line
+        (``\r\r``) or LF+CR blank line (``\n\r``), that trailing ``\r``
+        completed the event before the error. Resolving it returns that
+        completed event while leaving genuinely incomplete frames unemitted.
+        """
+        if not self._pending_cr:
+            return []
+        self._pending_cr = ""
+        if self._discarding:
+            if self._discard_ended_with_nl:
+                self._discarding = False
+                self._discard_ended_with_nl = False
+            else:
+                self._discard_ended_with_nl = True
+            return []
+        messages: list[SSEMessage] = []
+        if self._pending and self._pending[-1].endswith("\n"):
+            self._add_frame(self._take_pending()[:-1], messages)
+            return messages
+        return self._append_pending("\n", messages)
+
     def flush(self) -> list[SSEMessage]:
         """Return the frame the end of the body left unterminated.
 
@@ -339,6 +372,10 @@ class WholeEvents:
                 end += 1
             self._limit = MAX_FRAME_CHARS
         elif len(held) > self._limit:
+            if self._limit == _MAX_OPENING_BYTES and _looks_like_sse_opening(held):
+                self._limit = MAX_FRAME_CHARS
+                if len(held) <= self._limit:
+                    return b""
             end = len(held)
             self._limit = 0
         else:
@@ -348,6 +385,23 @@ class WholeEvents:
         self._sent = 0 if self._limit else 2
         del held[: end - self._sent]
         return whole
+
+    def flush_complete(self) -> bytes:
+        """Return buffered complete events without trailing-CR holdback, dropping partial tail."""
+        held = self._held
+        if not held:
+            return b""
+        blank = max(held.rfind(ends) for ends in (b"\n\n", b"\n\r", b"\r\r"))
+        if blank >= 0:
+            end = blank + 2
+            if held[end - 1 : end + 1] == b"\r\n":
+                end += 1
+            ready = bytes(held[self._sent : end]) if end > self._sent else b""
+        else:
+            ready = b""
+        self._held.clear()
+        self._sent = 0
+        return ready
 
     def flush(self) -> bytes:
         """Return what is still held, as it came."""
