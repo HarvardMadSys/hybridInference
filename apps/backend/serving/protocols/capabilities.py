@@ -470,23 +470,6 @@ class ProtocolCapabilityGate:
             eligible_pool = eligible_oai
             narrowed = True
 
-        # Soft native preference for historical signed thinking / redacted_thinking:
-        # pure-OpenAI pools keep serving via translation (#2137 keeps thinking
-        # text and drops signatures), while mixed pools prefer eligible native
-        # Anthropic routes when available.
-        if "thinking_signature" in reqs.soft_hints and any(
-            getattr(a, "native_format", "openai") == "openai" for a in enabled_pool
-        ):
-            eligible_native = [
-                a for a in eligible_pool if getattr(a, "native_format", "openai") != "openai"
-            ]
-            if eligible_native:
-                enabled_pool = [
-                    a for a in enabled_pool if getattr(a, "native_format", "openai") != "openai"
-                ]
-                eligible_pool = eligible_native
-                narrowed = True
-
         # Up-front unbilled-work check whenever any native Anthropic route is in play.
         if any(getattr(a, "native_format", None) == "anthropic" for a in enabled_pool) and (
             unbillable := unbilled_work_refusal(body, extra_headers)

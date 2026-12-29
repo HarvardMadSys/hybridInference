@@ -858,6 +858,19 @@ def _openai_response_format_from_output_config(
     return None
 
 
+def _effective_structured_formats(
+    body: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return ``(openai_output_fmt, native_output_fmt)`` for structured-output sizing/admission."""
+    output_cfg = body.get("output_config")
+    if isinstance(output_cfg, dict) and isinstance(output_cfg.get("format"), dict):
+        return _openai_response_format_from_output_config(body), output_cfg["format"]
+    top_rf = body.get("response_format")
+    if isinstance(top_rf, dict):
+        return top_rf, None
+    return None, None
+
+
 def _translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
     """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
     if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
@@ -1165,6 +1178,7 @@ class _RoutedMessagesDispatcher:
         modalities: frozenset[str],
         endpoint_scope: frozenset[str] | None = None,
         ordered_endpoint_ids: tuple[str, ...] | None = None,
+        preferred_endpoint_scope: frozenset[str] | None = None,
         session_id: str | None = None,
         caller_role: str | None = None,
         model_role_exempt: bool = False,
@@ -1182,6 +1196,7 @@ class _RoutedMessagesDispatcher:
         self.modalities = modalities
         self.endpoint_scope = endpoint_scope
         self._ordered_endpoint_ids = ordered_endpoint_ids
+        self._preferred_endpoint_scope = preferred_endpoint_scope
         self.session_id = session_id
         self.caller_role = caller_role
         self.model_role_exempt = model_role_exempt
@@ -1272,6 +1287,8 @@ class _RoutedMessagesDispatcher:
     def _scopes_to_try(self) -> list[frozenset[str] | None]:
         if self._ordered_endpoint_ids is not None:
             return [frozenset({ep_id}) for ep_id in self._ordered_endpoint_ids]
+        if self._preferred_endpoint_scope is not None:
+            return [self._preferred_endpoint_scope, self.endpoint_scope]
         return [self.endpoint_scope]
 
     async def messages(
@@ -1305,11 +1322,7 @@ class _RoutedMessagesDispatcher:
                     )
                 break
             except BaseException as exc:
-                if (
-                    self._ordered_endpoint_ids is not None
-                    and idx + 1 < len(scopes)
-                    and _is_pre_io_reservation_refusal(exc)
-                ):
+                if idx + 1 < len(scopes) and _is_pre_io_reservation_refusal(exc):
                     last_reservation_err = exc
                     continue
                 exc_routing = getattr(exc, "_routing", None)
@@ -1454,12 +1467,7 @@ class _RoutedMessagesDispatcher:
                         for frame in frames:
                             yield frame
             except BaseException as exc:
-                if (
-                    self._ordered_endpoint_ids is not None
-                    and not committed
-                    and idx + 1 < len(scopes)
-                    and _is_pre_io_reservation_refusal(exc)
-                ):
+                if not committed and idx + 1 < len(scopes) and _is_pre_io_reservation_refusal(exc):
                     last_reservation_err = exc
                     continue
                 if fallback_translator is not None and fallback_translator.routing is not None:
@@ -4299,9 +4307,15 @@ async def _execute_messages_bound(
         # its experiment says (MessagesDispatch), and a decline is the shadow's
         # answer, with no second pass to the user's cloud routes.
         plan_messages, plan_tools = prefill_inputs(body)
+        shadow_oai_fmt, shadow_native_fmt = _effective_structured_formats(body)
+        is_openai_shadow = getattr(adapter, "native_format", "openai") == "openai"
+        shadow_fmt = shadow_oai_fmt if is_openai_shadow else shadow_native_fmt
+        shadow_asks = _admission_asks(body)
+        if is_openai_shadow and shadow_oai_fmt is not None:
+            shadow_asks["response_format"] = shadow_oai_fmt
         admission_terms = services.dispatch.admission_terms(
-            estimate_prefill_tokens(plan_messages, tools=plan_tools),
-            asks=_admission_asks(body),
+            estimate_prefill_tokens(plan_messages, tools=plan_tools, response_format=shadow_fmt),
+            asks=shadow_asks,
             required_modalities=message_modalities(body),
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
@@ -4330,11 +4344,13 @@ async def _execute_messages_bound(
         rw_router: RouteWiseRouter | None,
         pool_has_native: bool,
         user_role: str,
+        prefer_native: bool = False,
     ) -> tuple[
         list[Any],
         list[Any],
         frozenset[str] | None,
         tuple[str, ...] | None,
+        frozenset[str] | None,
         MessagesError | None,
     ]:
         """Enforce Invariant A (pre-reservation validation) & Invariant B (mixed-pool ordering).
@@ -4349,7 +4365,9 @@ async def _execute_messages_bound(
            ``require_source_pricing`` on every admissible route, and
            ``require_reference_pricing`` on *rw_router*.
         4. Computes ``ordered_endpoint_ids`` when ``pool_has_native`` and
-           ``MESSAGES_MIXED_POOL_SELECTION == "preserve_order"`` (default).
+           ``MESSAGES_MIXED_POOL_SELECTION == "preserve_order"`` (default), or
+           a soft 2-stage ``preferred_scope`` for native preference in
+           ``routewise`` mode without stripping OpenAI fallbacks.
         """
         admissible_enabled = list(pool_enabled)
         admissible_eligible = list(pool_eligible)
@@ -4386,7 +4404,14 @@ async def _execute_messages_bound(
                             if first_refusal is not None
                             else f"Unsupported reasoning effort: {req_effort!r}"
                         )
-                        return [], [], frozenset(), None, _unroutable(400, msg, "invalid_request")
+                        return (
+                            [],
+                            [],
+                            frozenset(),
+                            None,
+                            None,
+                            _unroutable(400, msg, "invalid_request"),
+                        )
                     if len(kept) != len(admissible_enabled):
                         kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept)
                         admissible_enabled = kept
@@ -4402,6 +4427,7 @@ async def _execute_messages_bound(
                                 [],
                                 [],
                                 frozenset(),
+                                None,
                                 None,
                                 _unroutable(
                                     503,
@@ -4442,6 +4468,7 @@ async def _execute_messages_bound(
                             [],
                             frozenset(),
                             None,
+                            None,
                             _messages_error(400, _NESTED_TOO_DEEPLY),
                         )
                     try:
@@ -4468,7 +4495,7 @@ async def _execute_messages_bound(
                     if isinstance(first_oai_error, aiohttp.ClientResponseError)
                     else str(first_oai_error or "Invalid request")
                 )
-                return [], [], frozenset(), None, _unroutable(400, msg, "invalid_request")
+                return [], [], frozenset(), None, None, _unroutable(400, msg, "invalid_request")
             if len(kept_after_oai) != len(admissible_enabled):
                 kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept_after_oai)
                 admissible_enabled = kept_after_oai
@@ -4482,6 +4509,7 @@ async def _execute_messages_bound(
                         [],
                         [],
                         frozenset(),
+                        None,
                         None,
                         _unroutable(
                             503,
@@ -4497,7 +4525,7 @@ async def _execute_messages_bound(
             unbillable := unbilled_work_refusal(locked_body, forwarded_headers)
         ):
             logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
-            return [], [], frozenset(), None, _unroutable(400, unbillable, "invalid_request")
+            return [], [], frozenset(), None, None, _unroutable(400, unbillable, "invalid_request")
 
         admissible_ep_ids = frozenset(endpoint_id_for_adapter(c) for c in admissible_enabled)
         scope_for_pricing = narrowed_scope if narrowed_scope is not None else admissible_ep_ids
@@ -4512,23 +4540,62 @@ async def _execute_messages_bound(
                 [],
                 frozenset(),
                 None,
+                None,
                 _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code)),
             )
         except ValueError as exc:
-            return [], [], frozenset(), None, _messages_error(400, str(exc))
+            return [], [], frozenset(), None, None, _messages_error(400, str(exc))
 
         final_scope = narrowed_scope if narrowed else base_scope
 
         # (4) Invariant B: pure-OpenAI pools keep full RouteWise LP selection;
         #     mixed-protocol pools (any enabled non-OpenAI route) preserve
         #     route-declaration + key-tier preference order by default unless
-        #     MESSAGES_MIXED_POOL_SELECTION == "routewise".
+        #     MESSAGES_MIXED_POOL_SELECTION == "routewise". Soft native
+        #     preferences (e.g. signed thinking) prioritize native routes
+        #     without ever stripping OpenAI fallbacks from final_scope.
         ordered_ep_ids: tuple[str, ...] | None = None
-        if pool_has_native and _mixed_pool_selection_mode() != _MIXED_POOL_ROUTEWISE:
-            ordered_cands = _ordered_candidates_for_role(admissible_enabled, user_role)
-            ordered_ep_ids = tuple(endpoint_id_for_adapter(c) for c in ordered_cands)
+        preferred_scope: frozenset[str] | None = None
+        if pool_has_native:
+            if _mixed_pool_selection_mode() != _MIXED_POOL_ROUTEWISE:
+                ordered_cands = _ordered_candidates_for_role(admissible_enabled, user_role)
+                if prefer_native:
+                    native_ordered = [
+                        c
+                        for c in ordered_cands
+                        if getattr(c, "native_format", "openai") != "openai"
+                    ]
+                    openai_ordered = [
+                        c
+                        for c in ordered_cands
+                        if getattr(c, "native_format", "openai") == "openai"
+                    ]
+                    ordered_cands = [*native_ordered, *openai_ordered]
+                ordered_ep_ids = tuple(endpoint_id_for_adapter(c) for c in ordered_cands)
+            elif prefer_native:
+                native_ids = frozenset(
+                    endpoint_id_for_adapter(c)
+                    for c in admissible_enabled
+                    if getattr(c, "native_format", "openai") != "openai"
+                )
+                has_openai = any(
+                    getattr(c, "native_format", "openai") == "openai" for c in admissible_enabled
+                )
+                if native_ids and has_openai:
+                    candidate_preferred = (
+                        native_ids if final_scope is None else (native_ids & final_scope)
+                    )
+                    if candidate_preferred:
+                        preferred_scope = candidate_preferred
 
-        return admissible_enabled, admissible_eligible, final_scope, ordered_ep_ids, None
+        return (
+            admissible_enabled,
+            admissible_eligible,
+            final_scope,
+            ordered_ep_ids,
+            preferred_scope,
+            None,
+        )
 
     if nimbus is not None:
         locked_body = _snapshot_locked_body()
@@ -4561,18 +4628,21 @@ async def _execute_messages_bound(
             )
         gated_scope = cap_decision.endpoint_scope
         plan_messages, plan_tools = prefill_inputs(locked_body)
-        openai_output_fmt = _openai_response_format_from_output_config(locked_body)
-        openai_plan_tokens = estimate_prefill_tokens(
-            plan_messages, tools=plan_tools, response_format=openai_output_fmt
+        openai_output_fmt, native_output_fmt = _effective_structured_formats(locked_body)
+        base_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
+        openai_plan_tokens = (
+            estimate_prefill_tokens(
+                plan_messages, tools=plan_tools, response_format=openai_output_fmt
+            )
+            if openai_output_fmt is not None
+            else base_plan_tokens
         )
-        output_cfg = locked_body.get("output_config")
-        native_output_fmt = output_cfg.get("format") if isinstance(output_cfg, dict) else None
         native_plan_tokens = (
             estimate_prefill_tokens(
                 plan_messages, tools=plan_tools, response_format=native_output_fmt
             )
             if native_output_fmt is not None
-            else openai_plan_tokens
+            else base_plan_tokens
         )
         modalities = cap_decision.requirements.modalities
         plan_caller_role = req_ctx.get().get(req_ctx.USER_ROLE) or None
@@ -4590,34 +4660,45 @@ async def _execute_messages_bound(
             caller_role=plan_caller_role,
         )
         cloud_endpoints = asked.cloud
-        too_long_flag = asked.too_long
-        if native_plan_tokens != openai_plan_tokens and cloud_endpoints:
-            native_cloud_ep_ids = {
-                endpoint_id_for_adapter(entry[0])
-                for entry in _route.adapters
-                if entry[0].native_format != "openai"
-            }
-            if cloud_endpoints & native_cloud_ep_ids:
-                asked_native = nimbus.surface_plan(
-                    canonical,
-                    native_plan_tokens,
-                    imposed=gated_scope,
-                    asks=plan_asks,
-                    required_modalities=modalities,
-                    session_id=(
-                        declared_session.session_id if declared_session is not None else None
+        too_long_flag = bool(asked.too_long)
+        native_cloud_ep_ids = frozenset(
+            endpoint_id_for_adapter(entry[0])
+            for entry in _route.adapters
+            if getattr(entry[0], "native_format", "openai") != "openai"
+        )
+        scoped_native_eps = (
+            native_cloud_ep_ids if gated_scope is None else (native_cloud_ep_ids & gated_scope)
+        )
+        if scoped_native_eps and native_plan_tokens != openai_plan_tokens:
+            asked_native = nimbus.surface_plan(
+                canonical,
+                native_plan_tokens,
+                imposed=scoped_native_eps,
+                asks=plan_asks,
+                required_modalities=modalities,
+                session_id=(declared_session.session_id if declared_session is not None else None),
+                request_id=request_id,
+                caller_role=plan_caller_role,
+            )
+            cloud_endpoints = (asked.cloud - native_cloud_ep_ids) | (
+                asked_native.cloud & native_cloud_ep_ids
+            )
+            too_long_flag = bool(
+                not asked.local
+                and not cloud_endpoints
+                and (asked.too_long or asked_native.too_long)
+            )
+            if bool(asked.cloud) != bool(cloud_endpoints):
+                asked = replace(
+                    asked,
+                    cloud=cloud_endpoints,
+                    terms=replace(
+                        asked.terms,
+                        remote_ttft_ms=asked_native.terms.remote_ttft_ms,
+                        remote_ttft_fixed_ms=asked_native.terms.remote_ttft_fixed_ms,
+                        remote_ttft_per_token_ms=asked_native.terms.remote_ttft_per_token_ms,
                     ),
-                    request_id=request_id,
-                    caller_role=plan_caller_role,
                 )
-                cloud_endpoints = frozenset(
-                    ep_id
-                    for ep_id in cloud_endpoints
-                    if (ep_id in asked_native.cloud if ep_id in native_cloud_ep_ids else True)
-                )
-                if not cloud_endpoints:
-                    asked = asked_native
-                    too_long_flag = asked_native.too_long
         user_role = (user_ctx or {}).get("role", "free")
         # A second pass goes to the cloud routes as they are now, never back to
         # the process that declined it.
@@ -4704,6 +4785,7 @@ async def _execute_messages_bound(
                         eligible_cloud,
                         final_cloud_scope,
                         ordered_cloud_eps,
+                        preferred_cloud_scope,
                         pre_err,
                     ) = _validate_and_narrow_for_routewise(
                         pool_enabled=cloud_enabled,
@@ -4712,6 +4794,7 @@ async def _execute_messages_bound(
                         rw_router=nimbus.cloud_routewise_router,
                         pool_has_native=cloud_pool_has_native,
                         user_role=user_role,
+                        prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
                     )
                     if pre_err is not None:
                         return pre_err
@@ -4727,6 +4810,7 @@ async def _execute_messages_bound(
                         modalities=modalities,
                         endpoint_scope=final_cloud_scope,
                         ordered_endpoint_ids=ordered_cloud_eps,
+                        preferred_endpoint_scope=preferred_cloud_scope,
                         session_id=(
                             declared_session.session_id if declared_session is not None else None
                         ),
@@ -4801,6 +4885,7 @@ async def _execute_messages_bound(
                     eligible_rw,
                     final_rw_scope,
                     ordered_rw_eps,
+                    preferred_rw_scope,
                     pre_err,
                 ) = _validate_and_narrow_for_routewise(
                     pool_enabled=route_candidates,
@@ -4809,6 +4894,7 @@ async def _execute_messages_bound(
                     rw_router=top_rw,
                     pool_has_native=pool_has_native,
                     user_role=user_role,
+                    prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
                 )
                 if pre_err is not None:
                     return pre_err
@@ -4824,6 +4910,7 @@ async def _execute_messages_bound(
                     modalities=modalities,
                     endpoint_scope=final_rw_scope,
                     ordered_endpoint_ids=ordered_rw_eps,
+                    preferred_endpoint_scope=preferred_rw_scope,
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
                     ),

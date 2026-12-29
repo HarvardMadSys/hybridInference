@@ -1279,9 +1279,9 @@ def test_protocol_capability_gate_three_tiers() -> None:
         assert d3_oai_only.refusal is not None and d3_oai_only.refusal.status == 400
 
     # Historical signed thinking / redacted_thinking is a Tier-2 soft hint:
-    # pure-OpenAI pools keep serving with 200 OK (signature dropped by #2137
-    # translation), while mixed pools prefer eligible native routes and fall
-    # back to OpenAI if native circuits are open.
+    # ProtocolCapabilityGate records it in soft_hints and NEVER strips OpenAI
+    # fallbacks from endpoint_scope (mixed-pool native preference is enforced
+    # as a soft ordering / 2-stage fallback at dispatch time).
     for signed_block in (
         {"type": "thinking", "thinking": "hmm", "signature": "EqoBCk..."},
         {"type": "redacted_thinking", "data": "opaque-blob"},
@@ -1312,7 +1312,7 @@ def test_protocol_capability_gate_three_tiers() -> None:
         )
         assert d_mixed.refusal is None
         assert "thinking_signature" in d_mixed.requirements.soft_hints
-        assert d_mixed.endpoint_scope == frozenset({endpoint_id_for_adapter(native)})
+        assert d_mixed.endpoint_scope is None
 
         d_mixed_native_open = gate.evaluate(
             signed_body,
@@ -2634,3 +2634,235 @@ async def test_routed_messages_unary_error_merges_attempt_sink_and_sanitizes_pre
     last_msgs, _last_tools = captured_prefill[-1]
     user_msgs = [m for m in last_msgs if m.get("role") != "system"]
     assert user_msgs and "cache_control" not in json.dumps(user_msgs)
+
+
+# ---------------------------------------------------------------------------
+# 11. PR #2595 Round-2 regressions: mixed-pool signed thinking quota spillover,
+#     native cloud context_length window in Nimbus surface_plan, and top-level
+#     non-standard response_format admission/window checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection_mode", ["preserve_order", "routewise"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_mixed_pool_signed_thinking_spills_to_openai_when_native_quota_exhausted(
+    monkeypatch, selection_mode: str, stream: bool
+) -> None:
+    """Signed thinking prefers native first, then spills to OpenAI when native quota is spent."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", selection_mode)
+
+    def _history(signed: bool) -> dict[str, Any]:
+        block: dict[str, Any] = {"type": "thinking", "thinking": "prior"}
+        if signed:
+            block["signature"] = "synthetic-signature"
+        return {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [block, {"type": "text", "text": "answer"}]},
+                {"role": "user", "content": "next"},
+            ]
+        }
+
+    native = _NativeAnthropicStub(
+        "quota-native", quota=True, prompt_price="20.0", completion_price="40.0"
+    )
+    oai = _CloudStub("cheap-backup", prompt_price="0.1", completion_price="0.2")
+    table = FixedRouter()
+    # Register OpenAI BEFORE native too? Test native-first (matching mixed.py)
+    # where native has quota=1: req 1 uses native, req 2 spills to cheap-backup!
+    table.register_route(MODEL, [(native, 1.0), (oai, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    q_pool = await _seed_quota_pool(rw, used=99.0, limit=100.0)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 1st signed request: prefers native and consumes its last quota slot.
+            s1, b1, r1 = await _send_messages(client, stream=stream, extra=_history(True))
+            assert s1 == 200 and "quota-native" in b1, r1
+            assert native.calls == 1 and oai.calls == 0
+            assert q_pool.remaining == 0.0
+
+            # 2nd signed request: native quota exhausted -> spills to OpenAI backup (no 503/error).
+            s2, b2, r2 = await _send_messages(client, stream=stream, extra=_history(True))
+            assert s2 == 200 and "cheap-backup" in b2 and "error" not in r2, r2
+            assert native.calls == 1 and oai.calls == 1
+
+            # 3rd unsigned request: also succeeds on OpenAI backup.
+            s3, b3, r3 = await _send_messages(client, stream=stream, extra=_history(False))
+            assert s3 == 200 and "cheap-backup" in b3 and "error" not in r3, r3
+            assert native.calls == 1 and oai.calls == 2
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    # Upstream HTTP failure on native must NEVER retry OpenAI backup in either mode.
+    failing_native = _NativeAnthropicStub(
+        "err-native", prompt_price="20.0", completion_price="40.0", fail_status=500
+    )
+    untouched_oai = _CloudStub("untouched-oai", prompt_price="0.1", completion_price="0.2")
+    table2 = FixedRouter()
+    table2.register_route(MODEL, [(untouched_oai, 1.0), (failing_native, 1.0)])
+    registry2 = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table2,
+    )
+    rw2 = registry2.get_router(MODEL)
+    app2, logger2, _tracker2 = _build_messages_app(
+        table=table2, registry=registry2, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app2.state.services.routing_reconciler.seed_from_services()
+    await rw2.start()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as client:
+            s_err, b_err, _r_err = await _send_messages(client, stream=stream, extra=_history(True))
+            if stream:
+                assert "api_error" in b_err
+            else:
+                assert s_err == 500
+    finally:
+        await logger2.stop()
+        await rw2.stop()
+
+    assert failing_native.calls == 1
+    assert untouched_oai.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_nimbus_surface_plan_honors_native_cloud_context_length_window(
+    monkeypatch,
+) -> None:
+    """When native_tokens <= context_length < translated_openai_tokens, native cloud still serves 200."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    native = _NativeAnthropicStub("native-only")
+    native.config.context_length = 2048
+    native.config.max_output_length = 256
+    local = _ObservedLocal()
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (native, 1.0)])
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+
+    target_extra: dict[str, Any] | None = None
+    for n in range(990, 1020):
+        fmt = {
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean", "description": "example " * n}},
+            },
+        }
+        cand_extra = {"output_config": {"format": fmt}}
+        oai_fmt = anthropic_messages._openai_response_format_from_output_config(cand_extra)
+        msgs = [{"role": "user", "content": "hello"}]
+        ns = anthropic_messages.estimate_prefill_tokens(msgs, response_format=fmt)
+        os_tok = anthropic_messages.estimate_prefill_tokens(msgs, response_format=oai_fmt)
+        if ns <= 2048 < os_tok:
+            target_extra = cand_extra
+            break
+    assert target_extra is not None, "expected schema size between native and OpenAI estimates"
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for expected_calls, stream in ((1, False), (2, True)):
+                status, body, raw = await _send_messages(client, stream=stream, extra=target_extra)
+                assert status == 200, raw
+                assert "native-only" in body
+                assert native.calls == expected_calls
+                assert local.calls == 0
+    finally:
+        await logger.stop()
+        await nimbus.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["format_unsupported", "oversize_schema"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_nimbus_respects_top_level_response_format_for_admission_and_window(
+    monkeypatch, case: str, stream: bool
+) -> None:
+    """Top-level response_format must be counted and gated by Nimbus surface_plan."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    local = _ObservedLocal()
+    local.config.supports_structured_output = True
+    local.config.admission_json_formats = case == "oversize_schema"
+    if case == "oversize_schema":
+        local.config.context_length = 2048
+        local.config.max_input_length = 1024
+    cloud = _CloudStub("cloud-top-rf", supports_structured_output=True)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "ok": {
+                "type": "boolean",
+                "description": "example " * (4000 if case == "oversize_schema" else 1),
+            }
+        },
+    }
+    top_rf = {
+        "type": "json_schema",
+        "json_schema": {"name": "response", "strict": True, "schema": schema},
+    }
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client, stream=stream, extra={"response_format": top_rf}
+            )
+            assert status == 200, raw
+            assert "cloud-top-rf" in body
+    finally:
+        await logger.stop()
+        await nimbus.stop()
+
+    assert local.calls == 0
+    assert cloud.calls == 1
+    assert cloud.captured_chat_calls[0][1].get("response_format") == top_rf
