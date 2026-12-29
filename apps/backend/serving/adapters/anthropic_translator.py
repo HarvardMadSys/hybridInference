@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.adapters.reasoning_effort import ResolvedReasoning
+from serving.protocols.json_codec import dumps_json_bytes
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
-from serving.stream import CodecBatch, ContentSSEBytes, FramingSSEBytes
-from serving.utils import context as req_ctx
+from serving.stream import ContentSSEBytes, FramingSSEBytes
 from serving.utils.token_utils import (
     extract_cache_tokens,
     extract_reasoning_tokens,
@@ -1686,7 +1686,16 @@ class OpenAIToAnthropicStreamTranslator:
                 has_content = cb.get("type") == "tool_use" or any(
                     isinstance(cb.get(k), str) and bool(cb[k]) for k in ("text", "thinking")
                 )
-        raw = f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+        elif event not in (
+            "message_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+            "ping",
+            "error",
+        ):
+            has_content = True
+        raw = b"event: " + event.encode("utf-8") + b"\ndata: " + dumps_json_bytes(payload) + b"\n\n"
         return ContentSSEBytes(raw) if has_content else FramingSSEBytes(raw)
 
 
@@ -1797,130 +1806,14 @@ async def stream_messages_from_chat(
         input_tokens_estimate=input_estimate,
         stop_sequences=body.get("stop_sequences"),
     )
-    accept_batch = bool(req_ctx.get().get(req_ctx.MESSAGES_STREAM_CODEC_CONFIG))
-    msg_codec_cfg = {
-        "model": body.get("model", ""),
-        "input_tokens_estimate": input_estimate,
-        "stop_sequences": body.get("stop_sequences"),
-        "usage_sink": sink,
-    }
-    saw_batch_codec = False
-    raw_codec: Any = None
-    raw_openai_usage: dict[str, Any] | None = None
-    raw_terminal_done = False
-
-    def _sync_raw_codec_sink() -> None:
-        if raw_codec is None:
-            return
-        final_msg = raw_codec.final_message()
-        ant_usage = final_msg.get("usage")
-        if isinstance(ant_usage, dict):
-            sink.update(ant_usage)
-        if raw_openai_usage is not None:
-            sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(raw_openai_usage)
-        final_routing = final_msg.get("_routing")
-        if isinstance(final_routing, dict) and final_routing:
-            cur_r = sink.get(ROUTING_SINK_KEY)
-            merged_r, _ = merge_stream_routing_chunk(
-                cur_r if isinstance(cur_r, dict) else None, final_routing
-            )
-            sink[ROUTING_SINK_KEY] = merged_r
-
     # ``async for`` alone does not close the owned upstream generator when
     # this generator is closed early (client disconnect / consumer aclose).
     # ``aclosing`` makes the inner ``finally`` run on every exit -- normal
     # end, upstream error, cancellation and GeneratorExit -- instead of
     # leaving the provider stream to the event loop's finalizer.
-    # Never span a ``yield`` inside ``with req_ctx.push(...)``: hedged streams
-    # pull Phase 1 in child tasks and Phase 3 in the caller's task, so
-    # resetting a ContextVar token across tasks raises ``ValueError``. Push
-    # strictly around each upstream ``__anext__()`` step instead.
     async with aclosing(upstream) as chunks:
         try:
-            chunks_iter = chunks.__aiter__()
-            while True:
-                with req_ctx.push(**{req_ctx.MESSAGES_STREAM_CODEC_CONFIG: msg_codec_cfg}):
-                    try:
-                        chunk = await chunks_iter.__anext__()
-                    except StopAsyncIteration:
-                        break
-                if isinstance(chunk, CodecBatch):
-                    saw_batch_codec = True
-                    if chunk.step.routing_meta:
-                        cur_r = sink.get(ROUTING_SINK_KEY)
-                        merged_r, opened_new = merge_stream_routing_chunk(
-                            cur_r if isinstance(cur_r, dict) else None,
-                            chunk.step.routing_meta,
-                        )
-                        sink[ROUTING_SINK_KEY] = merged_r
-                        if opened_new:
-                            sink[ATTEMPT_START_SINK_KEY] = time.time()
-                    if accept_batch:
-                        yield chunk  # type: ignore[misc]
-                    elif chunk.wire_bytes:
-                        yield chunk.wire_bytes
-                    continue
-                if isinstance(chunk, (bytes, bytearray)):
-                    if raw_codec is None:
-                        from serving.protocols.stream_codec import (
-                            create_openai_to_anthropic_stream_codec,
-                        )
-
-                        raw_codec = create_openai_to_anthropic_stream_codec(
-                            model=body.get("model", ""),
-                            input_tokens_estimate=input_estimate,
-                            stop_sequences=body.get("stop_sequences"),
-                        )
-                    step = raw_codec.feed_chunk(bytes(chunk))
-                    if step.routing_meta:
-                        cur_r = sink.get(ROUTING_SINK_KEY)
-                        merged_r, opened_new = merge_stream_routing_chunk(
-                            cur_r if isinstance(cur_r, dict) else None,
-                            step.routing_meta,
-                        )
-                        sink[ROUTING_SINK_KEY] = merged_r
-                        if opened_new:
-                            sink[ATTEMPT_START_SINK_KEY] = time.time()
-                    if step.usage_snapshot:
-                        raw_openai_usage = dict(step.usage_snapshot)
-                        sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(raw_openai_usage)
-                    if step.terminal == "done":
-                        raw_terminal_done = True
-                        _sync_raw_codec_sink()
-                    if step.terminal == "error":
-                        from serving.adapters.openai_compat import UpstreamStreamError
-                        from serving.adapters.upstream_limiter import refusal_text
-
-                        err_status, err_msg = (
-                            step.pre_commit_error
-                            or getattr(raw_codec, "last_error", None)
-                            or (502, "Upstream reported an error mid-stream")
-                        )
-                        if step.downstream_bytes:
-                            yield step.downstream_bytes
-                        raise UpstreamStreamError(
-                            err_msg or "Upstream reported an error mid-stream",
-                            int(err_status) if err_status else 502,
-                            refusal_text(getattr(raw_codec, "last_error_raw", None)),
-                        )
-                    if step.downstream_bytes:
-                        yield step.downstream_bytes
-                    if raw_terminal_done:
-                        break
-                    continue
-                if isinstance(chunk, dict) and "_routing" in chunk and not chunk.get("choices"):
-                    raw_r = chunk.get("_routing")
-                    if isinstance(raw_r, dict) and raw_r:
-                        cur_r = sink.get(ROUTING_SINK_KEY)
-                        merged_r, opened_new = merge_stream_routing_chunk(
-                            cur_r if isinstance(cur_r, dict) else None,
-                            raw_r,
-                        )
-                        sink[ROUTING_SINK_KEY] = merged_r
-                        if opened_new:
-                            sink[ATTEMPT_START_SINK_KEY] = time.time()
-                    if saw_batch_codec or raw_codec is not None:
-                        continue
+            async for chunk in chunks:
                 frames = list(translator.feed(chunk))
                 if translator.routing is not None:
                     sink[ROUTING_SINK_KEY] = translator.routing
@@ -1928,57 +1821,12 @@ async def stream_messages_from_chat(
                     sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
                 for frame in frames:
                     yield frame
-            if raw_codec is not None and not raw_terminal_done:
-                eof_step = raw_codec.flush_eof()
-                if eof_step.routing_meta:
-                    cur_r = sink.get(ROUTING_SINK_KEY)
-                    merged_r, opened_new = merge_stream_routing_chunk(
-                        cur_r if isinstance(cur_r, dict) else None,
-                        eof_step.routing_meta,
-                    )
-                    sink[ROUTING_SINK_KEY] = merged_r
-                    if opened_new:
-                        sink[ATTEMPT_START_SINK_KEY] = time.time()
-                if eof_step.usage_snapshot:
-                    raw_openai_usage = dict(eof_step.usage_snapshot)
-                    sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(raw_openai_usage)
-                if eof_step.terminal == "done":
-                    raw_terminal_done = True
-                    _sync_raw_codec_sink()
-                if eof_step.terminal == "error":
-                    from serving.adapters.openai_compat import UpstreamStreamError
-                    from serving.adapters.upstream_limiter import refusal_text
-
-                    err_status, err_msg = (
-                        eof_step.pre_commit_error
-                        or getattr(raw_codec, "last_error", None)
-                        or (502, "Upstream reported an error mid-stream")
-                    )
-                    if eof_step.downstream_bytes:
-                        yield eof_step.downstream_bytes
-                    raise UpstreamStreamError(
-                        err_msg or "Upstream reported an error mid-stream",
-                        int(err_status) if err_status else 502,
-                        refusal_text(getattr(raw_codec, "last_error_raw", None)),
-                    )
-                if eof_step.downstream_bytes:
-                    yield eof_step.downstream_bytes
-                if eof_step.terminal == "incomplete":
-                    from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
-
-                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
         except BaseException as exc:
             # A router's error names the route it failed on.
-            routing = (
-                sink.get(ROUTING_SINK_KEY)
-                if (saw_batch_codec or raw_codec is not None)
-                else translator.routing
-            )
+            routing = translator.routing
             exc_routing = getattr(exc, "_routing", None)
             if isinstance(exc_routing, dict) and exc_routing:
-                routing, _ = merge_stream_routing_chunk(
-                    routing if isinstance(routing, dict) else None, exc_routing
-                )
+                routing, _ = merge_stream_routing_chunk(routing, exc_routing)
             if routing is not None:
                 sink[ROUTING_SINK_KEY] = routing
             # The upstream failed mid-stream. Emit content the translator
@@ -1988,16 +1836,9 @@ async def stream_messages_from_chat(
             # cancellation or a closed generator, which must not yield: the
             # client is gone and the upstream did not fail.
             if isinstance(exc, Exception):
-                if raw_codec is not None:
-                    aborted = raw_codec.abort()
-                    if aborted:
-                        yield aborted
-                elif not saw_batch_codec:
-                    for frame in translator.abort():
-                        yield frame
+                for frame in translator.abort():
+                    yield frame
             raise
-    if saw_batch_codec or raw_codec is not None:
-        return
     # Hand the accumulated usage to the router's DB-logging step. The
     # upstream has finished and finalize() changes no count, so this is
     # done before the terminal events are yielded: a client that leaves

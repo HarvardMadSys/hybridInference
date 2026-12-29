@@ -19,6 +19,7 @@ import uuid
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.json_codec import format_sse_data_bytes
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 
@@ -33,17 +34,6 @@ StreamChunk = dict[str, Any] | str
 
 _RAW_BYTES_TYPES = (bytes, bytearray)
 _CONTAINER_TYPES = (dict, list, tuple)
-
-
-class CodecBatch:
-    """Pre-serialized SSE wire bytes plus summary metadata from one upstream TCP read."""
-
-    __slots__ = ("codec", "step", "wire_bytes")
-
-    def __init__(self, wire_bytes: bytes, step: Any, codec: Any = None) -> None:
-        self.wire_bytes = wire_bytes
-        self.step = step
-        self.codec = codec
 
 
 class AnnotatedSSEBytes(bytes):
@@ -155,13 +145,7 @@ class StreamQueue(asyncio.Queue):
         if measured < len(self._queue):
             for idx in range(measured, len(self._queue)):
                 item = self._queue[idx]
-                if isinstance(item, CodecBatch):
-                    size = len(item.wire_bytes)
-                    self._sizes.append((size, True))
-                    self._bytes += size
-                elif isinstance(item, _RAW_BYTES_TYPES) or (
-                    isinstance(item, str) and item.isascii()
-                ):
+                if isinstance(item, _RAW_BYTES_TYPES) or (isinstance(item, str) and item.isascii()):
                     size = len(item)
                     self._sizes.append((size, True))
                     self._bytes += size
@@ -262,8 +246,6 @@ def stream_chunk_size(item: object) -> int:
             return _stream_chunk_upper_bound(item)
     if isinstance(item, str):
         return len(item) if item.isascii() else len(item.encode("utf-8", "surrogatepass"))
-    if isinstance(item, CodecBatch):
-        return len(item.wire_bytes)
     if isinstance(item, _RAW_BYTES_TYPES):
         return len(item)
     return 0
@@ -271,11 +253,22 @@ def stream_chunk_size(item: object) -> int:
 
 def format_sse_frame(chunk: Any) -> Any:
     """Serialize a structured stream chunk dict to an SSE data line; pass other items through."""
-    if isinstance(chunk, CodecBatch):
-        return chunk.wire_bytes
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n"
     return chunk
+
+
+def format_sse_bytes(chunk: Any) -> bytes:
+    """Serialize a stream chunk directly to UTF-8 SSE wire bytes for HTTP streaming."""
+    if isinstance(chunk, dict):
+        return format_sse_data_bytes(chunk)
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, bytearray):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    return str(chunk).encode("utf-8")
 
 
 class ReusableTimeout:

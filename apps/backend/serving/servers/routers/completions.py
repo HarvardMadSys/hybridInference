@@ -150,6 +150,7 @@ from serving.stream import (
     ReusableTimeout,
     StreamChunk,
     StreamQueue,
+    format_sse_bytes,
     format_sse_frame,
     pump_stream,
 )
@@ -1321,41 +1322,17 @@ class ChatStream:
         """The first item already read, then the rest serialized as SSE; closed when done."""
         return self._frames(serialize=True)
 
+    def frames_bytes(self) -> AsyncIterator[bytes]:
+        """The first item already read, then the rest serialized as UTF-8 SSE bytes."""
+        return self._frames(serialize=True, as_bytes=True)
+
     def chunks(self) -> AsyncIterator[Any]:
         """The first structured item already read, then the rest unserialized; closed when done."""
         return self._frames(serialize=False)
 
-    @staticmethod
-    def _unpack_sse_wire_chunks(raw: bytes | bytearray) -> list[Any]:
-        """Decode pre-serialized SSE wire bytes back into structured chunk items."""
-        out: list[Any] = []
-        text = bytes(raw).decode("utf-8", "replace")
-        for block in text.split("\n\n"):
-            if not block:
-                continue
-            data_lines: list[str] = []
-            saw_comment = False
-            for line in block.split("\n"):
-                if line.startswith(":"):
-                    saw_comment = True
-                elif line.startswith("data:"):
-                    data_lines.append(line[6:] if line.startswith("data: ") else line[5:])
-            if data_lines:
-                payload = "\n".join(data_lines)
-                if payload == "[DONE]":
-                    out.append("data: [DONE]\n\n")
-                else:
-                    try:
-                        parsed = json.loads(payload)
-                    except (json.JSONDecodeError, ValueError):
-                        out.append(f"data: {payload}\n\n")
-                    else:
-                        out.append(parsed)
-            elif saw_comment:
-                out.append(": keepalive\n\n")
-        return out
-
-    async def _frames(self, *, serialize: bool = True) -> AsyncIterator[Any]:
+    async def _frames(
+        self, *, serialize: bool = True, as_bytes: bool = False
+    ) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
@@ -1364,29 +1341,18 @@ class ChatStream:
         if callable(bind_task):
             bind_task()
         shape = self.frame_shape
+        formatter = format_sse_bytes if as_bytes else format_sse_frame
         try:
             if self._head is not None:
-                if not serialize and isinstance(self._head, (bytes, bytearray)):
-                    for unpacked in self._unpack_sse_wire_chunks(self._head):
-                        head = shape(unpacked) if shape is not None else unpacked
-                        if head is not None:
-                            yield head
-                else:
-                    head = shape(self._head) if shape is not None else self._head
-                    if head is not None:
-                        yield format_sse_frame(head) if serialize else head
+                head = shape(self._head) if shape is not None else self._head
+                if head is not None:
+                    yield formatter(head) if serialize else head
             async for data in self._tail:
-                if not serialize and isinstance(data, (bytes, bytearray)):
-                    for unpacked in self._unpack_sse_wire_chunks(data):
-                        item = shape(unpacked) if shape is not None else unpacked
-                        if item is not None:
-                            yield item
-                    continue
                 if shape is not None:
                     data = shape(data)
                     if data is None:
                         continue
-                yield format_sse_frame(data) if serialize else data
+                yield formatter(data) if serialize else data
         finally:
             try:
                 await _close_stream_quietly(self._tail)
@@ -1765,7 +1731,7 @@ async def _render_chat_stream(
     if stream.provider_header:
         response_headers["X-Provider"] = stream.provider_header
     return ClosingStreamingResponse(
-        stream.frames(),
+        stream.frames_bytes(),
         media_type="text/event-stream",
         headers=response_headers,
     )
@@ -2752,11 +2718,6 @@ async def _execute_chat_bound(
             response_model=response_model,
             spend_check=spend_check_of(user_ctx),
             served_model_id=served_model_id,
-            enable_batch_codec=(
-                not force_streaming
-                and text is None
-                and options.chat_endpoint == "v1/chat/completions"
-            ),
         )
 
         logger.debug(f"Creating StreamingResponse for model: {model}")

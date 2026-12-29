@@ -6,7 +6,7 @@ import contextlib
 import re
 from typing import Any
 
-from serving.stream import AnnotatedSSEBytes, CodecBatch, stream_chunk_size
+from serving.stream import AnnotatedSSEBytes, stream_chunk_size
 
 #: Most a router holds of one stream before that stream's first content.
 #:
@@ -122,14 +122,6 @@ def has_non_empty_content(chunk: Any) -> bool:
     ``content_block_start`` counts as content; framing events and ``error``
     events return ``False``.
     """
-    if isinstance(chunk, CodecBatch):
-        step = chunk.step
-        return bool(
-            step.saw_first_token
-            or step.content_delta
-            or step.reasoning_delta
-            or step.tool_call_deltas
-        )
     if isinstance(chunk, AnnotatedSSEBytes):
         return chunk.has_content
     if isinstance(chunk, dict):
