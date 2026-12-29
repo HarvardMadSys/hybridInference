@@ -1371,6 +1371,22 @@ def test_has_non_empty_content_anthropic_sse_edge_cases() -> None:
         )
         is True
     )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"[DONE]"}}\n\n'
+        )
+        is True
+    )
+    assert (
+        has_non_empty_content(
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"data: [DONE]\\n\\n"}}\n\n'
+        )
+        is True
+    )
+    assert has_non_empty_content(b"data: [DONE]\n\n") is False
+    assert has_non_empty_content(b"data:[DONE]\n\n") is False
+    assert has_non_empty_content(b"[DONE]") is False
+    assert has_non_empty_content(b'data: {"choices":[{"delta":{"content":"[DONE]"}}]}\n\n') is True
 
 
 @pytest.mark.asyncio

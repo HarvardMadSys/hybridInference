@@ -144,8 +144,6 @@ def has_non_empty_content(chunk: Any) -> bool:
     if isinstance(chunk, str) and "[DONE]" in chunk:
         return False
     if isinstance(chunk, bytes):
-        if b"[DONE]" in chunk:
-            return False
         stripped = chunk.strip()
         if not stripped:
             return False
@@ -159,5 +157,8 @@ def has_non_empty_content(chunk: Any) -> bool:
         anthropic_result = _anthropic_sse_has_content(chunk)
         if anthropic_result is not None:
             return anthropic_result
-        return True
+        return not all(
+            line.strip() in (b"[DONE]", b"data: [DONE]", b"data:[DONE]") or line.startswith(b":")
+            for line in non_empty_lines
+        )
     return True
