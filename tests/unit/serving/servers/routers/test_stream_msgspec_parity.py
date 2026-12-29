@@ -1055,7 +1055,7 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
             }
         frames.append(
             _sse_chunk(
-                {"content": "中文🚀 " + rng.choice(vocab)},
+                {"content": "中文🚀 __CUT__ " + rng.choice(vocab)},
                 extra=extra_dc,
                 sep=sep,
                 ensure_ascii=ensure_ascii,
@@ -1328,8 +1328,11 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
                                 async for frame in gen:
                                     assert isinstance(frame, bytes)
                                     wire_chunks.append(frame)
+                                    if sc.hang_after_writes and b"__CUT__" in frame:
+                                        break
                                     if (
-                                        sc.disconnect_after is not None
+                                        not sc.hang_after_writes
+                                        and sc.disconnect_after is not None
                                         and len(wire_chunks) >= sc.disconnect_after
                                     ):
                                         break
@@ -1437,8 +1440,11 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
                         async for chunk in gen:
                             assert isinstance(chunk, bytes)
                             wire_chunks.append(chunk)
+                            if sc.hang_after_writes and b"__CUT__" in chunk:
+                                break
                             if (
-                                sc.disconnect_after is not None
+                                not sc.hang_after_writes
+                                and sc.disconnect_after is not None
                                 and len(wire_chunks) >= sc.disconnect_after
                             ):
                                 break
