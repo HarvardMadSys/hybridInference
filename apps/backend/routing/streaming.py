@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from typing import Any
 
 from serving.stream import AnnotatedSSEBytes, CodecBatch, stream_chunk_size
@@ -18,6 +19,25 @@ from serving.stream import AnnotatedSSEBytes, CodecBatch, stream_chunk_size
 #: upstream that streams that much before saying anything is answering, and a
 #: buffer without a bound is one an upstream can grow without limit.
 PRE_CONTENT_BUFFER_MAX_BYTES = 1_000_000
+
+_ANTHROPIC_NON_CONTENT_EVENTS = frozenset(
+    {
+        "message_start",
+        "ping",
+        "content_block_start",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+        "error",
+    }
+)
+
+# Zero-decode JSON-field probes for Anthropic SSE frames so ``has_non_empty_content``
+# never performs a second ``json.loads`` on the hot streaming path.
+_ANTHROPIC_NON_EMPTY_DELTA_RE = re.compile(r'"(?:text|thinking|partial_json)"\s*:\s*"(?!")')
+_ANTHROPIC_NON_EMPTY_START_RE = re.compile(
+    r'"type"\s*:\s*"tool_use"|"(?:text|thinking)"\s*:\s*"(?!")'
+)
 
 
 async def close_stream(stream: Any) -> None:
@@ -36,6 +56,60 @@ def chunk_buffer_size(chunk: Any) -> int:
     return stream_chunk_size(chunk)
 
 
+def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
+    """Return whether an Anthropic SSE ``bytes`` chunk carries generated content, or ``None``.
+
+    Returns ``None`` when *chunk* is not valid UTF-8 or carries no ``event:``
+    SSE header so :func:`has_non_empty_content` stays conservative for unknown
+    raw byte streams.
+    """
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not any(line.startswith("event:") for line in lines):
+        return None
+
+    for block in normalized.split("\n\n"):
+        if not block.strip():
+            continue
+        event_type: str | None = None
+        data_lines: list[str] = []
+        for line in block.split("\n"):
+            if not line or line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_type = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if event_type is None:
+            continue
+        if event_type == "content_block_delta":
+            data_str = "\n".join(data_lines).strip()
+            if not data_str:
+                continue
+            if not (data_str.startswith("{") and data_str.endswith("}")):
+                return True
+            if _ANTHROPIC_NON_EMPTY_DELTA_RE.search(data_str) is not None:
+                return True
+            continue
+        if event_type == "content_block_start":
+            data_str = "\n".join(data_lines).strip()
+            if not data_str:
+                continue
+            if not (data_str.startswith("{") and data_str.endswith("}")):
+                return True
+            if _ANTHROPIC_NON_EMPTY_START_RE.search(data_str) is not None:
+                return True
+            continue
+        if event_type in _ANTHROPIC_NON_CONTENT_EVENTS:
+            continue
+        return True
+    return False
+
+
 def has_non_empty_content(chunk: Any) -> bool:
     """Return True if the stream ``chunk`` carries a non-empty delta.
 
@@ -43,7 +117,10 @@ def has_non_empty_content(chunk: Any) -> bool:
     We consider a chunk as having started output
     when delta.content, delta.reasoning_content, delta.reasoning, or
     delta.thinking is a non-empty string **or** delta.tool_calls is a non-empty
-    list.
+    list. For Anthropic SSE ``bytes`` chunks, only a non-empty
+    ``content_block_delta`` (text/thinking/partial_json) or a ``tool_use``
+    ``content_block_start`` counts as content; framing events and ``error``
+    events return ``False``.
     """
     if isinstance(chunk, CodecBatch):
         step = chunk.step
@@ -76,4 +153,22 @@ def has_non_empty_content(chunk: Any) -> bool:
             return True
     if isinstance(chunk, str) and "[DONE]" in chunk:
         return False
-    return not (isinstance(chunk, bytes) and b"[DONE]" in chunk)
+    if isinstance(chunk, bytes):
+        stripped = chunk.strip()
+        if not stripped:
+            return False
+        non_empty_lines = [
+            line
+            for line in chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+            if line.strip()
+        ]
+        if non_empty_lines and all(line.startswith(b":") for line in non_empty_lines):
+            return False
+        anthropic_result = _anthropic_sse_has_content(chunk)
+        if anthropic_result is not None:
+            return anthropic_result
+        return not all(
+            line.strip() in (b"[DONE]", b"data: [DONE]", b"data:[DONE]") or line.startswith(b":")
+            for line in non_empty_lines
+        )
+    return True

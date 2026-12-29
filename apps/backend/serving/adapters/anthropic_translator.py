@@ -674,6 +674,10 @@ def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
     elif body.get("thinking") == {"type": "disabled"}:
         # An explicit switch-off can be represented on compatible routes.
         params["thinking"] = {"type": "disabled"}
+    if isinstance(body.get("response_format"), dict):
+        # Written by the Anthropic router when translating `output_config.format`
+        # for an OpenAI-compatible route that declares `supports_structured_output`.
+        params["response_format"] = body["response_format"]
     return params
 
 
