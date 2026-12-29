@@ -1259,21 +1259,6 @@ def test_protocol_capability_gate_three_tiers() -> None:
             },
             "server_tools",
         ),
-        (
-            {
-                "model": MODEL,
-                "messages": [
-                    {
-                        "role": "assistant",
-                        "content": [
-                            {"type": "thinking", "thinking": "hmm", "signature": "EqoBCk..."}
-                        ],
-                    },
-                    {"role": "user", "content": "next"},
-                ],
-            },
-            "thinking_signature",
-        ),
     ]:
         d3 = gate.evaluate(
             body_case,
@@ -1292,6 +1277,62 @@ def test_protocol_capability_gate_three_tiers() -> None:
             eligible_adapters=[oai],
         )
         assert d3_oai_only.refusal is not None and d3_oai_only.refusal.status == 400
+
+    # Historical signed thinking / redacted_thinking is a Tier-2 soft hint:
+    # pure-OpenAI pools keep serving with 200 OK (signature dropped by #2137
+    # translation), while mixed pools prefer eligible native routes and fall
+    # back to OpenAI if native circuits are open.
+    for signed_block in (
+        {"type": "thinking", "thinking": "hmm", "signature": "EqoBCk..."},
+        {"type": "redacted_thinking", "data": "opaque-blob"},
+    ):
+        signed_body = {
+            "model": MODEL,
+            "messages": [
+                {"role": "assistant", "content": [signed_block]},
+                {"role": "user", "content": "next"},
+            ],
+        }
+        d_oai_only = gate.evaluate(
+            signed_body,
+            model_id=MODEL,
+            enabled_adapters=[oai],
+            eligible_adapters=[oai],
+        )
+        assert d_oai_only.refusal is None
+        assert not d_oai_only.requirements.requires_native
+        assert "thinking_signature" in d_oai_only.requirements.soft_hints
+        assert d_oai_only.endpoint_scope is None
+
+        d_mixed = gate.evaluate(
+            signed_body,
+            model_id=MODEL,
+            enabled_adapters=[oai, native],
+            eligible_adapters=[oai, native],
+        )
+        assert d_mixed.refusal is None
+        assert "thinking_signature" in d_mixed.requirements.soft_hints
+        assert d_mixed.endpoint_scope == frozenset({endpoint_id_for_adapter(native)})
+
+        d_mixed_native_open = gate.evaluate(
+            signed_body,
+            model_id=MODEL,
+            enabled_adapters=[oai, native],
+            eligible_adapters=[oai],
+        )
+        assert d_mixed_native_open.refusal is None
+        assert d_mixed_native_open.endpoint_scope is None
+
+        d_stripped = gate.evaluate(
+            signed_body,
+            model_id=MODEL,
+            enabled_adapters=[oai, native],
+            eligible_adapters=[oai, native],
+            foreign_thinking_stripped=True,
+        )
+        assert d_stripped.refusal is None
+        assert "thinking_signature" not in d_stripped.requirements.soft_hints
+        assert d_stripped.endpoint_scope is None
 
     # Empty thinking signature (translator-emitted) must NOT block OpenAI routes.
     d_empty_sig = gate.evaluate(
@@ -2237,3 +2278,359 @@ async def test_invariant_b_preserve_order_enforces_quota_spills_and_stops_on_ups
 
     assert admin_only_native.calls == 0
     assert internal_native.calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #2595 review regressions: Nimbus structured-output admission,
+#     historical signed thinking compatibility, circuit-invariant effort domain,
+#     unary failed-attempt sink merge, and sanitized prefill warm-path sizing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["format_unsupported", "oversize_schema"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_nimbus_structured_output_admission_checks_json_formats_and_schema_budget(
+    monkeypatch, case: str, stream: bool
+) -> None:
+    """Nimbus surface_plan must see translated response_format and schema token count."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    local = _ObservedLocal()
+    local.config.supports_structured_output = True
+    local.config.admission_json_formats = case == "oversize_schema"
+    if case == "oversize_schema":
+        local.config.context_length = 2048
+        local.config.max_input_length = 1024
+    cloud = _CloudStub("cloud-so", supports_structured_output=True)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "ok": {
+                "type": "boolean",
+                "description": "example " * (4000 if case == "oversize_schema" else 1),
+            }
+        },
+    }
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client,
+                stream=stream,
+                extra={"output_config": {"format": {"type": "json_schema", "schema": schema}}},
+            )
+            assert status == 200, raw
+            assert "cloud-so" in body
+    finally:
+        await logger.stop()
+        await nimbus.stop()
+
+    assert local.calls == 0
+    assert cloud.calls == 1
+    assert cloud.captured_chat_calls[0][1].get("response_format", {}).get("type") == "json_schema"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["nimbus", "routewise"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_pure_openai_signed_thinking_succeeds_and_mixed_pool_prefers_native(
+    monkeypatch, mode: str, stream: bool
+) -> None:
+    """Historical signed thinking returns 200 on pure-OpenAI pools and prefers native in mixed pools."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    signed_extra = {
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "prior", "signature": "synthetic-signature"},
+                    {"type": "text", "text": "hi"},
+                ],
+            },
+            {"role": "user", "content": "next"},
+        ]
+    }
+
+    # Part 1: Pure-OpenAI pool succeeds (200 OK) without pre-dispatch 400.
+    cloud = _CloudStub("oai-cloud", prompt_price="0.5", completion_price="1.0")
+    members: list[tuple[Any, float]] = [(cloud, 1.0)]
+    routing_params: dict[str, Any] = {"budget_alpha": 0.0}
+    local: _ObservedLocal | None = None
+    if mode == "nimbus":
+        local = _ObservedLocal()
+        members.insert(0, (local, 1.0))
+        routing_params = {
+            "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+            "routewise": routing_params,
+        }
+    table = FixedRouter()
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": routing_params}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await router.start()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, _body, raw = await _send_messages(client, stream=stream, extra=signed_extra)
+            assert status == 200, raw
+    finally:
+        await logger.stop()
+        await router.stop()
+
+    if local is not None:
+        assert local.calls == 1
+        assert cloud.calls == 1
+    else:
+        assert cloud.calls == 1
+
+    # Part 2: Mixed pool prefers native Anthropic route when eligible.
+    oai = _CloudStub("oai-first", prompt_price="0.1", completion_price="0.2")
+    native = _NativeAnthropicStub("ant-second", prompt_price="10.0", completion_price="20.0")
+    table_mixed = FixedRouter()
+    table_mixed.register_route(MODEL, [(oai, 1.0), (native, 1.0)])
+    registry_mixed = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table_mixed,
+    )
+    rw_mixed = registry_mixed.get_router(MODEL)
+    app_m, logger_m, _tracker_m = _build_messages_app(
+        table=table_mixed, registry=registry_mixed, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app_m.state.services.routing_reconciler.seed_from_services()
+    await rw_mixed.start()
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_m), base_url="http://test"
+        ) as client:
+            status_m, body_m, raw_m = await _send_messages(
+                client, stream=stream, extra=signed_extra
+            )
+            assert status_m == 200, raw_m
+            assert "ant-second" in body_m
+    finally:
+        await logger_m.stop()
+        await rw_mixed.stop()
+
+    assert oai.calls == 0
+    assert native.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["legacy_pair", "mapped_plus_legacy"])
+@pytest.mark.parametrize("other_open", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_routewise_reasoning_effort_domain_is_circuit_invariant(
+    monkeypatch, variant: str, other_open: bool, stream: bool
+) -> None:
+    """Tripping a sibling route's circuit must not alter the declared OpenAI effort domain."""
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+
+    class _StrictEffortStub(_CloudStub):
+        def __init__(self, label: str, **kwargs: Any) -> None:
+            super().__init__(label, **kwargs)
+            self.seen_effort: Any = "never attempted"
+
+        async def chat_completion(self, messages: Any, **params: Any) -> dict[str, Any]:
+            self.seen_effort = params.get("reasoning_effort")
+            OpenAICompatAdapter._resolve_effort(self, params)
+            return await super().chat_completion(messages, **params)
+
+        async def stream_chat_completion(self, messages: Any, **params: Any):
+            self.seen_effort = params.get("reasoning_effort")
+            OpenAICompatAdapter._resolve_effort(self, params)
+            async for item in super().stream_chat_completion(messages, **params):
+                yield item
+
+    first = _StrictEffortStub("cheap-high", prompt_price="0.1", completion_price="0.2")
+    other = _CloudStub("legacy-low", prompt_price="10", completion_price="20")
+    if variant == "legacy_pair":
+        first.config.reasoning_efforts = ["high"]
+        other.config.reasoning_efforts = ["low"]
+    else:
+        first.config.reasoning_effort_map = {"low": "low"}
+        other.config.reasoning_efforts = ["high"]
+    for cand in (first, other):
+        cand.forwards_reasoning_effort = OpenAICompatAdapter.forwards_reasoning_effort
+        cand.config.supported_params = ["max_tokens", "stream", "reasoning_effort"]
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(first, 1.0), (other, 1.0)])
+    if other_open:
+        other_ep = endpoint_id_for_adapter(other)
+        table.endpoint_health_registry.ensure(other_ep)
+        for _ in range(10):
+            table.endpoint_health_registry.record_failure(other_ep, reason="test_trip")
+
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, _body, raw = await _send_messages(
+                client, stream=stream, extra={"output_config": {"effort": "xhigh"}}
+            )
+            assert status == 200, raw
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    assert first.calls == 1
+    assert other.calls == 0
+    assert first.seen_effort is None
+
+
+@pytest.mark.asyncio
+async def test_routed_messages_unary_error_merges_attempt_sink_and_sanitizes_prefill(
+    monkeypatch,
+) -> None:
+    """Unary errors merge per-attempt sink metadata and dispatcher prefill uses sanitized body."""
+    from serving.adapters.anthropic_translator import (
+        ATTEMPT_START_SINK_KEY,
+        INPUT_SEED_SINK_KEY,
+        ROUTING_SINK_KEY,
+    )
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+
+    # Part 1: Unary failed-attempt merges attempt_sink before applying exc._routing.
+    failing_native = _NativeAnthropicStub("err-sink-native", prompt_price="1", completion_price="2")
+    failing_ep = endpoint_id_for_adapter(failing_native)
+
+    async def _fail_after_sink(body, *, request_id, usage_sink=None, extra_headers=None):
+        del body, request_id, extra_headers
+        if usage_sink is not None:
+            usage_sink[ATTEMPT_START_SINK_KEY] = 1234.5
+            usage_sink[INPUT_SEED_SINK_KEY] = 42
+            usage_sink[ROUTING_SINK_KEY] = {
+                "endpoint_id": failing_ep,
+                "provider": failing_native.config.provider,
+            }
+        raise RuntimeError("upstream boom")
+
+    monkeypatch.setattr(failing_native, "messages", _fail_after_sink)
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(failing_native, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    await rw.start()
+    try:
+        dispatcher = anthropic_messages._RoutedMessagesDispatcher(
+            router=rw,
+            canonical=MODEL,
+            representative_adapter=failing_native,
+            modalities=frozenset(),
+        )
+        sink: dict[str, Any] = {}
+        with pytest.raises(RuntimeError, match="upstream boom"):
+            await dispatcher.messages(
+                {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+                request_id="req-unary-sink",
+                usage_sink=sink,
+            )
+    finally:
+        await rw.stop()
+
+    assert sink.get(ATTEMPT_START_SINK_KEY) == 1234.5
+    assert sink.get(INPUT_SEED_SINK_KEY) == 42
+    assert sink.get(ROUTING_SINK_KEY, {}).get("endpoint_id") == failing_ep
+
+    # Part 2: Priority-scheduled OpenAI RouteWise route sizes sanitized prefill inputs
+    # (cache_control stripped) so warm-path prefix cache anchors match subsequent turns.
+    prio_oai = _CloudStub("prio-oai", prompt_price="0.5", completion_price="1.0")
+    prio_oai.config.priority_scheduling = True
+    table2 = FixedRouter()
+    table2.register_route(MODEL, [(prio_oai, 1.0)])
+    registry2 = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table2,
+    )
+    rw2 = registry2.get_router(MODEL)
+    captured_prefill: list[Any] = []
+    orig_prefill_inputs = anthropic_messages.prefill_inputs
+
+    def _spy_prefill_inputs(b: dict[str, Any]):
+        msgs, tools = orig_prefill_inputs(b)
+        captured_prefill.append((msgs, tools))
+        return msgs, tools
+
+    monkeypatch.setattr(anthropic_messages, "prefill_inputs", _spy_prefill_inputs)
+
+    app2, logger2, _tracker2 = _build_messages_app(
+        table=table2, registry=registry2, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app2.state.services.routing_reconciler.seed_from_services()
+    await rw2.start()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as client:
+            status, _body, raw = await _send_messages(
+                client,
+                stream=False,
+                extra={
+                    "system": [
+                        {"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}
+                    ],
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "hello",
+                                    "cache_control": {"type": "ephemeral"},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert status == 200, raw
+    finally:
+        await logger2.stop()
+        await rw2.stop()
+
+    assert captured_prefill, "expected prefill_inputs to be called for RouteWise OpenAI route"
+    last_msgs, _last_tools = captured_prefill[-1]
+    user_msgs = [m for m in last_msgs if m.get("role") != "system"]
+    assert user_msgs and "cache_control" not in json.dumps(user_msgs)

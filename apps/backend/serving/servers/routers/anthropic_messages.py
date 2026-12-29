@@ -832,30 +832,39 @@ def _enabled_adapters_for(
     return [adapter for adapter, weight in route.adapters if weight > 0]
 
 
-def _translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
-    """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
-    if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
-        return
-    output_cfg = attempt_body.get("output_config")
+def _openai_response_format_from_output_config(
+    body: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return translated OpenAI ``response_format`` for a valid ``output_config.format``."""
+    output_cfg = body.get("output_config")
     if not isinstance(output_cfg, dict):
-        return
+        return None
     fmt = output_cfg.get("format")
     if (
         isinstance(fmt, dict)
         and fmt.get("type") == "json_schema"
         and isinstance(fmt.get("schema"), dict)
     ):
+        name = fmt.get("name")
         json_schema: dict[str, Any] = {
-            "name": fmt.get("name")
-            if isinstance(fmt.get("name"), str) and fmt["name"]
-            else "response",
+            "name": name if isinstance(name, str) and name else "response",
             "strict": bool(fmt.get("strict", True)),
             "schema": fmt["schema"],
         }
-        attempt_body["response_format"] = {
+        return {
             "type": "json_schema",
             "json_schema": json_schema,
         }
+    return None
+
+
+def _translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
+    """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
+    if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
+        return
+    translated = _openai_response_format_from_output_config(attempt_body)
+    if translated is not None:
+        attempt_body["response_format"] = translated
 
 
 def _prepare_openai_body_for_adapter(
@@ -921,6 +930,7 @@ class _MessagesLeafExecutor:
         "_auto_selection",
         "_extra_headers",
         "_intent",
+        "_last_endpoint_id",
         "_openai_routes",
         "_raw_body",
         "_request_id",
@@ -949,6 +959,11 @@ class _MessagesLeafExecutor:
         self._openai_routes = openai_routes
         self._session_id = session_id
         self._attempt_sinks: dict[str, dict[str, Any]] = {}
+        self._last_endpoint_id: str | None = None
+
+    @property
+    def last_endpoint_id(self) -> str | None:
+        return self._last_endpoint_id
 
     def sink_for(self, endpoint_id: str | None) -> dict[str, Any] | None:
         if endpoint_id is None:
@@ -992,6 +1007,7 @@ class _MessagesLeafExecutor:
         ep_id = endpoint_id_for_adapter(adapter)
         attempt_sink: dict[str, Any] = {}
         self._attempt_sinks[ep_id] = attempt_sink
+        self._last_endpoint_id = ep_id
         if getattr(adapter, "native_format", "openai") != "openai":
             attempt_body = self._fresh_body()
             if self._auto_selection is not None:
@@ -1037,6 +1053,7 @@ class _MessagesLeafExecutor:
         ep_id = endpoint_id_for_adapter(adapter)
         attempt_sink: dict[str, Any] = {}
         self._attempt_sinks[ep_id] = attempt_sink
+        self._last_endpoint_id = ep_id
 
         if getattr(adapter, "native_format", "openai") != "openai":
 
@@ -1296,8 +1313,22 @@ class _RoutedMessagesDispatcher:
                     last_reservation_err = exc
                     continue
                 exc_routing = getattr(exc, "_routing", None)
-                if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
-                    usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
+                attempted_ep: str | None = None
+                if isinstance(exc_routing, dict):
+                    ep = exc_routing.get("endpoint_id")
+                    if isinstance(ep, str) and ep:
+                        attempted_ep = ep
+                if attempted_ep is None:
+                    attempted_ep = leaf_executor.last_endpoint_id
+                merged_routing: dict[str, Any] | None = None
+                if attempted_ep is not None:
+                    merged_routing = _merge_usage_sink(
+                        usage_sink, leaf_executor.sink_for(attempted_ep), merged_routing
+                    )
+                if isinstance(exc_routing, dict) and exc_routing:
+                    merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
+                if merged_routing is not None and usage_sink is not None:
+                    usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
                 raise
         else:
             assert last_reservation_err is not None
@@ -4530,7 +4561,10 @@ async def _execute_messages_bound(
             )
         gated_scope = cap_decision.endpoint_scope
         plan_messages, plan_tools = prefill_inputs(locked_body)
-        openai_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
+        openai_output_fmt = _openai_response_format_from_output_config(locked_body)
+        openai_plan_tokens = estimate_prefill_tokens(
+            plan_messages, tools=plan_tools, response_format=openai_output_fmt
+        )
         output_cfg = locked_body.get("output_config")
         native_output_fmt = output_cfg.get("format") if isinstance(output_cfg, dict) else None
         native_plan_tokens = (
@@ -4542,11 +4576,14 @@ async def _execute_messages_bound(
         )
         modalities = cap_decision.requirements.modalities
         plan_caller_role = req_ctx.get().get(req_ctx.USER_ROLE) or None
+        plan_asks = _admission_asks(locked_body)
+        if openai_output_fmt is not None:
+            plan_asks["response_format"] = openai_output_fmt
         asked = nimbus.surface_plan(
             canonical,
             openai_plan_tokens,
             imposed=gated_scope,
-            asks=_admission_asks(locked_body),
+            asks=plan_asks,
             required_modalities=modalities,
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
@@ -4565,7 +4602,7 @@ async def _execute_messages_bound(
                     canonical,
                     native_plan_tokens,
                     imposed=gated_scope,
-                    asks=_admission_asks(locked_body),
+                    asks=plan_asks,
                     required_modalities=modalities,
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
@@ -4797,9 +4834,7 @@ async def _execute_messages_bound(
                     resolved=resolved,
                     intent=intent,
                     openai_routes=[
-                        cand
-                        for cand in (eligible_rw or admissible_rw)
-                        if cand.native_format == "openai"
+                        cand for cand in admissible_rw if cand.native_format == "openai"
                     ],
                 )
 
@@ -4955,18 +4990,6 @@ async def _execute_messages_bound(
             return _messages_error(
                 503, f"No provider is currently available for model '{model_id}'"
             )
-    else:
-        scoped_eligible = [
-            entry[0]
-            for entry in effective_router_exec.eligible_adapters(
-                canonical, endpoint_scope=dispatcher.endpoint_scope
-            )
-            if adapter_supports_modalities(entry[0], dispatcher.modalities)
-        ]
-        if resolved is None and scoped_eligible:
-            refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
-            if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
-                return _messages_error(400, refusals[0].message)
     if carry is not None:
         # From here this pass logs its own outcome (_SpillCarry).
         carry.dispatched = True
@@ -5029,8 +5052,13 @@ async def _execute_messages_bound(
     # order. Published durably rather than around the dispatch: there is no
     # fallback here to re-publish for, and the streaming path hands the upstream
     # to a background reader task, which copies the context at creation.
-    prefill_messages, prefill_tools = prefill_inputs(body)
-    prefill_tokens = _prompt_tokens(body, adapter)
+    prefill_source = (
+        dispatcher._prepare_estimation_body(dispatch_body, request_id=request_id)
+        if dispatcher is not None and getattr(adapter, "native_format", "openai") == "openai"
+        else body
+    )
+    prefill_messages, prefill_tools = prefill_inputs(prefill_source)
+    prefill_tokens = _prompt_tokens(prefill_source, adapter)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
     # reach the upstream only on a route that runs priority scheduling; anywhere

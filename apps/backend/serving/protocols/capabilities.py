@@ -9,12 +9,15 @@ that require a native Anthropic upstream:
   ``tools``. NEVER excludes OpenAI/SGLang routes; native routes receive them
   verbatim while OpenAI translation strips them on that attempt's copy.
 - **Tier 2 — Translatable / Capability-Scoped**: input ``modalities``,
-  ``reasoning_scope``, and ``output_config.format`` JSON schema (requiring a
-  native route or an OpenAI route advertising ``supports_structured_output``).
+  ``reasoning_scope``, ``output_config.format`` JSON schema (requiring a
+  native route or an OpenAI route advertising ``supports_structured_output``),
+  and unstripped verifiable ``thinking.signature`` / ``redacted_thinking``
+  (recorded in ``soft_hints``: pure-OpenAI pools continue serving via
+  translation that keeps thinking text and drops signatures, while mixed pools
+  prefer eligible native Anthropic routes when available).
 - **Tier 3 — Native-Only Hard Gate**: unreadable ``document`` blocks
   (PDF/URL/Files API via :func:`has_unreadable_document`), ``citations``,
-  Anthropic built-in server tools (``tool.type`` not in ``(None, "custom")``),
-  and unstripped verifiable ``thinking.signature`` (or ``redacted_thinking``).
+  and Anthropic built-in server tools (``tool.type`` not in ``(None, "custom")``).
   Restricts ``endpoint_scope`` to ``native_format != "openai"`` routes;
   returns 400 when zero enabled routes can serve it, or 503 when enabled native
   routes exist but none are currently available.
@@ -261,7 +264,7 @@ class ProtocolCapabilityGate:
         if has_anthropic_server_tools(body):
             native_reasons.append("server_tools")
         if not foreign_thinking_stripped and has_verifiable_thinking_signature(body):
-            native_reasons.append("thinking_signature")
+            soft_hints.add("thinking_signature")
 
         return CapabilityRequirements(
             soft_hints=frozenset(soft_hints),
@@ -466,6 +469,23 @@ class ProtocolCapabilityGate:
             enabled_pool = enabled_oai
             eligible_pool = eligible_oai
             narrowed = True
+
+        # Soft native preference for historical signed thinking / redacted_thinking:
+        # pure-OpenAI pools keep serving via translation (#2137 keeps thinking
+        # text and drops signatures), while mixed pools prefer eligible native
+        # Anthropic routes when available.
+        if "thinking_signature" in reqs.soft_hints and any(
+            getattr(a, "native_format", "openai") == "openai" for a in enabled_pool
+        ):
+            eligible_native = [
+                a for a in eligible_pool if getattr(a, "native_format", "openai") != "openai"
+            ]
+            if eligible_native:
+                enabled_pool = [
+                    a for a in enabled_pool if getattr(a, "native_format", "openai") != "openai"
+                ]
+                eligible_pool = eligible_native
+                narrowed = True
 
         # Up-front unbilled-work check whenever any native Anthropic route is in play.
         if any(getattr(a, "native_format", None) == "anthropic" for a in enabled_pool) and (
