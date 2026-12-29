@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from contextlib import aclosing, nullcontext
@@ -32,6 +31,7 @@ from serving.protocols.stream_codec import (
     StreamBatchStep,
     create_chat_stream_codec,
     create_openai_to_anthropic_stream_codec,
+    is_stream_batch_codec_enabled,
 )
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -364,6 +364,41 @@ def embeddings_response_limit(input_data: str | list[str]) -> int:
         MAX_RESPONSE_BODY_BYTES,
         _EMBEDDING_RESPONSE_BASE_BYTES + count * EMBEDDING_RESPONSE_BYTES_PER_INPUT,
     )
+
+
+async def _prime_raw_sse_bytes(stream_iter: AsyncIterator[bytes]) -> bytes:
+    r"""Pull raw upstream SSE chunks until at least one complete ``data:`` frame arrives.
+
+    Leading SSE comments (``: ping\n\n``) emitted during prefill do not commit
+    the stream or start the post-first-frame idle timer. Matches ``stream_post``:
+    EOF before any ``data:`` frame raises ``StopAsyncIteration``, and an
+    oversized comment or frame raises ``UpstreamPayloadTooLarge``.
+    """
+    from serving.protocols.msgspec_stream_codec import _FastBytesSSEParser
+
+    probe = _FastBytesSSEParser()
+    parts: list[bytes] = []
+    while True:
+        try:
+            chunk = await stream_iter.__anext__()
+        except StopAsyncIteration:
+            if not parts:
+                raise
+            try:
+                if probe.flush():
+                    return parts[0] if len(parts) == 1 else b"".join(parts)
+            except SSEFrameTooLarge as exc:
+                raise UpstreamPayloadTooLarge(str(exc)) from exc
+            raise
+        if not chunk:
+            continue
+        parts.append(chunk)
+        try:
+            payloads = probe.feed(chunk)
+        except SSEFrameTooLarge as exc:
+            raise UpstreamPayloadTooLarge(str(exc)) from exc
+        if payloads:
+            return parts[0] if len(parts) == 1 else b"".join(parts)
 
 
 async def _iter_with_idle_timeout(
@@ -1624,7 +1659,11 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
                 try:
                     stream_iter = open_stream(headers, self.config.api_key)
-                    first = await stream_iter.__anext__()
+                    first = (
+                        await _prime_raw_sse_bytes(stream_iter)
+                        if raw_bytes
+                        else await stream_iter.__anext__()
+                    )
                 except StopAsyncIteration:
                     slot.release(status_code=0)
                     return
@@ -1750,7 +1789,11 @@ class OpenAICompatAdapter(BaseAdapter):
                     try:
                         sent_any_upstream = True
                         stream_iter = open_stream(headers, api_key)
-                        first = await stream_iter.__anext__()
+                        first = (
+                            await _prime_raw_sse_bytes(stream_iter)
+                            if raw_bytes
+                            else await stream_iter.__anext__()
+                        )
                     except StopAsyncIteration:
                         slot.release(status_code=0)
                         slot_released = True
@@ -2284,7 +2327,8 @@ class OpenAICompatAdapter(BaseAdapter):
         if (
             not text_completion
             and type(processor) is DefaultProcessor
-            and type(self.http) is AsyncHTTPClient
+            and getattr(self, "_batch_codec_enabled", True)
+            and isinstance(self.http, AsyncHTTPClient)
             and (
                 "stream_post_raw" in self.http.__dict__
                 or (
@@ -2295,8 +2339,7 @@ class OpenAICompatAdapter(BaseAdapter):
             and "_open_stream_with_pool" not in self.__dict__
             and getattr(type(self), "_open_stream_with_pool", None)
             is OpenAICompatAdapter._open_stream_with_pool
-            and os.environ.get("HI_STREAM_BATCH_CODEC", "1").strip().lower()
-            not in ("0", "false", "no", "off")
+            and is_stream_batch_codec_enabled()
         ):
             ctx_map = req_ctx.get()
             chat_cfg = ctx_map.get(req_ctx.CHAT_STREAM_CODEC_CONFIG)
@@ -2828,18 +2871,6 @@ class OpenAICompatAdapter(BaseAdapter):
         idle_timeout = get_stream_idle_timeout_seconds()
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
-        async def _drain_raw() -> AsyncIterator[bytes]:
-            if primed is not None:
-                yield primed
-            if stream_iter is not None:
-                async for c in _iter_with_idle_timeout(
-                    stream_iter,
-                    idle_timeout,
-                    endpoint_id=stream_endpoint_id,
-                    frames_already_seen=1,
-                ):
-                    yield c
-
         def _populate_messages_usage_sink() -> None:
             if not is_messages or usage_sink is None:
                 return
@@ -2874,54 +2905,117 @@ class OpenAICompatAdapter(BaseAdapter):
             )
             usage_sink[ROUTING_SINK_KEY] = merged_r
 
+        def _apply_step_usage_and_grant(step_obj: Any) -> None:
+            nonlocal upstream_usage, prompt_tokens_override, counted, abandoned
+            if step_obj.usage_snapshot:
+                upstream_usage = dict(step_obj.usage_snapshot)
+                pt = lease_token_count(upstream_usage.get("prompt_tokens"))
+                if pt is not None:
+                    prompt_tokens_override = pt
+                if is_messages and usage_sink is not None:
+                    from serving.adapters.anthropic_translator import (
+                        OPENAI_USAGE_SINK_KEY,
+                        openai_usage_record,
+                    )
+
+                    usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(
+                        self._usage_normalizer(upstream_usage).to_dict()
+                    )
+            if grant is not None:
+                comp = getattr(step_obj, "usage_completion_tokens", None)
+                trailing = getattr(step_obj, "trailing_output_frames", None)
+                if trailing is None:
+                    total = (
+                        lease_token_count(step_obj.usage_snapshot.get("completion_tokens"))
+                        if step_obj.usage_snapshot
+                        else None
+                    )
+                    frame_out = getattr(step_obj, "output_frame_count", None)
+                    if frame_out is None:
+                        frame_out = 1 if step_obj.downstream_bytes else 0
+                    comp = total
+                    trailing = 0 if total is not None else frame_out
+                if trailing > 0 and upstream_usage:
+                    upstream_usage.pop("completion_tokens", None)
+                    upstream_usage.pop("total_tokens", None)
+                delta_usage = max(0, comp - counted) if comp is not None else 0
+                produced = delta_usage + trailing
+                if produced or comp is not None:
+                    try:
+                        counted = grant.observe(produced)
+                    except OSError as exc:
+                        abandoned = True
+                        raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
+
         stream_error = False
         stream_error_status: int | None = None
         stream_refusal = ""
         abandoned = False
+        idle_timer = ReusableTimeout() if idle_timeout is not None else None
+        loop = asyncio.get_running_loop()
+        data_frames_seen = 0
+        idle_wait_s = 0.0
+        next_raw = stream_iter.__anext__ if stream_iter is not None else None
+        pending_first = primed
         try:
-            async for raw_chunk in _drain_raw():
+            while True:
+                if pending_first is not None:
+                    raw_chunk = pending_first
+                    pending_first = None
+                elif next_raw is None:
+                    break
+                elif idle_timeout is not None and idle_timer is not None:
+                    remaining = idle_timeout - idle_wait_s
+                    if remaining <= 0.0:
+                        raise UpstreamStreamIdleError(
+                            idle_timeout,
+                            endpoint_id=stream_endpoint_id,
+                            frames=data_frames_seen,
+                        )
+                    t_wait = loop.time()
+                    try:
+                        with idle_timer.arm(remaining):
+                            raw_chunk = await next_raw()
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise UpstreamStreamIdleError(
+                            idle_timeout,
+                            endpoint_id=stream_endpoint_id,
+                            frames=data_frames_seen,
+                        ) from exc
+                    idle_wait_s += loop.time() - t_wait
+                else:
+                    try:
+                        raw_chunk = await next_raw()
+                    except StopAsyncIteration:
+                        break
+
                 try:
                     step = codec.feed_chunk(raw_chunk)
                 except SSEFrameTooLarge as exc:
                     raise UpstreamPayloadTooLarge(str(exc)) from exc
 
+                step_data_frames = getattr(step, "data_frame_count", 0)
+                if step_data_frames > 0:
+                    data_frames_seen += step_data_frames
+                    idle_wait_s = 0.0
+                elif (
+                    idle_timeout is not None
+                    and data_frames_seen > 0
+                    and idle_wait_s >= idle_timeout
+                ):
+                    raise UpstreamStreamIdleError(
+                        idle_timeout,
+                        endpoint_id=stream_endpoint_id,
+                        frames=data_frames_seen,
+                    )
+
                 if step.saw_first_token:
                     report_first_token(active_slot)
                 if step.saw_hidden_reasoning:
                     report_hidden_reasoning(output_cap)
-                if step.usage_snapshot:
-                    upstream_usage = dict(step.usage_snapshot)
-                    pt = lease_token_count(upstream_usage.get("prompt_tokens"))
-                    if pt is not None:
-                        prompt_tokens_override = pt
-                    if is_messages and usage_sink is not None:
-                        from serving.adapters.anthropic_translator import (
-                            OPENAI_USAGE_SINK_KEY,
-                            openai_usage_record,
-                        )
-
-                        usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(
-                            self._usage_normalizer(upstream_usage).to_dict()
-                        )
-                if grant is not None:
-                    total = (
-                        lease_token_count(step.usage_snapshot.get("completion_tokens"))
-                        if step.usage_snapshot
-                        else None
-                    )
-                    frame_out = getattr(step, "output_frame_count", None)
-                    if frame_out is None:
-                        frame_out = 1 if step.downstream_bytes else 0
-                    if frame_out and total is None and upstream_usage:
-                        upstream_usage.pop("completion_tokens", None)
-                        upstream_usage.pop("total_tokens", None)
-                    produced = max(0, total - counted) if total is not None else frame_out
-                    if produced or total is not None:
-                        try:
-                            counted = grant.observe(produced)
-                        except OSError as exc:
-                            abandoned = True
-                            raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
+                _apply_step_usage_and_grant(step)
 
                 if step.terminal == "error":
                     err_status, err_msg = (
@@ -2979,30 +3073,7 @@ class OpenAICompatAdapter(BaseAdapter):
                     report_first_token(active_slot)
                 if eof_step.saw_hidden_reasoning:
                     report_hidden_reasoning(output_cap)
-                if eof_step.usage_snapshot:
-                    upstream_usage = dict(eof_step.usage_snapshot)
-                    pt = lease_token_count(upstream_usage.get("prompt_tokens"))
-                    if pt is not None:
-                        prompt_tokens_override = pt
-                if grant is not None:
-                    total = (
-                        lease_token_count(eof_step.usage_snapshot.get("completion_tokens"))
-                        if eof_step.usage_snapshot
-                        else None
-                    )
-                    frame_out = getattr(eof_step, "output_frame_count", None)
-                    if frame_out is None:
-                        frame_out = 1 if eof_step.downstream_bytes else 0
-                    if frame_out and total is None and upstream_usage:
-                        upstream_usage.pop("completion_tokens", None)
-                        upstream_usage.pop("total_tokens", None)
-                    produced = max(0, total - counted) if total is not None else frame_out
-                    if produced or total is not None:
-                        try:
-                            counted = grant.observe(produced)
-                        except OSError as exc:
-                            abandoned = True
-                            raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
+                _apply_step_usage_and_grant(eof_step)
                 if eof_step.terminal == "error":
                     err_status, err_msg = (
                         eof_step.pre_commit_error
@@ -3094,6 +3165,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     )
             raise
         finally:
+            if idle_timer is not None:
+                idle_timer.close()
             if abandoned:
                 slot_status: int | None = None
                 release_status: int | None = None

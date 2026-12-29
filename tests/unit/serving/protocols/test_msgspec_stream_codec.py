@@ -412,7 +412,7 @@ def test_msgspec_adversarial_surrogates_invalid_utf8_and_limits() -> None:
         MsgspecChatStreamCodec(model="m", max_frame_chars=32).feed_chunk(b"data: " + b"x" * 64)
 
     # Factory honors HI_STREAM_CODEC_BACKEND=msgspec
-    assert get_stream_codec_backend() in ("rust", "msgspec", "python")
+    assert get_stream_codec_backend() in ("msgspec", "python")
 
 
 def test_msgspec_factory_env_selection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -618,8 +618,11 @@ def _make_stream_session_for_edge_cases(*, enable_batch_codec: bool = True):
 
 
 @pytest.mark.asyncio
-async def test_stream_session_truncated_raw_bytes_fails_unbilled() -> None:
+async def test_stream_session_truncated_raw_bytes_fails_unbilled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Truncated raw-bytes Chat stream raises incomplete error, logs non-200, and never bills."""
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
     session, logged_rows, router_obs, charged = _make_stream_session_for_edge_cases()
 
     async def _upstream():
@@ -640,10 +643,11 @@ async def test_stream_session_truncated_raw_bytes_fails_unbilled() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_session_post_commit_raw_bytes_error_fails_unbilled_single_error_frame() -> (
-    None
-):
+async def test_stream_session_post_commit_raw_bytes_error_fails_unbilled_single_error_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Post-commit error frame in raw-bytes Chat stream emits once, logs failure, and never bills."""
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
     session, logged_rows, router_obs, charged = _make_stream_session_for_edge_cases()
 
     async def _upstream():
@@ -652,16 +656,13 @@ async def test_stream_session_post_commit_raw_bytes_error_fails_unbilled_single_
         yield b'data: {"error":{"code":500,"message":"upstream boom"}}\n\n'
 
     emitted = [item async for item in session.stream(_upstream())]
-    joined_bytes = b"".join(
-        item
-        if isinstance(item, bytes)
-        else (item.encode("utf-8") if isinstance(item, str) else json.dumps(item).encode("utf-8"))
-        for item in emitted
-    )
-    assert joined_bytes.count(b"upstream boom") == 1
-    assert not any(
-        isinstance(item, dict) and isinstance(item.get("error"), dict) for item in emitted
-    )
+    error_frames = [
+        item for item in emitted if isinstance(item, dict) and isinstance(item.get("error"), dict)
+    ]
+    assert len(error_frames) == 1
+    assert error_frames[0]["error"]["code"] == 500
+    # 500 errors pass through scrub_error_for_user instead of leaking raw upstream details.
+    assert "upstream boom" not in str(error_frames[0]["error"].get("message", ""))
     assert not charged
     assert logged_rows, "failure must be logged"
     last_log = logged_rows[-1]
@@ -1059,8 +1060,11 @@ async def test_codec_error_abort_status_string_and_refusal_parity(
 
 
 @pytest.mark.asyncio
-async def test_combined_content_usage_strips_raw_and_direct_raw_sanitizes_billing() -> None:
+async def test_combined_content_usage_strips_raw_and_direct_raw_sanitizes_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """suppress_empty_terminal strips raw usage; direct raw bytes sanitize+bill usage."""
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
     combined = (
         b'data: {"id":"1","object":"chat.completion.chunk","model":"m",'
         b'"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}],'
@@ -1191,8 +1195,11 @@ async def test_stream_prepared_batched_non_client_exception_does_not_mute_key(
 
 
 @pytest.mark.asyncio
-async def test_stream_session_direct_raw_bytes_records_hidden_reasoning() -> None:
+async def test_stream_session_direct_raw_bytes_records_hidden_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Direct raw-bytes StreamSession propagates reasoning_asked and hidden_reasoning floor."""
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
     session, _, _, _ = _make_stream_session_for_edge_cases()
     session._params = {"stream": True, "reasoning_effort": "high", "max_tokens": 500}
 
@@ -1542,7 +1549,9 @@ async def test_adversarial_empty_deltas_keepalive_and_socket_timeout(
 
 
 @pytest.mark.asyncio
-async def test_adversarial_fallback_ttft_restarts_independently_of_from_entry() -> None:
+async def test_adversarial_fallback_ttft_restarts_independently_of_from_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Fallback routing restarts ttft_ms while preserving from_entry_ms."""
     import asyncio
     import time
@@ -1550,6 +1559,7 @@ async def test_adversarial_fallback_ttft_restarts_independently_of_from_entry() 
 
     from tests.fixtures.completions import _make_session
 
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
     log = MagicMock()
     sess = _make_session(completions_logger=log, start_time=time.time() - 0.25)
     sess._enable_batch_codec = True
@@ -1778,3 +1788,578 @@ async def test_chat_batch_codec_runs_with_nimbus_grant(monkeypatch: pytest.Monke
 
     assert raw_closed is True
     assert grant3.completed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_flag", ["1", "0"])
+async def test_review_pr2598_responses_idle_malformed_and_single_finish(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_flag: str,
+) -> None:
+    """Dual-mode regression covering Responses, single finish_reason, prefill, comments, malformed."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from aiohttp import web
+    from fastapi import HTTPException
+
+    from serving.adapters.base import ModelConfig
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+    from serving.http import AsyncHTTPClient
+    from serving.servers.routers.completions import ChatStream
+    from serving.servers.routers.responses import _response_events
+    from tests.fixtures.completions import _make_session
+
+    monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.06")
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", batch_flag)
+
+    def _chunk(delta: dict[str, Any], fr: str | None = None, extra: dict[str, Any] | None = None):
+        payload: dict[str, Any] = {
+            "id": "up",
+            "model": "internal",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": fr}],
+            **(extra or {}),
+        }
+        return b"data: " + json.dumps(payload).encode() + b"\n\n"
+
+    async def _run_case(kind: str) -> dict[str, Any]:
+        async def _handler(req: web.Request) -> web.StreamResponse:
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(req)
+            if kind == "prefill":
+                await resp.write(b": hello\n\n")
+                await asyncio.sleep(0.12)
+            if kind == "malformed":
+                await resp.write(
+                    b'data: invalid\n\ndata: {"error":{"code":429,"message":"slow"}}\n\n'
+                )
+                return resp
+            await resp.write(_chunk({"content": "hello"}))
+            if kind == "comments":
+                for _ in range(10):
+                    await asyncio.sleep(0.012)
+                    await resp.write(b": heartbeat\n\n")
+            if kind == "tool":
+                await resp.write(
+                    _chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "find", "arguments": "{}"},
+                                }
+                            ]
+                        },
+                        "tool_calls",
+                        {"usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+                    )
+                )
+            else:
+                await resp.write(
+                    _chunk(
+                        {"content": "world"},
+                        "stop",
+                        {"usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+                    )
+                )
+            await resp.write(b"data: [DONE]\n\n")
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", _handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+
+        cfg = ModelConfig(
+            id="demo",
+            name="demo",
+            provider="openai",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            provider_model_id="internal",
+            api_key="test-key",
+            processor="default",
+        )
+        adapter = OpenAICompatAdapter(cfg)
+        adapter.http = AsyncHTTPClient()
+        log_spy = MagicMock()
+        sess = _make_session(completions_logger=log_spy)
+        sess._enable_batch_codec = True
+        source = adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
+        stream = ChatStream(
+            session=sess,
+            adapter_chunks=source,
+            buffered=False,
+            request_id="demo",
+            model="demo",
+            request_headers={},
+            provider_header=None,
+        )
+        try:
+            try:
+                await stream.prime()
+            except HTTPException as exc:
+                return {"early_status": exc.status_code}
+            if kind in ("text", "tool"):
+                events = _response_events(
+                    stream.chunks(),
+                    response_store=None,
+                    body={},
+                    model="demo",
+                    response_id="demo",
+                    created_at=123,
+                    previous_response_id=None,
+                    store=False,
+                    convo_messages=[],
+                    user_id="u",
+                )
+                wire = b"".join([x async for x in events])
+                return {"wire": wire, "chat_log": sess._final_text}
+            frames = [x async for x in stream.frames()]
+            wire = b"".join(x if isinstance(x, bytes) else x.encode() for x in frames)
+            return {
+                "wire": wire,
+                "status_code": log_spy.schedule_log.call_args.args[1]["status_code"],
+            }
+        finally:
+            await stream.aclose()
+            await adapter.http.close()
+            await runner.cleanup()
+
+    r_text = await _run_case("text")
+    assert b"hello" in r_text["wire"] and b"world" in r_text["wire"]
+    assert b"response.completed" in r_text["wire"]
+    assert r_text["chat_log"] == "helloworld"
+
+    r_tool = await _run_case("tool")
+    assert b"hello" in r_tool["wire"] and b"call_1" in r_tool["wire"]
+    assert b"response.completed" in r_tool["wire"]
+
+    r_normal = await _run_case("normal")
+    assert r_normal["status_code"] == 200
+    assert b"[DONE]" in r_normal["wire"]
+    assert r_normal["wire"].count(b'"stop"') == 1
+
+    r_prefill = await _run_case("prefill")
+    assert r_prefill["status_code"] == 200
+    assert b"[DONE]" in r_prefill["wire"]
+    assert r_prefill["wire"].count(b'"stop"') == 1
+
+    r_comments = await _run_case("comments")
+    assert r_comments["status_code"] == 500
+    assert b"error" in r_comments["wire"]
+    assert b"[DONE]" not in r_comments["wire"]
+
+    r_malformed = await _run_case("malformed")
+    assert r_malformed["early_status"] == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_mode", ["1-byte", "split", "together"])
+@pytest.mark.parametrize("backend", ["msgspec", "python"])
+async def test_nimbus_usage_and_lease_invariant_across_packet_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_mode: str,
+    backend: str,
+) -> None:
+    """Cumulative usage followed by no-usage content yields identical lease & usage across splits."""
+    from contextlib import asynccontextmanager
+
+    from serving.adapters import openai_compat as compat_mod
+    from serving.adapters.base import ModelConfig
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+    from serving.utils import context as req_ctx
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", backend)
+
+    class _Grant:
+        prompt_tokens = 12
+        counted = 0
+        final: int | None = None
+
+        def sent(self) -> None:
+            pass
+
+        def observe(self, n: int) -> int:
+            self.counted += n
+            return self.counted
+
+        def complete(self, n: int, _cached: int | None = None) -> None:
+            self.final = n
+
+    grant = _Grant()
+
+    @asynccontextmanager
+    async def _lease(*_args: Any, **_kwargs: Any):
+        yield grant
+
+    monkeypatch.setattr(compat_mod, "engine_lease", _lease)
+
+    def _frame(delta: dict[str, Any], fr: str | None = None, extra: dict[str, Any] | None = None):
+        obj: dict[str, Any] = {
+            "id": "up",
+            "model": "internal",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": fr}],
+            **(extra or {}),
+        }
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+    raw_frames = [
+        _frame(
+            {"content": "first"},
+            extra={"usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}},
+        ),
+        _frame({"content": "more"}),
+        _frame({}, "stop"),
+        b"data: [DONE]\n\n",
+    ]
+    joined = b"".join(raw_frames)
+    if chunk_mode == "1-byte":
+        wire_chunks = [joined[i : i + 1] for i in range(len(joined))]
+    elif chunk_mode == "split":
+        wire_chunks = raw_frames
+    else:
+        wire_chunks = [joined]
+
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="demo",
+            name="demo",
+            provider="local",
+            base_url="http://127.0.0.1:30000/v1",
+            provider_model_id="internal",
+            api_key="test-key",
+            processor="default",
+            admission="nimbus",
+            deployment_type="self_hosted",
+            admission_lease_socket="/tmp/fake.sock",
+        )
+    )
+
+    async def _raw_post(*_a: Any, **_kw: Any):
+        for b in wire_chunks:
+            yield b
+
+    monkeypatch.setattr(adapter.http, "stream_post_raw", _raw_post)
+
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "demo",
+                "serializer_mode": "reasoning_passthrough",
+                "response_model": "demo",
+            }
+        }
+    ):
+        frames_out = [
+            x async for x in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
+        ]
+
+    assert grant.final == 4
+    assert frames_out[-2]["usage"] == {
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "total_tokens": 16,
+    }
+
+
+@pytest.mark.parametrize("backend", ["msgspec", "python"])
+def test_messages_tool_calls_stop_reason_and_fallback_output_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    """Tool-call streams normalize stop->tool_use (preserving length->max_tokens) and estimate output."""
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", backend)
+
+    def _sse(obj: dict[str, Any]) -> bytes:
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+    # Case 1: tool_calls + finish_reason="stop" + no usage -> tool_use + 8 output_tokens.
+    codec = create_openai_to_anthropic_stream_codec(model="demo", input_tokens_estimate=9)
+    raw = (
+        _sse(
+            {
+                "id": "up",
+                "object": "chat.completion.chunk",
+                "model": "demo",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "find",
+                                        "arguments": '{"file":"someFile.txt"}',
+                                    },
+                                }
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+        + _sse(
+            {
+                "id": "up",
+                "object": "chat.completion.chunk",
+                "model": "demo",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+        )
+        + b"data: [DONE]\n\n"
+    )
+    step = codec.feed_chunk(raw)
+    assert step.terminal == "done"
+    final = codec.final_message()
+    assert final["stop_reason"] == "tool_use"
+    assert final["usage"]["output_tokens"] == 8
+    assert b'"stop_reason":"tool_use"' in step.downstream_bytes or (
+        b'"stop_reason": "tool_use"' in step.downstream_bytes
+    )
+
+    # Case 2: tool_calls + finish_reason="length" -> must preserve max_tokens (not tool_use).
+    codec_len = create_openai_to_anthropic_stream_codec(model="demo", input_tokens_estimate=9)
+    raw_len = raw.replace(b'"stop"', b'"length"')
+    step_len = codec_len.feed_chunk(raw_len)
+    assert step_len.terminal == "done"
+    assert codec_len.final_message()["stop_reason"] == "max_tokens"
+
+
+@pytest.mark.asyncio
+async def test_stream_post_raw_mode_sse_default_and_retry_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """stream_post_raw defaults to mode='sse' (no JSON sniffing) and logs structured http_retry."""
+    import logging
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+
+    from serving.http import AsyncHTTPClient
+
+    class _FakeContent:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def iter_any(self):
+            for c in self._chunks:
+                yield c
+
+        async def iter_chunked(self, _n: int):
+            for c in self._chunks:
+                yield c
+
+    class _FakeResp:
+        def __init__(self, body: list[bytes], content_type: str) -> None:
+            self.status = 200
+            self.headers = {"Content-Type": content_type}
+            self.content = _FakeContent(body)
+
+    attempts = 0
+
+    class _CM:
+        def __init__(self, body: list[bytes], ct: str, fail_first: bool) -> None:
+            self._body = body
+            self._ct = ct
+            self._fail_first = fail_first
+
+        async def __aenter__(self):
+            nonlocal attempts
+            attempts += 1
+            if self._fail_first and attempts == 1:
+                raise aiohttp.ServerDisconnectedError("stale keep-alive")
+            return _FakeResp(self._body, self._ct)
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    class _FakeSession:
+        def __init__(self, body: list[bytes], ct: str, fail_first: bool) -> None:
+            self._body = body
+            self._ct = ct
+            self._fail_first = fail_first
+
+        def post(self, *_a: Any, **_kw: Any):
+            return _CM(self._body, self._ct, self._fail_first)
+
+    client = AsyncHTTPClient()
+    fake_session = _FakeSession([b'{"raw":1}\n'], "application/json", fail_first=True)
+    monkeypatch.setattr(client, "_ensure_session", AsyncMock(return_value=fake_session))
+
+    with caplog.at_level(logging.INFO):
+        out_sse = [c async for c in client.stream_post_raw("https://example.invalid/v1")]
+    # Default mode="sse" does NOT wrap application/json into "data: ...\n\n".
+    assert out_sse == [b'{"raw":1}\n']
+    retry_records = [r for r in caplog.records if getattr(r, "event", None) == "http_retry"]
+    assert len(retry_records) == 1
+    assert getattr(retry_records[0], "reason", None) == "ServerDisconnectedError"
+    assert getattr(retry_records[0], "attempt", None) == 1
+
+    # Explicit mode="auto" wraps application/json lines as SSE data frames.
+    fake_session2 = _FakeSession([b'{"raw":1}\n'], "application/json", fail_first=False)
+    monkeypatch.setattr(client, "_ensure_session", AsyncMock(return_value=fake_session2))
+    out_auto = [c async for c in client.stream_post_raw("https://example.invalid/v1", mode="auto")]
+    assert out_auto == [b'data: {"raw":1}\n\n']
+
+
+def test_stream_codec_backend_pure_python_and_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production codec registry is pure Python (no rust hook) and honors HI_STREAM_BATCH_CODEC."""
+    from serving.protocols import stream_codec
+
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", "rust")
+    assert stream_codec.get_stream_codec_backend() == "msgspec"
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", "python")
+    assert stream_codec.get_stream_codec_backend() == "python"
+    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
+    assert stream_codec.get_stream_codec_backend() == "msgspec"
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
+    assert stream_codec.is_stream_batch_codec_enabled() is False
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    assert stream_codec.is_stream_batch_codec_enabled() is True
+
+
+@pytest.mark.asyncio
+async def test_stream_session_raw_bytes_gated_by_enable_and_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct raw-bytes decoding in StreamSession requires both enable_batch_codec and env flag."""
+    session_off, _, _, _ = _make_stream_session_for_edge_cases(enable_batch_codec=False)
+    raw = b'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+    async def _feed():
+        yield raw
+
+    emitted_off = [x async for x in session_off.stream(_feed())]
+    # When enable_batch_codec=False, raw bytes pass through untouched rather than creating raw_codec.
+    assert raw in emitted_off
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
+    session_env_off, _, _, _ = _make_stream_session_for_edge_cases(enable_batch_codec=True)
+    emitted_env_off = [x async for x in session_env_off.stream(_feed())]
+    assert raw in emitted_env_off
+
+
+@pytest.mark.asyncio
+async def test_adapter_subclass_http_and_batch_codec_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AsyncHTTPClient subclasses qualify for batched path; _batch_codec_enabled=False opts out."""
+    from serving.adapters.base import ModelConfig
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+    from serving.http import AsyncHTTPClient
+    from serving.stream import CodecBatch
+    from serving.utils import context as req_ctx
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+
+    class _SubHTTP(AsyncHTTPClient):
+        pass
+
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="demo",
+            name="demo",
+            provider="openai",
+            base_url="http://127.0.0.1:1/v1",
+            api_key="sk-test",
+        )
+    )
+    adapter.http = _SubHTTP()
+
+    async def _raw_post(*_a: Any, **_kw: Any):
+        yield b'data: {"id":"1","object":"chat.completion.chunk","model":"demo","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+    async def _str_post(*_a: Any, **_kw: Any):
+        yield 'data: {"id":"1","object":"chat.completion.chunk","model":"demo","choices":[{"index":0,"delta":{"content":"fallback"},"finish_reason":"stop"}]}'
+        yield "data: [DONE]"
+
+    monkeypatch.setattr(adapter.http, "stream_post_raw", _raw_post)
+    monkeypatch.setattr(adapter.http, "stream_post", _str_post)
+
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "c1",
+                "serializer_mode": "strict_openai",
+                "response_model": "demo",
+            }
+        }
+    ):
+        items_sub = [
+            x async for x in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
+        ]
+    assert any(isinstance(x, CodecBatch) for x in items_sub)
+
+    adapter._batch_codec_enabled = False
+    with req_ctx.push(
+        **{
+            req_ctx.CHAT_STREAM_CODEC_CONFIG: {
+                "completion_id": "c2",
+                "serializer_mode": "strict_openai",
+                "response_model": "demo",
+            }
+        }
+    ):
+        items_off = [
+            x async for x in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
+        ]
+    assert not any(isinstance(x, CodecBatch) for x in items_off)
+    assert any(
+        isinstance(x, dict)
+        and (x.get("choices") or [{}])[0].get("delta", {}).get("content") == "fallback"
+        for x in items_off
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_session_post_commit_400_flows_through_callers_fault(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Post-commit 400 raises into except Exception so callers_fault emits stream_refused."""
+    import logging
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    session, logged_rows, router_obs, charged = _make_stream_session_for_edge_cases()
+
+    async def _upstream():
+        yield {"_routing": {"provider": "p1", "endpoint_id": "m:p1"}}
+        yield b'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+        yield b'data: {"error":{"code":400,"message":"context length exceeded"}}\n\n'
+
+    with caplog.at_level(logging.INFO):
+        emitted = [item async for item in session.stream(_upstream())]
+
+    error_frames = [
+        item for item in emitted if isinstance(item, dict) and isinstance(item.get("error"), dict)
+    ]
+    assert len(error_frames) == 1
+    assert error_frames[0]["error"]["code"] == 400
+    events = [getattr(r, "event", None) for r in caplog.records]
+    assert "stream_refused" in events
+    assert "stream_failed" not in events
+    assert not charged
+    assert logged_rows[-1].get("status_code") == 400
+    assert any(obs.get("success") is False for obs in router_obs)
+
+
+def test_chat_options_delegated_endpoint_disables_batch_codec() -> None:
+    """ChatOptions.delegated() uses v1/responses endpoint so batch codec stays disabled."""
+    from serving.servers.routers.completions import ChatOptions
+
+    assert ChatOptions(runtime_settings=None).chat_endpoint == "v1/chat/completions"
+    assert ChatOptions.delegated(None).chat_endpoint == "v1/responses"

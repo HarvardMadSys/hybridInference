@@ -1154,6 +1154,7 @@ class AsyncHTTPClient:
         url: str,
         json: Any = None,
         headers: dict[str, str] | None = None,
+        mode: str = "sse",
         timeout: aiohttp.ClientTimeout | None = None,
         single_attempt: bool = False,
         before_attempt: Callable[[], None] | None = None,
@@ -1163,9 +1164,9 @@ class AsyncHTTPClient:
         Shares Phase 1 connection opening and stale keep-alive retry with
         :meth:`stream_post` while avoiding per-frame Python ``SSEParser``
         splitting when the downstream consumer owns a buffer-batched codec.
-        If the upstream unexpectedly answers with NDJSON/JSON instead of SSE,
-        each line is wrapped into an SSE ``data: ...\\n\\n`` frame so the codec
-        still parses it losslessly.
+        Defaults to ``mode="sse"`` (no automatic ``application/json`` NDJSON
+        sniffing unless ``mode="auto"`` or ``mode="ndjson"`` is explicitly
+        requested).
         """
         session = await self._ensure_session()
         timeout = stream_timeout(timeout)
@@ -1200,6 +1201,21 @@ class AsyncHTTPClient:
                 if isinstance(err, aiohttp.ClientConnectorError) or attempt == max_attempts - 1:
                     raise
                 stale.append(err)
+                from serving.adapters import attempt_context
+
+                ctx = req_ctx.get()
+                provider = attempt_context.get_attempt_state().provider or str(
+                    ctx.get("provider", "unknown")
+                )
+                logger.info(
+                    "http_retry",
+                    extra={
+                        "event": "http_retry",
+                        "provider": provider,
+                        "reason": type(err).__name__,
+                        "attempt": attempt + 1,
+                    },
+                )
                 logger.warning(
                     "Stale keep-alive socket on stream_post_raw %s; retrying once",
                     loggable_url(url),
@@ -1214,12 +1230,19 @@ class AsyncHTTPClient:
                 raise upstream_status_error(resp, error_body)
 
             content_type = str(resp.headers.get("Content-Type", "")).lower()
-            is_ndjson = "text/event-stream" not in content_type and (
-                "application/x-ndjson" in content_type
-                or "ndjson" in content_type
-                or "application/json" in content_type
-            )
-            if not is_ndjson:
+            detected_mode = mode
+            if mode == "auto":
+                if "text/event-stream" in content_type:
+                    detected_mode = "sse"
+                elif (
+                    "application/x-ndjson" in content_type
+                    or "ndjson" in content_type
+                    or "application/json" in content_type
+                ):
+                    detected_mode = "ndjson"
+                else:
+                    detected_mode = "sse"
+            if detected_mode == "sse":
                 async for raw in resp.content.iter_any():
                     if raw:
                         yield raw

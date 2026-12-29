@@ -1,24 +1,21 @@
 r"""Buffer-batched streaming SSE frame codec contract and pure-Python reference codecs.
 
-This module defines the shared Day-0 interface consumed by both Python streaming
-surfaces and the optional native PyO3 extension module (``_hi_stream_codec``):
+This module defines the shared interface consumed by streaming surfaces:
 
 - :class:`StreamBatchStep`: frozen, slotted per-read output summarizing every
   complete SSE frame processed from one upstream byte chunk (or EOF flush).
 - :class:`StreamFrameCodec`: runtime-checkable Protocol implemented by both
-  pure-Python and Rust codecs (``feed_chunk``, ``flush_eof``, ``final_message``).
+  ``msgspec`` and stdlib reference codecs (``feed_chunk``, ``flush_eof``,
+  ``final_message``).
 - :class:`PythonChatStreamCodec`: incremental UTF-8 + SSE + OpenAI chat
   sanitization/accumulation codec producing merged ``data: ...\n\n`` wire bytes.
 - :class:`PythonOpenAIToAnthropicStreamCodec`: incremental UTF-8 + SSE +
   OpenAI-to-Anthropic Messages translation codec producing merged Anthropic SSE
   wire bytes.
-- Optional native loader honoring ``HI_RUST_STREAM_CODEC=0`` and graceful
-  fallback when ``_hi_stream_codec`` is absent.
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import uuid
@@ -31,6 +28,9 @@ if TYPE_CHECKING:
 from serving.protocols.openai_chat_serializer import SerializerMode, sanitize_chunk
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.stream import StreamText, new_completion_id, stamp_completion_id
+from serving.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 __all__ = [
     "MAX_FRAME_BYTES",
@@ -41,8 +41,8 @@ __all__ = [
     "TerminalState",
     "create_chat_stream_codec",
     "create_openai_to_anthropic_stream_codec",
-    "is_rust_stream_codec_enabled",
-    "load_native_stream_codec_module",
+    "get_stream_codec_backend",
+    "is_stream_batch_codec_enabled",
 ]
 
 TerminalState = Literal["open", "done", "incomplete", "error"]
@@ -51,7 +51,6 @@ TerminalState = Literal["open", "done", "incomplete", "error"]
 MAX_FRAME_BYTES: int = MAX_FRAME_CHARS
 
 _DISABLED_ENV_VALUES = frozenset({"0", "false", "no", "off"})
-_NATIVE_MODULE_CANDIDATES = ("_hi_stream_codec", "serving.protocols._hi_stream_codec")
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +96,9 @@ class StreamBatchStep:
     pre_commit_error: tuple[int, str | None] | None = None
     terminal: TerminalState = "open"
     output_frame_count: int = 0
+    usage_completion_tokens: int | None = None
+    trailing_output_frames: int = 0
+    data_frame_count: int = 0
 
 
 @runtime_checkable
@@ -182,6 +184,11 @@ def _extract_error_tuple(obj: dict[str, Any]) -> tuple[int, str | None] | None:
     if info is None:
         return None
     return (info[0], info[1])
+
+
+def _valid_usage_token_count(value: object) -> int | None:
+    """Accept only unsigned 64-bit integer token counts (matching lease protocol)."""
+    return value if type(value) is int and 0 <= value < 2**64 else None
 
 
 def _extract_reasoning_piece(delta: dict[str, Any]) -> str:
@@ -290,6 +297,7 @@ class PythonChatStreamCodec:
         max_frame_chars: int = MAX_FRAME_BYTES,
         emit_done_sentinel: bool = True,
         suppress_empty_terminal: bool = False,
+        suppress_error_frame: bool | None = None,
         usage_transformer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._model = model
@@ -299,6 +307,11 @@ class PythonChatStreamCodec:
         self._reasoning_asked = bool(reasoning_asked)
         self._emit_done_sentinel = bool(emit_done_sentinel)
         self._suppress_empty_terminal = bool(suppress_empty_terminal)
+        self._suppress_error_frame = (
+            bool(suppress_empty_terminal)
+            if suppress_error_frame is None
+            else bool(suppress_error_frame)
+        )
         self._usage_transformer = usage_transformer
         self._parser = SSEParser(max_frame_chars=max_frame_chars)
 
@@ -410,6 +423,9 @@ class PythonChatStreamCodec:
         pre_commit_error: tuple[int, str | None] | None = None
         truncated_json = False
         output_frame_count = 0
+        usage_completion_tokens: int | None = None
+        trailing_output_frames = 0
+        data_frame_count = 0
 
         for msg in messages:
             if self._terminal != "open":
@@ -417,6 +433,7 @@ class PythonChatStreamCodec:
             data = msg.data
             if not data:
                 continue
+            data_frame_count += 1
             if data == "[DONE]":
                 self._terminal = "done"
                 if self._emit_done_sentinel:
@@ -425,10 +442,13 @@ class PythonChatStreamCodec:
 
             try:
                 parsed = json.loads(data)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 if at_eof:
                     truncated_json = True
                     break
+                if self._suppress_empty_terminal:
+                    logger.warning("[OpenAICompat] Failed to parse chunk: %s", data[:100])
+                    continue
                 out_parts.append(f"data: {data}\n\n".encode())
                 self._committed = True
                 continue
@@ -437,6 +457,9 @@ class PythonChatStreamCodec:
                 if at_eof:
                     truncated_json = True
                     break
+                if self._suppress_empty_terminal:
+                    logger.warning("[OpenAICompat] Skipping non-object chunk: %s", data[:100])
+                    continue
                 out_parts.append(f"data: {data}\n\n".encode())
                 self._committed = True
                 continue
@@ -449,7 +472,7 @@ class PythonChatStreamCodec:
                 self._last_error_raw = err_info[2]
                 if not self._committed:
                     pre_commit_error = err
-                elif not self._suppress_empty_terminal:
+                elif not self._suppress_error_frame:
                     out_parts.append(f"data: {json.dumps(parsed)}\n\n".encode())
                 break
 
@@ -488,9 +511,11 @@ class PythonChatStreamCodec:
                     self._finish_reason = fr
 
             result = sanitize_chunk(parsed, self._mode)
+            frame_comp: int | None = None
             if isinstance(result.usage_data, dict) and result.usage_data:
                 self._usage_snapshot = {**(self._usage_snapshot or {}), **result.usage_data}
                 batch_usage = dict(self._usage_snapshot)
+                frame_comp = _valid_usage_token_count(result.usage_data.get("completion_tokens"))
             if isinstance(result.routing_info, dict) and result.routing_info:
                 self._routing_meta, opens_new_attempt = _merge_routing_meta(
                     self._routing_meta, result.routing_info
@@ -512,6 +537,11 @@ class PythonChatStreamCodec:
             has_meaningful = bool(content_piece or reasoning_piece or tc_list)
             if has_meaningful:
                 output_frame_count += 1
+            if frame_comp is not None:
+                usage_completion_tokens = frame_comp
+                trailing_output_frames = 0
+            elif has_meaningful:
+                trailing_output_frames += 1
             if has_meaningful and not self._saw_first_token:
                 self._saw_first_token = True
                 saw_first_token = True
@@ -537,6 +567,14 @@ class PythonChatStreamCodec:
                         out_json["model"] = self._response_model
                 if self._suppress_empty_terminal:
                     out_json.pop("usage", None)
+                    out_choices = out_json.get("choices")
+                    if isinstance(out_choices, list):
+                        for out_choice in out_choices:
+                            if (
+                                isinstance(out_choice, dict)
+                                and out_choice.get("finish_reason") is not None
+                            ):
+                                out_choice["finish_reason"] = None
                 elif isinstance(out_json.get("usage"), dict) and self._usage_transformer:
                     out_json["usage"] = self._usage_transformer(out_json["usage"])
                 out_parts.append(f"data: {json.dumps(out_json)}\n\n".encode())
@@ -560,6 +598,9 @@ class PythonChatStreamCodec:
             pre_commit_error=pre_commit_error,
             terminal=self._terminal,
             output_frame_count=output_frame_count,
+            usage_completion_tokens=usage_completion_tokens,
+            trailing_output_frames=trailing_output_frames,
+            data_frame_count=data_frame_count,
         )
 
 
@@ -589,6 +630,9 @@ class PythonOpenAIToAnthropicStreamCodec:
         )
         self._translator._message_id = self._message_id
 
+        self._content = StreamText()
+        self._reasoning = StreamText()
+        self._tool_text = StreamText()
         self._tool_calls = _ToolCallBuffer()
         self._finish_reason: str | None = None
         self._usage_snapshot: dict[str, Any] | None = None
@@ -734,6 +778,36 @@ class PythonOpenAIToAnthropicStreamCodec:
                     self._stop_reason = delta.get("stop_reason")
                     self._stop_sequence = delta.get("stop_sequence")
 
+    def _finalize_translator(self) -> list[bytes]:
+        has_tools = bool(self._tool_calls)
+        eff_fr = (
+            "tool_calls"
+            if (has_tools and self._finish_reason in (None, "", "stop"))
+            else (self._finish_reason or "stop")
+        )
+        needs_fallback_usage = (
+            self._usage_snapshot is None or self._usage_snapshot.get("completion_tokens") is None
+        )
+        synthetic_frames: list[bytes] = []
+        if needs_fallback_usage:
+            from serving.utils.tokens import estimate_text_tokens
+
+            total_content = self._content.text + self._reasoning.text
+            fallback_out = int(estimate_text_tokens(total_content)) + int(
+                estimate_text_tokens(self._tool_text.text)
+            )
+            synthetic_frames.extend(
+                self._translator.feed(
+                    {
+                        "choices": [],
+                        "usage": {"completion_tokens": fallback_out},
+                    }
+                )
+            )
+        self._translator._finish_reason = eff_fr
+        synthetic_frames.extend(self._translator.finalize())
+        return synthetic_frames
+
     def _process_messages(
         self,
         messages: list[SSEMessage],
@@ -752,6 +826,9 @@ class PythonOpenAIToAnthropicStreamCodec:
         pre_commit_error: tuple[int, str | None] | None = None
         truncated_json = False
         output_frame_count = 0
+        usage_completion_tokens: int | None = None
+        trailing_output_frames = 0
+        data_frame_count = 0
 
         for msg in messages:
             if self._terminal != "open":
@@ -759,16 +836,17 @@ class PythonOpenAIToAnthropicStreamCodec:
             data = msg.data
             if not data:
                 continue
+            data_frame_count += 1
             if data == "[DONE]":
                 self._terminal = "done"
-                fin_frames = list(self._translator.finalize())
+                fin_frames = self._finalize_translator()
                 self._record_emitted_frames(fin_frames)
                 out_parts.extend(fin_frames)
                 break
 
             try:
                 parsed = json.loads(data)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 if at_eof:
                     truncated_json = True
                     break
@@ -796,9 +874,11 @@ class PythonOpenAIToAnthropicStreamCodec:
                 break
 
             raw_usage = parsed.get("usage")
+            frame_comp: int | None = None
             if isinstance(raw_usage, dict) and raw_usage:
                 self._usage_snapshot = {**(self._usage_snapshot or {}), **raw_usage}
                 batch_usage = dict(self._usage_snapshot)
+                frame_comp = _valid_usage_token_count(raw_usage.get("completion_tokens"))
 
             raw_routing = parsed.get("_routing")
             if isinstance(raw_routing, dict) and raw_routing:
@@ -837,16 +917,34 @@ class PythonOpenAIToAnthropicStreamCodec:
                     self._finish_reason = fr
 
             if content_piece:
+                self._content.append(content_piece)
                 content_parts.append(content_piece)
             if reasoning_piece:
+                self._reasoning.append(reasoning_piece)
                 reasoning_parts.append(reasoning_piece)
                 self._saw_reasoning = True
             if tc_list:
                 tool_deltas.extend(self._tool_calls.add(tc_list))
+                for tc in tc_list:
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        fn_name = fn.get("name")
+                        if isinstance(fn_name, str) and fn_name:
+                            self._tool_text.append(fn_name)
+                        fn_args = fn.get("arguments")
+                        if isinstance(fn_args, str) and fn_args:
+                            self._tool_text.append(fn_args)
+                        elif isinstance(fn_args, dict):
+                            self._tool_text.append(json.dumps(fn_args))
 
             has_meaningful = bool(content_piece or reasoning_piece or tc_list)
             if has_meaningful:
                 output_frame_count += 1
+            if frame_comp is not None:
+                usage_completion_tokens = frame_comp
+                trailing_output_frames = 0
+            elif has_meaningful:
+                trailing_output_frames += 1
             if has_meaningful and not self._saw_first_token:
                 self._saw_first_token = True
                 saw_first_token = True
@@ -878,7 +976,7 @@ class PythonOpenAIToAnthropicStreamCodec:
         if at_eof and self._terminal == "open":
             if not had_incomplete_utf8 and not truncated_json and self._finish_reason is not None:
                 self._terminal = "done"
-                fin_frames = list(self._translator.finalize())
+                fin_frames = self._finalize_translator()
                 self._record_emitted_frames(fin_frames)
                 out_parts.extend(fin_frames)
             else:
@@ -899,41 +997,27 @@ class PythonOpenAIToAnthropicStreamCodec:
             pre_commit_error=pre_commit_error,
             terminal=self._terminal,
             output_frame_count=output_frame_count,
+            usage_completion_tokens=usage_completion_tokens,
+            trailing_output_frames=trailing_output_frames,
+            data_frame_count=data_frame_count,
         )
 
 
-def is_rust_stream_codec_enabled() -> bool:
-    """Return whether the optional native ``_hi_stream_codec`` module is enabled."""
-    raw = os.environ.get("HI_RUST_STREAM_CODEC", "").strip().lower()
+def is_stream_batch_codec_enabled() -> bool:
+    """Return whether ``HI_STREAM_BATCH_CODEC`` allows buffer-batched SSE encoding."""
+    raw = os.environ.get("HI_STREAM_BATCH_CODEC", "1").strip().lower()
     return raw not in _DISABLED_ENV_VALUES
 
 
-def load_native_stream_codec_module() -> Any | None:
-    """Import and return ``_hi_stream_codec`` when enabled and installed, else ``None``."""
-    if not is_rust_stream_codec_enabled():
-        return None
-    for module_name in _NATIVE_MODULE_CANDIDATES:
-        try:
-            return importlib.import_module(module_name)
-        except ImportError:
-            continue
-    return None
+def get_stream_codec_backend() -> Literal["msgspec", "python"]:
+    """Return the configured pure-Python buffer-batched streaming codec backend.
 
-
-def get_stream_codec_backend() -> Literal["rust", "msgspec", "python"]:
-    """Return the configured buffer-batched streaming codec backend.
-
-    Defaults to pure-Python ``msgspec`` (zero native toolchain/FFI dependency).
-    Honors ``HI_STREAM_CODEC_BACKEND`` (``msgspec``, ``python``/``stdlib``, or
-    optional ``rust`` when an external native module is installed).
+    Defaults to ``msgspec``. Honors ``HI_STREAM_CODEC_BACKEND`` (``msgspec`` or
+    ``python``/``stdlib``).
     """
     explicit = os.environ.get("HI_STREAM_CODEC_BACKEND", "").strip().lower()
-    if explicit == "msgspec":
-        return "msgspec"
     if explicit in ("python", "stdlib"):
         return "python"
-    if explicit == "rust":
-        return "rust" if load_native_stream_codec_module() is not None else "msgspec"
     return "msgspec"
 
 
@@ -947,6 +1031,7 @@ def create_chat_stream_codec(
     max_frame_chars: int = MAX_FRAME_BYTES,
     emit_done_sentinel: bool = True,
     suppress_empty_terminal: bool = False,
+    suppress_error_frame: bool | None = None,
     usage_transformer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     prefer_native: bool = True,
 ) -> StreamFrameCodec:
@@ -966,22 +1051,9 @@ def create_chat_stream_codec(
             max_frame_chars=max_frame_chars,
             emit_done_sentinel=emit_done_sentinel,
             suppress_empty_terminal=suppress_empty_terminal,
+            suppress_error_frame=suppress_error_frame,
             usage_transformer=usage_transformer,
         )
-    if backend == "rust":
-        native = load_native_stream_codec_module()
-        rust_cls = getattr(native, "RustChatStreamCodec", None) if native is not None else None
-        if rust_cls is not None:
-            return rust_cls(
-                model=model,
-                completion_id=cid,
-                serializer_mode=mode.value,
-                response_model=response_model,
-                reasoning_asked=reasoning_asked,
-                max_frame_chars=max_frame_chars,
-                emit_done_sentinel=emit_done_sentinel,
-                suppress_empty_terminal=suppress_empty_terminal,
-            )
     return PythonChatStreamCodec(
         model=model,
         completion_id=cid,
@@ -991,6 +1063,7 @@ def create_chat_stream_codec(
         max_frame_chars=max_frame_chars,
         emit_done_sentinel=emit_done_sentinel,
         suppress_empty_terminal=suppress_empty_terminal,
+        suppress_error_frame=suppress_error_frame,
         usage_transformer=usage_transformer,
     )
 
@@ -1020,22 +1093,6 @@ def create_openai_to_anthropic_stream_codec(
             reasoning_asked=reasoning_asked,
             max_frame_chars=max_frame_chars,
         )
-    if backend == "rust":
-        native = load_native_stream_codec_module()
-        rust_cls = (
-            getattr(native, "RustOpenAIToAnthropicStreamCodec", None)
-            if native is not None
-            else None
-        )
-        if rust_cls is not None:
-            return rust_cls(
-                model=model,
-                input_tokens_estimate=input_tokens_estimate,
-                stop_sequences=seq_list,
-                message_id=mid,
-                reasoning_asked=reasoning_asked,
-                max_frame_chars=max_frame_chars,
-            )
     return PythonOpenAIToAnthropicStreamCodec(
         model=model,
         input_tokens_estimate=input_tokens_estimate,

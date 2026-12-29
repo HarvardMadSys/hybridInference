@@ -228,15 +228,17 @@ def configure_serving_gc() -> None:
 
 
 def restore_serving_gc() -> None:
-    """Restore GC thresholds and freeze state changed by :func:`configure_serving_gc`."""
+    """Restore GC thresholds changed by :func:`configure_serving_gc`.
+
+    Intentionally avoids calling process-global ``gc.unfreeze()`` so objects
+    frozen by unrelated startup code remain undisturbed.
+    """
     global _SAVED_GC_THRESHOLDS, _BOOTSTRAP_FROZE_GC
 
     if _SAVED_GC_THRESHOLDS is not None:
         saved, _SAVED_GC_THRESHOLDS = _SAVED_GC_THRESHOLDS, None
         gc.set_threshold(*saved)
-    if _BOOTSTRAP_FROZE_GC:
-        _BOOTSTRAP_FROZE_GC = False
-        gc.unfreeze()
+    _BOOTSTRAP_FROZE_GC = False
 
 
 def _describe_exc(exc: BaseException) -> str:

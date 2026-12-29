@@ -700,40 +700,46 @@ class StreamSession:
                         )
 
                     # Raw upstream OpenAI SSE bytes fed directly into StreamSession.
-                    if isinstance(chunk, (bytes, bytearray)):
-                        if raw_codec is None:
-                            from serving.adapters.openai_compat import asks_for_reasoning
-                            from serving.adapters.reasoning_effort import ResolvedReasoning
-                            from serving.protocols.stream_codec import create_chat_stream_codec
+                    if isinstance(chunk, (bytes, bytearray)) and self._enable_batch_codec:
+                        from serving.protocols.stream_codec import (
+                            create_chat_stream_codec,
+                            is_stream_batch_codec_enabled,
+                        )
 
-                            resolved_r = self._params.get("_resolved_reasoning")
-                            raw_reasoning_asked = (
-                                resolved_r.level != "none"
-                                if isinstance(resolved_r, ResolvedReasoning)
-                                else asks_for_reasoning(self._params)
-                            )
+                        if is_stream_batch_codec_enabled():
+                            if raw_codec is None:
+                                from serving.adapters.openai_compat import asks_for_reasoning
+                                from serving.adapters.reasoning_effort import ResolvedReasoning
 
-                            def _format_raw_usage(raw_usage: dict[str, Any]) -> dict[str, Any]:
-                                self._usage_data = dict(raw_usage)
-                                return with_billing(
-                                    sanitize_usage(raw_usage, complete=True),
-                                    cost=self._quoted_charge(),
-                                    check=self._spend_before_this_charge(),
+                                resolved_r = self._params.get("_resolved_reasoning")
+                                raw_reasoning_asked = (
+                                    resolved_r.level != "none"
+                                    if isinstance(resolved_r, ResolvedReasoning)
+                                    else asks_for_reasoning(self._params)
                                 )
 
-                            raw_codec = create_chat_stream_codec(
-                                model=self._model,
-                                completion_id=self._completion_id,
-                                serializer_mode=serializer_mode,
-                                response_model=self._response_model,
-                                reasoning_asked=raw_reasoning_asked,
-                                emit_done_sentinel=True,
-                                usage_transformer=_format_raw_usage,
-                            )
-                        step = raw_codec.feed_chunk(bytes(chunk))
-                        chunk = CodecBatch(step.downstream_bytes, step, raw_codec)
-                        if step.terminal == "done":
-                            raw_terminal_done = True
+                                def _format_raw_usage(raw_usage: dict[str, Any]) -> dict[str, Any]:
+                                    self._usage_data = dict(raw_usage)
+                                    return with_billing(
+                                        sanitize_usage(raw_usage, complete=True),
+                                        cost=self._quoted_charge(),
+                                        check=self._spend_before_this_charge(),
+                                    )
+
+                                raw_codec = create_chat_stream_codec(
+                                    model=self._model,
+                                    completion_id=self._completion_id,
+                                    serializer_mode=serializer_mode,
+                                    response_model=self._response_model,
+                                    reasoning_asked=raw_reasoning_asked,
+                                    emit_done_sentinel=True,
+                                    suppress_error_frame=True,
+                                    usage_transformer=_format_raw_usage,
+                                )
+                            step = raw_codec.feed_chunk(bytes(chunk))
+                            chunk = CodecBatch(step.downstream_bytes, step, raw_codec)
+                            if step.terminal == "done":
+                                raw_terminal_done = True
 
                     # Pre-encoded buffer-batched SSE bytes from StreamFrameCodec.
                     if isinstance(chunk, CodecBatch):
@@ -912,16 +918,7 @@ class StreamSession:
                 await await_cancelled_reader(reader_task, adapter_chunks)
 
             if post_commit_error is not None:
-                logger.error(
-                    f"Stream failed for model={self._model} request_id={self._request_id}",
-                    extra={
-                        "event": "stream_failed",
-                        "model": self._model,
-                        "error_type": type(post_commit_error).__name__,
-                    },
-                )
-                await self._finalize_failure(post_commit_error)
-                return
+                raise post_commit_error
 
             # An upstream that finished without one client-visible chunk still
             # answers with the role chunk, as it always has.

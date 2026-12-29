@@ -34,12 +34,16 @@ from serving.protocols.stream_codec import (
     _merge_routing_meta,
     _normalize_serializer_mode,
     _ToolCallBuffer,
+    _valid_usage_token_count,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 from serving.servers.sse import SSEFrameTooLarge
 from serving.stream import StreamText, new_completion_id, stamp_completion_id
+from serving.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 __all__ = [
     "MsgspecChatStreamCodec",
@@ -73,7 +77,7 @@ def _decode_json_bytes(raw: bytes) -> tuple[Any, bool]:
     except msgspec.DecodeError:
         try:
             return json.loads(raw.decode("utf-8", "replace")), True
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             return None, False
 
 
@@ -270,6 +274,7 @@ class MsgspecChatStreamCodec:
         "_saw_first_token",
         "_saw_reasoning",
         "_suppress_empty_terminal",
+        "_suppress_error_frame",
         "_terminal",
         "_tool_calls",
         "_upstream_provider",
@@ -288,6 +293,7 @@ class MsgspecChatStreamCodec:
         max_frame_chars: int = MAX_FRAME_BYTES,
         emit_done_sentinel: bool = True,
         suppress_empty_terminal: bool = False,
+        suppress_error_frame: bool | None = None,
         usage_transformer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self._model = model
@@ -297,6 +303,11 @@ class MsgspecChatStreamCodec:
         self._reasoning_asked = bool(reasoning_asked)
         self._emit_done_sentinel = bool(emit_done_sentinel)
         self._suppress_empty_terminal = bool(suppress_empty_terminal)
+        self._suppress_error_frame = (
+            bool(suppress_empty_terminal)
+            if suppress_error_frame is None
+            else bool(suppress_error_frame)
+        )
         self._usage_transformer = usage_transformer
         self._parser = _FastBytesSSEParser(max_frame_chars=max_frame_chars)
 
@@ -411,15 +422,20 @@ class MsgspecChatStreamCodec:
         pre_commit_error: tuple[int, str | None] | None = None
         truncated_json = False
         output_frame_count = 0
+        usage_completion_tokens: int | None = None
+        trailing_output_frames = 0
+        data_frame_count = 0
 
         strict_mode = self._mode is SerializerMode.STRICT_OPENAI
         resp_model = self._response_model
         cid = self._completion_id
         suppress_empty = self._suppress_empty_terminal
+        suppress_error = self._suppress_error_frame
 
         for raw in payloads:
             if self._terminal != "open":
                 break
+            data_frame_count += 1
             if raw == b"[DONE]":
                 self._terminal = "done"
                 if self._emit_done_sentinel:
@@ -431,6 +447,12 @@ class MsgspecChatStreamCodec:
                 if at_eof:
                     truncated_json = True
                     break
+                if suppress_empty:
+                    logger.warning(
+                        "[OpenAICompat] Failed to parse chunk: %s",
+                        raw[:100].decode("utf-8", "replace"),
+                    )
+                    continue
                 safe_raw = raw.decode("utf-8", "replace").encode("utf-8")
                 out_parts.append(b"data: " + safe_raw + b"\n\n")
                 self._committed = True
@@ -483,6 +505,7 @@ class MsgspecChatStreamCodec:
                             has_meaningful = bool(content_piece or reasoning_piece or tc_list)
                             if has_meaningful:
                                 output_frame_count += 1
+                                trailing_output_frames += 1
                             if has_meaningful and not self._saw_first_token:
                                 self._saw_first_token = True
                                 saw_first_token = True
@@ -513,6 +536,8 @@ class MsgspecChatStreamCodec:
                             if should_forward and not (
                                 suppress_empty and not has_meaningful and c0.get("logprobs") is None
                             ):
+                                if suppress_empty and fr is not None:
+                                    c0["finish_reason"] = None
                                 if parsed.get("object") == "chat.completion.chunk":
                                     parsed["id"] = cid
                                 if resp_model is not None and "model" in parsed:
@@ -530,7 +555,7 @@ class MsgspecChatStreamCodec:
                 self._last_error_raw = err_info[2]
                 if not self._committed:
                     pre_commit_error = err
-                elif not suppress_empty:
+                elif not suppress_error:
                     out_parts.append(b"data: " + _encode_json(parsed) + b"\n\n")
                 break
 
@@ -569,9 +594,11 @@ class MsgspecChatStreamCodec:
                     self._finish_reason = fr
 
             result = sanitize_chunk(parsed, self._mode)
+            frame_comp: int | None = None
             if isinstance(result.usage_data, dict) and result.usage_data:
                 self._usage_snapshot = {**(self._usage_snapshot or {}), **result.usage_data}
                 batch_usage = dict(self._usage_snapshot)
+                frame_comp = _valid_usage_token_count(result.usage_data.get("completion_tokens"))
             if isinstance(result.routing_info, dict) and result.routing_info:
                 self._routing_meta, opens_new_attempt = _merge_routing_meta(
                     self._routing_meta, result.routing_info
@@ -593,6 +620,11 @@ class MsgspecChatStreamCodec:
             has_meaningful = bool(content_piece or reasoning_piece or tc_list)
             if has_meaningful:
                 output_frame_count += 1
+            if frame_comp is not None:
+                usage_completion_tokens = frame_comp
+                trailing_output_frames = 0
+            elif has_meaningful:
+                trailing_output_frames += 1
             if has_meaningful and not self._saw_first_token:
                 self._saw_first_token = True
                 saw_first_token = True
@@ -616,6 +648,14 @@ class MsgspecChatStreamCodec:
                         out_json["model"] = resp_model
                 if suppress_empty:
                     out_json.pop("usage", None)
+                    out_choices = out_json.get("choices")
+                    if isinstance(out_choices, list):
+                        for out_choice in out_choices:
+                            if (
+                                isinstance(out_choice, dict)
+                                and out_choice.get("finish_reason") is not None
+                            ):
+                                out_choice["finish_reason"] = None
                 elif isinstance(out_json.get("usage"), dict) and self._usage_transformer:
                     out_json["usage"] = self._usage_transformer(out_json["usage"])
                 out_parts.append(b"data: " + _encode_json(out_json) + b"\n\n")
@@ -639,6 +679,9 @@ class MsgspecChatStreamCodec:
             pre_commit_error=pre_commit_error,
             terminal=self._terminal,
             output_frame_count=output_frame_count,
+            usage_completion_tokens=usage_completion_tokens,
+            trailing_output_frames=trailing_output_frames,
+            data_frame_count=data_frame_count,
         )
 
 
@@ -651,6 +694,7 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         "_blocks",
         "_closed",
         "_committed",
+        "_content",
         "_current_text_index",
         "_current_thinking_index",
         "_deferred_abort_bytes",
@@ -665,6 +709,7 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         "_open_tool",
         "_parser",
         "_pending_events",
+        "_reasoning",
         "_reasoning_asked",
         "_routing_meta",
         "_saw_first_token",
@@ -677,6 +722,7 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         "_tool_args_cls",
         "_tool_calls",
         "_tool_state",
+        "_tool_text",
         "_upstream_provider",
         "_upstream_usage",
         "_usage",
@@ -718,6 +764,9 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         }
         self._upstream_usage: dict[str, Any] | None = None
 
+        self._content = StreamText()
+        self._reasoning = StreamText()
+        self._tool_text = StreamText()
         self._tool_calls = _ToolCallBuffer()
         self._usage_snapshot: dict[str, Any] | None = None
         self._routing_meta: dict[str, Any] | None = None
@@ -1131,7 +1180,13 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         self._close_open_tool(out)
         self._close_visible_blocks(out)
 
-        stop_reason = _FINISH_REASON_MAP.get(self._finish_reason or "stop", "end_turn")
+        has_tools = bool(self._tool_state) or bool(self._tool_calls)
+        eff_fr = (
+            "tool_calls"
+            if (has_tools and self._finish_reason in (None, "", "stop"))
+            else (self._finish_reason or "stop")
+        )
+        stop_reason = _FINISH_REASON_MAP.get(eff_fr, "end_turn")
         stop_sequence: str | None = None
         if stop_reason == "end_turn":
             stop_sequence = _stop_sequence_hit(self._matched_stop, self._stop_sequences)
@@ -1140,6 +1195,14 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         self._stop_reason = stop_reason
         self._stop_sequence = stop_sequence
         self._committed = True
+
+        if not self._upstream_usage or self._upstream_usage.get("completion_tokens") is None:
+            from serving.utils.tokens import estimate_text_tokens
+
+            total_content = self._content.text + self._reasoning.text
+            self._usage["output_tokens"] = int(estimate_text_tokens(total_content)) + int(
+                estimate_text_tokens(self._tool_text.text)
+            )
 
         delta_usage: dict[str, int] = {
             "input_tokens": self._usage.get("input_tokens", 0),
@@ -1192,10 +1255,14 @@ class MsgspecOpenAIToAnthropicStreamCodec:
         pre_commit_error: tuple[int, str | None] | None = None
         truncated_json = False
         output_frame_count = 0
+        usage_completion_tokens: int | None = None
+        trailing_output_frames = 0
+        data_frame_count = 0
 
         for raw in payloads:
             if self._terminal != "open":
                 break
+            data_frame_count += 1
             if raw == b"[DONE]":
                 self._terminal = "done"
                 self._finalize_translator(out_parts)
@@ -1230,11 +1297,16 @@ class MsgspecOpenAIToAnthropicStreamCodec:
                     break
 
             raw_usage = parsed.get("usage")
+            frame_comp: int | None = None
             if isinstance(raw_usage, dict) and raw_usage:
                 self._usage_snapshot = {**(self._usage_snapshot or {}), **raw_usage}
                 batch_usage = dict(self._usage_snapshot)
+                frame_comp = _valid_usage_token_count(raw_usage.get("completion_tokens"))
                 if not self._closed and not self._aborted:
                     self._update_usage(raw_usage)
+                if frame_comp is not None:
+                    usage_completion_tokens = frame_comp
+                    trailing_output_frames = 0
 
             raw_routing = parsed.get("_routing")
             if isinstance(raw_routing, dict) and raw_routing:
@@ -1278,16 +1350,31 @@ class MsgspecOpenAIToAnthropicStreamCodec:
                 self._finish_reason = fr
 
             if content_piece:
+                self._content.append(content_piece)
                 content_parts.append(content_piece)
             if reasoning_piece:
+                self._reasoning.append(reasoning_piece)
                 reasoning_parts.append(reasoning_piece)
                 self._saw_reasoning = True
             if tc_list:
                 tool_deltas.extend(self._tool_calls.add(tc_list))
+                for tc in tc_list:
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        fn_name = fn.get("name")
+                        if isinstance(fn_name, str) and fn_name:
+                            self._tool_text.append(fn_name)
+                        fn_args = fn.get("arguments")
+                        if isinstance(fn_args, str) and fn_args:
+                            self._tool_text.append(fn_args)
+                        elif isinstance(fn_args, dict):
+                            self._tool_text.append(_encode_json(fn_args).decode("utf-8"))
 
             has_meaningful = bool(content_piece or reasoning_piece or tc_list)
             if has_meaningful:
                 output_frame_count += 1
+                if frame_comp is None:
+                    trailing_output_frames += 1
             if has_meaningful and not self._saw_first_token:
                 self._saw_first_token = True
                 saw_first_token = True
@@ -1337,4 +1424,7 @@ class MsgspecOpenAIToAnthropicStreamCodec:
             pre_commit_error=pre_commit_error,
             terminal=self._terminal,
             output_frame_count=output_frame_count,
+            usage_completion_tokens=usage_completion_tokens,
+            trailing_output_frames=trailing_output_frames,
+            data_frame_count=data_frame_count,
         )

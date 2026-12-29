@@ -27,8 +27,10 @@ def _clean_gc_state():
     original_thresholds = gc.get_threshold()
     was_enabled = gc.isenabled()
     bootstrap.restore_serving_gc()
+    gc.unfreeze()
     yield
     bootstrap.restore_serving_gc()
+    gc.unfreeze()
     gc.set_threshold(*original_thresholds)
     if was_enabled and not gc.isenabled():
         gc.enable()
@@ -88,7 +90,7 @@ def test_configure_and_restore_serving_gc_defaults(monkeypatch):
         bootstrap.restore_serving_gc()
 
     assert gc.get_threshold() == initial_thresholds
-    assert gc.get_freeze_count() == 0
+    assert gc.get_freeze_count() > 0
     assert gc.isenabled() is True
 
 
@@ -183,7 +185,7 @@ async def test_initialize_failure_restores_gc_state(monkeypatch):
     assert seen_inside["thresholds"] == (30000, 15, 15)
     assert int(seen_inside["frozen"]) > 0
     assert gc.get_threshold() == initial_thresholds
-    assert gc.get_freeze_count() == 0
+    assert gc.get_freeze_count() > 0
     assert gc.isenabled() is True
 
 
@@ -208,7 +210,7 @@ async def test_shutdown_restores_gc_state(monkeypatch):
     await bootstrap.shutdown(_minimal_services())  # type: ignore[arg-type]
 
     assert gc.get_threshold() == initial_thresholds
-    assert gc.get_freeze_count() == 0
+    assert gc.get_freeze_count() > 0
     assert gc.isenabled() is True
 
 
@@ -260,7 +262,7 @@ async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_res
         gc.collect()
         assert ref() is None
 
-    assert gc.get_freeze_count() <= before_freeze
+    assert gc.get_freeze_count() >= before_freeze
     assert gc.get_threshold() == initial_thresholds
     assert gc.isenabled() is True
 
@@ -277,4 +279,24 @@ async def test_interrupted_shutdown_restores_gc_before_propagating(monkeypatch, 
     with pytest.raises(type(failure)):
         await bootstrap.shutdown(_minimal_services(routing_sync=sync))  # type: ignore[arg-type]
     assert gc.get_threshold() == original
-    assert gc.get_freeze_count() == 0
+    assert gc.get_freeze_count() > 0
+
+
+def test_restore_serving_gc_never_calls_gc_unfreeze(monkeypatch):
+    """restore_serving_gc restores thresholds only and never unfreezes global GC state."""
+    unfreeze_calls = 0
+
+    def _forbid_unfreeze() -> None:
+        nonlocal unfreeze_calls
+        unfreeze_calls += 1
+        raise AssertionError("restore_serving_gc must not call process-global gc.unfreeze()")
+
+    monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
+    monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "30000,15,15")
+    initial_thresholds = gc.get_threshold()
+    bootstrap.configure_serving_gc()
+    with monkeypatch.context() as mp:
+        mp.setattr(gc, "unfreeze", _forbid_unfreeze)
+        bootstrap.restore_serving_gc()
+    assert unfreeze_calls == 0
+    assert gc.get_threshold() == initial_thresholds
