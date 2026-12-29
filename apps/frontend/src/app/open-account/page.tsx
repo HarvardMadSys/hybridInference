@@ -1,16 +1,18 @@
 'use client';
 
 import { Suspense, useMemo, useState } from 'react';
+import Link from 'next/link';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { bindEmail, login, openAccount } from '@/lib/api/auth';
+import { bindEmail, openAccount } from '@/lib/api/auth';
 import { giveResearchConsent } from '@/lib/api/user';
 import { createAuthSchemas } from '@/lib/schemas/auth';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { useHydrated } from '@/lib/hooks/useHydrated';
 import { useLinkToken } from '@/lib/hooks/useLinkToken';
+import { useAuth } from '@/components/providers/AuthProvider';
 import { useConsentCopy } from '@/components/providers/useConsentCopy';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
@@ -46,6 +48,7 @@ function OpenAccountContent() {
   const t = useT();
   const skin = useAuthAppearance();
   const { features } = useSiteConfig();
+  const { login } = useAuth();
   const token = useLinkToken();
   const hydrated = useHydrated();
   const [consent, setConsent] = useState<ConsentProgress>(NO_CONSENT);
@@ -86,7 +89,7 @@ function OpenAccountContent() {
         setLoginName(name);
       }
       if (!signedIn) {
-        await login({ email: name, password: data.password });
+        await login(name, data.password);
         if (researchConsent) await giveResearchConsent();
         setSignedIn(true);
       }
@@ -98,12 +101,9 @@ function OpenAccountContent() {
   };
 
   const toDashboard = (
-    // A page load, not a client navigation: the session began on this page,
-    // after the app read whether the browser had one.
-    // eslint-disable-next-line @next/next/no-html-link-for-pages
-    <a href="/dashboard" className={skin.submit} data-auth="submit">
+    <Link href="/dashboard" className={skin.submit} data-auth="submit">
       {t('auth.open_account.dashboard', 'Go to the dashboard')}
-    </a>
+    </Link>
   );
 
   if (!token) {
@@ -162,7 +162,7 @@ function OpenAccountContent() {
     >
       <form method="post" onSubmit={handleSubmit(onSubmit)} className={skin.form} data-auth="form">
         {error && <AuthNotice tone="error">{error}</AuthNotice>}
-        {signedIn && loginName && (
+        {loginName && (
           <AuthNotice>
             {fill(
               t(
@@ -242,6 +242,12 @@ function OpenAccountContent() {
           {t('auth.open_account.submit', 'Open account')}
         </button>
         {signedIn && toDashboard}
+        <p className="text-center text-xs text-gray-500">
+          {t(
+            'auth.open_account.application_key',
+            'The application keeps an API key on this account until you revoke it.',
+          )}
+        </p>
       </form>
     </AuthPageFrame>
   );

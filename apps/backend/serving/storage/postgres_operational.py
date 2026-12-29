@@ -942,6 +942,14 @@ _APPLICATION_ACCOUNT_SQL = (
 )
 
 
+#: Whether the account ``u`` has no way in that is its user's: a password alone is none, as
+#: nobody could reset it.
+_UNOPENED_SQL = (
+    "(u.email IS NULL AND u.phone IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id))"
+)
+
+
 async def _lock_application_accounts(conn: Any, application: str) -> None:
     """Hold *application*'s bindings until the transaction ends."""
     await conn.execute(
@@ -4254,7 +4262,9 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM password_reset_tokens WHERE user_id = $1", user_id)
 
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*; see the base class.
 
         The account row is locked before any link is read under a lock, as the
@@ -4273,6 +4283,10 @@ class PostgresOperationalStore(
             if owner is None:
                 return ResetRedemption("invalid")
             if await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner) is None:
+                return ResetRedemption("invalid")
+            if unopened and not await conn.fetchval(
+                f"SELECT {_UNOPENED_SQL} FROM users u WHERE u.id = $1", owner
+            ):
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
                 "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
@@ -4480,9 +4494,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             return await conn.fetchval(
                 "SELECT u.id FROM application_accounts a JOIN users u ON u.id = a.user_id "
-                "WHERE a.application = $1 AND a.handle_hash = $2 AND u.status = 'active' "
-                "AND u.email IS NULL AND u.phone IS NULL "
-                "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id) "
+                "WHERE a.application = $1 AND a.handle_hash = $2 "
+                f"AND {_UNOPENED_SQL} "
                 "AND NOT EXISTS (SELECT 1 FROM application_account_links l "
                 "WHERE l.application = a.application AND l.handle_hash = a.handle_hash)",
                 application,
@@ -4511,6 +4524,38 @@ class PostgresOperationalStore(
                 user_id,
             )
         return before
+
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM application_account_links WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+
+    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
+        """Undo every binding of the account to the application its key is for."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            application = await conn.fetchval(
+                "SELECT metadata->>'callback_host' FROM api_keys "
+                "WHERE user_id = $1 AND key_prefix = $2 "
+                "AND metadata->>'created_by' = 'api_key_authorization'",
+                user_id,
+                key_prefix,
+            )
+            if application is None:
+                return False
+            await _lock_application_accounts(conn, application)
+            undone = 0
+            for table in ("application_account_links", "application_accounts"):
+                deleted = await conn.execute(
+                    f"DELETE FROM {table} WHERE user_id = $1 AND application = $2",
+                    user_id,
+                    application,
+                )
+                undone += _parse_command_tag_count(deleted)
+        return undone > 0
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int

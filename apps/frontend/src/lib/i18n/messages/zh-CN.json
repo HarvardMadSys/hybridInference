@@ -575,6 +575,10 @@
     "source": "Log In",
     "text": "登录"
   },
+  "auth.open_account.application_key": {
+    "source": "The application keeps an API key on this account until you revoke it.",
+    "text": "在你吊销之前，该应用会一直保留此账户上的一个 API key。"
+  },
   "auth.open_account.dashboard": {
     "source": "Go to the dashboard",
     "text": "前往控制台"

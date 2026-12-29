@@ -2134,7 +2134,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*, all in one transaction.
 
         When the link is live, the account's password becomes *password_hash*,
@@ -2145,6 +2147,9 @@ class OperationalStore(ABC):
         exactly one resets the password, and a failure leaves the link, the
         password and the sessions as they were. A caching layer forgets the
         account's cached user row and session liveness after a reset.
+
+        With *unopened*, only for an account nobody can sign in to yet, as
+        :meth:`unopened_application_account` says; any other answers ``"invalid"``.
         """
 
     # -- identity authorization codes ----------------------------------------
@@ -2247,7 +2252,7 @@ class OperationalStore(ABC):
     async def unopened_application_account(
         self, *, application: str, handle_hash: str
     ) -> str | None:
-        """The active account *application* made for a handle, while nobody signs in to it.
+        """The account *application* made for a handle, while nobody signs in to it.
 
         ``None`` once it has an email, a phone or an identity at a provider, and
         for a handle that stands for an account its owner linked.
@@ -2263,6 +2268,19 @@ class OperationalStore(ABC):
         for the application, under the lock :meth:`create_application_account`
         takes, and comes before the account made for the handle, which stays.
         Returns the account the handle stood for before, or ``None``.
+        """
+
+    @abstractmethod
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+
+    @abstractmethod
+    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
+        """Undo every binding of the account to the application its key is for.
+
+        For a key of the account's an application received; any other undoes
+        nothing. The application's handle then stands for no account here, so it
+        gets no further key on this one. Whether a binding was undone.
         """
 
     @abstractmethod

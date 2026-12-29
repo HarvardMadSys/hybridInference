@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from serving.auth.mail_links import hash_link_token
+from serving.auth.mail_links import hash_link_token, hash_opening_token
 from serving.storage.base import ResetRedemption
 from serving.utils import password as password_utils
 
@@ -419,25 +419,42 @@ async def test_an_account_an_application_made_gets_its_first_password(
     assert response.status_code == 200
     assert response.json() == {"login_name": "app-1"}
     call = mock_operational_store.redeem_reset_token.await_args
-    assert call.args == (hash_link_token("one-time"),)
+    assert call.args == (hash_opening_token("one-time"),)
+    assert call.kwargs["unopened"] is True
     assert password_utils.verify_password("NewPassword123", call.kwargs["password_hash"])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("account", "overrides"),
-    [
-        (MADE_ACCOUNT, {"accepted_tos": False}),
-        (MADE_ACCOUNT, {"password": "short"}),
-        ({**MADE_ACCOUNT, "email": "me@example.org"}, {}),
-        (None, {}),
-    ],
-)
-async def test_nothing_is_opened_without_the_terms_or_an_account_to_open(
-    test_app, test_client, mock_operational_store, account, overrides
+@pytest.mark.parametrize("overrides", [{"accepted_tos": False}, {"password": "short"}])
+async def test_nothing_is_opened_without_the_terms_or_a_strong_password(
+    test_app, test_client, mock_operational_store, overrides
 ):
     mock_operational_store.get_reset_token.return_value = _live_link()
-    mock_operational_store.get_user_by_id.return_value = account
-
     assert (await _open(test_client, **overrides)).status_code == 400
+    mock_operational_store.redeem_reset_token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_opening_says_to_start_from_the_application(
+    test_app, test_client, mock_operational_store
+):
+    mock_operational_store.get_reset_token.return_value = _live_link()
+    mock_operational_store.redeem_reset_token.return_value = ResetRedemption("invalid")
+    refused = await _open(test_client)
+    assert refused.status_code == 400
+    assert "from the application again" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_an_opening_token_resets_no_password(test_app, test_client, mock_operational_store):
+    """An application holds these: the reset route must not find one, however it is written."""
+    stored = hash_opening_token("one-time")
+    mock_operational_store.get_reset_token.side_effect = lambda token_hash: (
+        _live_link() if token_hash == stored else None
+    )
+    for token in ("one-time", "\u00ffopen-account\u00ffone-time"):
+        response = await test_client.post(
+            "/auth/reset-password", json={"token": token, "new_password": "NewPassword123"}
+        )
+        assert response.status_code == 400
     mock_operational_store.redeem_reset_token.assert_not_awaited()

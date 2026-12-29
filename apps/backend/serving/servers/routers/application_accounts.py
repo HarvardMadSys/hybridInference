@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
-from serving.auth.mail_links import new_link_token
+from serving.auth.mail_links import hash_opening_token, new_link_token
 from serving.config.settings import get_settings
 from serving.exceptions import (
     AccountKeysExpiredError,
@@ -78,7 +78,8 @@ _NOT_CONFIGURED = "Application accounts are not offered on this deployment."
 _INVALID_CLIENT = "The application is not allowed here, or its secret is wrong."
 _INVALID_GRANT = "The identity token does not allow a key for this application, or it expired."
 _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
-_ALREADY_OPEN = "This account is not one its user has yet to open."
+_ALREADY_OPEN = "The user of this account signs in to it already."
+_NO_ACCOUNT = "This handle has no account yet. Ask for a key first."
 _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
@@ -97,6 +98,13 @@ class ApplicationAccountRequest(BaseModel):
 
     application: str | None = Field(default=None, max_length=256)
     handle: str | None = Field(default=None, max_length=256)
+
+
+class ApplicationAccountKeyRequest(ApplicationAccountRequest):
+    """An application asking for the key of one of its users."""
+
+    #: The user has unlinked their own account there: answer for the one made for them.
+    unlink: bool = False
 
 
 class ApplicationAccountLinkRequest(ApplicationAccountRequest):
@@ -179,7 +187,7 @@ def _identity_token(application: str, user_id: str) -> dict[str, str]:
 
 @router.post("")
 async def application_account_key(
-    body: ApplicationAccountRequest,
+    body: ApplicationAccountKeyRequest,
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
@@ -194,7 +202,8 @@ async def application_account_key(
     application holds one key per account, the newest.
 
     Args:
-        body: The application's name and the handle.
+        body: The application's name, the handle, and whether to forget an
+            account linked to it.
         request: The incoming request, for the secret and the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
@@ -212,6 +221,8 @@ async def application_account_key(
             setup is pending, as sign-up answers.
     """
     application, digest = await _authenticated(body, request, store)
+    if body.unlink:
+        await store.unlink_application_account(application=application, handle_hash=digest)
     user_id = await store.application_account_user(application=application, handle_hash=digest)
     made = False
     if user_id is None:
@@ -352,11 +363,11 @@ async def open_application_account(
 ) -> dict[str, str]:
     """Answer the address where a user takes over the account made for them.
 
-    The address carries a password reset link's token, for :data:`_OPEN_LIFETIME`,
-    and its page has the user accept the terms and give the account a password
-    and an email. The application can ask again until an email is confirmed, so
-    a page closed half-way loses nothing; from then on the account is its
-    owner's alone.
+    The address carries a one-time token, for :data:`_OPEN_LIFETIME`, and its
+    page has the user accept the terms and give the account a password and an
+    email. The application can ask again until an email is confirmed, so a page
+    closed half-way loses nothing. From then on it can set no password there.
+    It keeps getting keys until the owner revokes the one it has.
 
     Args:
         body: The application's name and the handle.
@@ -369,7 +380,8 @@ async def open_application_account(
 
     Raises:
         HTTPException: As :func:`application_account_key`, and 409
-            ``already_open`` where the handle has no such account.
+            ``already_open`` where the user signs in to the account, or
+            ``no_account``.
     """
     application, digest = await _authenticated(body, request, store)
     console = (get_settings().frontend_url or "").strip().rstrip("/")
@@ -377,11 +389,15 @@ async def open_application_account(
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
     user_id = await store.unopened_application_account(application=application, handle_hash=digest)
     if user_id is None:
-        raise _error(status.HTTP_409_CONFLICT, "already_open", _ALREADY_OPEN)
+        if await store.application_account_user(application=application, handle_hash=digest):
+            raise _error(status.HTTP_409_CONFLICT, "already_open", _ALREADY_OPEN)
+        raise _error(status.HTTP_409_CONFLICT, "no_account", _NO_ACCOUNT)
     await _usable_account(store, user_id)
-    token, token_hash = new_link_token()
+    token, _ = new_link_token()
     await store.create_reset_token(
-        token_hash=token_hash, user_id=user_id, expires_at=datetime.now(UTC) + _OPEN_LIFETIME
+        token_hash=hash_opening_token(token),
+        user_id=user_id,
+        expires_at=datetime.now(UTC) + _OPEN_LIFETIME,
     )
     await log_admin_action(
         store,

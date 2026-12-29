@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from serving.auth.mail_links import hash_link_token
+from serving.auth.mail_links import hash_opening_token
 from serving.config.settings import get_settings
 from serving.exceptions import (
     AccountKeysExpiredError,
@@ -165,6 +165,7 @@ class FakeStore:
         self.fresh_reads: list[bool] = []
         self.audit_rows: list[dict[str, Any]] = []
         self.reset_links: dict[str, str] = {}
+        self.unlinked: list[tuple[str, str]] = []
 
     async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
         return self.bindings.get((application, handle_hash))
@@ -206,6 +207,9 @@ class FakeStore:
 
     async def create_reset_token(self, *, token_hash: str, user_id: str, expires_at: Any) -> None:
         self.reset_links[token_hash] = user_id
+
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        self.unlinked.append((application, handle_hash))
 
     async def link_application_account(
         self, *, application: str, handle_hash: str, user_id: str
@@ -660,6 +664,15 @@ def test_a_linked_handle_gets_its_keys_on_the_owners_account(client, store, sign
     assert len(store.active(made)) == 1
 
 
+def test_only_a_request_that_says_so_forgets_the_linked_account(client, store, signs_in) -> None:
+    _ask(client)
+    assert store.unlinked == []
+    body = {"application": APP, "handle": HANDLE, "unlink": True}
+    headers = {SECRET_HEADER: SECRET}
+    assert client.post("/v1/auth/application-accounts", json=body, headers=headers).is_success
+    assert store.unlinked == [(APP, handle_hash(HANDLE))]
+
+
 def test_a_link_needs_the_owners_permission_and_the_applications_secret(
     client, store, signs_in
 ) -> None:
@@ -707,14 +720,14 @@ def test_a_made_account_is_opened_through_a_one_time_address(client, store, monk
     assert response.headers["cache-control"] == "no-store"
     address, token = response.json()["url"].split("?token=")
     assert address == "https://console.example.org/open-account"
-    assert store.reset_links == {hash_link_token(token): _bound(store)}
+    assert store.reset_links == {hash_opening_token(token): _bound(store)}
     assert _open(client, secret=OTHER_SECRET).status_code == 401
 
 
 def test_only_an_account_nobody_signs_in_to_is_opened(client, store, monkeypatch) -> None:
     monkeypatch.setattr(get_settings(), "frontend_url", "https://console.example.org")
-    assert _open(client).json()["error"] == "already_open"
+    assert _open(client).json()["error"] == "no_account"
     _ask(client)
     store.users[_bound(store)]["email"] = "me@example.org"
-    assert _open(client).status_code == 409
+    assert _open(client).json()["error"] == "already_open"
     assert store.reset_links == {}

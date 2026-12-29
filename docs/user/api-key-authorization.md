@@ -111,13 +111,14 @@ Content-Type: application/json
 The handle identifies one of your users: random, 32 to 128 URL-safe characters
 (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing else and sent
 unchanged every time. The gateway binds it to the account it made and stores
-only its SHA-256; it never matches a handle to an email or another account.
+only its SHA-256; it never matches a handle to an email.
 
 A `200` returns `{"key": "<API key>"}`, an ordinary key labelled with your
 application, so it reaches your reserved models. Each request revokes your
 application's earlier keys on that account, leaving only the newest.
 
-These accounts have no email, password or phone, so nobody signs in to them.
+These accounts have no email, password or phone, so nobody signs in to them
+until their user opens them.
 If the operator suspends or deletes one, you get no key for its handle; once
 it's permanently deleted, the handle gets a new account.
 
@@ -133,7 +134,8 @@ minutes, where your user accepts the terms and gives the account an email and a
 password. Request it when the user clicks, and redirect them at once. You can
 request another until an email is confirmed. After that, or for an account the
 user linked, the answer is a `409` with `already_open`; send the user to the
-console to sign in.
+console to sign in. A `409` with `no_account` means the handle never asked for a
+key.
 
 ### Use an account the user already has
 
@@ -152,7 +154,13 @@ Content-Type: application/json
 
 A `200` returns `{"linked": true}`. The next request for a key for this handle
 answers one on that account. To move a handle to another account, send the user
-through the same steps again. A `400` with `invalid_grant` means the token
+through the same steps again; an account stands behind one handle of your
+application at a time. When your user unlinks their account, add
+`"unlink": true` to the next key request, and the handle goes back to the
+account made for it. A user who revokes your application's key in the console
+also disconnects their account: your next request gets another account.
+
+A `400` with `invalid_grant` means the token
 expired, was issued for another application, or came from a sign-in without
 `scope=api_key`.
 

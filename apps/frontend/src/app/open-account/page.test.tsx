@@ -7,7 +7,9 @@ vi.mock('next/navigation', () => ({
   usePathname: () => window.location.pathname,
   useSearchParams: () => new URLSearchParams(window.location.search),
 }));
-vi.mock('@/lib/api/auth', () => ({ openAccount: vi.fn(), login: vi.fn(), bindEmail: vi.fn() }));
+vi.mock('@/lib/api/auth', () => ({ openAccount: vi.fn(), bindEmail: vi.fn() }));
+const login = vi.hoisted(() => vi.fn());
+vi.mock('@/components/providers/AuthProvider', () => ({ useAuth: () => ({ login }) }));
 vi.mock('@/lib/api/user', () => ({ giveResearchConsent: vi.fn() }));
 // The terms step has its own tests; here it only has to come first.
 vi.mock('../signup/SignupConsentStep', () => ({
@@ -18,7 +20,7 @@ vi.mock('../signup/SignupConsentStep', () => ({
   ),
 }));
 
-import { bindEmail, login, openAccount } from '@/lib/api/auth';
+import { bindEmail, openAccount } from '@/lib/api/auth';
 import { giveResearchConsent } from '@/lib/api/user';
 import OpenAccountPage from './page';
 
@@ -27,7 +29,7 @@ let consents = false;
 beforeEach(() => {
   consents = false;
   vi.mocked(openAccount).mockResolvedValue('app-1');
-  vi.mocked(login).mockResolvedValue({} as Awaited<ReturnType<typeof login>>);
+  login.mockResolvedValue(undefined);
   vi.mocked(bindEmail).mockResolvedValue({
     message: 'sent',
     email: 'me@example.org',
@@ -60,7 +62,7 @@ describe('opening an account an application made', () => {
 
     expect(await screen.findByText('Confirm your email')).toBeInTheDocument();
     expect(openAccount).toHaveBeenCalledWith('one-time', 'Valid1234');
-    expect(login).toHaveBeenCalledWith({ email: 'app-1', password: 'Valid1234' });
+    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234');
     expect(giveResearchConsent).not.toHaveBeenCalled();
     expect(bindEmail).toHaveBeenCalledWith({ email: 'me@example.org', password: 'Valid1234' });
     expect(window.location.search).toBe('');
@@ -86,6 +88,14 @@ describe('opening an account an application made', () => {
       email: 'two@example.org',
       password: 'Valid1234',
     });
+  });
+
+  it('says the name to sign in with when this browser cannot sign in', async () => {
+    login.mockRejectedValueOnce(new Error('This browser holds its five accounts.'));
+    fillIn();
+
+    expect(await screen.findByText(/sign in as app-1/)).toBeInTheDocument();
+    expect(bindEmail).not.toHaveBeenCalled();
   });
 
   it('records the research consent the terms step took', async () => {

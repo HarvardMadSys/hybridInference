@@ -19,12 +19,13 @@ application receives through API key authorization
 reaches the models reserved for that application. The account keeps one such
 key, the newest: each request revokes the ones before it.
 
-The account has no email, password or phone, so nobody signs in to it here. It
-carries a login name (:data:`LOGIN_NAME_PREFIX` and random characters), as a
+The account has no email, password or phone, so nobody signs in to it here until
+its user opens it (``POST /v1/auth/application-accounts/open``). It carries a login name (:data:`LOGIN_NAME_PREFIX` and random characters), as a
 service account does: the mark of an account someone this deployment trusts
 vouched for, which ``phone_identity_unverified`` reads. It confirmed nothing at
 sign-up here (``signup_consent`` ``none``), so none of its requests is
-exported for research.
+exported for research unless its user consents after opening it. An owner who
+revokes the application's key disconnects the application from the account.
 
 A handle is matched to its binding and nothing else, never to an email or any
 other account, so an application reaches only the accounts it made and those
