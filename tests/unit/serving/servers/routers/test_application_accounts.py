@@ -163,6 +163,7 @@ class FakeStore:
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
         self.audit_rows: list[dict[str, Any]] = []
+        self.unlinked: list[tuple[str, str]] = []
 
     async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
         return self.bindings.get((application, handle_hash))
@@ -195,6 +196,9 @@ class FakeStore:
         self.bindings[(application, handle_hash)] = user_id
         self.made.append(application)
         return user_id, True
+
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        self.unlinked.append((application, handle_hash))
 
     async def link_application_account(
         self, *, application: str, handle_hash: str, user_id: str
@@ -647,6 +651,15 @@ def test_a_linked_handle_gets_its_keys_on_the_owners_account(client, store, sign
     assert [row["key_prefix"] for row in store.active(MEMBER["id"])] == [key[:12]]
     # What the application had before keeps working until it is replaced there.
     assert len(store.active(made)) == 1
+
+
+def test_only_a_request_that_says_so_forgets_the_linked_account(client, store, signs_in) -> None:
+    _ask(client)
+    assert store.unlinked == []
+    body = {"application": APP, "handle": HANDLE, "unlink": True}
+    headers = {SECRET_HEADER: SECRET}
+    assert client.post("/v1/auth/application-accounts", json=body, headers=headers).is_success
+    assert store.unlinked == [(APP, handle_hash(HANDLE))]
 
 
 def test_a_link_needs_the_owners_permission_and_the_applications_secret(

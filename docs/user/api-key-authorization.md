@@ -111,7 +111,7 @@ Content-Type: application/json
 The handle identifies one of your users: random, 32 to 128 URL-safe characters
 (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing else and sent
 unchanged every time. The gateway binds it to the account it made and stores
-only its SHA-256; it never matches a handle to an email or another account.
+only its SHA-256; it never matches a handle to an email.
 
 A `200` returns `{"key": "<API key>"}`, an ordinary key labelled with your
 application, so it reaches your reserved models. Each request revokes your
@@ -142,7 +142,13 @@ Content-Type: application/json
 
 A `200` returns `{"linked": true}`. The next request for a key for this handle
 answers one on that account. To move a handle to another account, send the user
-through the same steps again. A `400` with `invalid_grant` means the token
+through the same steps again; an account stands behind one handle of your
+application at a time. When your user unlinks their account, add
+`"unlink": true` to the next key request, and the handle goes back to the
+account made for it. A user who revokes your application's key in the console
+also disconnects their account: your next request gets another account.
+
+A `400` with `invalid_grant` means the token
 expired, was issued for another application, or came from a sign-in without
 `scope=api_key`.
 

@@ -2256,6 +2256,19 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+
+    @abstractmethod
+    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
+        """Undo every binding of the account to the application its key is for.
+
+        For a key of the account's an application received; any other undoes
+        nothing. The application's handle then stands for no account here, so it
+        gets no further key on this one. Whether a binding was undone.
+        """
+
+    @abstractmethod
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int
     ) -> int:

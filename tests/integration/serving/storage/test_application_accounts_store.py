@@ -261,6 +261,35 @@ async def test_a_link_comes_before_the_account_made_and_moves(store) -> None:
     assert await user(APP, OTHER_HANDLE) is None
 
 
+async def test_an_unlinked_handle_stands_for_the_account_made_for_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
+    await store.link_application_account(application=APP, handle_hash=HANDLE, user_id=owned)
+
+    await store.unlink_application_account(application=APP, handle_hash=HANDLE)
+
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+
+
+async def test_revoking_an_applications_key_disconnects_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    await store.link_application_account(application=OTHER_APP, handle_hash=HANDLE, user_id=made)
+    mine = await _key(store, made, None)
+    theirs = await _key(store, made, application_key_metadata(APP))
+
+    async def disconnect(key_id: int) -> bool:
+        async with store._pool.acquire() as conn:
+            prefix = await conn.fetchval("SELECT key_prefix FROM api_keys WHERE id = $1", key_id)
+        return await store.disconnect_application_account(user_id=made, key_prefix=prefix)
+
+    assert await disconnect(mine) is False
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+    assert await disconnect(theirs) is True
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    # Another application's binding is its own.
+    assert await store.application_account_user(application=OTHER_APP, handle_hash=HANDLE) == made
+
+
 async def test_concurrent_links_leave_one_binding(store) -> None:
     user_id, _ = await _make(store, HANDLE)
     digests = [handle_hash(f"{n:02d}" * 20) for n in range(6)]

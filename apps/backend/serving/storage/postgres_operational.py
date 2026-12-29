@@ -4496,6 +4496,38 @@ class PostgresOperationalStore(
             )
         return before
 
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM application_account_links WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+
+    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
+        """Undo every binding of the account to the application its key is for."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            application = await conn.fetchval(
+                "SELECT metadata->>'callback_host' FROM api_keys "
+                "WHERE user_id = $1 AND key_prefix = $2 "
+                "AND metadata->>'created_by' = 'api_key_authorization'",
+                user_id,
+                key_prefix,
+            )
+            if application is None:
+                return False
+            await _lock_application_accounts(conn, application)
+            undone = 0
+            for table in ("application_account_links", "application_accounts"):
+                deleted = await conn.execute(
+                    f"DELETE FROM {table} WHERE user_id = $1 AND application = $2",
+                    user_id,
+                    application,
+                )
+                undone += _parse_command_tag_count(deleted)
+        return undone > 0
+
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int
     ) -> int:

@@ -88,6 +88,13 @@ class ApplicationAccountRequest(BaseModel):
     handle: str | None = Field(default=None, max_length=256)
 
 
+class ApplicationAccountKeyRequest(ApplicationAccountRequest):
+    """An application asking for the key of one of its users."""
+
+    #: The user has unlinked their own account there: answer for the one made for them.
+    unlink: bool = False
+
+
 class ApplicationAccountLinkRequest(ApplicationAccountRequest):
     """An application binding its handle to an account its user already has here."""
 
@@ -168,7 +175,7 @@ def _identity_token(application: str, user_id: str) -> dict[str, str]:
 
 @router.post("")
 async def application_account_key(
-    body: ApplicationAccountRequest,
+    body: ApplicationAccountKeyRequest,
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
@@ -183,7 +190,8 @@ async def application_account_key(
     application holds one key per account, the newest.
 
     Args:
-        body: The application's name and the handle.
+        body: The application's name, the handle, and whether to forget an
+            account linked to it.
         request: The incoming request, for the secret and the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
@@ -201,6 +209,8 @@ async def application_account_key(
             setup is pending, as sign-up answers.
     """
     application, digest = await _authenticated(body, request, store)
+    if body.unlink:
+        await store.unlink_application_account(application=application, handle_hash=digest)
     user_id = await store.application_account_user(application=application, handle_hash=digest)
     made = False
     if user_id is None:
