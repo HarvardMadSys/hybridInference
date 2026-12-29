@@ -358,22 +358,21 @@ _ZERO_COUNTED_4: tuple[Decimal, Decimal, Decimal, Decimal] = (
 _ZERO_COUNTED_2: tuple[Decimal, Decimal] = (Decimal(0), Decimal(0))
 
 
-def _combine_spent(
+def _combine_counter(
     policy: AccountingPolicy,
     base: Money,
-    extra: Money,
     counted: Decimal,
 ) -> Money:
-    """Combine a counter read *base* with exact *counted* deltas and in-flight *extra*.
+    """Combine a counter read *base* with exact *counted* deltas in the ledger's arithmetic.
 
-    When *counted* is zero, keeps the exact ``policy.number(base) + policy.number(extra)``
-    arithmetic unchanged. When *counted* is non-zero, sums ``policy.quantize(base)`` and
-    *counted* in exact :class:`~decimal.Decimal` before adding *extra* so pre-flush and
-    post-flush USD gates agree to the counter's six decimal places.
+    When *counted* is zero, keeps ``policy.number(base)`` unchanged. When *counted* is
+    non-zero, sums ``policy.quantize(base)`` and *counted* in exact :class:`~decimal.Decimal`
+    before converting with ``policy.number`` so pre-flush and post-flush USD gates agree to
+    the counter's six decimal places.
     """
     if counted == 0:
-        return policy.number(base) + policy.number(extra)
-    return policy.number(policy.quantize(base) + counted) + policy.number(extra)
+        return policy.number(base)
+    return policy.number(policy.quantize(base) + counted)
 
 
 def decide_admission(
@@ -438,6 +437,7 @@ def _refusal(
     *organization_extra* the organization's month.
     """
     policy = get_accounting_policy()
+    number = policy.number
     day, month, key_day, key_month = extra
     project_day, project_month = project_extra
     c_day, c_month, c_key_day, c_key_month = extra_counted
@@ -445,31 +445,36 @@ def _refusal(
 
     return quota.first_refusal(
         account_quota_usd=check.account_quota_usd,
-        account_spent_usd=_combine_spent(policy, check.account_spent_usd, day, c_day),
+        account_spent_usd=_combine_counter(policy, check.account_spent_usd, c_day) + number(day),
         account_quota_monthly_usd=check.account_quota_monthly_usd,
-        account_spent_month_usd=_combine_spent(
-            policy, check.account_spent_month_usd, month, c_month
+        account_spent_month_usd=(
+            _combine_counter(policy, check.account_spent_month_usd, c_month) + number(month)
         ),
         key_budget_daily_usd=check.key_budget_daily_usd,
         key_budget_monthly_usd=check.key_budget_monthly_usd,
-        key_spent_today_usd=_combine_spent(policy, check.key_spent_today_usd, key_day, c_key_day),
-        key_spent_month_usd=_combine_spent(
-            policy, check.key_spent_month_usd, key_month, c_key_month
+        key_spent_today_usd=(
+            _combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day)
+        ),
+        key_spent_month_usd=(
+            _combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month)
         ),
         key_prefix=check.key_prefix,
         key_label=check.key_label,
         project_budget_daily_usd=check.project_budget_daily_usd,
         project_budget_monthly_usd=check.project_budget_monthly_usd,
-        project_spent_today_usd=_combine_spent(
-            policy, check.project_spent_today_usd, project_day, c_project_day
+        project_spent_today_usd=(
+            _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            + number(project_day)
         ),
-        project_spent_month_usd=_combine_spent(
-            policy, check.project_spent_month_usd, project_month, c_project_month
+        project_spent_month_usd=(
+            _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            + number(project_month)
         ),
         project_name=check.project_name,
         organization_limit_usd=check.organization_limit_usd,
-        organization_spent_month_usd=_combine_spent(
-            policy, check.organization_spent_month_usd, organization_extra, organization_counted
+        organization_spent_month_usd=(
+            _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
+            + number(organization_extra)
         ),
         organization_name=check.organization_name,
     )
@@ -494,54 +499,46 @@ def _headroom(
     c_project_day, c_project_month = project_counted
     left = [
         number(check.account_quota_usd)
-        - _combine_spent(policy, check.account_spent_usd, day, c_day)
+        - (_combine_counter(policy, check.account_spent_usd, c_day) + number(day))
     ]
     if check.account_quota_monthly_usd is not None:
         left.append(
             number(check.account_quota_monthly_usd)
-            - _combine_spent(policy, check.account_spent_month_usd, month, c_month)
+            - (_combine_counter(policy, check.account_spent_month_usd, c_month) + number(month))
         )
     if check.key_budget_daily_usd is not None:
         left.append(
             number(check.key_budget_daily_usd)
-            - _combine_spent(policy, check.key_spent_today_usd, key_day, c_key_day)
+            - (_combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day))
         )
     if check.key_budget_monthly_usd is not None:
         left.append(
             number(check.key_budget_monthly_usd)
-            - _combine_spent(policy, check.key_spent_month_usd, key_month, c_key_month)
+            - (_combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month))
         )
     if check.project_budget_daily_usd is not None:
         left.append(
-            number(check.project_budget_daily_usd)
-            - number(check.project_spent_today_usd)
+            (
+                number(check.project_budget_daily_usd)
+                - _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            )
             - number(project_day)
-            if c_project_day == 0
-            else number(check.project_budget_daily_usd)
-            - _combine_spent(policy, check.project_spent_today_usd, project_day, c_project_day)
         )
     if check.project_budget_monthly_usd is not None:
         left.append(
-            number(check.project_budget_monthly_usd)
-            - number(check.project_spent_month_usd)
+            (
+                number(check.project_budget_monthly_usd)
+                - _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            )
             - number(project_month)
-            if c_project_month == 0
-            else number(check.project_budget_monthly_usd)
-            - _combine_spent(policy, check.project_spent_month_usd, project_month, c_project_month)
         )
     if check.organization_limit_usd is not None:
         left.append(
-            number(check.organization_limit_usd)
-            - number(check.organization_spent_month_usd)
-            - number(organization_extra)
-            if organization_counted == 0
-            else number(check.organization_limit_usd)
-            - _combine_spent(
-                policy,
-                check.organization_spent_month_usd,
-                organization_extra,
-                organization_counted,
+            (
+                number(check.organization_limit_usd)
+                - _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
             )
+            - number(organization_extra)
         )
     return min(left)
 

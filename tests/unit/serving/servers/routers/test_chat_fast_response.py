@@ -534,9 +534,9 @@ async def test_fast_chat_route_closes_unstarted_stream_and_notifies_experiment_o
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [201, 204, 304, 102])
+@pytest.mark.parametrize("status_code", [201, 204, 205, 304, 102])
 async def test_render_chat_http_preserves_multiple_set_cookie_and_bodyless_statuses(status_code):
-    """Fast response path preserves repeated Set-Cookie headers and omits bodies on 1xx/204/304."""
+    """Fast response path preserves repeated Set-Cookie headers and omits bodies on 1xx/204/205/304."""
     http_response = Response()
     http_response.raw_headers.clear()
     http_response.set_cookie("k1", "x")
@@ -569,6 +569,7 @@ async def test_render_chat_http_preserves_multiple_set_cookie_and_bodyless_statu
     else:
         assert rendered.body == b""
         assert "content-type" not in rendered.headers
+        assert "content-length" not in rendered.headers
 
 
 @pytest.mark.asyncio
@@ -670,3 +671,89 @@ async def test_fast_chat_route_and_override_match_native_multi_cookie_and_bodyle
     assert resp_fast.status_code == 204
     assert resp_fast.content == b""
     assert len(resp_fast.headers.get_list("set-cookie")) == 2
+
+
+@pytest.mark.asyncio
+async def test_custom_content_type_preserved_on_201_and_omitted_on_205_fast_and_fallback(
+    monkeypatch,
+):
+    """Custom Content-Type survives on 201 and 205 emits 0 bytes on both fast and fallback paths."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from serving.servers import auth as auth_mod
+    from serving.servers.routers import completions as comp_mod
+
+    monkeypatch.setattr(auth_mod, "is_user_auth_enabled", lambda: False)
+
+    sample_body = {
+        "id": "chatcmpl-ct",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "demo",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+    }
+
+    # 1. Direct render_chat_http fast path: 201 preserves custom Content-Type, 204/205 omit body/CT.
+    outcome = ChatResponse(body=sample_body, provider_header="openai")
+    for status in (201, 204, 205):
+        r = Response(status_code=status)
+        r.headers["Content-Type"] = "application/vnd.company+json"
+        r.set_cookie("a", "1")
+        r.set_cookie("b", "2")
+        rendered = await render_chat_http(outcome, SimpleNamespace(), r, fast_chat_response=True)
+        assert rendered.status_code == status
+        assert len(rendered.headers.getlist("set-cookie")) == 2
+        if status == 201:
+            assert rendered.headers.getlist("content-type") == ["application/vnd.company+json"]
+            assert len(rendered.body) > 0
+            assert rendered.headers["content-length"] == str(len(rendered.body))
+        else:
+            assert rendered.body == b""
+            assert rendered.headers.getlist("content-type") == []
+            assert "content-length" not in rendered.headers
+
+    # 2. _FastChatRoute fallback JSONResponse path also preserves custom Content-Type on 201 and 0B on 205.
+    base_services = SimpleNamespace(
+        operational_store=None,
+        log_store=None,
+        user_concurrency_limiter=None,
+        router=None,
+        model_concurrency_resolver=None,
+        embedding_adapters={},
+        model_visibility_resolver=None,
+        model_router_registry=None,
+        cost_tracker=None,
+        completions_logger=None,
+        pricing_lookup=None,
+        runtime_settings=None,
+        experiment_runner=None,
+    )
+    monkeypatch.setattr(comp_mod, "_fast_encode_chat_completion", lambda _b: None)
+
+    for status in (201, 205):
+
+        async def _fallback_serve(_body, _request, http_response, _st=status, **_kw):
+            http_response.headers["Content-Type"] = "application/vnd.company+json"
+            http_response.set_cookie("a", "1")
+            http_response.set_cookie("b", "2")
+            http_response.status_code = _st
+            return sample_body
+
+        monkeypatch.setattr(comp_mod, "serve_chat_http", _fallback_serve)
+        app = FastAPI()
+        app.include_router(comp_mod.router)
+        app.state.services = base_services
+        resp = TestClient(app).post(
+            "/v1/chat/completions",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == status
+        assert len(resp.headers.get_list("set-cookie")) == 2
+        if status == 201:
+            assert resp.headers.get_list("content-type") == ["application/vnd.company+json"]
+            assert resp.json()["id"] == "chatcmpl-ct"
+        else:
+            assert resp.content == b""
+            assert "content-type" not in resp.headers
+            assert "content-length" not in resp.headers

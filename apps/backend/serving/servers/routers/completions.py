@@ -524,15 +524,22 @@ class _FastChatRoute(APIRoute):
                             raise ResponseValidationError(errors=exc.errors(), body=result) from exc
                         status_code = http_response.status_code or 200
                         if _is_bodyless_status(status_code):
-                            response = Response(status_code=status_code)
+                            response = _make_bodyless_response(http_response, status_code)
                         else:
                             response = JSONResponse(
                                 content=validated.model_dump(exclude_none=True, mode="json"),
                                 status_code=status_code,
                             )
-                        _copy_http_response_headers(
-                            http_response, response, drop_content_headers=True
-                        )
+                            has_custom_ct = _has_content_type_header(http_response)
+                            if has_custom_ct:
+                                response.raw_headers = [
+                                    (k, v)
+                                    for k, v in response.raw_headers
+                                    if k.lower() != b"content-type"
+                                ]
+                            _copy_http_response_headers(
+                                http_response, response, drop_content_headers=not has_custom_ct
+                            )
                     await response(scope, receive, send)
                 except Exception as exc:
                     if fork is not None and runner is not None:
@@ -1605,8 +1612,13 @@ def _fast_encode_chat_completion(body: Any) -> bytes | None:
 
 
 def _is_bodyless_status(status_code: int) -> bool:
-    """Return True for HTTP status codes that forbid a response body (1xx, 204, 304)."""
-    return status_code in (204, 304) or 100 <= status_code < 200
+    """Return True for HTTP status codes that forbid a response body (1xx, 204, 205, 304)."""
+    return status_code in (204, 205, 304) or 100 <= status_code < 200
+
+
+def _has_content_type_header(response: Response) -> bool:
+    """Return True when *response* explicitly declares a ``Content-Type`` header."""
+    return any(raw_name.lower() == b"content-type" for raw_name, _ in response.raw_headers)
 
 
 def _copy_http_response_headers(
@@ -1621,6 +1633,16 @@ def _copy_http_response_headers(
         if raw_name.lower() in skip:
             continue
         dst.raw_headers.append((raw_name, raw_value))
+
+
+def _make_bodyless_response(src: Response, status_code: int) -> Response:
+    """Build a 0-byte response for 1xx/204/205/304 with no Content-Type/Content-Length."""
+    resp = Response(status_code=status_code)
+    resp.raw_headers = [
+        (k, v) for k, v in resp.raw_headers if k.lower() not in (b"content-length", b"content-type")
+    ]
+    _copy_http_response_headers(src, resp, drop_content_headers=True)
+    return resp
 
 
 async def render_chat_http(
@@ -1644,15 +1666,16 @@ async def render_chat_http(
             if encoded is not None:
                 status_code = http_response.status_code or 200
                 if _is_bodyless_status(status_code):
-                    resp = Response(status_code=status_code)
-                    _copy_http_response_headers(http_response, resp, drop_content_headers=True)
-                    return resp
+                    return _make_bodyless_response(http_response, status_code)
+                has_custom_ct = _has_content_type_header(http_response)
                 resp = Response(
                     content=encoded,
                     status_code=status_code,
-                    media_type="application/json",
+                    media_type=None if has_custom_ct else "application/json",
                 )
-                _copy_http_response_headers(http_response, resp, drop_content_headers=True)
+                _copy_http_response_headers(
+                    http_response, resp, drop_content_headers=not has_custom_ct
+                )
                 return resp
         return outcome.body
     return await _render_chat_stream(outcome, request, http_response)
