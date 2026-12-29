@@ -1070,6 +1070,22 @@ def hide_served_model(selection: AutoSelection, *also: ModelConfig) -> None:
     req_ctx.update({req_ctx.CONCEALED_MODEL: (selection.requested, frozenset(names))})
 
 
+_SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
+
+
+def _split_sse_lines_with_eol(data: bytes) -> list[tuple[bytes, bytes]]:
+    """Split *data* into ``(line_without_eol, eol)`` pairs across CRLF, LF, and CR."""
+    lines: list[tuple[bytes, bytes]] = []
+    pos = 0
+    for match in _SSE_EOL_RE.finditer(data):
+        start, end = match.span()
+        lines.append((data[pos:start], data[start:end]))
+        pos = end
+    if pos < len(data):
+        lines.append((data[pos:], b""))
+    return lines
+
+
 class AnthropicStreamModelRenamer:
     """Rename the model in an Anthropic event stream's ``message_start`` and ``error`` events.
 
@@ -1103,46 +1119,104 @@ class AnthropicStreamModelRenamer:
             )
         return concealed
 
+    def _rewrite_block(self, block: list[tuple[bytes, bytes]]) -> bytes | None:
+        sse_event_name: str | None = None
+        data_parts: list[bytes] = []
+        first_data_idx: int | None = None
+        last_data_eol = b""
+        for idx, (raw_line, eol) in enumerate(block):
+            line = raw_line[3:] if idx == 0 and raw_line.startswith(b"\xef\xbb\xbf") else raw_line
+            if line.startswith(b"event:"):
+                sse_event_name = line[6:].decode("utf-8", errors="replace").strip()
+            elif line.startswith(b"data:"):
+                payload_part = line[5:]
+                if payload_part.startswith(b" "):
+                    payload_part = payload_part[1:]
+                data_parts.append(payload_part)
+                if first_data_idx is None:
+                    first_data_idx = idx
+                last_data_eol = eol
+
+        if first_data_idx is None:
+            return None
+
+        try:
+            data = json.loads(b"\n".join(data_parts))
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        event_type = data.get("type")
+        block_changed = False
+        if not self._started_renamed and "message_start" in (event_type, sse_event_name):
+            message = data.get("message")
+            if isinstance(message, dict):
+                message["model"] = self._model
+                self._started_renamed = True
+                block_changed = True
+        elif "error" in (event_type, sse_event_name):
+            err = data.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                updated = self._conceal_error_text(err["message"])
+                if updated != err["message"]:
+                    err["message"] = updated
+                    block_changed = True
+            elif isinstance(err, str):
+                updated = self._conceal_error_text(err)
+                if updated != err:
+                    data["error"] = updated
+                    block_changed = True
+
+        if not block_changed:
+            return None
+
+        rebuilt: list[bytes] = []
+        for idx, (raw_line, eol) in enumerate(block):
+            line = raw_line[3:] if idx == 0 and raw_line.startswith(b"\xef\xbb\xbf") else raw_line
+            if line.startswith(b"data:"):
+                if idx == first_data_idx:
+                    prefix = (
+                        b"\xef\xbb\xbf"
+                        if idx == 0 and raw_line.startswith(b"\xef\xbb\xbf")
+                        else b""
+                    )
+                    rebuilt.append(
+                        prefix + b"data: " + json.dumps(data).encode("utf-8") + last_data_eol
+                    )
+            else:
+                rebuilt.append(raw_line + eol)
+        return b"".join(rebuilt)
+
     def feed(self, events: bytes) -> bytes:
         """Return ``events``, the next whole events of the stream, renamed."""
         if (self._started_renamed or b"message_start" not in events) and b"error" not in events:
             return events
-        lines = events.split(b"\n")
+        out_parts: list[bytes] = []
+        block: list[tuple[bytes, bytes]] = []
         changed = False
-        for index, line in enumerate(lines):
-            if not line.startswith(b"data:"):
-                continue
-            try:
-                data = json.loads(line[5:])
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            event_type = data.get("type")
-            if not self._started_renamed and event_type == "message_start":
-                message = data.get("message")
-                if isinstance(message, dict):
-                    message["model"] = self._model
-                    lines[index] = (
-                        b"data: "
-                        + json.dumps(data).encode()
-                        + (b"\r" if line.endswith(b"\r") else b"")
-                    )
-                    self._started_renamed = True
-                    changed = True
-            elif event_type == "error":
-                err = data.get("error")
-                if isinstance(err, dict) and isinstance(err.get("message"), str):
-                    updated = self._conceal_error_text(err["message"])
-                    if updated != err["message"]:
-                        err["message"] = updated
-                        lines[index] = (
-                            b"data: "
-                            + json.dumps(data).encode()
-                            + (b"\r" if line.endswith(b"\r") else b"")
-                        )
-                        changed = True
-        return b"\n".join(lines) if changed else events
+
+        def _flush_block() -> None:
+            nonlocal changed
+            if not block:
+                return
+            rewritten = self._rewrite_block(block)
+            if rewritten is None:
+                for line, eol in block:
+                    out_parts.append(line + eol)
+            else:
+                out_parts.append(rewritten)
+                changed = True
+            block.clear()
+
+        for line, eol in _split_sse_lines_with_eol(events):
+            if not line:
+                _flush_block()
+                out_parts.append(eol)
+            else:
+                block.append((line, eol))
+        _flush_block()
+        return b"".join(out_parts) if changed else events
 
 
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")
