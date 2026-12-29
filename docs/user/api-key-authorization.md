@@ -111,7 +111,7 @@ Content-Type: application/json
 The handle identifies one of your users: random, 32 to 128 URL-safe characters
 (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing else and sent
 unchanged every time. The gateway binds it to the account it made and stores
-only its SHA-256; it never matches a handle to an email or another account.
+only its SHA-256; it never matches a handle to an email.
 
 A `200` returns `{"key": "<API key>"}`, an ordinary key labelled with your
 application, so it reaches your reserved models. Each request revokes your
@@ -120,6 +120,37 @@ application's earlier keys on that account, leaving only the newest.
 These accounts have no email, password or phone, so nobody signs in to them.
 If the operator suspends or deletes one, you get no key for its handle; once
 it's permanently deleted, the handle gets a new account.
+
+If your application also signs users in with this gateway, the answer carries
+`identity_token` too: the RS256 token that signing in to that account would
+return, so you can record which account your user has.
+
+### Use an account the user already has
+
+Send the user through the gateway's sign-in with `scope=api_key` added to the
+`/authorize` query. The page tells them that your application will create an API
+key on their account. Then bind your handle with the identity token the
+sign-in returned, before it expires:
+
+```text
+POST /v1/auth/application-accounts/link
+X-Application-Secret: <secret>
+Content-Type: application/json
+
+{"application": "<callback host>", "handle": "<handle>", "identity_token": "<token>"}
+```
+
+A `200` returns `{"linked": true}`. The next request for a key for this handle
+answers one on that account. To move a handle to another account, send the user
+through the same steps again; an account stands behind one handle of your
+application at a time. When your user unlinks their account, add
+`"unlink": true` to the next key request, and the handle goes back to the
+account made for it. A user who revokes your application's key in the console
+also disconnects their account: your next request gets another account.
+
+A `400` with `invalid_grant` means the token
+expired, was issued for another application, or came from a sign-in without
+`scope=api_key`.
 
 Until first-run setup has created the gateway's administrator, the call
 returns 503, as sign-up does. Other errors, in OAuth's shape:

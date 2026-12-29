@@ -232,3 +232,77 @@ async def test_only_the_applications_older_keys_are_revoked(store) -> None:
         )
         == 0
     )
+
+
+async def test_a_link_comes_before_the_account_made_and_moves(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
+
+    async def link(application: str, digest: str) -> str | None:
+        return await store.link_application_account(
+            application=application, handle_hash=digest, user_id=owned
+        )
+
+    async def user(application: str, digest: str) -> str | None:
+        return await store.application_account_user(application=application, handle_hash=digest)
+
+    assert await link(APP, HANDLE) == made
+    assert await user(APP, HANDLE) == owned
+    assert await _make(store, HANDLE) == (owned, False)
+    # An account can be linked to several applications, by one handle in each.
+    assert await link(OTHER_APP, HANDLE) is None
+    assert await link(APP, OTHER_HANDLE) is None
+    assert await user(APP, OTHER_HANDLE) == owned
+    assert await user(OTHER_APP, HANDLE) == owned
+    assert await user(APP, HANDLE) == made
+    # The link leaves with the account.
+    async with store._pool.acquire() as conn:
+        await conn.execute("DELETE FROM users WHERE id = $1", owned)
+    assert await user(APP, OTHER_HANDLE) is None
+
+
+async def test_an_unlinked_handle_stands_for_the_account_made_for_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
+    await store.link_application_account(application=APP, handle_hash=HANDLE, user_id=owned)
+
+    await store.unlink_application_account(application=APP, handle_hash=HANDLE)
+
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+
+
+async def test_revoking_an_applications_key_disconnects_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    await store.link_application_account(application=OTHER_APP, handle_hash=HANDLE, user_id=made)
+    mine = await _key(store, made, None)
+    theirs = await _key(store, made, application_key_metadata(APP))
+
+    async def disconnect(key_id: int) -> bool:
+        async with store._pool.acquire() as conn:
+            prefix = await conn.fetchval("SELECT key_prefix FROM api_keys WHERE id = $1", key_id)
+        return await store.disconnect_application_account(user_id=made, key_prefix=prefix)
+
+    assert await disconnect(mine) is False
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+    assert await disconnect(theirs) is True
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    # Another application's binding is its own.
+    assert await store.application_account_user(application=OTHER_APP, handle_hash=HANDLE) == made
+
+
+async def test_concurrent_links_leave_one_binding(store) -> None:
+    user_id, _ = await _make(store, HANDLE)
+    digests = [handle_hash(f"{n:02d}" * 20) for n in range(6)]
+
+    await asyncio.gather(
+        *(
+            store.link_application_account(application=APP, handle_hash=digest, user_id=user_id)
+            for digest in digests
+        )
+    )
+
+    async with store._pool.acquire() as conn:
+        bound = await conn.fetchval(
+            "SELECT COUNT(*) FROM application_account_links WHERE user_id = $1", user_id
+        )
+    assert bound == 1

@@ -139,6 +139,10 @@
     "source": "Continue to",
     "text": "继续前往"
   },
+  "auth.authorize.creates_key": {
+    "source": "{client} will create an API key on this account and use its quota.",
+    "text": "{client} 会在此账户上创建一个 API key，并使用它的额度。"
+  },
   "auth.authorize.failed_title": {
     "source": "Sign-in failed",
     "text": "登录失败"

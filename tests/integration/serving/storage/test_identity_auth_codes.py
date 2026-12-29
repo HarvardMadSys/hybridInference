@@ -41,7 +41,9 @@ async def postgres_op_store():
         await pool.close()
 
 
-async def _issue(store: PostgresOperationalStore, code_hash: str, *, ttl: int = 60) -> None:
+async def _issue(
+    store: PostgresOperationalStore, code_hash: str, *, ttl: int = 60, scope: str | None = None
+) -> None:
     await store.create_identity_auth_code(
         code_hash=code_hash,
         user_id="user_1",
@@ -49,17 +51,19 @@ async def _issue(store: PostgresOperationalStore, code_hash: str, *, ttl: int = 
         redirect_uri=REDIRECT,
         code_challenge="challenge-value",
         expires_at=datetime.now(UTC) + timedelta(seconds=ttl),
+        scope=scope,
     )
 
 
 async def test_consume_returns_the_issued_row(postgres_op_store: PostgresOperationalStore):
-    await _issue(postgres_op_store, "hash-round-trip")
+    await _issue(postgres_op_store, "hash-round-trip", scope="api_key")
     claim = await postgres_op_store.consume_identity_auth_code("hash-round-trip")
     assert claim == {
         "user_id": "user_1",
         "client_id": "cloud-agent",
         "redirect_uri": REDIRECT,
         "code_challenge": "challenge-value",
+        "scope": "api_key",
     }
 
 

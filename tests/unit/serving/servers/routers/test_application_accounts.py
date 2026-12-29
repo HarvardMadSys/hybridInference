@@ -9,7 +9,10 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -28,7 +31,7 @@ from serving.servers.routers import (
     key_authorization,
     user_routes,
 )
-from serving.utils import key_exchange_rate_limit
+from serving.utils import identity_keys, identity_tokens, key_exchange_rate_limit
 from serving.utils.application_accounts import (
     DEFAULT_ACCOUNTS_PER_HOUR,
     ENV_ACCOUNT_APPLICATIONS,
@@ -160,6 +163,7 @@ class FakeStore:
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
         self.audit_rows: list[dict[str, Any]] = []
+        self.unlinked: list[tuple[str, str]] = []
 
     async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
         return self.bindings.get((application, handle_hash))
@@ -192,6 +196,21 @@ class FakeStore:
         self.bindings[(application, handle_hash)] = user_id
         self.made.append(application)
         return user_id, True
+
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        self.unlinked.append((application, handle_hash))
+
+    async def link_application_account(
+        self, *, application: str, handle_hash: str, user_id: str
+    ) -> str | None:
+        previous = self.bindings.get((application, handle_hash))
+        self.bindings = {
+            key: bound
+            for key, bound in self.bindings.items()
+            if key[0] != application or bound != user_id
+        }
+        self.bindings[(application, handle_hash)] = user_id
+        return previous
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int
@@ -567,3 +586,101 @@ def test_successful_requests_are_not_counted(client, monkeypatch) -> None:
     _from(monkeypatch, "203.0.113.7")
     for _ in range(3):
         assert _ask(client).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Linking an account its owner already has
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def signs_in(monkeypatch) -> None:
+    """The application also signs people in here, as the client ``cloud-agent``."""
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    identity_keys.reset_cache()
+    monkeypatch.setenv(identity_keys.ENV_PRIVATE_KEY, pem.decode())
+    monkeypatch.setenv(identity_tokens.ENV_ISSUER, "https://gateway.example.org")
+    monkeypatch.setenv(identity_tokens.ENV_ALLOWED_REDIRECTS, f"https://{APP}/sign-in/provider")
+    yield
+    identity_keys.reset_cache()
+
+
+def _token(user_id: str = MEMBER["id"], scope: str | None = "api_key") -> str:
+    return identity_tokens.mint_identity_token(user_id=user_id, scope=scope)
+
+
+def _link(
+    client: TestClient, token: str | None, *, handle: str = HANDLE, secret: str = SECRET
+) -> Any:
+    return client.post(
+        "/v1/auth/application-accounts/link",
+        json={"application": APP, "handle": handle, "identity_token": token},
+        headers={SECRET_HEADER: secret},
+    )
+
+
+def test_a_key_answer_names_the_account_where_the_application_signs_in(
+    client, store, signs_in
+) -> None:
+    token = _ask(client).json()["identity_token"]
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert claims["sub"] == _bound(store)
+    assert claims["aud"] == identity_tokens.CLOUD_AGENT_CLIENT_ID
+    # Naming the account allows nothing: it cannot be used to link it.
+    assert "scope" not in claims
+    assert _link(client, token, handle=OTHER_HANDLE).status_code == 400
+
+
+def test_a_linked_handle_gets_its_keys_on_the_owners_account(client, store, signs_in) -> None:
+    _ask(client)
+    made = _bound(store)
+
+    response = _link(client, _token())
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"linked": True}
+    assert response.headers["cache-control"] == "no-store"
+    assert _bound(store) == MEMBER["id"]
+    assert store.audit_rows[-1]["action"] == "link_application_account"
+    assert store.audit_rows[-1]["details"]["replaced_account"] == made
+    key = _ask(client).json()["key"]
+    assert [row["key_prefix"] for row in store.active(MEMBER["id"])] == [key[:12]]
+    # What the application had before keeps working until it is replaced there.
+    assert len(store.active(made)) == 1
+
+
+def test_only_a_request_that_says_so_forgets_the_linked_account(client, store, signs_in) -> None:
+    _ask(client)
+    assert store.unlinked == []
+    body = {"application": APP, "handle": HANDLE, "unlink": True}
+    headers = {SECRET_HEADER: SECRET}
+    assert client.post("/v1/auth/application-accounts", json=body, headers=headers).is_success
+    assert store.unlinked == [(APP, handle_hash(HANDLE))]
+
+
+def test_a_link_needs_the_owners_permission_and_the_applications_secret(
+    client, store, signs_in
+) -> None:
+    for token in (None, "", "not-a-token", _token(scope=None)):
+        refused = _link(client, token)
+        assert refused.status_code == 400
+        assert refused.json()["error"] == "invalid_grant"
+    assert _link(client, _token(), secret=OTHER_SECRET).status_code == 401
+    assert store.bindings == {}
+
+
+def test_an_account_that_may_have_no_key_is_not_linked(client, store, signs_in) -> None:
+    store.users[MEMBER["id"]]["email_verified"] = False
+    assert _link(client, _token()).status_code == 403
+    assert _link(client, _token("user_gone")).status_code == 403
+    assert store.bindings == {}
+
+
+def test_nothing_is_linked_where_the_application_signs_nobody_in(client, store) -> None:
+    refused = _link(client, "any")
+    assert refused.status_code == 400
+    assert store.bindings == {}

@@ -118,3 +118,15 @@ models, and each request revokes the account's earlier keys for that
 application. Suspend or delete such an account like any other, and the
 application gets no key for its handle; after a permanent delete, the handle
 gets a new account next time.
+
+### Link an account the user already has
+
+If the application also signs its users in with this gateway, a user can link
+the account they already have, and the application's keys are then made on that
+one. List the application's sign-in callback in `IDENTITY_ALLOWED_REDIRECTS`,
+on the same host as the entry above. The application sends the user to
+`/authorize` with `scope=api_key`; the page says that the application will
+create an API key on the account and use its quota. The secret alone links
+nothing: the gateway needs its own signed token from that sign-in. An account
+the application had made earlier for the same user stays, with its history and
+its keys.

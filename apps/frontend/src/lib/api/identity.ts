@@ -8,6 +8,8 @@ interface AuthorizationCodeRequest {
   redirect_uri: string;
   code_challenge: string;
   code_challenge_method: 'S256';
+  /** What the user allows beside the sign-in: the application may have an API key. */
+  scope?: 'api_key';
 }
 
 interface AuthorizationCodeResponse {

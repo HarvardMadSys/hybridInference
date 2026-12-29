@@ -292,13 +292,12 @@ msgstr "如果你的用户永远不应该看到控制台，运营方可以让网
 #: ../user/api-key-authorization.md:111
 msgid ""
 "The handle identifies one of your users: random, 32 to 128 URL-safe "
-"characters (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing "
-"else and sent unchanged every time. The gateway binds it to the account "
-"it made and stores only its SHA-256; it never matches a handle to an "
-"email or another account."
+"characters (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing else "
+"and sent unchanged every time. The gateway binds it to the account it made "
+"and stores only its SHA-256; it never matches a handle to an email."
 msgstr ""
 "handle 标识你的一个用户：随机生成，由 32 到 128 个 URL 安全字符（`A`–`Z`、`a`–`z`、`0`–`9`、`-` 和 "
-"`_`）组成，不作他用，每次原样发送。网关把它绑定到为它创建的账号，只存储它的 SHA-256；网关从不把 handle 与邮箱或其他账号匹配。"
+"`_`）组成，不作他用，每次原样发送。网关把它绑定到为它创建的账号，只存储它的 SHA-256；网关从不把 handle 与邮箱匹配。"
 
 #: ../user/api-key-authorization.md:116
 #, python-brace-format
@@ -319,6 +318,51 @@ msgid ""
 msgstr ""
 "这些账号没有邮箱、密码或手机号，所以没有人能登录。如果运营方停用或删除了其中一个，你就拿不到该 handle 的 key；账号被永久删除之后，这个"
 " handle 会得到一个新账号。"
+
+#: ../user/api-key-authorization.md:124
+msgid ""
+"If your application also signs users in with this gateway, the answer carries"
+" `identity_token` too: the RS256 token that signing in to that account would "
+"return, so you can record which account your user has."
+msgstr ""
+"如果你的应用也通过本网关让用户登录，响应中还会包含 `identity_token`：即登录该账号时会返回的 RS256 "
+"令牌，你可以据此记录用户使用的是哪个账号。"
+
+#: ../user/api-key-authorization.md:128
+msgid "Use an account the user already has"
+msgstr "使用用户已有的账号"
+
+#: ../user/api-key-authorization.md:130
+msgid ""
+"Send the user through the gateway's sign-in with `scope=api_key` added to the"
+" `/authorize` query. The page tells them that your application will create an"
+" API key on their account. Then bind your handle with the identity token the "
+"sign-in returned, before it expires:"
+msgstr ""
+"让用户通过网关登录，并在 `/authorize` 的查询参数中加上 `scope=api_key`。页面会告诉用户，你的应用将在其账号上创建 API "
+"key。然后在登录返回的身份令牌过期之前，用它绑定你的 handle："
+
+#: ../user/api-key-authorization.md:143
+#, python-brace-format
+msgid ""
+"A `200` returns `{\"linked\": true}`. The next request for a key for this "
+"handle answers one on that account. To move a handle to another account, send"
+" the user through the same steps again; an account stands behind one handle "
+"of your application at a time. When your user unlinks their account, add "
+"`\"unlink\": true` to the next key request, and the handle goes back to the "
+"account made for it. A user who revokes your application's key in the console"
+" also disconnects their account: your next request gets another account."
+msgstr ""
+"`200` 返回 `{\"linked\": true}`。此后再为该 handle 请求 key，得到的就是这个账号上的 key。要把 handle "
+"换到另一个账号，让用户重新走一遍同样的步骤即可；同一个账号同时只对应你的应用的一个 handle。用户解除关联后，在下一次请求 key 时加上 "
+"`\"unlink\": true`，handle 就会回到为它创建的账号。用户在控制台吊销你的应用的 "
+"key，也会断开其账号：你的下一次请求会得到另一个账号。"
+
+#: ../user/api-key-authorization.md:151
+msgid ""
+"A `400` with `invalid_grant` means the token expired, was issued for another "
+"application, or came from a sign-in without `scope=api_key`."
+msgstr "`400` 和 `invalid_grant` 表示令牌已过期、是签发给其他应用的，或来自没有 `scope=api_key` 的登录。"
 
 #: ../user/api-key-authorization.md:124
 msgid ""

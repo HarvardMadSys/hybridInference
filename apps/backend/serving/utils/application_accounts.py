@@ -27,7 +27,10 @@ sign-up here (``signup_consent`` ``none``), so none of its requests is
 exported for research.
 
 A handle is matched to its binding and nothing else, never to an email or any
-other account, so an application reaches only the accounts it made. The
+other account, so an application reaches only the accounts it made and those
+whose owner linked them: the owner signs in here, is told on ``/authorize`` that
+the application may have a key, and the application binds its handle with the
+identity token of that sign-in (``POST /v1/auth/application-accounts/link``). The
 handle is stored only as a SHA-256 digest. How many accounts each application
 may make an hour is :data:`ENV_ACCOUNTS_PER_HOUR`.
 """
