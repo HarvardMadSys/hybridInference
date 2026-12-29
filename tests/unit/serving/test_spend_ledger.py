@@ -782,3 +782,134 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     assert await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5) is True
     assert ledger.unwritten() == (0, 0)
     assert store.calls == 2
+
+
+async def test_usd_gate_matches_post_flush_across_sub_microdollar_rounding_and_order():
+    """Pre-flush and post-flush USD gates agree on per-call microdollar rounding and order."""
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    # Warm one write so subsequent records enter the 20ms coalescing window.
+    t0 = ledger.record("u-warm", 0.01, api_key_id=1)
+    assert t0 is not None
+    await t0
+
+    # 1. Sub-microdollar rounding cases matching real counter writes:
+    #    - 1003 tokens @ $0.10/1M = $0.0001003 -> counted $0.000100 -> 0.9899 + 0.000100 + 0.01 <= 1.0 (allowed)
+    #    - 336, 336, 326 tokens @ $0.10/1M -> counted 0.000034 + 0.000034 + 0.000033 = 0.000101 -> > 1.0 (refused)
+    for idx, (token_counts, expect_allowed) in enumerate(
+        [((1003,), True), ((336, 336, 326), False)]
+    ):
+        uid = f"u-round-{idx}"
+        key_id = 100 + idx
+        read_at = time.monotonic()
+        for n in token_counts:
+            ledger.record(uid, (n * 0.10) / 1_000_000, api_key_id=key_id)
+
+        for scope in ("account", "key"):
+            pre = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=read_at,
+                account_quota_usd=1.0 if scope == "account" else 2.0,
+                account_spent_usd=0.9899,
+                key_budget_daily_usd=1.0 if scope == "key" else None,
+                key_spent_today_usd=0.9899 if scope == "key" else 0.0,
+            )
+            res_pre, ref_pre = pre.admit()
+            if res_pre is not None:
+                res_pre.release()
+            assert (ref_pre is None) is expect_allowed
+
+        assert await ledger.flush()
+        landed_total = float(store.totals()[(uid, key_id, utc_day())][0])
+        post_read = time.monotonic()
+        for scope in ("account", "key"):
+            post = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=post_read,
+                account_quota_usd=1.0 if scope == "account" else 2.0,
+                account_spent_usd=0.9899 + landed_total,
+                key_budget_daily_usd=1.0 if scope == "key" else None,
+                key_spent_today_usd=(0.9899 + landed_total) if scope == "key" else 0.0,
+            )
+            res_post, ref_post = post.admit()
+            if res_post is not None:
+                res_post.release()
+            assert (ref_post is None) is expect_allowed
+
+    # 2. Order invariance (0.1 + 0.2 + 0.3 == 0.6 exact, never 0.6000000000000001).
+    for idx, order in enumerate([(0.1, 0.2, 0.3), (0.3, 0.2, 0.1)]):
+        uid = f"u-order-{idx}"
+        key_id = 200 + idx
+        start = time.monotonic()
+        for cost in order:
+            ledger.record(uid, cost, api_key_id=key_id)
+        for scope in ("account", "key"):
+            check = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=start,
+                account_quota_usd=0.61 if scope == "account" else 2.0,
+                account_spent_usd=0.0,
+                key_budget_daily_usd=0.61 if scope == "key" else None,
+                key_spent_today_usd=0.0,
+            )
+            recorded = ledger.recorded_costs(check)
+            assert type(recorded[0]) is float and recorded[0] == 0.6
+            assert check.refusal() is None
+            res, ref = check.admit()
+            assert ref is None and res is not None
+            res.release()
+        assert await ledger.flush()
+        # Landed entries within the window also sum in exact Decimal.
+        check_after = _check(
+            ledger,
+            user_id=uid,
+            key_id=key_id,
+            read_at=start,
+            account_quota_usd=0.61,
+            account_spent_usd=0.0,
+        )
+        assert ledger.recorded_costs(check_after)[0] == 0.6
+        assert check_after.refusal() is None
+
+    # 3. PG counter read (0.1) + unconfirmed (0.2) sums in Decimal so 0.3 + 0.01 <= 0.31.
+    ledger.record("u-pg-mem", 0.2, api_key_id=300)
+    combo = _check(
+        ledger,
+        user_id="u-pg-mem",
+        key_id=300,
+        read_at=time.monotonic(),
+        account_quota_usd=0.31,
+        account_spent_usd=0.1,
+    )
+    assert combo.refusal() is None
+    assert await ledger.flush()
+
+
+async def test_flush_zero_timeout_wakes_coalesced_write_without_stranding():
+    """``flush(timeout=0)`` during coalescing starts the writer instead of stranding pending costs."""
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    t0 = ledger.record("u-warm", 0.01, api_key_id=1)
+    assert t0 is not None
+    await t0
+
+    ledger.record("u-flush-zero", 0.02, api_key_id=2)
+    assert ledger._coalesce_timer is not None
+    assert ledger._writer is None
+
+    drained = await ledger.flush(timeout=0)
+    assert drained is False
+    assert ledger._coalesce_timer is None
+    assert ledger._writer is not None
+
+    await asyncio.wait_for(ledger._writer, timeout=0.5)
+    assert ledger.unwritten() == (0, 0)
+    assert store.totals()[("u-flush-zero", 2, utc_day())] == (Decimal("0.020000"), 1)
