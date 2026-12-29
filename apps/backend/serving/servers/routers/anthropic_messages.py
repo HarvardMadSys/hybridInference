@@ -1390,6 +1390,9 @@ class _RoutedMessagesDispatcher:
                 async with contextlib.aclosing(upstream) as chunks:
                     async for chunk in chunks:
                         committed = True
+                        if isinstance(chunk, CodecBatch):
+                            yield chunk  # type: ignore[misc]
+                            continue
                         if isinstance(chunk, bytes):
                             yield chunk
                             continue

@@ -2363,3 +2363,55 @@ def test_chat_options_delegated_endpoint_disables_batch_codec() -> None:
 
     assert ChatOptions(runtime_settings=None).chat_endpoint == "v1/chat/completions"
     assert ChatOptions.delegated(None).chat_endpoint == "v1/responses"
+
+
+@pytest.mark.asyncio
+async def test_routed_messages_dispatcher_forwards_codec_batch() -> None:
+    """_RoutedMessagesDispatcher.stream_messages yields CodecBatch directly without dict fallback."""
+    from unittest.mock import MagicMock
+
+    from serving.protocols.stream_codec import StreamBatchStep
+    from serving.servers.routers.anthropic_messages import (
+        _MESSAGES_SINK_UPDATE_KEY,
+        _RoutedMessagesDispatcher,
+    )
+    from serving.stream import CodecBatch
+
+    wire = b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n'
+    batch = CodecBatch(
+        wire,
+        StreamBatchStep(downstream_bytes=wire, content_delta="hello", saw_first_token=True),
+    )
+
+    class _FakeRouter:
+        async def stream_chat_completion(self, *_args: Any, **_kwargs: Any):
+            yield batch
+            yield {
+                _MESSAGES_SINK_UPDATE_KEY: {
+                    "input_tokens": 5,
+                    "output_tokens": 2,
+                }
+            }
+
+    dispatcher = _RoutedMessagesDispatcher(
+        router=_FakeRouter(),
+        canonical="demo",
+        representative_adapter=MagicMock(config=MagicMock()),
+        modalities=frozenset({"text"}),
+    )
+    dispatcher._prepare_estimation_body = MagicMock(side_effect=lambda b, **_kw: b)
+    dispatcher._prepare_openai_call = MagicMock(return_value=([], {}))
+    dispatcher._build_leaf_executor = MagicMock(return_value=MagicMock())
+
+    usage_sink: dict[str, Any] = {}
+    out = [
+        item
+        async for item in dispatcher.stream_messages(
+            {"model": "demo", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16},
+            request_id="req-bridge",
+            usage_sink=usage_sink,
+        )
+    ]
+    assert out == [batch]
+    assert usage_sink["input_tokens"] == 5
+    assert usage_sink["output_tokens"] == 2
