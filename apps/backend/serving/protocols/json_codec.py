@@ -53,12 +53,23 @@ def loads_json(data: str | bytes) -> Any:
             raise err from None
 
 
+def _escape_line_separators_utf8(encoded: bytes) -> bytes:
+    """Escape U+2028, U+2029, and U+0085 so line-oriented SSE clients keep JSON intact."""
+    if b"\xe2\x80\xa8" in encoded:
+        encoded = encoded.replace(b"\xe2\x80\xa8", b"\\u2028")
+    if b"\xe2\x80\xa9" in encoded:
+        encoded = encoded.replace(b"\xe2\x80\xa9", b"\\u2029")
+    if b"\xc2\x85" in encoded:
+        encoded = encoded.replace(b"\xc2\x85", b"\\u0085")
+    return encoded
+
+
 def dumps_json_bytes(obj: Any) -> bytes:
     """Encode *obj* to UTF-8 JSON bytes using ``msgspec`` when enabled."""
     if json.dumps is not _STDLIB_DUMPS or not is_stream_msgspec_enabled():
         return json.dumps(obj).encode("utf-8")
     try:
-        return msgspec.json.encode(obj)
+        return _escape_line_separators_utf8(msgspec.json.encode(obj))
     except (UnicodeEncodeError, TypeError):
         return json.dumps(obj).encode("utf-8")
 
@@ -68,7 +79,7 @@ def dumps_json_str(obj: Any) -> str:
     if json.dumps is not _STDLIB_DUMPS or not is_stream_msgspec_enabled():
         return json.dumps(obj)
     try:
-        return msgspec.json.encode(obj).decode("utf-8")
+        return _escape_line_separators_utf8(msgspec.json.encode(obj)).decode("utf-8")
     except (UnicodeEncodeError, TypeError):
         return json.dumps(obj)
 

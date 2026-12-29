@@ -1,21 +1,28 @@
-"""Tests for lightweight DisconnectWatcher, ClosingStreamingResponse, and close_body."""
+"""Behavioral tests for ClosingStreamingResponse and close_body."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import anyio
 import pytest
 from starlette.background import BackgroundTask
-from starlette.requests import ClientDisconnect
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import Response
 
+from serving.adapters.dispatch_watch import report_sent
+from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.servers import streaming_response
+from serving.servers.routers.completions import ChatStream, _render_chat_stream
+from serving.servers.routers.completions_stream import StreamSession
+from serving.servers.routers.routing_info import RoutingInfo
 from serving.servers.streaming_response import (
     ClosingStreamingResponse,
-    DisconnectWatcher,
     close_body,
 )
+from serving.stream import STREAM_QUEUE_MAX_ITEMS
 
 pytestmark = pytest.mark.unit
 
@@ -29,8 +36,8 @@ _SCOPE: dict[str, Any] = {
 }
 
 
-async def test_close_body_skips_shield_for_already_exhausted_async_generator():
-    """Exhausted async generators return True immediately; suspended ones still close."""
+async def test_close_body_closes_exhausted_and_suspended_async_generators():
+    """Exhausted async generators return True cleanly; suspended ones run finally."""
     closed_suspended = False
 
     async def finished():
@@ -57,16 +64,12 @@ async def test_close_body_skips_shield_for_already_exhausted_async_generator():
     assert gen_live.ag_frame is None
 
 
-async def test_closing_streaming_response_streams_and_runs_background_in_caller_task():
-    """On ASGI < 2.4, stream_response runs directly in the caller task with background support."""
-    caller_task = asyncio.current_task()
-    stream_task: asyncio.Task[Any] | None = None
+async def test_closing_streaming_response_streams_and_runs_background():
+    """Streaming finishes all chunks and executes the attached BackgroundTask."""
     bg_ran = False
     sent: list[dict[str, Any]] = []
 
     async def body():
-        nonlocal stream_task
-        stream_task = asyncio.current_task()
         yield b"one"
         yield b"two"
 
@@ -84,7 +87,6 @@ async def test_closing_streaming_response_streams_and_runs_background_in_caller_
     resp = ClosingStreamingResponse(body(), background=BackgroundTask(bg))
     await resp(_SCOPE, receive, send)
 
-    assert stream_task is caller_task
     assert bg_ran is True
     assert [m.get("body") for m in sent if m["type"] == "http.response.body"] == [
         b"one",
@@ -156,6 +158,31 @@ async def test_outer_anyio_timeout_cancels_stream_and_still_closes_body_shielded
     assert body_closed is True
 
 
+async def test_send_timeout_ends_slow_read_and_closes_body():
+    """A client that stops reading trips send_timeout and closes the body iterator."""
+    body_closed = False
+
+    async def body():
+        nonlocal body_closed
+        try:
+            yield b"one"
+            yield b"two"
+        finally:
+            body_closed = True
+
+    async def receive():
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def stalled_send(msg: dict[str, Any]) -> None:
+        if msg["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    resp = ClosingStreamingResponse(body(), send_timeout=0.03)
+    await asyncio.wait_for(resp(_SCOPE, receive, stalled_send), timeout=1.0)
+    assert body_closed is True
+
+
 async def test_hung_body_close_increments_abandoned_closes(monkeypatch):
     """A close exceeding CLOSE_TIMEOUT_SECONDS is aborted and counted in abandoned_closes()."""
     monkeypatch.setattr(streaming_response, "CLOSE_TIMEOUT_SECONDS", 0.02)
@@ -189,86 +216,125 @@ async def test_hung_body_close_increments_abandoned_closes(monkeypatch):
     assert streaming_response.abandoned_closes() == before + 1
 
 
-async def test_handed_off_disconnect_watcher_handles_pre_response_disconnect():
-    """If client disconnects between prime() and response __call__, stream closes without send."""
-    disconnect = asyncio.Event()
-    sent: list[dict[str, Any]] = []
-    closed = False
+async def test_asgi_24_broken_pipe_closes_body_and_propagates_client_disconnect():
+    """On ASGI 2.4+, BrokenPipeError closes the body and raises ClientDisconnect."""
+    body_closed = False
 
     async def receive():
-        await disconnect.wait()
+        await asyncio.Event().wait()
         return {"type": "http.disconnect"}
 
     async def body():
-        nonlocal closed
+        nonlocal body_closed
         try:
             yield b"one"
         finally:
-            closed = True
-
-    async def send(msg: dict[str, Any]) -> None:
-        sent.append(msg)
-
-    watcher = DisconnectWatcher(receive)
-    gen = body()
-    first, was_disc = await watcher.run(anext(gen), ignore_receive_errors=True)
-    assert first == b"one" and not was_disc
-
-    # Client disconnects before ClosingStreamingResponse.__call__ runs.
-    disconnect.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert watcher.disconnected
-
-    resp = ClosingStreamingResponse(gen, disconnect_watcher=watcher)
-    await resp(_SCOPE, receive, send)
-
-    assert sent == []
-    assert closed is True
-
-
-async def test_asgi_24_closes_handed_off_watcher_and_translates_oserror():
-    """ASGI 2.4+ closes any handed-off watcher and translates OSError to ClientDisconnect."""
-    watcher_cancelled = False
-
-    async def receive():
-        nonlocal watcher_cancelled
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            watcher_cancelled = True
-            raise
-        return {"type": "http.disconnect"}
-
-    async def body():
-        yield b"one"
+            body_closed = True
 
     async def broken_send(msg: dict[str, Any]) -> None:
         if msg["type"] == "http.response.body":
             raise BrokenPipeError("peer gone")
 
-    watcher = DisconnectWatcher(receive)
-    await asyncio.sleep(0)
     scope_24 = {**_SCOPE, "asgi": {"version": "3.0", "spec_version": "2.4"}}
     with pytest.raises(ClientDisconnect):
-        await ClosingStreamingResponse(body(), disconnect_watcher=watcher)(
-            scope_24, receive, broken_send
-        )
-    assert watcher_cancelled is True
+        await ClosingStreamingResponse(body())(scope_24, receive, broken_send)
+    assert body_closed is True
 
 
-async def test_disconnect_watcher_receive_error_policy():
-    """ignore_receive_errors=True ignores OSError/RuntimeError; default propagates."""
+@pytest.mark.parametrize("disconnect_during_close", [False, True])
+async def test_full_queue_upstream_failure_with_late_disconnect_preserves_500_and_zero_charge(
+    disconnect_during_close: bool,
+):
+    """Full 256-item StreamQueue + upstream failure + disconnect during close stays 500 with 0 charges.
 
-    async def failing_receive():
-        raise RuntimeError("broken receive")
+    Reproduces the failure-attribution race where a late ``http.disconnect``
+    arriving while ``StreamSession`` is tearing down its full-queue reader task
+    must not convert an upstream 500 failure into a billed 499 disconnect.
+    """
+    closing = asyncio.Event()
+    slow_client = asyncio.Event()
+    upstream_failed = asyncio.Event()
+    events: list[Any] = []
 
-    watcher1 = DisconnectWatcher(failing_receive)
-    result, disc = await watcher1.run(asyncio.sleep(0.01, result="ok"), ignore_receive_errors=True)
-    await watcher1.aclose()
-    assert result == "ok" and disc is False
+    class _Sinks:
+        def charge(self, **kwargs: Any) -> Any:
+            events.append(["charge", kwargs.get("prompt_tokens"), kwargs.get("completion_tokens")])
+            return kwargs["routing"]
 
-    watcher2 = DisconnectWatcher(failing_receive)
-    with pytest.raises(RuntimeError, match="broken receive"):
-        await watcher2.run(asyncio.sleep(1.0))
-    await watcher2.aclose()
+        def quote(self, **kwargs: Any) -> None:
+            return None
+
+        def raw_dict_for_routing(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def schedule_log(self, *args: Any, **_kwargs: Any) -> None:
+            events.append(
+                ["log", args[1]["status_code"], args[1].get("metadata", {}).get("usage_estimated")]
+            )
+
+        def record_routing_observation(self, *_args: Any, **kwargs: Any) -> None:
+            events.append(["observation", kwargs["success"]])
+
+    class _Lease:
+        def enter_reader_close(self) -> None:
+            closing.set()
+
+        def exit_reader_close(self) -> None:
+            pass
+
+    async def adapter():
+        report_sent()
+        yield {"_routing": {"provider": "test"}}
+        yield {"choices": [{"delta": {"content": "text"}}]}
+        await slow_client.wait()
+        for _ in range(STREAM_QUEUE_MAX_ITEMS - 1):
+            yield {"choices": [{"delta": {"content": "x"}}]}
+        upstream_failed.set()
+        raise RuntimeError("synthetic upstream failure")
+
+    sinks = _Sinks()
+    source = wrap_stream_with_bundle_lease(adapter(), _Lease())
+    session = StreamSession(
+        routing=RoutingInfo(request_id="full-q", model="m"),
+        model="m",
+        messages=[{"role": "user", "content": "Hi"}],
+        params={},
+        request_id="full-q",
+        start_time=time.time(),
+        request_headers={},
+        metadata={},
+        user_id="u",
+        is_synthetic_probe=False,
+        suppress_synthetic_logging=False,
+        log_store=True,
+        active_router=None,
+        cost_tracker=sinks,
+        completions_logger=sinks,
+        pricing_lookup=sinks,
+        get_adapter_config_for_provider=lambda *_a, **_kw: None,
+    )
+    stream = ChatStream(
+        session=session,
+        adapter_chunks=source,
+        buffered=False,
+        request_id="full-q",
+        model="m",
+        request_headers={},
+        provider_header=None,
+    )
+
+    async def receive():
+        if not disconnect_during_close:
+            await asyncio.Event().wait()
+        await closing.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg: dict[str, Any]) -> None:
+        if b"text" in msg.get("body", b""):
+            slow_client.set()
+            await upstream_failed.wait()
+
+    resp = await _render_chat_stream(stream, Request(_SCOPE, receive), Response())
+    await resp(_SCOPE, receive, send)
+
+    assert events == [["observation", False], ["log", 500, None]]

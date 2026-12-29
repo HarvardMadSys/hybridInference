@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from routing.streaming import has_non_empty_content
+from serving.adapters.anthropic_translator import OpenAIToAnthropicStreamTranslator
 from serving.protocols.json_codec import (
     JSON_DECODE_ERRORS,
     dumps_json_bytes,
@@ -16,6 +18,7 @@ from serving.protocols.json_codec import (
     is_stream_msgspec_enabled,
     loads_json,
 )
+from serving.servers.sse import SSEParser
 from serving.stream import (
     AnnotatedSSEBytes,
     ContentSSEBytes,
@@ -180,3 +183,44 @@ def test_format_sse_bytes_and_annotated_sse_bytes(monkeypatch: pytest.MonkeyPatc
     assert isinstance(framing_frame, AnnotatedSSEBytes)
     assert has_non_empty_content(content_frame) is True
     assert has_non_empty_content(framing_frame) is False
+
+
+@pytest.mark.parametrize("enabled", ["1", "0"])
+@pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
+def test_line_separators_escaped_for_httpx_iter_lines_and_sse_parser(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: str,
+    marker: str,
+) -> None:
+    """U+2028, U+2029, and U+0085 stay JSON-escaped while normal Unicode stays raw UTF-8."""
+    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", enabled)
+    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
+    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
+
+    chunk = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": f"a{marker}b"}, "finish_reason": None}],
+    }
+    chat_raw = format_sse_bytes(chunk)
+    msg_translator = OpenAIToAnthropicStreamTranslator(model="demo", input_tokens_estimate=9)
+    msg_raw = b"".join(msg_translator.feed(chunk))
+
+    for raw in (chat_raw, msg_raw, dumps_json_bytes(chunk), dumps_json_str(chunk).encode("utf-8")):
+        assert b"\xe2\x80\xa8" not in raw
+        assert b"\xe2\x80\xa9" not in raw
+        assert b"\xc2\x85" not in raw
+        if enabled == "1" and marker == "界":
+            assert marker.encode("utf-8") in raw
+
+    for protocol, raw in (("chat", chat_raw), ("messages", msg_raw)):
+        resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=raw)
+        lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+        parsed = [json.loads(line[6:]) for line in lines]
+        if protocol == "chat":
+            assert any(f"a{marker}b" == p["choices"][0]["delta"]["content"] for p in parsed)
+        else:
+            assert any(f"a{marker}b" == p.get("delta", {}).get("text") for p in parsed)
+
+        sse_msgs = SSEParser().feed(raw)
+        assert sse_msgs
+        assert all(isinstance(json.loads(msg.data), dict) for msg in sse_msgs)

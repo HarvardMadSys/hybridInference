@@ -30,22 +30,15 @@ import asyncio
 import contextlib
 import math
 import time
-import types
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import anyio
-from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
-
     from starlette.types import Message, Receive, Scope, Send
-
-_T = TypeVar("_T")
-_LEGACY_ASGI_VERSIONS = frozenset({"2.0", "2.1", "2.2", "2.3"})
 
 logger = get_logger(__name__)
 
@@ -129,154 +122,6 @@ class _Pace:
         self.waited += seconds
 
 
-def _is_asgi_24_or_newer(scope: Scope) -> bool:
-    raw = scope.get("asgi", {}).get("spec_version", "2.0")
-    if raw in _LEGACY_ASGI_VERSIONS:
-        return False
-    return tuple(map(int, raw.split("."))) >= (2, 4)
-
-
-class DisconnectWatcher:
-    """Lightweight single-task ``http.disconnect`` listener for ASGI < 2.4.
-
-    Runs the guarded coroutine directly in the caller's task (avoiding AnyIO
-    task-group creation and extra scheduling hops) while cancelling that task
-    when ``http.disconnect`` arrives and keeping outer cancellations (such as
-    ``TimeoutMiddleware``) distinct. Can be handed from pre-commit priming
-    straight into :class:`ClosingStreamingResponse` so the listener is neither
-    torn down nor recreated between the two phases.
-    """
-
-    __slots__ = (
-        "_cancelled_target",
-        "_closed",
-        "_disconnected",
-        "_ignore_receive_errors",
-        "_receive",
-        "_receive_error",
-        "_target",
-        "_task",
-    )
-
-    def __init__(self, receive: Receive) -> None:
-        self._receive = receive
-        self._disconnected = False
-        self._receive_error: BaseException | None = None
-        self._ignore_receive_errors = False
-        self._target: asyncio.Task[Any] | None = None
-        self._cancelled_target = False
-        self._closed = False
-        self._task: asyncio.Task[None] = asyncio.create_task(self._watch())
-
-    @property
-    def disconnected(self) -> bool:
-        """Whether ``http.disconnect`` has already been observed."""
-        return self._disconnected
-
-    async def _watch(self) -> None:
-        try:
-            while True:
-                message = await self._receive()
-                if message.get("type") == "http.disconnect":
-                    self._disconnected = True
-                    target = self._target
-                    if target is not None and not self._cancelled_target:
-                        self._cancelled_target = True
-                        target.cancel()
-                    return
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            if self._ignore_receive_errors and isinstance(exc, (OSError, RuntimeError)):
-                return
-            self._receive_error = exc
-            target = self._target
-            if target is not None and not self._cancelled_target:
-                self._cancelled_target = True
-                target.cancel()
-
-    async def run(
-        self,
-        awaitable: Awaitable[_T],
-        *,
-        ignore_receive_errors: bool = False,
-    ) -> tuple[_T | None, bool]:
-        """Await *awaitable* in this task, returning ``(None, True)`` on disconnect."""
-        if self._receive_error is not None:
-            close = getattr(awaitable, "close", None)
-            if callable(close):
-                close()
-            if not (
-                ignore_receive_errors and isinstance(self._receive_error, (OSError, RuntimeError))
-            ):
-                raise self._receive_error
-        if self._disconnected:
-            close = getattr(awaitable, "close", None)
-            if callable(close):
-                close()
-            return None, True
-
-        current = asyncio.current_task()
-        if current is None:
-            return await awaitable, False
-
-        base_cancelling = current.cancelling()
-        self._ignore_receive_errors = ignore_receive_errors
-        self._target = current
-        self._cancelled_target = False
-        try:
-            return await awaitable, False
-        except asyncio.CancelledError:
-            if self._cancelled_target:
-                self._cancelled_target = False
-                if current.uncancel() > base_cancelling:
-                    raise
-                if self._receive_error is not None:
-                    raise self._receive_error from None
-                return None, True
-            raise
-        finally:
-            self._target = None
-            if self._cancelled_target:
-                self._cancelled_target = False
-                current.uncancel()
-
-    async def aclose(self) -> None:
-        """Cancel and await the disconnect watcher task; idempotent."""
-        if self._closed:
-            return
-        self._closed = True
-        self._target = None
-        task = self._task
-        if task.done():
-            with contextlib.suppress(BaseException):
-                task.exception()
-            return
-        current = asyncio.current_task()
-        task.cancel()
-        if current is not None and current.cancelling():
-            with (
-                anyio.CancelScope(shield=True),
-                contextlib.suppress(asyncio.CancelledError),
-            ):
-                await task
-            return
-        try:
-            await task
-        except asyncio.CancelledError:
-            if not task.done():
-                with (
-                    anyio.CancelScope(shield=True),
-                    contextlib.suppress(asyncio.CancelledError),
-                ):
-                    await task
-                raise
-            if current is not None and current.cancelling():
-                raise
-        except BaseException:
-            pass
-
-
 class ClosingStreamingResponse(StreamingResponse):
     """A :class:`StreamingResponse` that closes its body iterator when it ends.
 
@@ -294,7 +139,6 @@ class ClosingStreamingResponse(StreamingResponse):
         send_timeout: float | None = None,
         min_send_rate: float | None = None,
         send_rate_grace: float | None = None,
-        disconnect_watcher: DisconnectWatcher | None = None,
         **kwargs: Any,
     ) -> None:
         """Take the :class:`StreamingResponse` arguments, and optional send limits.
@@ -314,7 +158,6 @@ class ClosingStreamingResponse(StreamingResponse):
         self.send_timeout = send_timeout
         self.min_send_rate = min_send_rate
         self.send_rate_grace = send_rate_grace
-        self._disconnect_watcher = disconnect_watcher
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Send the response, then close the body, whether it finished or not."""
@@ -324,32 +167,7 @@ class ClosingStreamingResponse(StreamingResponse):
                 if self.min_send_rate is not None and self.send_rate_grace is not None:
                     pace = _Pace(self.min_send_rate, self.send_rate_grace)
                 send = _timed_send(send, self.send_timeout, pace)
-            if scope["type"] == "websocket":
-                if self._disconnect_watcher is not None:
-                    await self._disconnect_watcher.aclose()
-                    self._disconnect_watcher = None
-                await super().__call__(scope, receive, send)
-            elif _is_asgi_24_or_newer(scope):
-                if self._disconnect_watcher is not None:
-                    await self._disconnect_watcher.aclose()
-                    self._disconnect_watcher = None
-                try:
-                    await self.stream_response(send)
-                except OSError:
-                    raise ClientDisconnect() from None
-                if self.background is not None:
-                    await self.background()
-            else:
-                watcher = self._disconnect_watcher
-                self._disconnect_watcher = None
-                if watcher is None:
-                    watcher = DisconnectWatcher(receive)
-                try:
-                    await watcher.run(self.stream_response(send))
-                finally:
-                    await watcher.aclose()
-                if self.background is not None:
-                    await self.background()
+            await super().__call__(scope, receive, send)
         except SendTimedOut:
             logger.warning(
                 "A client read nothing of a streaming response for %.0fs; ended it",
@@ -372,9 +190,6 @@ class ClosingStreamingResponse(StreamingResponse):
                 extra={"event": "stream_send_too_slow"},
             )
         finally:
-            if self._disconnect_watcher is not None:
-                await self._disconnect_watcher.aclose()
-                self._disconnect_watcher = None
             await close_body(self.body_iterator)
 
 
@@ -437,8 +252,6 @@ async def close_body(body: Any, *, quiet: bool = False) -> bool:
     a cancellation the closed body raises itself, for closes of an upstream
     reader whose own cancellation is not this request's concern.
     """
-    if isinstance(body, types.AsyncGeneratorType) and body.ag_frame is None:
-        return True
     aclose = getattr(body, "aclose", None)
     if aclose is None:
         return True

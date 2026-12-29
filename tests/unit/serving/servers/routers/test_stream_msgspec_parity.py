@@ -9,6 +9,7 @@ Compares the stdlib ``json`` baseline (``HI_STREAM_MSGSPEC_JSON=0``) against
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -18,16 +19,21 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from aiohttp import web
 from fastapi import HTTPException
 
 from serving.adapters import openai_compat as openai_compat_mod
+from serving.adapters.anthropic_translator import OpenAIToAnthropicStreamTranslator
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.exceptions import UpstreamStreamIdleError
 from serving.http import AsyncHTTPClient
 from serving.servers.routers.completions import ChatStream
 from serving.servers.routers.responses import _response_events
+from serving.servers.sse import SSEParser
+from serving.stream import format_sse_bytes
 from tests.fixtures.completions import _make_session
 
 if TYPE_CHECKING:
@@ -42,6 +48,7 @@ def _sse_chunk(
     extra: dict[str, Any] | None = None,
     *,
     sep: bytes = b"\n\n",
+    ensure_ascii: bool = True,
 ) -> bytes:
     payload: dict[str, Any] = {
         "id": "up-1",
@@ -51,7 +58,7 @@ def _sse_chunk(
     }
     if extra:
         payload.update(extra)
-    return b"data: " + json.dumps(payload).encode("utf-8") + sep
+    return b"data: " + json.dumps(payload, ensure_ascii=ensure_ascii).encode("utf-8") + sep
 
 
 class _TrackingGrant:
@@ -61,6 +68,8 @@ class _TrackingGrant:
         self._tracker = tracker
         self.prompt_tokens = prompt_tokens
         self.counted = 0
+        self.observe_calls = 0
+        self.complete_calls = 0
         self.final: int | None = None
         self.closed = False
 
@@ -68,10 +77,12 @@ class _TrackingGrant:
         pass
 
     def observe(self, produced: int) -> int:
+        self.observe_calls += 1
         self.counted += produced
         return self.counted
 
     def complete(self, total: int, _kind: Any = None) -> None:
+        self.complete_calls += 1
         self.final = total
 
 
@@ -205,19 +216,30 @@ def _normalize_log_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
         "usage": row.get("usage"),
         "usage_estimated": row.get("metadata", {}).get("usage_estimated"),
         "response": resp,
+        "has_error": bool(row.get("error")),
     }
 
 
-def _extract_charged_tokens(cost_tracker: MagicMock) -> dict[str, Any] | None:
-    if not cost_tracker.charge.call_args:
-        return None
-    kw = cost_tracker.charge.call_args.kwargs
-    return {
-        "prompt_tokens": kw.get("prompt_tokens"),
-        "completion_tokens": kw.get("completion_tokens"),
-        "total_tokens": kw.get("total_tokens"),
-        "reasoning_tokens": kw.get("reasoning_tokens"),
-    }
+def _extract_charged_tokens(cost_tracker: MagicMock) -> dict[str, Any]:
+    calls = []
+    for call in cost_tracker.charge.call_args_list:
+        kw = call.kwargs
+        routing = kw.get("routing")
+        calls.append(
+            {
+                "user_id": kw.get("user_id"),
+                "api_key_id": kw.get("api_key_id"),
+                "routing_provider": getattr(routing, "provider", None),
+                "routing_model": getattr(routing, "model", None),
+                "prompt_tokens": kw.get("prompt_tokens"),
+                "completion_tokens": kw.get("completion_tokens"),
+                "total_tokens": kw.get("total_tokens"),
+                "cache_read_tokens": kw.get("cache_read_tokens"),
+                "cache_write_tokens": kw.get("cache_write_tokens"),
+                "reasoning_tokens": kw.get("reasoning_tokens"),
+            }
+        )
+    return {"call_count": cost_tracker.charge.call_count, "calls": calls}
 
 
 # ---------------------------------------------------------------------------
@@ -746,13 +768,46 @@ async def test_counterexample_6_messages_tool_call_without_usage_estimates_outpu
                 deltas = [payload for ev, payload in events if ev == "message_delta"]
                 assert len(deltas) == 1
                 assert deltas[0]["delta"]["stop_reason"] == "tool_use"
-                assert deltas[0]["usage"]["output_tokens"] > 0
-                assert sink["output_tokens"] == deltas[0]["usage"]["output_tokens"]
+                assert deltas[0]["usage"]["output_tokens"] == 8
+                assert sink["output_tokens"] == 8
                 outputs[msgspec_enabled] = (events, sink["output_tokens"])
             finally:
                 await adapter.http.close()
 
     assert outputs[True] == outputs[False]
+
+
+@pytest.mark.parametrize("msgspec_enabled", [False, True])
+@pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
+def test_unicode_line_separators_safe_for_httpx_iter_lines_and_sse_parser(
+    monkeypatch: pytest.MonkeyPatch,
+    msgspec_enabled: bool,
+    marker: str,
+) -> None:
+    """Chat and Messages SSE frames escape U+2028/U+2029/U+0085 for httpx iter_lines & SSEParser."""
+    _set_msgspec_env(monkeypatch, msgspec_enabled)
+    chunk = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": f"a{marker}b"}, "finish_reason": None}],
+    }
+    chat_raw = format_sse_bytes(chunk)
+    msg_raw = b"".join(
+        OpenAIToAnthropicStreamTranslator(model="demo", input_tokens_estimate=9).feed(chunk)
+    )
+
+    for protocol, raw in (("chat", chat_raw), ("messages", msg_raw)):
+        resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=raw)
+        lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+        parsed = [json.loads(line[6:]) for line in lines]
+        if protocol == "chat":
+            assert any(f"a{marker}b" == p["choices"][0]["delta"]["content"] for p in parsed)
+        else:
+            assert any(f"a{marker}b" == p.get("delta", {}).get("text") for p in parsed)
+        assert all(isinstance(json.loads(m.data), dict) for m in SSEParser().feed(raw))
+        if msgspec_enabled and marker == "界":
+            assert marker.encode("utf-8") in raw
+        elif marker != "界":
+            assert marker.encode("utf-8") not in raw
 
 
 @pytest.mark.asyncio
@@ -764,6 +819,21 @@ async def test_counterexample_7_sse_comment_heartbeats_fire_idle_timeout_while_p
     """SSE comments after first token trigger UpstreamStreamIdleError; prefill comments do not."""
     _set_msgspec_env(monkeypatch, msgspec_enabled)
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.06")
+
+    idle_errors: list[UpstreamStreamIdleError] = []
+    orig_idle_init = UpstreamStreamIdleError.__init__
+
+    def _recording_idle_init(
+        self: UpstreamStreamIdleError,
+        idle_seconds: float,
+        *,
+        endpoint_id: str | None = None,
+        frames: int = 0,
+    ) -> None:
+        orig_idle_init(self, idle_seconds, endpoint_id=endpoint_id, frames=frames)
+        idle_errors.append(self)
+
+    monkeypatch.setattr(UpstreamStreamIdleError, "__init__", _recording_idle_init)
 
     async def handler(req: web.Request) -> web.StreamResponse:
         kind = req.match_info.get("idx", "comments")
@@ -781,7 +851,14 @@ async def test_counterexample_7_sse_comment_heartbeats_fire_idle_timeout_while_p
         await resp.write(_sse_chunk({"content": "hello"}))
         for _ in range(10):
             await asyncio.sleep(0.012)
-            await resp.write(b": heartbeat\n\n")
+            try:
+                await resp.write(b": heartbeat\n\n")
+            except (ConnectionResetError, BrokenPipeError):
+                return resp
+        # Complete validly if the idle detector did NOT fire, so disabling the
+        # idle timer causes this test to FAIL instead of passing on premature EOF.
+        with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+            await resp.write(_sse_chunk({"content": "late"}, "stop") + b"data: [DONE]\n\n")
         return resp
 
     async with _loopback_server(handler) as port:
@@ -815,10 +892,13 @@ async def test_counterexample_7_sse_comment_heartbeats_fire_idle_timeout_while_p
             try:
                 await stream_idle.prime()
                 wire = b"".join([c async for c in stream_idle.frames_bytes()])
+                assert len(idle_errors) == 1
                 assert b"error" in wire
                 assert b"[DONE]" not in wire
                 assert wire.count(b'"stop"') == 0
-                assert logger_idle.schedule_log.call_args.args[1]["status_code"] == 500
+                idle_row = logger_idle.schedule_log.call_args.args[1]
+                assert idle_row["status_code"] == 500
+                assert "idle" in str(idle_row.get("error", "")).lower()
             finally:
                 await stream_idle.aclose()
 
@@ -890,12 +970,13 @@ def _split_wire_adversarially(raw: bytes, rng: random.Random) -> list[bytes]:
             pos += step
         return out
     if mode == "mid_utf8_and_crlf":
-        # Explicitly split inside multibyte UTF-8 sequences (>= 0x80) and between \r and \n.
+        # Explicitly split inside multibyte UTF-8 sequences (before continuation
+        # bytes 0x80..0xBF) and between \r and \n.
         cuts: list[int] = [0]
         for idx in range(1, len(raw)):
             if (
                 (raw[idx - 1] == 0x0D and raw[idx] == 0x0A)
-                or (raw[idx - 1] >= 0xC0 and raw[idx] >= 0x80)
+                or (0x80 <= raw[idx] < 0xC0)
                 or rng.random() < 0.08
             ):
                 cuts.append(idx)
@@ -922,6 +1003,9 @@ def _split_wire_adversarially(raw: bytes, rng: random.Random) -> list[bytes]:
 def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
     rng = random.Random(seed)
     use_crlf = rng.random() < 0.35
+    # Emit raw UTF-8 bytes on ~75% of scenarios and \uXXXX escapes on ~25% so
+    # both raw multi-byte UTF-8 splits and Unicode-escape decoding are covered.
+    ensure_ascii = rng.random() < 0.25
     sep = b"\r\n\r\n" if use_crlf else b"\n\n"
     line_end = b"\r\n" if use_crlf else b"\n"
 
@@ -929,13 +1013,13 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
     if rng.random() < 0.3:
         frames.append(b": prefill comment" + sep)
 
-    frames.append(_sse_chunk({"role": "assistant"}, sep=sep))
+    frames.append(_sse_chunk({"role": "assistant"}, sep=sep, ensure_ascii=ensure_ascii))
 
     # Optional reasoning tokens (using all 3 upstream reasoning field aliases).
     if rng.random() < 0.45:
         rkey = rng.choice(["reasoning_content", "reasoning", "thinking"])
         for piece in rng.sample(["plan ", "中文思考 ", "🚀 ", "step-2"], k=rng.randint(1, 3)):
-            frames.append(_sse_chunk({rkey: piece}, sep=sep))
+            frames.append(_sse_chunk({rkey: piece}, sep=sep, ensure_ascii=ensure_ascii))
 
     # Optional malformed line or SSE comment mid-stream.
     if rng.random() < 0.25:
@@ -943,17 +1027,51 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
     if rng.random() < 0.2:
         frames.append(b"data: {not-json-sk-secret}" + sep)
 
-    # Content tokens (including UTF-8, quotes, escapes, literal "[DONE]").
+    # Content tokens (including UTF-8, U+2028/U+2029/U+0085, quotes, escapes, literal "[DONE]").
     vocab = [
         "hello ",
         "world ",
         "中文测试 ",
         "🚀🎉 ",
+        "sep\u2028\u2029\u0085end ",
         'quote "x" \\n ',
         "[DONE]",
         "after-done ",
         "abc def ghi ",
     ]
+    # Live-disconnect scenarios send a deterministic prefix (role + 1 content
+    # chunk, optionally with intermediate usage) and then hold the socket open
+    # until client aclose() so both JSON modes observe identical 499 disconnect state.
+    live_disconnect = rng.random() < 0.18
+    if live_disconnect:
+        extra_dc: dict[str, Any] | None = None
+        if rng.random() < 0.5:
+            extra_dc = {
+                "usage": {
+                    "prompt_tokens": 14,
+                    "completion_tokens": 1,
+                    "total_tokens": 15,
+                }
+            }
+        frames.append(
+            _sse_chunk(
+                {"content": "中文🚀 " + rng.choice(vocab)},
+                extra=extra_dc,
+                sep=sep,
+                ensure_ascii=ensure_ascii,
+            )
+        )
+        raw = b"".join(frames)
+        splits = _split_wire_adversarially(raw, rng)
+        return _AdversarialScenario(
+            seed=seed,
+            wire_splits=splits,
+            disconnect_after=2,
+            use_nimbus=rng.random() < 0.55,
+            strict_openai=rng.random() < 0.35,
+            hang_after_writes=True,
+        )
+
     n_tok = rng.randint(1, 6)
     for idx in range(n_tok):
         extra: dict[str, Any] | None = None
@@ -966,7 +1084,11 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                     "total_tokens": 16,
                 }
             }
-        frames.append(_sse_chunk({"content": rng.choice(vocab)}, extra=extra, sep=sep))
+        frames.append(
+            _sse_chunk(
+                {"content": rng.choice(vocab)}, extra=extra, sep=sep, ensure_ascii=ensure_ascii
+            )
+        )
         if rng.random() < 0.2:
             frames.append(b": mid-comment" + sep)
 
@@ -986,6 +1108,7 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                     ]
                 },
                 sep=sep,
+                ensure_ascii=ensure_ascii,
             )
         )
         frames.append(
@@ -1001,6 +1124,7 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                     ]
                 },
                 sep=sep,
+                ensure_ascii=ensure_ascii,
             )
         )
         frames.append(
@@ -1014,13 +1138,12 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                     ]
                 },
                 sep=sep,
+                ensure_ascii=ensure_ascii,
             )
         )
 
     # Optional prompt-only usage trailer or mid-stream error or normal finish.
     mid_stream_error = rng.random() < 0.12
-    disconnect_after: int | None = None
-    hang_after_writes = False
     if mid_stream_error:
         if rng.random() < 0.5:
             frames.append(
@@ -1029,7 +1152,7 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                 + sep
             )
         else:
-            frames.append(_sse_chunk({}, finish_reason="error", sep=sep))
+            frames.append(_sse_chunk({}, finish_reason="error", sep=sep, ensure_ascii=ensure_ascii))
     else:
         usage_kind = rng.choice(["full", "prompt_only_trailer", "none"])
         finish_reason = "tool_calls" if has_tools and rng.random() < 0.5 else "stop"
@@ -1046,30 +1169,61 @@ def _build_adversarial_scenario(seed: int) -> _AdversarialScenario:
                         }
                     },
                     sep=sep,
+                    ensure_ascii=ensure_ascii,
                 )
             )
         elif usage_kind == "prompt_only_trailer":
-            frames.append(_sse_chunk({}, extra={"usage": {"prompt_tokens": 14}}, sep=sep))
-            frames.append(_sse_chunk({}, finish_reason=finish_reason, sep=sep))
+            frames.append(
+                _sse_chunk(
+                    {}, extra={"usage": {"prompt_tokens": 14}}, sep=sep, ensure_ascii=ensure_ascii
+                )
+            )
+            frames.append(
+                _sse_chunk({}, finish_reason=finish_reason, sep=sep, ensure_ascii=ensure_ascii)
+            )
         else:
-            frames.append(_sse_chunk({}, finish_reason=finish_reason, sep=sep))
+            frames.append(
+                _sse_chunk({}, finish_reason=finish_reason, sep=sep, ensure_ascii=ensure_ascii)
+            )
 
         done_line = b"data: [DONE]  " if rng.random() < 0.4 else b"data: [DONE]"
         frames.append(done_line + line_end + line_end)
-
-        if rng.random() < 0.22:
-            disconnect_after = rng.randint(1, 3)
 
     raw = b"".join(frames)
     splits = _split_wire_adversarially(raw, rng)
     return _AdversarialScenario(
         seed=seed,
         wire_splits=splits,
-        disconnect_after=disconnect_after,
+        disconnect_after=None,
         use_nimbus=rng.random() < 0.55,
         strict_openai=rng.random() < 0.35,
-        hang_after_writes=hang_after_writes,
+        hang_after_writes=False,
     )
+
+
+def _assert_scenario_corpus_coverage(scenarios: list[_AdversarialScenario]) -> None:
+    """Ensure the seeded corpus genuinely covers raw UTF-8, mid-UTF-8 splits, CRLF, and hangs."""
+    wires = [b"".join(sc.wire_splits) for sc in scenarios]
+    assert sum(not w.isascii() for w in wires) >= 50
+    assert sum(b"\\u" in w for w in wires) >= 10
+    assert (
+        sum(
+            any(0x80 <= piece[0] < 0xC0 for piece in sc.wire_splits[1:] if piece)
+            for sc in scenarios
+        )
+        >= 15
+    )
+    assert (
+        sum(
+            any(
+                a.endswith(b"\r") and b.startswith(b"\n")
+                for a, b in itertools.pairwise(sc.wire_splits)
+            )
+            for sc in scenarios
+        )
+        >= 10
+    )
+    assert sum(sc.hang_after_writes for sc in scenarios) >= 10
 
 
 @pytest.mark.asyncio
@@ -1079,6 +1233,8 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
     """110 seeded adversarial ChatStream scenarios: HI_STREAM_MSGSPEC_JSON=0 vs 1 exact parity."""
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "5")
     scenarios = [_build_adversarial_scenario(10_000 + i) for i in range(110)]
+    _assert_scenario_corpus_coverage(scenarios)
+    active_hang_event: list[asyncio.Event | None] = [None]
 
     async def handler(req: web.Request) -> web.StreamResponse:
         sc = scenarios[int(req.match_info["idx"])]
@@ -1088,7 +1244,10 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
             try:
                 await resp.write(piece)
             except (ConnectionResetError, BrokenPipeError):
-                break
+                return resp
+        if sc.hang_after_writes and active_hang_event[0] is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(active_hang_event[0].wait(), timeout=2.0)
         return resp
 
     async with _loopback_server(handler) as port:
@@ -1102,6 +1261,8 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
                     monkeypatch.setattr(
                         openai_compat_mod, "engine_lease", lease_tracker.engine_lease
                     )
+                    hang_ev = asyncio.Event()
+                    active_hang_event[0] = hang_ev
                     cfg_kwargs: dict[str, Any] = {}
                     if sc.use_nimbus:
                         cfg_kwargs = {
@@ -1175,6 +1336,7 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
                             finally:
                                 await gen.aclose()
                     finally:
+                        hang_ev.set()
                         await stream.aclose()
 
                     assert lease_tracker.active == 0, f"seed={sc.seed}: leaked Nimbus lease"
@@ -1184,10 +1346,14 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
                         if logger_mock.schedule_log.call_args
                         else None
                     )
-                    grant_summary = [(g.counted, g.final, g.closed) for g in lease_tracker.grants]
+                    grant_summary = [
+                        (g.counted, g.final, g.closed, g.observe_calls, g.complete_calls)
+                        for g in lease_tracker.grants
+                    ]
                     snapshots[msgspec_enabled] = {
                         "prime_exc": prime_exc,
                         "events": _normalize_chat_events(b"".join(wire_chunks)),
+                        "schedule_log_count": logger_mock.schedule_log.call_count,
                         "log_row": _normalize_log_row(row),
                         "charged": _extract_charged_tokens(session._cost_tracker),
                         "grants": grant_summary,
@@ -1205,6 +1371,8 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
     """110 seeded adversarial /v1/messages scenarios: HI_STREAM_MSGSPEC_JSON=0 vs 1 exact parity."""
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "5")
     scenarios = [_build_adversarial_scenario(20_000 + i) for i in range(110)]
+    _assert_scenario_corpus_coverage(scenarios)
+    active_hang_event: list[asyncio.Event | None] = [None]
 
     async def handler(req: web.Request) -> web.StreamResponse:
         sc = scenarios[int(req.match_info["idx"])]
@@ -1214,7 +1382,10 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
             try:
                 await resp.write(piece)
             except (ConnectionResetError, BrokenPipeError):
-                break
+                return resp
+        if sc.hang_after_writes and active_hang_event[0] is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(active_hang_event[0].wait(), timeout=2.0)
         return resp
 
     async with _loopback_server(handler) as port:
@@ -1228,6 +1399,8 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
                     monkeypatch.setattr(
                         openai_compat_mod, "engine_lease", lease_tracker.engine_lease
                     )
+                    hang_ev = asyncio.Event()
+                    active_hang_event[0] = hang_ev
                     cfg_kwargs: dict[str, Any] = {}
                     if sc.use_nimbus:
                         cfg_kwargs = {
@@ -1272,10 +1445,14 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
                     except Exception as exc:
                         stream_exc = type(exc).__name__
                     finally:
+                        hang_ev.set()
                         await gen.aclose()
 
                     assert lease_tracker.active == 0, f"seed={sc.seed}: leaked Nimbus lease"
-                    grant_summary = [(g.counted, g.final, g.closed) for g in lease_tracker.grants]
+                    grant_summary = [
+                        (g.counted, g.final, g.closed, g.observe_calls, g.complete_calls)
+                        for g in lease_tracker.grants
+                    ]
                     snapshots[msgspec_enabled] = {
                         "stream_exc": stream_exc,
                         "events": _normalize_anthropic_events(b"".join(wire_chunks)),
@@ -1283,6 +1460,7 @@ async def test_differential_adversarial_messages_stream_110_scenarios(
                             "input_tokens": sink.get("input_tokens"),
                             "output_tokens": sink.get("output_tokens"),
                             "openai_usage": sink.get("openai_usage"),
+                            "routing_provider": (sink.get("_routing") or {}).get("provider"),
                         },
                         "grants": grant_summary,
                     }
