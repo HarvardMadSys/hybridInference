@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -134,29 +135,62 @@ def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float | None:
     return float(sum(workers)) if workers else None
 
 
-def _extract_paired_ttft_p99(trials: list[dict[str, Any]]) -> list[float]:
-    """Return paired added_ttft_ms P99 values, excluding count==0 / unpaired trials."""
-    vals: list[float] = []
-    for t in trials:
-        att = (t.get("streaming") or {}).get("added_ttft_ms")
-        if not isinstance(att, dict):
-            continue
+def _valid_paired_ttft_p99(trial: dict[str, Any]) -> float | None:
+    """Return finite paired added_ttft_ms P99 for one trial, or None when unpaired/empty."""
+    att = (trial.get("streaming") or {}).get("added_ttft_ms")
+    if not isinstance(att, dict):
+        return None
+    if att.get("unpaired"):
+        return None
+    if "count" in att:
         cnt = att.get("count")
-        if att.get("unpaired") or (isinstance(cnt, int) and not isinstance(cnt, bool) and cnt == 0):
-            continue
-        p99 = att.get("p99")
-        if isinstance(p99, (int, float)) and not isinstance(p99, bool):
-            vals.append(float(p99))
-    return vals
+        if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt <= 0:
+            return None
+    p99 = att.get("p99")
+    if isinstance(p99, (int, float)) and not isinstance(p99, bool) and math.isfinite(float(p99)):
+        return float(p99)
+    return None
+
+
+def _map_paired_ttft_p99(trials: list[dict[str, Any]], *, use_positional: bool) -> dict[int, float]:
+    """Map repeat key (repeat_index or positional fallback) to valid added_ttft_ms P99."""
+    mapped: dict[int, float] = {}
+    for idx, trial in enumerate(trials):
+        if use_positional:
+            key = idx
+        else:
+            rep = trial.get("repeat_index")
+            if not isinstance(rep, int) or isinstance(rep, bool):
+                continue
+            key = rep
+        val = _valid_paired_ttft_p99(trial)
+        if val is not None:
+            mapped[key] = val
+    return mapped
 
 
 def _diff_paired_ttft(bt: list[dict[str, Any]], ct: list[dict[str, Any]]) -> dict[str, Any]:
-    b_vals = _extract_paired_ttft_p99(bt)
-    c_vals = _extract_paired_ttft_p99(ct)
+    has_repeat_index = any(
+        isinstance(t.get("repeat_index"), int) and not isinstance(t.get("repeat_index"), bool)
+        for t in (*bt, *ct)
+    )
+    use_positional = not has_repeat_index
+    b_map = _map_paired_ttft_p99(bt, use_positional=use_positional)
+    c_map = _map_paired_ttft_p99(ct, use_positional=use_positional)
+    common = sorted(b_map.keys() & c_map.keys())
+    b_vals = [b_map[k] for k in common]
+    c_vals = [c_map[k] for k in common]
     diff = _diff_metric(b_vals, c_vals, direction="lower_is_better", unit="ms")
-    if not b_vals or not c_vals:
+    excluded_base = len(bt) - len(common)
+    excluded_candidate = len(ct) - len(common)
+    diff["excluded_base"] = excluded_base
+    diff["excluded_candidate"] = excluded_candidate
+    if not common:
         diff["unpaired"] = True
         diff["status"] = "unpaired"
+    elif excluded_base > 0 or excluded_candidate > 0:
+        diff["partially_unpaired"] = True
+        diff["status"] = "partially_unpaired"
     return diff
 
 

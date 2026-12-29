@@ -3,7 +3,7 @@
 
 Speaks the production ``llm_nimbus.server.leases`` Unix-domain-socket wire protocol
 so real gateway workers (W=1 or W=2+) connect over ``admission_lease_socket`` without
-modifying production code. Uses an explicit synthetic tokenizer (``synthetic_char_div4``,
+modifying production code. Uses an explicit synthetic tokenizer (``chars``,
 ``tokenizer_capacity_valid=False``) so tokenizer capacity is never misclaimed.
 """
 
@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _BENCH_ID_RE = re.compile(r"\[bench_id:([^\]]{1,128})\]")
 _INT_TOKEN_RE = re.compile(r"\d+")
-TOKENIZER_MODE = "synthetic_char_div4"
+TOKENIZER_MODE = "chars"
 MAX_STORED_EVENTS = 200_000
 _VALID_MODES = ("admit_all", "decline_50", "decline_all", "tool_bypass")
 _STAT_COUNTER_KEYS = (
@@ -146,10 +146,12 @@ class NimbusLeaseSimulator:
         self.decline_every = max(2, int(decline_every))
         self._connections_total = 0
         self._connected_clients = 0
+        self._epoch = 0
         self.reset()
 
     def reset(self) -> None:
         """Reset per-trial counters and decision history while keeping active UDS connections."""
+        self._epoch += 1
         self._ordinal = 0
         self._counts: Counter[str] = Counter()
         self._disconnected_leaked_lease_ids: list[str] = []
@@ -224,7 +226,7 @@ class NimbusLeaseSimulator:
         """Handle one persistent multiplexed gateway worker UDS connection."""
         self._connections_total += 1
         self._connected_clients += 1
-        conn_leases: set[str] = set()
+        conn_leases: set[tuple[int, str]] = set()
         try:
             writer.write(encode(Hello(VERSION, self.boot_id, self.engine)))
             await writer.drain()
@@ -237,6 +239,9 @@ class NimbusLeaseSimulator:
                 elif isinstance(frame, CancelAcquire):
                     self._counts["cancel_acquires_total"] += 1
                 elif isinstance(frame, (Sent, FirstToken)):
+                    if any(ep != self._epoch and lid == frame.lease_id for ep, lid in conn_leases):
+                        await writer.drain()
+                        continue
                     fld = "sent" if isinstance(frame, Sent) else "first_token"
                     self._counts[f"{fld}_total"] += 1
                     if (rec := self._events_by_lease.get(frame.lease_id)) is not None:
@@ -255,8 +260,16 @@ class NimbusLeaseSimulator:
                             )
                         )
                 elif isinstance(frame, (Complete, Release)):
+                    matched = [entry for entry in conn_leases if entry[1] == frame.lease_id]
+                    stale = False
+                    for entry in matched:
+                        conn_leases.discard(entry)
+                        if entry[0] != self._epoch:
+                            stale = True
+                    if stale:
+                        await writer.drain()
+                        continue
                     self._active_leases.pop(frame.lease_id, None)
-                    conn_leases.discard(frame.lease_id)
                     rec = self._events_by_lease.get(frame.lease_id)
                     if isinstance(frame, Complete):
                         self._counts["completed_total"] += 1
@@ -277,12 +290,15 @@ class NimbusLeaseSimulator:
             pass
         finally:
             self._connected_clients = max(0, self._connected_clients - 1)
-            for lid in sorted(conn_leases):
+            for ep, lid in sorted(conn_leases):
+                if ep != self._epoch:
+                    continue
                 ev = self._active_leases.pop(lid, None)
+                if ev is None:
+                    continue
                 self._counts["disconnected_leaked_leases"] += 1
                 self._disconnected_leaked_lease_ids.append(lid)
-                if ev is not None:
-                    ev["disconnected_before_release"] = True
+                ev["disconnected_before_release"] = True
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
@@ -291,10 +307,11 @@ class NimbusLeaseSimulator:
         self,
         frame: Acquire,
         writer: asyncio.StreamWriter,
-        conn_leases: set[str],
+        conn_leases: set[tuple[int, str]],
         t_recv_ns: int,
     ) -> None:
         self._counts["acquires_total"] += 1
+        epoch = self._epoch
         ordinal = self._ordinal
         self._ordinal += 1
 
@@ -318,7 +335,7 @@ class NimbusLeaseSimulator:
         if not bench_id:
             self._counts["missing_bench_id_acquires"] += 1
         decision_ordinal = _stable_request_ordinal(bench_id, ordinal)
-        req_id = f"sim-req-{ordinal:06d}"
+        req_id = f"sim-req-{epoch:03d}-{ordinal:06d}"
 
         ev: dict[str, Any] = {
             "ordinal": ordinal,
@@ -356,8 +373,8 @@ class NimbusLeaseSimulator:
             return
 
         self._counts["admitted_total"] += 1
-        lease_id = f"sim-lease-{ordinal:06d}"
-        rid = f"sim-rid-{ordinal:06d}"
+        lease_id = f"sim-lease-{epoch:03d}-{ordinal:06d}"
+        rid = f"sim-rid-{epoch:03d}-{ordinal:06d}"
         ev.update(
             {
                 "lease_id": lease_id,
@@ -369,7 +386,7 @@ class NimbusLeaseSimulator:
         )
         self._active_leases[lease_id] = ev
         self._events_by_lease[lease_id] = ev
-        conn_leases.add(lease_id)
+        conn_leases.add((epoch, lease_id))
         self._record_event(ev)
         writer.write(
             encode(

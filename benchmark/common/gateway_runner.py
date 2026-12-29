@@ -32,6 +32,41 @@ _LOOP_SAMPLE_INTERVAL_S = 0.01
 # Three piecewise linear bands covering 0..60,000 ms (~62 KiB fixed RAM):
 # [0,100) @ 0.1ms (1,000), [100,1000) @ 1ms (900), [1000,60000] @ 10ms (5,900).
 _B0_END, _B1_END, _HIST_LEN = 1000, 1900, 7800
+_DISABLED_CODEC_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def resolve_stream_codec_runtime() -> dict[str, Any]:
+    """Return actual resolved batch stream codec toggle and backend in effect.
+
+    Reports ``batch_codec_enabled`` (bool) and ``active_stream_codec_backend``
+    (``"stdlib" | "msgspec" | "rust"``). Falls back to ``(False, "stdlib")``
+    when the optional batch stream codec module is absent or disabled via
+    ``HI_STREAM_BATCH_CODEC``.
+    """
+    try:
+        from serving.protocols import stream_codec as sc_mod  # type: ignore[import-not-found]
+    except ImportError:
+        return {"batch_codec_enabled": False, "active_stream_codec_backend": "stdlib"}
+
+    enabled_fn = getattr(sc_mod, "is_stream_batch_codec_enabled", None)
+    if callable(enabled_fn):
+        batch_enabled = bool(enabled_fn())
+    else:
+        batch_enabled = (
+            os.environ.get("HI_STREAM_BATCH_CODEC", "1").strip().lower()
+            not in _DISABLED_CODEC_ENV_VALUES
+        )
+    if not batch_enabled:
+        return {"batch_codec_enabled": False, "active_stream_codec_backend": "stdlib"}
+
+    backend_fn = getattr(sc_mod, "get_stream_codec_backend", None)
+    raw_backend = (
+        str(backend_fn()).strip().lower()
+        if callable(backend_fn)
+        else os.environ.get("HI_STREAM_CODEC_BACKEND", "msgspec").strip().lower()
+    )
+    backend = raw_backend if raw_backend in ("msgspec", "rust") else "stdlib"
+    return {"batch_codec_enabled": True, "active_stream_codec_backend": backend}
 
 
 class _LatencyHistogram:
@@ -600,6 +635,7 @@ class _BenchTelemetry:
         failed_tot = int(getattr(clogger, "_failed_count", 0)) if clogger else 0
         q_obj = getattr(clogger, "_queue", None) if clogger else None
         conn = getattr(getattr(AsyncHTTPClient._shared, "_session", None), "connector", None)
+        codec_rt = resolve_stream_codec_runtime()
         return {
             "worker": self.worker_identity(),
             "runtime": {
@@ -607,6 +643,8 @@ class _BenchTelemetry:
                 "configured_loop": self._configured_loop,
                 "configured_http": self._configured_http,
                 "gc_enabled": gc.isenabled(),
+                "batch_codec_enabled": codec_rt["batch_codec_enabled"],
+                "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
             },
             "event_loop_lag_ms": self._lag_hist.summary(),
             "event_loop_lag_histogram": self._lag_hist.sparse_histogram(),

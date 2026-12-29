@@ -37,6 +37,7 @@ from benchmark.common.config import (
     is_routing_run,
     validate_run_spec,
 )
+from benchmark.common.gateway_runner import _BenchTelemetry, resolve_stream_codec_runtime
 from benchmark.common.harness import BENCH_MODEL_ID, compile_go_engine
 from benchmark.common.reconcile import UsageContract, reconcile_mixed_trial, reconcile_trial
 from benchmark.common.report import (
@@ -47,10 +48,11 @@ from benchmark.common.report import (
     render_summary_markdown,
     write_run_bundle,
 )
-from benchmark.compare import compare_runs
+from benchmark.compare import _diff_paired_ttft, compare_runs
 from benchmark.routing.assertions import evaluate_routing_case, summarize_routing_suite
 from benchmark.routing.catalog import build_routing_catalog
 from benchmark.routing.nimbus_sim import (
+    TOKENIZER_MODE,
     NimbusLeaseSimulator,
     _stable_request_ordinal,
     start_nimbus_simulator,
@@ -242,6 +244,7 @@ def _clean_w2_hedge_inputs() -> dict[str, Any]:
                     "commits": 2,
                     "terminal_releases": 2,
                     "active_reservations": 0,
+                    "unmatched_releases": 0,
                     "hedge_dispatches": 1,
                     "hedge_triggered": 1,
                     "hedge_backup_won": 1,
@@ -776,6 +779,7 @@ def test_messages_cloud_routewise_plan_and_evidence() -> None:
         "commits": 1,
         "terminal_releases": 1,
         "active_reservations": 0,
+        "unmatched_releases": 0,
     }
     trial["mock_events"][0].update(frames_sent=10, content_flushes=4)
     trial["mock_events"][1] = _mock_ev("n2", "nimbus-cloud-0")
@@ -1906,6 +1910,7 @@ def test_routing_assertions_spoofing_missing_evidence_non_hedge_and_equalized_cl
                         "commits": 3,
                         "terminal_releases": 3,
                         "active_reservations": 0,
+                        "unmatched_releases": 0,
                         "hedge_triggered": 1,
                         "probe_attempts": 8,
                         "probe_ok": 8,
@@ -1926,6 +1931,7 @@ def test_routing_assertions_spoofing_missing_evidence_non_hedge_and_equalized_cl
                         "commits": 0,
                         "terminal_releases": 0,
                         "active_reservations": 0,
+                        "unmatched_releases": 0,
                         "hedge_triggered": 0,
                         "probe_attempts": 0,
                         "probe_ok": 0,
@@ -2051,6 +2057,7 @@ def test_routing_assertions_spoofing_missing_evidence_non_hedge_and_equalized_cl
                         "commits": 2,
                         "terminal_releases": 2,
                         "active_reservations": 0,
+                        "unmatched_releases": 0,
                         "probe_attempts": 2,
                         "probe_ok": 2,
                         "probe_ok_by_endpoint": {"m:1": 1, "m:2": 1},
@@ -3280,6 +3287,7 @@ def test_routewise_multi_failure_attribution_without_fallback_flag(
                 "commits": 3,
                 "terminal_releases": 3,
                 "active_reservations": 0,
+                "unmatched_releases": 0,
                 "probe_attempts": 8,
                 "probe_ok": 8,
                 "probe_ok_by_endpoint": dict.fromkeys(ep_map, 1),
@@ -3344,3 +3352,464 @@ def test_routewise_multi_failure_attribution_without_fallback_flag(
     assert res["log_attribution"]["failed_attempts_rows"] == exp_fa_rows
     if not exp_ok:
         assert "fallback_failed_attempts_mismatch=1" in res["failures"]
+
+
+@pytest.mark.unit
+def test_nimbus_sim_tokenizer_mode_and_reset_epoch_isolation() -> None:
+    """Verify gitleaks-safe tokenizer_mode and epoch-isolated lease IDs/teardown across reset()."""
+    from llm_nimbus.server.leases import Acquire, Complete, Sent, encode, read_payload
+
+    assert TOKENIZER_MODE == "chars"
+
+    async def _exercise() -> None:
+        sim = NimbusLeaseSimulator()
+        assert sim.stats()["tokenizer_mode"] == "chars"
+        assert sim.events_snapshot()["tokenizer_mode"] == "chars"
+        with tempfile.TemporaryDirectory(prefix="nb-") as sock_dir:
+            sock_path = str(Path(sock_dir) / "s.sock")
+            async with await asyncio.start_unix_server(sim.handle_client, path=sock_path):
+
+                async def _acquire(seq: int) -> tuple[Any, Any, dict[str, Any]]:
+                    reader, writer = await asyncio.open_unix_connection(sock_path)
+                    await read_payload(reader)  # Hello
+                    writer.write(
+                        encode(
+                            Acquire(
+                                seq=seq,
+                                caller_request_id=f"req-{seq}",
+                                messages=[
+                                    {"role": "user", "content": f"[bench_id:trial-{seq}] hi"}
+                                ],
+                                max_tokens=16,
+                                elapsed_ms=1.0,
+                                remote_ttft_ms=50.0,
+                            )
+                        )
+                    )
+                    await writer.drain()
+                    await read_payload(reader)  # Admitted
+                    return reader, writer, dict(sim.events_snapshot()["events"][-1])
+
+                old_r, old_w, old_ev = await _acquire(1)
+                sim.reset()
+                new_r, new_w, new_ev = await _acquire(2)
+
+                assert old_ev["lease_id"] != new_ev["lease_id"]
+                assert old_ev["rid"] != new_ev["rid"]
+                assert old_ev["lease_id"].startswith("sim-lease-001-")
+                assert new_ev["lease_id"].startswith("sim-lease-002-")
+                assert old_ev["rid"].startswith("sim-rid-001-")
+                assert new_ev["rid"].startswith("sim-rid-002-")
+                assert list(sim._active_leases) == [new_ev["lease_id"]]
+
+                # Closing pre-reset connection must NOT pop post-reset lease or mark it leaked.
+                old_w.close()
+                await old_w.wait_closed()
+                for _ in range(100):
+                    if sim._connected_clients == 1:
+                        break
+                    await asyncio.sleep(0.005)
+                assert list(sim._active_leases) == [new_ev["lease_id"]]
+                assert sim.stats()["disconnected_leaked_leases"] == 0
+                assert (
+                    sim.events_snapshot()["events"][-1].get("disconnected_before_release") is None
+                )
+
+                # Stale Sent/Complete after another reset must NOT pollute new epoch counters.
+                sim.reset()
+                cur_r, cur_w, cur_ev = await _acquire(3)
+                assert cur_ev["lease_id"].startswith("sim-lease-003-")
+                new_w.write(encode(Sent(lease_id=new_ev["lease_id"])))
+                new_w.write(
+                    encode(
+                        Complete(
+                            lease_id=new_ev["lease_id"],
+                            output_tokens=4,
+                            cached_tokens_reported=0,
+                        )
+                    )
+                )
+                await new_w.drain()
+                await asyncio.sleep(0.02)
+                assert sim.stats()["sent_total"] == 0
+                assert sim.stats()["completed_total"] == 0
+                assert list(sim._active_leases) == [cur_ev["lease_id"]]
+
+                # Genuine same-epoch disconnect without release MUST still record a leaked lease.
+                cur_w.close()
+                await cur_w.wait_closed()
+                for _ in range(100):
+                    if sim._connected_clients == 1:
+                        break
+                    await asyncio.sleep(0.005)
+                assert sim.stats()["active_leases"] == 0
+                assert sim.stats()["disconnected_leaked_leases"] == 1
+                assert sim.stats()["disconnected_leaked_lease_ids"] == [cur_ev["lease_id"]]
+                assert sim.events_snapshot()["events"][-1]["disconnected_before_release"] is True
+
+                new_w.close()
+                await new_w.wait_closed()
+                _ = (old_r, new_r, cur_r)
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.unit
+def test_compare_diff_paired_ttft_disjoint_partial_and_positional() -> None:
+    """Verify _diff_paired_ttft pairs strictly by repeat_index and marks disjoint/partial drops."""
+
+    def _trial(
+        repeat: int | None, p99: float | None, *, count: int | None = None
+    ) -> dict[str, Any]:
+        att: dict[str, Any] = {
+            "count": (int(p99 is not None) if count is None else count),
+            "p99": p99,
+        }
+        doc: dict[str, Any] = {"streaming": {"added_ttft_ms": att}}
+        if repeat is not None:
+            doc["repeat_index"] = repeat
+        return doc
+
+    disjoint = _diff_paired_ttft(
+        [_trial(1, 80.0), _trial(2, None)],
+        [_trial(1, None), _trial(2, 10.0)],
+    )
+    assert disjoint["unpaired"] is True
+    assert disjoint["status"] == "unpaired"
+    assert disjoint["abs_diff"] is None and disjoint["rel_diff_pct"] is None
+    assert disjoint["base"]["n"] == 0 and disjoint["candidate"]["n"] == 0
+    assert disjoint["excluded_base"] == 2 and disjoint["excluded_candidate"] == 2
+
+    partial = _diff_paired_ttft(
+        [_trial(1, 80.0), _trial(2, 60.0)],
+        [_trial(1, 40.0), _trial(2, None)],
+    )
+    assert partial["partially_unpaired"] is True
+    assert partial["status"] == "partially_unpaired"
+    assert "unpaired" not in partial
+    assert partial["base"]["n"] == 1 and partial["candidate"]["n"] == 1
+    assert partial["abs_diff"] == -40.0 and partial["rel_diff_pct"] == -50.0
+    assert partial["excluded_base"] == 1 and partial["excluded_candidate"] == 1
+
+    paired = _diff_paired_ttft(
+        [_trial(1, 80.0), _trial(2, 60.0)],
+        [_trial(1, 40.0), _trial(2, 30.0)],
+    )
+    assert paired["abs_diff"] == -35.0 and paired["rel_diff_pct"] == -50.0
+    assert paired["excluded_base"] == 0 and paired["excluded_candidate"] == 0
+    assert "unpaired" not in paired and "partially_unpaired" not in paired
+
+    # Positional fallback applies only when repeat_index is absent on all trials.
+    pos_disjoint = _diff_paired_ttft(
+        [_trial(None, 80.0), _trial(None, None)],
+        [_trial(None, None), _trial(None, 10.0)],
+    )
+    assert pos_disjoint["unpaired"] is True and pos_disjoint["abs_diff"] is None
+
+    pos_partial = _diff_paired_ttft(
+        [_trial(None, 80.0), _trial(None, None)],
+        [_trial(None, 40.0), _trial(None, 10.0)],
+    )
+    assert pos_partial["partially_unpaired"] is True
+    assert pos_partial["abs_diff"] == -40.0
+    assert pos_partial["excluded_base"] == 1 and pos_partial["excluded_candidate"] == 1
+
+    # Mixed repeat_index presence does not fall back to positional pairing.
+    mixed_missing = _diff_paired_ttft(
+        [_trial(1, 80.0)],
+        [_trial(None, 40.0)],
+    )
+    assert mixed_missing["unpaired"] is True and mixed_missing["abs_diff"] is None
+
+
+@pytest.mark.unit
+def test_probe_unmatched_releases_and_provider_reservation_released_attr() -> None:
+    """Verify ProviderReservation.released pin, unmatched release tracking, and assertion failure."""
+    from routing.routewise.decisions import ProviderReservation
+    from routing.routewise.router import RouteWiseRouter
+
+    assert hasattr(ProviderReservation, "released")
+    assert hasattr(ProviderReservation(), "released")
+
+    app = FastAPI()
+    app.state.services = SimpleNamespace(live_routing_table=None)
+    install_routing_probe(app, worker_id="w0", generation=1)
+    client = TestClient(app)
+
+    # Hand-off counts only when reservation is not yet released.
+    res_obj = ProviderReservation(_release_callback=lambda: None)
+    handed = res_obj.hand_off()
+    assert res_obj.released is True
+    res_obj.hand_off()  # already released -> must not double count
+    snap0 = client.get("/__bench__/routing").json()
+    assert snap0["counters"]["routewise"]["hand_offs"] == 1
+    handed()
+
+    # Commit a reservation via the real _commit_candidate, reset probe counters, then release.
+    dummy_router = object.__new__(RouteWiseRouter)
+    dummy_router._health_registry = SimpleNamespace(  # type: ignore[assignment]
+        begin_dispatch=lambda _ep: object(),
+        end_dispatch=lambda _claim: None,
+    )
+    committed = dummy_router._commit_candidate(
+        SimpleNamespace(endpoint_id="m:0", provider_type="on_demand")  # type: ignore[arg-type]
+    )
+    assert committed is not None
+
+    assert (
+        client.get("/__bench__/routing").json()["counters"]["routewise"]["active_reservations"] == 1
+    )
+    assert client.post("/__bench__/routing/reset").status_code == 200
+    committed.release()
+    snap1 = client.get("/__bench__/routing").json()
+    rw_cnt = snap1["counters"]["routewise"]
+    assert rw_cnt["active_reservations"] == 0
+    assert rw_cnt["terminal_releases"] == 1
+    assert rw_cnt["unmatched_releases"] == 1
+
+    # Assertions fail on unmatched_releases > 0 and flag missing unmatched_releases.
+    inp = _clean_w2_hedge_inputs()
+    inp["routing_probes_by_worker"]["w0"]["counters"]["routewise"]["unmatched_releases"] = 1
+    bad_res = evaluate_routing_case(**inp)
+    assert bad_res["verified"] is False
+    assert "routewise_unmatched_releases:w0=1" in bad_res["failures"]
+    assert bad_res["resource_release"]["unmatched_routewise_releases"] == 1
+
+    inp_missing = _clean_w2_hedge_inputs()
+    del inp_missing["routing_probes_by_worker"]["w0"]["counters"]["routewise"]["unmatched_releases"]
+    miss_res = evaluate_routing_case(**inp_missing)
+    assert miss_res["verified"] is None
+    assert "missing_routewise_counter:w0:unmatched_releases" in miss_res["missing_evidence"]
+
+
+@pytest.mark.unit
+def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify active stream codec resolution and exposure in probe snapshot and runner runtime."""
+    import sys
+    import types
+
+    # Baseline without serving.protocols.stream_codec reports stdlib + disabled.
+    monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", None)
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": False,
+        "active_stream_codec_backend": "stdlib",
+    }
+
+    fake_mod = types.ModuleType("serving.protocols.stream_codec")
+    fake_mod.get_stream_codec_backend = lambda: "msgspec"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", fake_mod)
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "msgspec",
+    }
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": False,
+        "active_stream_codec_backend": "stdlib",
+    }
+
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    fake_mod.get_stream_codec_backend = lambda: "python"  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "stdlib",
+    }
+
+    fake_mod.get_stream_codec_backend = lambda: "rust"  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "rust",
+    }
+
+    fake_mod.is_stream_batch_codec_enabled = lambda: False  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": False,
+        "active_stream_codec_backend": "stdlib",
+    }
+
+    fake_mod.is_stream_batch_codec_enabled = lambda: True  # type: ignore[attr-defined]
+    fake_mod.get_stream_codec_backend = lambda: "msgspec"  # type: ignore[attr-defined]
+
+    app = FastAPI()
+    app.state.services = SimpleNamespace(live_routing_table=None)
+    install_routing_probe(app, worker_id="w0", generation=1)
+    probe_snap = TestClient(app).get("/__bench__/routing").json()
+    assert probe_snap["batch_codec_enabled"] is True
+    assert probe_snap["active_stream_codec_backend"] == "msgspec"
+
+    tel = _BenchTelemetry(configured_loop="asyncio", configured_http="h11")
+
+    async def _snap_runtime() -> dict[str, Any]:
+        return tel.snapshot(app)["runtime"]
+
+    rt_snap = asyncio.run(_snap_runtime())
+    assert rt_snap["batch_codec_enabled"] is True
+    assert rt_snap["active_stream_codec_backend"] == "msgspec"
+
+
+@pytest.mark.unit
+def test_go_mock_probe_prompt_pin_and_short_stream_nimbus_scoping(tmp_path: Path) -> None:
+    """Pin RouteWise probe prompt in engine.go and verify short-stream 1-frame Nimbus scoping."""
+    from benchmark.routing.specs import EndpointFixture, RoutingCaseSpec
+    from routing.routewise.router import RouteWiseRouter
+
+    captured_messages: list[Any] = []
+
+    class _FakeProbeAdapter:
+        async def stream_chat_completion(self, messages: Any, **_kwargs: Any) -> Any:
+            captured_messages.append(messages)
+            yield {"choices": [{"delta": {"content": "Hello!"}}]}
+
+    ttft = asyncio.run(RouteWiseRouter._measure_probe_ttft_ms(_FakeProbeAdapter()))  # type: ignore[arg-type]
+    assert ttft >= 0.0 and len(captured_messages) == 1
+    probe_prompt = captured_messages[0][0]["content"]
+    assert probe_prompt == "Write a one-sentence greeting."
+
+    engine_src = (
+        Path(__file__).resolve().parents[3] / "benchmark" / "common" / "engine.go"
+    ).read_text(encoding="utf-8")
+    assert probe_prompt in engine_src
+
+    nimbus_ep = EndpointFixture(
+        alias="nimbus-local-sglang",
+        deployment_type="self_hosted",
+        admission="nimbus",
+    )
+    plain_ep = EndpointFixture(alias="fixed-local-0", deployment_type="self_hosted")
+    assert nimbus_ep.to_mock_spec().get("nimbus_local") is True
+    assert "nimbus_local" not in plain_ep.to_mock_spec()
+    assert "short_stream_single_frame" not in plain_ep.to_mock_spec()
+    assert (
+        plain_ep.to_mock_spec(short_stream_single_frame=True)["short_stream_single_frame"] is True
+    )
+
+    if shutil.which("go") is None:
+        pytest.skip("go toolchain not in PATH")
+
+    engine_bin = compile_go_engine(tmp_path)
+    case = RoutingCaseSpec(
+        case_id="short_stream_scoping_test",
+        strategy="fixed",
+        profile="equalized",
+        description="Verify Go mock probe prompt and Nimbus short-stream scoping",
+        catalog_router="fixed",
+        expected_router_class="FixedRouter",
+        endpoints=(plain_ep, nimbus_ep),
+        expected_candidate_count=2,
+    )
+
+    def _post_sse(url: str, payload: dict[str, Any]) -> int:
+        req = urllib.request.Request(
+            f"{url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = resp.read().decode("utf-8")
+        content_frames = 0
+        for ln in raw.splitlines():
+            if not ln.startswith("data:"):
+                continue
+            body = ln[5:].strip()
+            if not body or body == "[DONE]":
+                continue
+            choices = json.loads(body).get("choices") or []
+            if choices and (choices[0].get("delta") or {}).get("content"):
+                content_frames += 1
+        return content_frames
+
+    with ResourceScope() as scope:
+        _, ctrl_url, bound = _start_multi_endpoint_mock(
+            engine_bin,
+            tmp_path,
+            case,
+            default_ttft_ms=0.0,
+            default_interval_ms=0.0,
+            default_frames=5,
+            scope=scope,
+        )
+        # 1. RouteWise probe prompt is recognized as probe with 1 frame.
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": probe_prompt}],
+                },
+            )
+            == 1
+        )
+        # 2. Non-Nimbus short stream without explicit frames keeps defaultFrames (5).
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:non-nimbus-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 5
+        )
+        # 3. Nimbus local endpoint (nimbus_local=True) collapses short stream to 1 frame.
+        assert (
+            _post_sse(
+                bound["nimbus-local-sglang"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:nimbus-ep-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 1
+        )
+        # 4. Request with rid present collapses short stream to 1 frame even on non-nimbus_local ep.
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "rid": "sim-rid-001-000001",
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:nimbus-rid-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 1
+        )
+        # 5. Explicit [frames:3] still takes precedence on Nimbus local endpoint.
+        assert (
+            _post_sse(
+                bound["nimbus-local-sglang"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "rid": "sim-rid-001-000002",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "[bench_id:nimbus-explicit-short][plan:short][frames:3] hi",
+                        }
+                    ],
+                },
+            )
+            == 3
+        )
+        events = _http_json(f"{ctrl_url}/__mock__/events?after=0")["events"]
+        by_bid = {ev.get("bench_id", ""): ev for ev in events}
+        assert by_bid[""]["is_probe"] is True and by_bid[""]["frames_sent"] == 1
+        assert by_bid["non-nimbus-short"]["frames_sent"] == 5
+        assert by_bid["nimbus-ep-short"]["frames_sent"] == 1
+        assert by_bid["nimbus-rid-short"]["frames_sent"] == 1
+        assert by_bid["nimbus-explicit-short"]["frames_sent"] == 3

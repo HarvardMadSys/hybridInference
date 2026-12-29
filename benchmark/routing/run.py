@@ -96,8 +96,14 @@ def _start_multi_endpoint_mock(
     addr_file = tmpdir / "mock_ctrl.addr"
     ep_spec_file = tmpdir / "mock_endpoints.json"
     ep_out_file = tmpdir / "mock_bound_endpoints.json"
+    # Nimbus models buffer non-streaming Chat requests as upstream streams across all
+    # routes (local SGLang and cloud offload targets) via _buffers_for_admission().
+    buffered_short = case.strategy == "nimbus"
     ep_spec_file.write_text(
-        json.dumps([ep.to_mock_spec() for ep in case.endpoints], indent=2),
+        json.dumps(
+            [ep.to_mock_spec(short_stream_single_frame=buffered_short) for ep in case.endpoints],
+            indent=2,
+        ),
         encoding="utf-8",
     )
     cmd = [

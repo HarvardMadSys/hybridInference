@@ -75,13 +75,17 @@ class EndpointFixture:
     fail_status: int = 0
     fail_every: int = 0
 
-    def to_mock_spec(self) -> dict[str, Any]:
+    def to_mock_spec(self, *, short_stream_single_frame: bool = False) -> dict[str, Any]:
         """Serialize to a ``gateway_bench_engine mock --endpoints-file`` entry."""
         doc: dict[str, Any] = {
             "alias": self.alias,
             "addr": "127.0.0.1:0",
             "frame_source_tag": self.alias,
         }
+        if self.admission == "nimbus":
+            doc["nimbus_local"] = True
+        if short_stream_single_frame:
+            doc["short_stream_single_frame"] = True
         for key in ("ttft_ms", "long_ttft_ms", "short_ttft_ms"):
             val = getattr(self, key)
             if val is not None:

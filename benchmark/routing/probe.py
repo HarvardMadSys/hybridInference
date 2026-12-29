@@ -160,6 +160,7 @@ _INT_STATE_KEYS = (
     "routewise_commits",
     "routewise_terminal_releases",
     "routewise_active_reservations",
+    "routewise_unmatched_releases",
     "routewise_hand_offs",
     "routewise_hedge_plans",
     "routewise_hedge_dispatches",
@@ -278,9 +279,10 @@ def install_routing_probe(
                         return
                     released_once = True
                     state["routewise_terminal_releases"] += 1
-                    state["routewise_active_reservations"] = max(
-                        0, state["routewise_active_reservations"] - 1
-                    )
+                    if state["routewise_active_reservations"] <= 0:
+                        state["routewise_unmatched_releases"] += 1
+                    else:
+                        state["routewise_active_reservations"] -= 1
                     if orig_cb is not None:
                         orig_cb()
 
@@ -291,7 +293,7 @@ def install_routing_probe(
 
         @wraps(orig_hand_off)
         def _wrapped_hand_off(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if not getattr(self, "released", True):
+            if not self.released:
                 state["routewise_hand_offs"] += 1
             return orig_hand_off(self, *args, **kwargs)
 
@@ -404,6 +406,8 @@ def install_routing_probe(
         NimbusRouter._bench_routing_probe_installed = True  # type: ignore[attr-defined]
 
     def _snapshot() -> dict[str, Any]:
+        from benchmark.common.gateway_runner import resolve_stream_codec_runtime
+
         services = getattr(app.state, "services", None)
         live_table = getattr(services, "live_routing_table", None) if services is not None else None
         models: dict[str, Any] = {}
@@ -416,10 +420,13 @@ def install_routing_probe(
                     {"model_id": str(mid), "generation": str(gen), "active": int(count)}
                     for mid, gen, count in live_table.inflight_bundle_leases()
                 ]
+        codec_rt = resolve_stream_codec_runtime()
         return {
             "worker_id": worker_id,
             "pid": os.getpid(),
             "generation": int(generation),
+            "batch_codec_enabled": codec_rt["batch_codec_enabled"],
+            "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
             "live_routing_table_present": live_table is not None,
             "models": models,
             "inflight_bundle_leases": inflight_leases,

@@ -413,7 +413,7 @@ make bench ARGS="--scenario mixed --router nimbus --nimbus-mode decline_50 --wor
     primary-claim re-selection, and fallback circuit timing (`AGENTS.md` §6.2);
     benchmark results do not authorize changing routing defaults.
   - `benchmark/routing/nimbus_sim.py` uses a synthetic character tokenizer
-    (`tokenizer_mode="synthetic_char_div4"`, `tokenizer_capacity_valid=false`)
+    (`tokenizer_mode="chars"`, `tokenizer_capacity_valid=false`)
     and deterministic `bench_id`-based `decline_50`; do not use it for real
     tokenizer capacity claims.
   - The matrix and forced tool bypass use Chat. Single Nimbus admission

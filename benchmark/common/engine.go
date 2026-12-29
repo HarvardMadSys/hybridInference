@@ -920,14 +920,16 @@ type mockReqBody struct {
 }
 
 type mockEndpointSpec struct {
-	Alias          string   `json:"alias"`
-	Addr           string   `json:"addr"`
-	FrameSourceTag string   `json:"frame_source_tag,omitempty"`
-	TTFTMs         *float64 `json:"ttft_ms,omitempty"`
-	LongTTFTMs     *float64 `json:"long_ttft_ms,omitempty"`
-	ShortTTFTMs    *float64 `json:"short_ttft_ms,omitempty"`
-	FailStatus     int      `json:"fail_status,omitempty"`
-	FailEvery      int      `json:"fail_every,omitempty"`
+	Alias                  string   `json:"alias"`
+	Addr                   string   `json:"addr"`
+	FrameSourceTag         string   `json:"frame_source_tag,omitempty"`
+	TTFTMs                 *float64 `json:"ttft_ms,omitempty"`
+	LongTTFTMs             *float64 `json:"long_ttft_ms,omitempty"`
+	ShortTTFTMs            *float64 `json:"short_ttft_ms,omitempty"`
+	FailStatus             int      `json:"fail_status,omitempty"`
+	FailEvery              int      `json:"fail_every,omitempty"`
+	NimbusLocal            bool     `json:"nimbus_local,omitempty"`
+	ShortStreamSingleFrame bool     `json:"short_stream_single_frame,omitempty"`
 }
 
 type mockEndpointRuntime struct {
@@ -1377,8 +1379,9 @@ func (m *mockServer) handleCompletionsWithEndpoint(w http.ResponseWriter, r *htt
 	if isProbe {
 		nFrames = 1
 		interval = 0
-	} else if planTag == "short" && !framesExplicit && req.Stream {
-		// Nimbus local admission converts non-streaming client requests to upstream SGLang streams.
+	} else if planTag == "short" && !framesExplicit && req.Stream && (ridPresent || epRT.spec.NimbusLocal || epRT.spec.ShortStreamSingleFrame) {
+		// Nimbus admission promotes non-streaming client chat requests to buffered upstream streams
+		// across the model's routes (both local SGLang with rid and cloud offload targets).
 		nFrames = 1
 		interval = 0
 	}

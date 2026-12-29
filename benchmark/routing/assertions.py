@@ -27,6 +27,7 @@ _RW_AGG_INT_KEYS = (
     "commits",
     "terminal_releases",
     "active_reservations",
+    "unmatched_releases",
     "hand_offs",
     "hedge_plans",
     "hedge_dispatches",
@@ -637,16 +638,23 @@ def _check_worker_probes(ctx: _EvalCtx) -> dict[str, Any]:
             ws["routing_overhead_ms_by_worker"][wid] = rwc.get("solve_ms")
         w_vals = {
             k: _int_field(rwc, k)
-            for k in ("solves", "commits", "terminal_releases", "active_reservations")
+            for k in (
+                "solves",
+                "commits",
+                "terminal_releases",
+                "active_reservations",
+                "unmatched_releases",
+            )
         }
         for k, v in w_vals.items():
             if v is None:
                 ctx.missing.append(f"missing_routewise_counter:{wid}:{k}")
-        w_solves, w_commits, w_rel, w_act = (
+        w_solves, w_commits, w_rel, w_act, w_unmatched = (
             w_vals["solves"],
             w_vals["commits"],
             w_vals["terminal_releases"],
             w_vals["active_reservations"],
+            w_vals["unmatched_releases"],
         )
         if case.strategy == "routewise":
             ws["worker_activity_counts"][wid] = w_solves or 0
@@ -654,6 +662,8 @@ def _check_worker_probes(ctx: _EvalCtx) -> dict[str, Any]:
             ws["worker_routewise_commits"][wid] = w_commits
         if w_act is not None and w_act != 0:
             ctx.failures.append(f"routewise_leaked_reservations:{wid}={w_act}")
+        if w_unmatched is not None and w_unmatched != 0:
+            ctx.failures.append(f"routewise_unmatched_releases:{wid}={w_unmatched}")
         if w_commits is not None and w_rel is not None and w_rel != w_commits:
             ctx.failures.append(
                 f"routewise_reservation_release_mismatch:{wid}(commits={w_commits},releases={w_rel})"
@@ -1793,6 +1803,7 @@ def evaluate_routing_case(
                 None if ws["missing_concurrency_slots"] else ws["total_active_concurrency_slots"]
             ),
             "active_routewise_reservations": agg["routewise_active_reservations"],
+            "unmatched_routewise_releases": agg["routewise_unmatched_releases"],
             "mock_active_streams": mock_stats.get("active_streams")
             if isinstance(mock_stats, Mapping)
             else None,
