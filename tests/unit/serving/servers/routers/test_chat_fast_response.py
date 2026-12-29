@@ -531,3 +531,142 @@ async def test_fast_chat_route_closes_unstarted_stream_and_notifies_experiment_o
     assert resp.status_code == 503
     assert closed == [True]
     assert len(ended) == 1 and ended[0][0] == "fork-err" and ended[0][1] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [201, 204, 304, 102])
+async def test_render_chat_http_preserves_multiple_set_cookie_and_bodyless_statuses(status_code):
+    """Fast response path preserves repeated Set-Cookie headers and omits bodies on 1xx/204/304."""
+    http_response = Response()
+    http_response.raw_headers.clear()
+    http_response.set_cookie("k1", "x")
+    http_response.set_cookie("k2", "y")
+    http_response.status_code = status_code
+
+    outcome = ChatResponse(
+        body={
+            "id": "chatcmpl-multi",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        },
+        provider_header="openai",
+    )
+    rendered = await render_chat_http(
+        outcome, SimpleNamespace(), http_response, fast_chat_response=True
+    )
+    assert isinstance(rendered, Response)
+    assert rendered.status_code == status_code
+    assert rendered.headers.getlist("set-cookie") == [
+        "k1=x; Path=/; SameSite=lax",
+        "k2=y; Path=/; SameSite=lax",
+    ]
+    assert rendered.headers["x-provider"] == "openai"
+    if status_code == 201:
+        assert json.loads(rendered.body)["id"] == "chatcmpl-multi"
+        assert rendered.headers["content-length"] == str(len(rendered.body))
+    else:
+        assert rendered.body == b""
+        assert "content-type" not in rendered.headers
+
+
+@pytest.mark.asyncio
+async def test_fast_chat_route_and_override_match_native_multi_cookie_and_bodyless_status(
+    monkeypatch,
+):
+    """Dependency-overridden and fallback _FastChatRoute paths match native FastAPI headers/body."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from serving.servers import auth as auth_mod
+    from serving.servers.deps import get_services
+    from serving.servers.routers import completions as comp_mod
+
+    monkeypatch.setattr(auth_mod, "is_user_auth_enabled", lambda: False)
+
+    # OpenAPI parameters for /v1/chat/completions must not include any internal fast-route flag.
+    schema_app = FastAPI()
+    schema_app.include_router(comp_mod.router)
+    params = schema_app.openapi()["paths"]["/v1/chat/completions"]["post"].get("parameters", [])
+    assert not any("fast_chat" in str(p.get("name", "")) for p in params)
+
+    sample_body = {
+        "id": "chatcmpl-2593",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "demo",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+    }
+
+    async def _fake_serve(_body, request, http_response, *, fast_chat_response=False, **_kw):
+        # Fallback path via _FastChatRoute (when _fast_encode returns None) still keeps cookies/204.
+        return await comp_mod.render_chat_http(
+            comp_mod.ChatResponse(body=sample_body, provider_header="prov"),
+            request,
+            http_response,
+            fast_chat_response=fast_chat_response,
+        )
+
+    monkeypatch.setattr(comp_mod, "serve_chat_http", _fake_serve)
+
+    base_services = SimpleNamespace(
+        operational_store=None,
+        log_store=None,
+        user_concurrency_limiter=None,
+        router=None,
+        model_concurrency_resolver=None,
+        embedding_adapters={},
+        model_visibility_resolver=None,
+        model_router_registry=None,
+        cost_tracker=None,
+        completions_logger=None,
+        pricing_lookup=None,
+        runtime_settings=None,
+        experiment_runner=None,
+    )
+
+    for status in (201, 204, 304):
+        app = FastAPI()
+        app.include_router(comp_mod.router)
+        app.state.services = base_services
+
+        async def _override(response: Response, _status: int = status):
+            response.set_cookie("k1", "x")
+            response.set_cookie("k2", "y")
+            response.status_code = _status
+            return base_services
+
+        app.dependency_overrides[get_services] = _override
+        resp = TestClient(app).post(
+            "/v1/chat/completions",
+            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert resp.status_code == status
+        assert len(resp.headers.get_list("set-cookie")) == 2
+        if status == 201:
+            assert resp.json()["id"] == "chatcmpl-2593"
+        else:
+            assert resp.content == b""
+
+    # Direct _FastChatRoute fallback (when _fast_encode_chat_completion returns None) also
+    # preserves multiple Set-Cookie headers and bodyless 204 responses.
+    async def _fallback_serve(_body, _request, http_response, **_kw):
+        http_response.set_cookie("k1", "x")
+        http_response.set_cookie("k2", "y")
+        http_response.status_code = 204
+        return sample_body
+
+    monkeypatch.setattr(comp_mod, "serve_chat_http", _fallback_serve)
+    monkeypatch.setattr(comp_mod, "_fast_encode_chat_completion", lambda _b: None)
+
+    fast_app = FastAPI()
+    fast_app.include_router(comp_mod.router)
+    fast_app.state.services = base_services
+    resp_fast = TestClient(fast_app).post(
+        "/v1/chat/completions",
+        json={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp_fast.status_code == 204
+    assert resp_fast.content == b""
+    assert len(resp_fast.headers.get_list("set-cookie")) == 2

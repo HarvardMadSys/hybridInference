@@ -495,6 +495,7 @@ class _FastChatRoute(APIRoute):
                         if getattr(services, "cost_tracker", None) is not None
                         else await get_cost_tracker(services)
                     )
+                    scope["_fast_chat_route"] = True
                     result = await chat_completions(
                         request,
                         http_response,
@@ -521,15 +522,16 @@ class _FastChatRoute(APIRoute):
                             validated = ChatCompletionResponse.model_validate(result)
                         except ValidationError as exc:
                             raise ResponseValidationError(errors=exc.errors(), body=result) from exc
-                        extra_headers = {
-                            k: v
-                            for k, v in http_response.headers.items()
-                            if k.lower() != "content-length"
-                        }
-                        response = JSONResponse(
-                            content=validated.model_dump(exclude_none=True, mode="json"),
-                            status_code=http_response.status_code or 200,
-                            headers=extra_headers or None,
+                        status_code = http_response.status_code or 200
+                        if _is_bodyless_status(status_code):
+                            response = Response(status_code=status_code)
+                        else:
+                            response = JSONResponse(
+                                content=validated.model_dump(exclude_none=True, mode="json"),
+                                status_code=status_code,
+                            )
+                        _copy_http_response_headers(
+                            http_response, response, drop_content_headers=True
                         )
                     await response(scope, receive, send)
                 except Exception as exc:
@@ -1602,6 +1604,25 @@ def _fast_encode_chat_completion(body: Any) -> bytes | None:
         return None
 
 
+def _is_bodyless_status(status_code: int) -> bool:
+    """Return True for HTTP status codes that forbid a response body (1xx, 204, 304)."""
+    return status_code in (204, 304) or 100 <= status_code < 200
+
+
+def _copy_http_response_headers(
+    src: Response,
+    dst: Response,
+    *,
+    drop_content_headers: bool,
+) -> None:
+    """Copy raw headers from *src* to *dst*, preserving repeated headers (e.g. ``Set-Cookie``)."""
+    skip = (b"content-length", b"content-type") if drop_content_headers else (b"content-length",)
+    for raw_name, raw_value in src.raw_headers:
+        if raw_name.lower() in skip:
+            continue
+        dst.raw_headers.append((raw_name, raw_value))
+
+
 async def render_chat_http(
     outcome: ChatOutcome,
     request: Request,
@@ -1621,21 +1642,18 @@ async def render_chat_http(
         if fast_chat_response:
             encoded = _fast_encode_chat_completion(outcome.body)
             if encoded is not None:
-                extra_headers = (
-                    {
-                        k: v
-                        for k, v in http_response.headers.items()
-                        if k.lower() != "content-length"
-                    }
-                    if http_response.headers
-                    else None
-                )
-                return Response(
+                status_code = http_response.status_code or 200
+                if _is_bodyless_status(status_code):
+                    resp = Response(status_code=status_code)
+                    _copy_http_response_headers(http_response, resp, drop_content_headers=True)
+                    return resp
+                resp = Response(
                     content=encoded,
-                    status_code=http_response.status_code or 200,
-                    headers=extra_headers or None,
+                    status_code=status_code,
                     media_type="application/json",
                 )
+                _copy_http_response_headers(http_response, resp, drop_content_headers=True)
+                return resp
         return outcome.body
     return await _render_chat_stream(outcome, request, http_response)
 
@@ -1791,7 +1809,7 @@ async def chat_completions(
             app_services=getattr(request.app.state, "services", None),
         ),
         runtime_settings=runtime_settings,
-        fast_chat_response=True,
+        fast_chat_response=bool(request.scope.get("_fast_chat_route")),
     )
     # The body is the call's now, and the call lets it go once it has built
     # what it serves the request from (execute_chat): this frame keeps none of
