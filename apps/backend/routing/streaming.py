@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-import json
+import re
 from typing import Any
 
 from serving.stream import stream_chunk_size
@@ -30,6 +30,13 @@ _ANTHROPIC_NON_CONTENT_EVENTS = frozenset(
         "message_stop",
         "error",
     }
+)
+
+# Zero-decode JSON-field probes for Anthropic SSE frames so ``has_non_empty_content``
+# never performs a second ``json.loads`` on the hot streaming path.
+_ANTHROPIC_NON_EMPTY_DELTA_RE = re.compile(r'"(?:text|thinking|partial_json)"\s*:\s*"(?!")')
+_ANTHROPIC_NON_EMPTY_START_RE = re.compile(
+    r'"type"\s*:\s*"tool_use"|"(?:text|thinking)"\s*:\s*"(?!")'
 )
 
 
@@ -80,37 +87,21 @@ def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
         if event_type is None:
             continue
         if event_type == "content_block_delta":
-            data_str = "\n".join(data_lines)
+            data_str = "\n".join(data_lines).strip()
             if not data_str:
                 continue
-            try:
-                payload = json.loads(data_str)
-            except (json.JSONDecodeError, ValueError, RecursionError):
+            if not (data_str.startswith("{") and data_str.endswith("}")):
                 return True
-            if not isinstance(payload, dict):
-                continue
-            delta = payload.get("delta")
-            if isinstance(delta, dict) and any(
-                isinstance(delta.get(k), str) and bool(delta[k])
-                for k in ("text", "thinking", "partial_json")
-            ):
+            if _ANTHROPIC_NON_EMPTY_DELTA_RE.search(data_str) is not None:
                 return True
             continue
         if event_type == "content_block_start":
-            data_str = "\n".join(data_lines)
+            data_str = "\n".join(data_lines).strip()
             if not data_str:
                 continue
-            try:
-                payload = json.loads(data_str)
-            except (json.JSONDecodeError, ValueError, RecursionError):
+            if not (data_str.startswith("{") and data_str.endswith("}")):
                 return True
-            if not isinstance(payload, dict):
-                continue
-            cb = payload.get("content_block")
-            if isinstance(cb, dict) and (
-                cb.get("type") == "tool_use"
-                or any(isinstance(cb.get(k), str) and bool(cb[k]) for k in ("text", "thinking"))
-            ):
+            if _ANTHROPIC_NON_EMPTY_START_RE.search(data_str) is not None:
                 return True
             continue
         if event_type in _ANTHROPIC_NON_CONTENT_EVENTS:
