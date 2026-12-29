@@ -79,6 +79,10 @@ need to know who applied, and it learns an address only at that account's own
 sign-in. `assert_issuance_configured(client_id)` checks the named client's
 callbacks; the cloud agent behaves as before, its tokens without an email.
 
+**Email update, 2026-12-29.** The cloud agent is in `EMAIL_CLIENTS` too, for the
+same reason: its administrators approve each account. The `/authorize` page says so
+before the user continues.
+
 The console's `/authorize` page uses the registered application name. It used to apply the
 Cloud Agent's access policy to every client, which would have refused openEval
 sign-ins to accounts without agent access; that policy now applies to the

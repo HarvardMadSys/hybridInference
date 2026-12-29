@@ -91,7 +91,9 @@ ENV_ALLOWED_REDIRECTS = "IDENTITY_ALLOWED_REDIRECTS"
 _clients = {CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS}
 IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(_clients)
 _labels: dict[str, str] = {}
-EMAIL_CLIENTS: frozenset[str] = frozenset()
+#: The clients whose tokens carry the account's verified email. The cloud agent's
+#: administrators approve each account, and need to know whose it is.
+EMAIL_CLIENTS: frozenset[str] = frozenset({CLOUD_AGENT_CLIENT_ID})
 
 
 def register_identity_client(

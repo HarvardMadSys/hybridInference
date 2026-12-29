@@ -155,6 +155,10 @@
     "source": "No access to this application",
     "text": "你没有这个应用的访问权限"
   },
+  "auth.authorize.shares_email": {
+    "source": "{client} will receive this account's verified email address.",
+    "text": "{client} 将收到此账户已验证的邮箱地址。"
+  },
   "auth.authorize.sign_in_again": {
     "source": "Sign in again",
     "text": "重新登录"

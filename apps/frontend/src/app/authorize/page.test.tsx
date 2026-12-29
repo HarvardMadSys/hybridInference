@@ -152,6 +152,9 @@ describe('the consent step', () => {
 
     expect(screen.getByText(/murphy@example\.test/)).toBeInTheDocument();
     expect(screen.getByText(/agents\.staging\.freeinference\.org/)).toBeInTheDocument();
+    expect(
+      screen.getByText("Cloud Agent will receive this account's verified email address."),
+    ).toBeInTheDocument();
     expect(createCodeMock).not.toHaveBeenCalled();
     expect(navigateToMock).not.toHaveBeenCalled();
   });
@@ -294,6 +297,7 @@ describe('several accounts on the browser', () => {
     );
 
     expect(screen.getByText(/Continue to Example App/)).toBeInTheDocument();
+    expect(screen.queryByText(/verified email address/)).not.toBeInTheDocument();
     expect(screen.queryByText(/No access to this application/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('radio', { name: /user_2@example\.test/ }));
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));

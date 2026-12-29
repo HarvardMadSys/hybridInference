@@ -31,6 +31,9 @@ import type { Translate } from '@/lib/i18n/translate';
 // Only the built-in agent uses the gateway's agent access policy.
 const AGENT_ACCESS_CLIENTS = new Set(['cloud-agent']);
 
+// The gateway puts the account's verified email in this client's token.
+const EMAIL_CLIENTS = new Set(['cloud-agent']);
+
 interface AuthorizeRequest {
   clientId: string;
   clientLabel: string;
@@ -250,6 +253,18 @@ function AuthorizeContent() {
             >
               {error}
             </div>
+          )}
+
+          {EMAIL_CLIENTS.has(request.clientId) && (
+            <p className="text-center text-sm text-gray-600">
+              {fill(
+                t(
+                  'auth.authorize.shares_email',
+                  "{client} will receive this account's verified email address.",
+                ),
+                { client: request.clientLabel },
+              )}
+            </p>
           )}
 
           <Button
