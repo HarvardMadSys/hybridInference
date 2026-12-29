@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -43,7 +44,7 @@ from routing.prefill_load import (
     prompt_anchor,
 )
 from routing.protocols import RoutingRequestOptions
-from routing.route_scope import CanonicalEndpointIds
+from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
@@ -80,7 +81,7 @@ from serving.adapters.dispatch_watch import (
 )
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
-from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
+from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR, UpstreamStreamError
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     ResolvedReasoning,
@@ -98,6 +99,7 @@ from serving.auto_mode import (
     apply_to_anthropic_body,
     auto_mode_for,
     hide_served_model,
+    served_model_names,
     session_key,
     strip_foreign_thinking,
 )
@@ -295,6 +297,7 @@ _ERROR_TYPE_BY_STATUS = {
     500: "api_error",
     502: "api_error",
     503: "overloaded_error",
+    529: "overloaded_error",
 }
 
 
@@ -371,7 +374,7 @@ def _map_upstream_status(status: int) -> tuple[int, str]:
 
 
 def _log_upstream_status_error(
-    request_id: str, what: str, exc: aiohttp.ClientResponseError
+    request_id: str, what: str, exc: aiohttp.ClientResponseError | UpstreamStreamError
 ) -> None:
     """Log a dispatch's error status: INFO when the request itself was refused, else ERROR.
 
@@ -929,6 +932,23 @@ def _merge_usage_sink(
     return merged_routing
 
 
+_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\n|\r){2}")
+
+
+def _split_complete_sse_events(chunk: bytes) -> list[bytes]:
+    """Split a ``WholeEvents`` chunk into individual complete SSE event blocks."""
+    blocks: list[bytes] = []
+    pos = 0
+    for match in _SSE_BLANK_LINE_RE.finditer(chunk):
+        end = match.end()
+        if end > pos:
+            blocks.append(chunk[pos:end])
+            pos = end
+    if pos < len(chunk):
+        blocks.append(chunk[pos:])
+    return blocks
+
+
 class _MessagesLeafExecutor:
     """Per-hop Messages executor invoked at each bound :class:`LeafBackend`.
 
@@ -1086,14 +1106,46 @@ class _MessagesLeafExecutor:
                     extra_headers=self._extra_headers,
                 )
                 whole = WholeEvents()
+                sse = _MessagesSSEParser()
+                message_ended = False
+
+                def _inspect_events(events: list[tuple[str, str]]) -> bool:
+                    nonlocal message_ended
+                    well_formed = bool(events)
+                    for event_type, data in events:
+                        try:
+                            payload = json.loads(data)
+                        except (json.JSONDecodeError, ValueError, RecursionError):
+                            well_formed = False
+                            message_ended = message_ended or "[DONE]" in data.split("\n")
+                            continue
+                        message_ended = message_ended or _is_message_end(event_type, payload)
+                        if isinstance(payload, dict) and "error" in (
+                            event_type,
+                            payload.get("type"),
+                        ):
+                            raise stream_error(payload.get("error"))
+                    return well_formed
+
                 async with contextlib.aclosing(raw_stream) as frames:
                     async for frame in frames:
                         raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else frame
                         chunk = whole.feed(raw_bytes)
-                        if chunk:
-                            yield chunk
-                if residue := whole.flush():
-                    yield residue
+                        if not chunk:
+                            continue
+                        for block in _split_complete_sse_events(chunk):
+                            _inspect_events(sse.feed(block))
+                            yield block
+
+                complete = _inspect_events(sse.flush())
+                if complete or message_ended:
+                    residue = whole.flush() + (b"\n\n" if complete else b"")
+                    if residue:
+                        yield residue
+                else:
+                    whole.flush()
+                if not message_ended:
+                    raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
                 if attempt_sink:
                     yield {_MESSAGES_SINK_UPDATE_KEY: dict(attempt_sink)}
 
@@ -1286,7 +1338,7 @@ class _RoutedMessagesDispatcher:
 
     def _scopes_to_try(self) -> list[frozenset[str] | None]:
         if self._ordered_endpoint_ids is not None:
-            return [frozenset({ep_id}) for ep_id in self._ordered_endpoint_ids]
+            return [CanonicalEndpointIds((ep_id,)) for ep_id in self._ordered_endpoint_ids]
         if self._preferred_endpoint_scope is not None:
             return [self._preferred_endpoint_scope, self.endpoint_scope]
         return [self.endpoint_scope]
@@ -4369,8 +4421,16 @@ async def _execute_messages_bound(
            a soft 2-stage ``preferred_scope`` for native preference in
            ``routewise`` mode without stripping OpenAI fallbacks.
         """
-        admissible_enabled = list(pool_enabled)
-        admissible_eligible = list(pool_eligible)
+        admissible_enabled = [
+            c
+            for c in pool_enabled
+            if base_scope is None or adapter_in_endpoint_scope(c, base_scope)
+        ]
+        admissible_eligible = [
+            c
+            for c in pool_eligible
+            if base_scope is None or adapter_in_endpoint_scope(c, base_scope)
+        ]
         narrowed_scope = base_scope
         narrowed = False
 
@@ -4413,14 +4473,12 @@ async def _execute_messages_bound(
                             _unroutable(400, msg, "invalid_request"),
                         )
                     if len(kept) != len(admissible_enabled):
-                        kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept)
+                        kept_ids = CanonicalEndpointIds(endpoint_id_for_adapter(c) for c in kept)
                         admissible_enabled = kept
                         admissible_eligible = [
                             c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
                         ]
-                        narrowed_scope = (
-                            kept_ids if narrowed_scope is None else (narrowed_scope & kept_ids)
-                        )
+                        narrowed_scope = kept_ids
                         narrowed = True
                         if not admissible_eligible:
                             return (
@@ -4497,12 +4555,12 @@ async def _execute_messages_bound(
                 )
                 return [], [], frozenset(), None, None, _unroutable(400, msg, "invalid_request")
             if len(kept_after_oai) != len(admissible_enabled):
-                kept_ids = frozenset(endpoint_id_for_adapter(c) for c in kept_after_oai)
+                kept_ids = CanonicalEndpointIds(endpoint_id_for_adapter(c) for c in kept_after_oai)
                 admissible_enabled = kept_after_oai
                 admissible_eligible = [
                     c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
                 ]
-                narrowed_scope = kept_ids if narrowed_scope is None else (narrowed_scope & kept_ids)
+                narrowed_scope = kept_ids
                 narrowed = True
                 if not admissible_eligible:
                     return (
@@ -4527,7 +4585,9 @@ async def _execute_messages_bound(
             logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
             return [], [], frozenset(), None, None, _unroutable(400, unbillable, "invalid_request")
 
-        admissible_ep_ids = frozenset(endpoint_id_for_adapter(c) for c in admissible_enabled)
+        admissible_ep_ids = CanonicalEndpointIds(
+            endpoint_id_for_adapter(c) for c in admissible_enabled
+        )
         scope_for_pricing = narrowed_scope if narrowed_scope is not None else admissible_ep_ids
         try:
             for cand in admissible_eligible or admissible_enabled:
@@ -4573,7 +4633,7 @@ async def _execute_messages_bound(
                     ordered_cands = [*native_ordered, *openai_ordered]
                 ordered_ep_ids = tuple(endpoint_id_for_adapter(c) for c in ordered_cands)
             elif prefer_native:
-                native_ids = frozenset(
+                native_ids = CanonicalEndpointIds(
                     endpoint_id_for_adapter(c)
                     for c in admissible_enabled
                     if getattr(c, "native_format", "openai") != "openai"
@@ -4583,7 +4643,14 @@ async def _execute_messages_bound(
                 )
                 if native_ids and has_openai:
                     candidate_preferred = (
-                        native_ids if final_scope is None else (native_ids & final_scope)
+                        native_ids
+                        if final_scope is None
+                        else CanonicalEndpointIds(
+                            endpoint_id_for_adapter(c)
+                            for c in admissible_enabled
+                            if getattr(c, "native_format", "openai") != "openai"
+                            and adapter_in_endpoint_scope(c, final_scope)
+                        )
                     )
                     if candidate_preferred:
                         preferred_scope = candidate_preferred
@@ -4659,15 +4726,18 @@ async def _execute_messages_bound(
             request_id=request_id,
             caller_role=plan_caller_role,
         )
-        cloud_endpoints = asked.cloud
+        cloud_endpoints = CanonicalEndpointIds(asked.cloud)
         too_long_flag = bool(asked.too_long)
-        native_cloud_ep_ids = frozenset(
+        native_cloud_ep_ids = CanonicalEndpointIds(
             endpoint_id_for_adapter(entry[0])
             for entry in _route.adapters
             if getattr(entry[0], "native_format", "openai") != "openai"
         )
-        scoped_native_eps = (
-            native_cloud_ep_ids if gated_scope is None else (native_cloud_ep_ids & gated_scope)
+        scoped_native_eps = CanonicalEndpointIds(
+            endpoint_id_for_adapter(entry[0])
+            for entry in _route.adapters
+            if getattr(entry[0], "native_format", "openai") != "openai"
+            and (gated_scope is None or adapter_in_endpoint_scope(entry[0], gated_scope))
         )
         if scoped_native_eps and native_plan_tokens != openai_plan_tokens:
             asked_native = nimbus.surface_plan(
@@ -4680,8 +4750,8 @@ async def _execute_messages_bound(
                 request_id=request_id,
                 caller_role=plan_caller_role,
             )
-            cloud_endpoints = (asked.cloud - native_cloud_ep_ids) | (
-                asked_native.cloud & native_cloud_ep_ids
+            cloud_endpoints = CanonicalEndpointIds(
+                (asked.cloud - native_cloud_ep_ids) | (asked_native.cloud & native_cloud_ep_ids)
             )
             too_long_flag = bool(
                 not asked.local
@@ -4706,7 +4776,11 @@ async def _execute_messages_bound(
             None
             if carry is not None
             else _pick_on(
-                effective_router_exec, canonical, user_role, asked.local, modalities=modalities
+                effective_router_exec,
+                canonical,
+                user_role,
+                CanonicalEndpointIds(asked.local),
+                modalities=modalities,
             )
         )
         chosen = local or _pick_on(
@@ -4865,7 +4939,7 @@ async def _execute_messages_bound(
             route_candidates = [
                 cand
                 for cand in enabled_adapters
-                if (gated_scope is None or endpoint_id_for_adapter(cand) in gated_scope)
+                if (gated_scope is None or adapter_in_endpoint_scope(cand, gated_scope))
                 and adapter_supports_modalities(cand, modalities)
             ]
             if route_candidates:
@@ -5309,7 +5383,20 @@ async def _execute_messages_bound(
                 if messages_stream is not None:
                     messages_stream.release_stream_lease()
 
+        all_served_names: frozenset[str] = frozenset()
+        if auto_selection is not None:
+            served_cfgs = [entry[0].config for entry in _route.adapters]
+            if adapter is not None and getattr(adapter, "config", None) is not None:
+                served_cfgs.append(adapter.config)
+            all_served_names = frozenset(auto_selection.served_names) | served_model_names(
+                served_cfgs, canonical
+            )
+
         async def _run_messages_stream_gen():
+            if auto_selection is not None:
+                req_ctx.update(
+                    {req_ctx.CONCEALED_MODEL: (auto_selection.requested, all_served_names)}
+                )
             # Bound to this generator's execution: see _begin_prefill.
             prefill_lease = _begin_prefill()
             request_usage: dict[str, Any] = {
@@ -5346,7 +5433,10 @@ async def _execute_messages_bound(
             last_sent = time.monotonic()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
-                AnthropicStreamModelRenamer(auto_selection.requested)
+                AnthropicStreamModelRenamer(
+                    auto_selection.requested,
+                    served_names=all_served_names,
+                )
                 if auto_selection is not None
                 else None
             )
@@ -5480,6 +5570,11 @@ async def _execute_messages_bound(
                     req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch,
                     **admission_terms,
                 }
+                if auto_selection is not None:
+                    stream_ctx_entries[req_ctx.CONCEALED_MODEL] = (
+                        auto_selection.requested,
+                        all_served_names,
+                    )
                 if (
                     owns_endpoint_lifecycle
                     and security_gate is not None
@@ -5655,7 +5750,7 @@ async def _execute_messages_bound(
                         reader_task,
                         messages_stream if messages_stream is not None else upstream,
                     )
-            except aiohttp.ClientResponseError as exc:
+            except (aiohttp.ClientResponseError, UpstreamStreamError) as exc:
                 stream_failed = True
                 stream_exception = exc
                 # On a 200 SSE stream the error event's `error.type` is the only

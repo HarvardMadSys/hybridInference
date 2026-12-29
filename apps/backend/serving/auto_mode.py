@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -58,6 +59,7 @@ from routing.model_selection import (
 )
 from routing.prefill_load import estimate_prefill_tokens
 from serving.adapters.reasoning_effort import declared_public_levels
+from serving.exceptions import conceal_served_model
 from serving.model_access import (
     model_access_denial,
     model_view_access_denial,
@@ -77,7 +79,7 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Mapping, Sequence
+    from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 
     from serving.adapters.base import ModelConfig
     from serving.routing_runtime.view import (
@@ -1069,23 +1071,44 @@ def hide_served_model(selection: AutoSelection, *also: ModelConfig) -> None:
 
 
 class AnthropicStreamModelRenamer:
-    """Rename the model in an Anthropic event stream's ``message_start``.
+    """Rename the model in an Anthropic event stream's ``message_start`` and ``error`` events.
 
     The stream is forwarded as the upstream sends it, and its ``message_start``
-    event names the model that serves the request. This rewrites that event's
-    ``message.model`` and passes everything else through untouched.
+    event names the model that serves the request while an in-stream ``error``
+    event may quote that model in ``error.message``. This rewrites
+    ``message_start.message.model`` once and conceals served model names inside
+    SSE ``error`` event messages without touching generated content deltas.
     """
 
-    def __init__(self, model: str):
-        """Rename to ``model``."""
+    def __init__(self, model: str, served_names: Iterable[str] = ()):
+        """Rename to ``model``, concealing ``served_names`` in SSE error messages."""
         self._model = model
-        self._done = False
+        self._started_renamed = False
+        self._served_names: tuple[str, ...] = tuple(
+            sorted(
+                {name for name in served_names if isinstance(name, str) and len(name) >= 3},
+                key=len,
+                reverse=True,
+            )
+        )
+
+    def _conceal_error_text(self, message: str) -> str:
+        concealed = conceal_served_model(message)
+        for name in self._served_names:
+            concealed = re.sub(
+                rf"(?<![\w./-]){re.escape(name)}(?![\w/-]|\.\w)",
+                self._model,
+                concealed,
+                flags=re.IGNORECASE,
+            )
+        return concealed
 
     def feed(self, events: bytes) -> bytes:
         """Return ``events``, the next whole events of the stream, renamed."""
-        if self._done:
+        if (self._started_renamed or b"message_start" not in events) and b"error" not in events:
             return events
         lines = events.split(b"\n")
+        changed = False
         for index, line in enumerate(lines):
             if not line.startswith(b"data:"):
                 continue
@@ -1093,18 +1116,33 @@ class AnthropicStreamModelRenamer:
                 data = json.loads(line[5:])
             except ValueError:
                 continue
-            if not isinstance(data, dict) or data.get("type") != "message_start":
+            if not isinstance(data, dict):
                 continue
-            message = data.get("message")
-            if not isinstance(message, dict):
-                continue
-            message["model"] = self._model
-            lines[index] = (
-                b"data: " + json.dumps(data).encode() + (b"\r" if line.endswith(b"\r") else b"")
-            )
-            self._done = True
-            return b"\n".join(lines)
-        return events
+            event_type = data.get("type")
+            if not self._started_renamed and event_type == "message_start":
+                message = data.get("message")
+                if isinstance(message, dict):
+                    message["model"] = self._model
+                    lines[index] = (
+                        b"data: "
+                        + json.dumps(data).encode()
+                        + (b"\r" if line.endswith(b"\r") else b"")
+                    )
+                    self._started_renamed = True
+                    changed = True
+            elif event_type == "error":
+                err = data.get("error")
+                if isinstance(err, dict) and isinstance(err.get("message"), str):
+                    updated = self._conceal_error_text(err["message"])
+                    if updated != err["message"]:
+                        err["message"] = updated
+                        lines[index] = (
+                            b"data: "
+                            + json.dumps(data).encode()
+                            + (b"\r" if line.endswith(b"\r") else b"")
+                        )
+                        changed = True
+        return b"\n".join(lines) if changed else events
 
 
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")

@@ -2866,3 +2866,427 @@ async def test_nimbus_respects_top_level_response_format_for_admission_and_windo
     assert local.calls == 0
     assert cloud.calls == 1
     assert cloud.captured_chat_calls[0][1].get("response_format") == top_rf
+
+
+# ---------------------------------------------------------------------------
+# 12. PR #2595 Round-3 regressions: CanonicalEndpointIds collision safety,
+#     native SSE error / premature-EOF health feedback (Fixed/RouteWise/Nimbus/
+#     Hedged/Committed/Empty-Text-OK), and Auto SSE error model concealment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection_mode", ["preserve_order", "routewise"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_colliding_custom_endpoint_id_never_expands_to_provider_label(
+    monkeypatch, selection_mode: str, stream: bool
+) -> None:
+    """A custom endpoint_id equal to an OpenAI provider label must stay CanonicalEndpointIds."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", selection_mode)
+
+    # Part 1: PDF & signed thinking with colliding endpoint_id == "chutes" must
+    # route strictly to native without burning the OpenAI sibling's quota.
+    native = _NativeAnthropicStub("native", prompt_price="20.0", completion_price="40.0")
+    native.config.endpoint_id = "chutes"
+    oai = _CloudStub("chutes", quota=True, prompt_price="0.1", completion_price="0.2")
+
+    table = FixedRouter()
+    table.register_route(MODEL, [(native, 1.0), (oai, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    q_pool = await _seed_quota_pool(rw, used=10.0, limit=100.0)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    pdf_extra = {
+        "messages": [{"role": "user", "content": [_PDF_BLOCK, {"type": "text", "text": "read"}]}]
+    }
+    signed_extra = {
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hello", "signature": "synthetic"},
+                    {"type": "text", "text": "answer"},
+                ],
+            },
+            {"role": "user", "content": "next"},
+        ]
+    }
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            for extra in (pdf_extra, signed_extra):
+                pre_native = native.calls
+                pre_quota = q_pool.remaining
+                status, _body, raw = await _send_messages(client, stream=stream, extra=extra)
+                assert status == 200, raw
+                assert native.calls == pre_native + 1
+                assert oai.calls == 0
+                assert q_pool.remaining == pre_quota
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+    # Part 2: Nimbus with colliding endpoint_id == "cheap" where only native fits schema window.
+    local = _ObservedLocal()
+    native_n = _NativeAnthropicStub("native", prompt_price="20.0", completion_price="40.0")
+    native_n.config.endpoint_id = "cheap"
+    oai_n = _CloudStub(
+        "cheap", prompt_price="0.1", completion_price="0.2", supports_structured_output=True
+    )
+    oai_n.config.context_length = 2048
+    table_n = FixedRouter()
+    table_n.register_route(MODEL, [(local, 1.0), (native_n, 1.0), (oai_n, 1.0)])
+    registry_n = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                    "routewise": {"budget_alpha": 0.0},
+                },
+            }
+        },
+        shared_fixed_router=table_n,
+    )
+    nimbus = registry_n.get_router(MODEL)
+    app_n, logger_n, _tracker_n = _build_messages_app(
+        table=table_n, registry=registry_n, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app_n.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+
+    big_schema = {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean", "description": "example " * 4000}},
+        },
+    }
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app_n), base_url="http://test"
+        ) as client:
+            status, _body, raw = await _send_messages(
+                client, stream=stream, extra={"output_config": {"format": big_schema}}
+            )
+            assert status == 200, raw
+            assert native_n.calls == 1
+            assert oai_n.calls == 0
+            assert local.calls == 0
+    finally:
+        await logger_n.stop()
+        await nimbus.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "router_params"),
+    [
+        ("fixed", {}),
+        ("routewise", {"budget_alpha": 0.0}),
+        ("routewise", {"budget_alpha": 0.0, "latency_hedge_mode": "probability_target"}),
+        (
+            "nimbus",
+            {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}},
+        ),
+        (
+            "nimbus",
+            {
+                "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                "routewise": {"budget_alpha": 0.0},
+            },
+        ),
+        (
+            "nimbus",
+            {
+                "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                "routewise": {"budget_alpha": 0.0, "latency_hedge_mode": "probability_target"},
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("case", ["event", "eof", "raise", "empty_ok"])
+async def test_native_sse_error_and_incomplete_eof_record_health_failures(
+    monkeypatch, mode: str, router_params: dict[str, Any], case: str
+) -> None:
+    """Native SSE error/EOF/raise must record 1 failure & 0 successes; empty-text completion succeeds."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("ant")
+
+    async def _native(body, **kw):
+        del body, kw
+        yield (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        )
+        if case == "event":
+            yield (
+                b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"internal error"}}\n\n'
+            )
+        elif case == "raise":
+            raise RuntimeError("upstream failure")
+        elif case == "empty_ok":
+            yield (
+                b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}\n\n'
+                b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0)]
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": router_params}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    if mode != "fixed":
+        await router.start()
+    health = table.endpoint_health_registry
+    ep = endpoint_id_for_adapter(ant)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(
+                    type(health),
+                    "record_failure",
+                    autospec=True,
+                    side_effect=type(health).record_failure,
+                ) as fail_spy,
+                patch.object(
+                    type(health),
+                    "record_success",
+                    autospec=True,
+                    side_effect=type(health).record_success,
+                ) as ok_spy,
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                failures = sum(c.args[1] == ep for c in fail_spy.call_args_list)
+                successes = sum(c.args[1] == ep for c in ok_spy.call_args_list)
+                log_status = log_spy.call_args.kwargs.get("status_code")
+                charge = log_spy.call_args.kwargs.get("charge")
+                if case == "empty_ok":
+                    assert raw.count("event: error") == 0
+                    assert failures == 0
+                    assert log_status == 200
+                    assert charge is True
+                else:
+                    assert raw.count("event: error") == 1
+                    assert failures == 1
+                    assert successes == 0
+                    assert log_status in (500, 502)
+                    assert charge is False
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["routewise", "nimbus"])
+@pytest.mark.parametrize("case", ["event", "eof", "raise", "ok"])
+async def test_native_committed_stream_never_splices_and_records_post_content_failure(
+    monkeypatch, mode: str, case: str
+) -> None:
+    """After visible content commits, errors/EOF record 1 failure, 1 error event, and no splice."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("ant")
+
+    async def _native(body, **kw):
+        del body, kw
+        yield (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        )
+        yield (
+            b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        )
+        yield (
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"confirmed-visible"}}\n\n'
+        )
+        if case == "ok":
+            yield (
+                b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+                b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+        elif case == "event":
+            yield (
+                b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"internal error"}}\n\n'
+            )
+        elif case == "raise":
+            raise RuntimeError("upstream failure")
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0)]
+    cfg: dict[str, Any] = {"budget_alpha": 0.0, "latency_hedge_mode": "probability_target"}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}, "routewise": cfg}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await router.start()
+    health = table.endpoint_health_registry
+    ep = endpoint_id_for_adapter(ant)
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(
+                    type(health),
+                    "record_failure",
+                    autospec=True,
+                    side_effect=type(health).record_failure,
+                ) as fail_spy,
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                assert raw.count("confirmed-visible") == 1
+                failures = sum(c.args[1] == ep for c in fail_spy.call_args_list)
+                log_status = log_spy.call_args.kwargs.get("status_code")
+                charge = log_spy.call_args.kwargs.get("charge")
+                if case == "ok":
+                    assert raw.count("event: error") == 0
+                    assert failures == 0
+                    assert log_status == 200
+                    assert charge is True
+                else:
+                    assert raw.count("event: error") == 1
+                    assert failures == 1
+                    assert log_status in (500, 502)
+                    assert charge is False
+    finally:
+        await logger.stop()
+        await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "routewise", "nimbus"])
+async def test_auto_mode_conceals_served_model_in_native_sse_errors_not_content(
+    monkeypatch, mode: str
+) -> None:
+    """Auto mode hides served model names in message_start and SSE errors without touching deltas."""
+    from unittest.mock import patch
+
+    from serving.auto_mode import AnthropicStreamModelRenamer
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+
+    # Unit check: renamer conceals message_start & error, leaves content_block_delta untouched.
+    renamer = AnthropicStreamModelRenamer("auto-intelligence", served_names=(MODEL,))
+    delta_bytes = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I am glm-5.3-flash"}}\n\n'
+    )
+    assert renamer.feed(delta_bytes) == delta_bytes
+    err_bytes = (
+        b"event: error\n"
+        b'data: {"type":"error","error":{"type":"api_error","message":"Model glm-5.3-flash is overloaded"}}\n\n'
+    )
+    renamed_err = renamer.feed(err_bytes)
+    assert b"glm-5.3-flash" not in renamed_err
+    assert b"Model auto-intelligence is overloaded" in renamed_err
+
+    # End-to-end across fixed, routewise, and nimbus cloud spill.
+    ant = _NativeAnthropicStub("native")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        yield (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        )
+        yield (
+            b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Model glm-5.3-flash is not available"}}\n\n'
+        )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0)]
+    cfg: dict[str, Any] = {}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {
+            "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+            "routewise": {"budget_alpha": 0.0},
+        }
+    elif mode == "routewise":
+        cfg = {"budget_alpha": 0.0}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(
+                    client, stream=True, model="auto-intelligence"
+                )
+                assert status == 200
+                events = [
+                    json.loads(line[5:]) for line in raw.splitlines() if line.startswith("data:")
+                ]
+                assert [e["message"]["model"] for e in events if e["type"] == "message_start"] == [
+                    "auto-intelligence"
+                ]
+                err_msgs = [e["error"]["message"] for e in events if e["type"] == "error"]
+                assert len(err_msgs) == 1
+                assert MODEL not in raw
+                assert log_spy.call_count == 1
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()
