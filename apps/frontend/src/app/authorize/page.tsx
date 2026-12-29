@@ -260,7 +260,7 @@ function AuthorizeContent() {
               {fill(
                 t(
                   'auth.authorize.shares_email',
-                  "{client} will receive this account's verified email address.",
+                  "{client} will receive this account's email address if it is verified.",
                 ),
                 { client: request.clientLabel },
               )}
