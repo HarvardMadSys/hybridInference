@@ -1,9 +1,10 @@
-"""Unit tests for bootstrap serving GC freeze and threshold configuration."""
+"""Unit tests for opt-in bootstrap serving GC freeze and threshold configuration."""
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import weakref
 from types import SimpleNamespace
 from typing import Any
@@ -63,9 +64,57 @@ def _minimal_services(**overrides: Any) -> SimpleNamespace:
     return SimpleNamespace(**fields)
 
 
-def test_configure_and_restore_serving_gc_defaults(monkeypatch):
-    monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
-    monkeypatch.delenv(bootstrap.GC_THRESHOLDS_ENV, raising=False)
+@pytest.mark.parametrize(
+    ("freeze_env", "thresholds_env"),
+    [
+        (None, None),
+        ("", ""),
+        ("   ", "   "),
+        ("0", "default"),
+        ("bogus", "not,valid,ints"),
+    ],
+)
+def test_configure_serving_gc_default_is_strict_noop(
+    monkeypatch: pytest.MonkeyPatch,
+    freeze_env: str | None,
+    thresholds_env: str | None,
+) -> None:
+    """Unset, empty, disabled, or invalid env vars leave Python GC completely untouched."""
+    if freeze_env is None:
+        monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, freeze_env)
+    if thresholds_env is None:
+        monkeypatch.delenv(bootstrap.GC_THRESHOLDS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, thresholds_env)
+
+    initial_thresholds = gc.get_threshold()
+    before_freeze = gc.get_freeze_count()
+
+    def _forbid(name: str) -> Any:
+        def _boom(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError(f"gc.{name} must not be called when GC tuning is not enabled")
+
+        return _boom
+
+    with monkeypatch.context() as mp:
+        mp.setattr(gc, "collect", _forbid("collect"))
+        mp.setattr(gc, "freeze", _forbid("freeze"))
+        mp.setattr(gc, "set_threshold", _forbid("set_threshold"))
+        bootstrap.configure_serving_gc()
+
+    assert bootstrap._SAVED_GC_THRESHOLDS is None
+    assert bootstrap._BOOTSTRAP_FROZE_GC is False
+    assert gc.get_threshold() == initial_thresholds
+    assert gc.get_freeze_count() == before_freeze
+    assert gc.isenabled() is True
+
+
+def test_configure_and_restore_serving_gc_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit HI_GC_FREEZE=1 and HI_GC_THRESHOLDS=50000,20,20 freeze, apply, and restore."""
+    monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
+    monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "50000,20,20")
 
     initial_thresholds = gc.get_threshold()
     loaded_before = [_CyclicNode() for _ in range(100)]
@@ -73,7 +122,8 @@ def test_configure_and_restore_serving_gc_defaults(monkeypatch):
     bootstrap.configure_serving_gc()
     try:
         assert gc.isenabled() is True
-        assert bootstrap.DEFAULT_GC_THRESHOLDS == (50000, 20, 20)
+        assert bootstrap._BOOTSTRAP_FROZE_GC is True
+        assert initial_thresholds == bootstrap._SAVED_GC_THRESHOLDS
         assert gc.get_threshold() == (50000, 20, 20)
         assert gc.get_freeze_count() > 0
         walked = {id(obj) for obj in gc.get_objects()}
@@ -89,29 +139,35 @@ def test_configure_and_restore_serving_gc_defaults(monkeypatch):
     finally:
         bootstrap.restore_serving_gc()
 
+    assert bootstrap._SAVED_GC_THRESHOLDS is None
+    assert bootstrap._BOOTSTRAP_FROZE_GC is False
     assert gc.get_threshold() == initial_thresholds
     assert gc.get_freeze_count() > 0
     assert gc.isenabled() is True
 
 
-def test_hi_gc_thresholds_env_overrides_and_default_sentinel(monkeypatch):
+def test_hi_gc_thresholds_env_overrides_and_default_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     initial_thresholds = gc.get_threshold()
 
-    monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "0")
+    monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
     monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "75000,25,30")
     before_freeze = gc.get_freeze_count()
     bootstrap.configure_serving_gc()
     assert gc.get_threshold() == (75000, 25, 30)
     assert gc.get_freeze_count() == before_freeze
+    assert bootstrap._BOOTSTRAP_FROZE_GC is False
     assert gc.isenabled() is True
     bootstrap.restore_serving_gc()
     assert gc.get_threshold() == initial_thresholds
 
-    # "default" / "python" leaves Python's thresholds untouched.
+    # "default" / "python" / "none" / "off" leaves Python's thresholds untouched.
     for sentinel in ("default", "PYTHON", "none", "off"):
         monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, sentinel)
         bootstrap.configure_serving_gc()
         assert gc.get_threshold() == initial_thresholds
+        assert bootstrap._SAVED_GC_THRESHOLDS is None
         bootstrap.restore_serving_gc()
 
 
@@ -129,35 +185,51 @@ def test_hi_gc_thresholds_env_overrides_and_default_sentinel(monkeypatch):
         "20000,99999,10",
     ],
 )
-def test_invalid_or_zero_gc_thresholds_are_rejected_and_never_disable_gc(monkeypatch, bad_value):
+def test_invalid_or_zero_gc_thresholds_are_rejected_and_never_disable_gc(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
     initial_thresholds = gc.get_threshold()
-    monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "0")
+    monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
     monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, bad_value)
 
     bootstrap.configure_serving_gc()
 
     assert gc.isenabled() is True
     assert gc.get_threshold() == initial_thresholds
+    assert bootstrap._SAVED_GC_THRESHOLDS is None
 
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
+        (None, False),
+        ("", False),
+        ("   ", False),
         ("1", True),
         ("true", True),
+        ("yes", True),
+        ("on", True),
         ("0", False),
         ("false", False),
         ("off", False),
         ("no", False),
-        ("bogus", True),
+        ("bogus", False),
     ],
 )
-def test_gc_freeze_env_parsing(raw, expected):
+def test_gc_freeze_env_parsing(raw: str | None, expected: bool) -> None:
     assert bootstrap._gc_freeze_enabled(raw) is expected
 
 
+def test_gc_freeze_invalid_env_warns_defaulting_to_disabled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="serving.servers.bootstrap"):
+        assert bootstrap._gc_freeze_enabled("bogus") is False
+    assert any("defaulting to disabled" in rec.getMessage() for rec in caplog.records)
+
+
 @pytest.mark.asyncio
-async def test_initialize_failure_restores_gc_state(monkeypatch):
+async def test_initialize_failure_restores_gc_state(monkeypatch: pytest.MonkeyPatch) -> None:
     initial_thresholds = gc.get_threshold()
     monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
     monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "30000,15,15")
@@ -172,7 +244,7 @@ async def test_initialize_failure_restores_gc_state(monkeypatch):
 
     seen_inside: dict[str, Any] = {}
 
-    async def boom(**_kwargs):
+    async def boom(**_kwargs: Any) -> Any:
         seen_inside["thresholds"] = gc.get_threshold()
         seen_inside["frozen"] = gc.get_freeze_count()
         raise RuntimeError("boom during service init")
@@ -190,7 +262,7 @@ async def test_initialize_failure_restores_gc_state(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_restores_gc_state(monkeypatch):
+async def test_shutdown_restores_gc_state(monkeypatch: pytest.MonkeyPatch) -> None:
     initial_thresholds = gc.get_threshold()
     monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
     monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "25000,20,20")
@@ -215,15 +287,22 @@ async def test_shutdown_restores_gc_state(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_restores(monkeypatch):
+@pytest.mark.parametrize("opt_in", [False, True])
+async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_restores(
+    monkeypatch: pytest.MonkeyPatch, opt_in: bool
+) -> None:
     from fastapi import FastAPI
 
     from serving.servers import app as app_module
 
     initial_thresholds = gc.get_threshold()
     before_freeze = gc.get_freeze_count()
-    monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
-    monkeypatch.delenv(bootstrap.GC_THRESHOLDS_ENV, raising=False)
+    if opt_in:
+        monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
+        monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "50000,20,20")
+    else:
+        monkeypatch.delenv(bootstrap.GC_FREEZE_ENV, raising=False)
+        monkeypatch.delenv(bootstrap.GC_THRESHOLDS_ENV, raising=False)
 
     monkeypatch.setattr(bootstrap, "load_dotenv", lambda: None)
     monkeypatch.setattr(bootstrap, "setup_logging", lambda: None)
@@ -236,7 +315,7 @@ async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_res
 
     created_services: list[SimpleNamespace] = []
 
-    async def fake_init_services(**_kwargs):
+    async def fake_init_services(**_kwargs: Any) -> SimpleNamespace:
         svc = _minimal_services(router=_CyclicNode())
         created_services.append(svc)
         return svc
@@ -252,8 +331,15 @@ async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_res
 
     async with app_module.lifespan(FastAPI()):
         assert gc.isenabled() is True
+        # app.py:lifespan() itself freezes startup objects before bootstrap.initialize().
         assert gc.get_freeze_count() > 0
-        assert gc.get_threshold() == bootstrap.DEFAULT_GC_THRESHOLDS
+        if opt_in:
+            assert bootstrap._BOOTSTRAP_FROZE_GC is True
+            assert gc.get_threshold() == (50000, 20, 20)
+        else:
+            assert bootstrap._BOOTSTRAP_FROZE_GC is False
+            assert bootstrap._SAVED_GC_THRESHOLDS is None
+            assert gc.get_threshold() == initial_thresholds
 
         # A router instantiated during _initialize_services stays unfrozen and collectable.
         svc = created_services[0]
@@ -269,7 +355,9 @@ async def test_app_lifespan_with_bootstrap_gc_keeps_services_collectable_and_res
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [RuntimeError("shutdown failed"), asyncio.CancelledError()])
-async def test_interrupted_shutdown_restores_gc_before_propagating(monkeypatch, failure):
+async def test_interrupted_shutdown_restores_gc_before_propagating(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
     original = gc.get_threshold()
     monkeypatch.setenv(bootstrap.GC_THRESHOLDS_ENV, "24000,22,22")
     monkeypatch.setenv(bootstrap.GC_FREEZE_ENV, "1")
@@ -282,7 +370,7 @@ async def test_interrupted_shutdown_restores_gc_before_propagating(monkeypatch, 
     assert gc.get_freeze_count() > 0
 
 
-def test_restore_serving_gc_never_calls_gc_unfreeze(monkeypatch):
+def test_restore_serving_gc_never_calls_gc_unfreeze(monkeypatch: pytest.MonkeyPatch) -> None:
     """restore_serving_gc restores thresholds only and never unfreezes global GC state."""
     unfreeze_calls = 0
 

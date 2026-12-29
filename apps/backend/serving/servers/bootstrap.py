@@ -120,20 +120,20 @@ _SETTLE_FLUSH_BUDGET_SEC = 10.0
 # How long shutdown waits for the background tasks it cancelled.
 _BACKGROUND_STOP_SECONDS = 5.0
 
-# Environment variables controlling startup GC freeze and threshold tuning.
+# Environment variables controlling opt-in startup GC freeze and threshold tuning.
 #
 # ``app.py:lifespan()`` already freezes the ~500k module, schema and route
-# objects loaded before ``bootstrap.initialize()``. After startup loads dotenv
-# and backend extensions -- and before replaceable routers/services are
-# instantiated (so Admin router replacement still collects old routers) --
-# bootstrap freezes newly loaded extension/runtime modules (``HI_GC_FREEZE``,
-# default on) and applies serving GC thresholds (``HI_GC_THRESHOLDS``, default
-# ``50000,20,20``) so high-concurrency bursts of live in-flight requests do not
-# trigger frequent stop-the-world Gen0/Gen1 scans that collect zero cycles.
-# GC is never disabled: zero or negative thresholds are rejected.
+# objects loaded before ``bootstrap.initialize()``. Both hooks below are
+# opt-in (default disabled) so out-of-the-box serving runs with unmodified
+# Python GC (zero extra ``gc.collect()``, ``gc.freeze()``, or
+# ``gc.set_threshold()`` calls during bootstrap). When explicitly enabled via
+# ``HI_GC_FREEZE=1`` and/or ``HI_GC_THRESHOLDS=t0,t1,t2`` (for example
+# ``50000,20,20`` on dedicated single-worker streaming deployments), bootstrap
+# freezes post-extension startup modules before replaceable routers/services are
+# instantiated and applies the requested thresholds. GC is never disabled: zero
+# or negative thresholds are rejected.
 GC_FREEZE_ENV = "HI_GC_FREEZE"
 GC_THRESHOLDS_ENV = "HI_GC_THRESHOLDS"
-DEFAULT_GC_THRESHOLDS: tuple[int, int, int] = (50000, 20, 20)
 _MAX_GC_THRESHOLD0 = 1_000_000
 _MAX_GC_THRESHOLD_OLDER = 10_000
 _FALSE_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -145,26 +145,26 @@ _BOOTSTRAP_FROZE_GC = False
 
 
 def _gc_freeze_enabled(raw: str | None) -> bool:
-    """Return whether bootstrap's post-extension ``gc.freeze()`` hook is enabled."""
+    """Return whether bootstrap's opt-in post-extension ``gc.freeze()`` hook is enabled."""
     if raw is None:
-        return True
-    normalized = raw.strip().lower()
-    if not normalized or normalized in _TRUE_ENV_VALUES:
-        return True
-    if normalized in _FALSE_ENV_VALUES:
         return False
+    normalized = raw.strip().lower()
+    if not normalized or normalized in _FALSE_ENV_VALUES:
+        return False
+    if normalized in _TRUE_ENV_VALUES:
+        return True
     logger.warning(
-        "Ignoring invalid %s=%r (expected boolean 1/0/true/false); defaulting to enabled",
+        "Ignoring invalid %s=%r (expected boolean 1/0/true/false); defaulting to disabled",
         GC_FREEZE_ENV,
         raw,
     )
-    return True
+    return False
 
 
 def _parse_gc_thresholds(raw: str | None) -> tuple[int, int, int] | None:
-    """Parse ``HI_GC_THRESHOLDS`` into a positive 3-tuple, or ``None`` to keep Python defaults."""
+    """Parse opt-in ``HI_GC_THRESHOLDS`` into a positive 3-tuple, or ``None`` to leave GC untouched."""
     if raw is None or not raw.strip():
-        return DEFAULT_GC_THRESHOLDS
+        return None
     normalized = raw.strip().lower()
     if normalized in _DEFAULT_GC_THRESHOLD_SENTINELS:
         return None
@@ -201,11 +201,14 @@ def _parse_gc_thresholds(raw: str | None) -> tuple[int, int, int] | None:
 
 
 def configure_serving_gc() -> None:
-    """Freeze post-extension startup modules and apply serving GC thresholds.
+    """Apply opt-in post-extension ``gc.freeze()`` and GC thresholds when configured.
 
     Called during :func:`initialize` after extension and runtime-module imports
-    and before replaceable services/routers are created. Restored cleanly by
-    :func:`restore_serving_gc` on shutdown or startup failure.
+    and before replaceable services/routers are created. When ``HI_GC_FREEZE``
+    and ``HI_GC_THRESHOLDS`` are unset, this function is a strict no-op and
+    leaves Python's existing GC state untouched. Threshold overrides are
+    restored cleanly by :func:`restore_serving_gc` on shutdown or startup
+    failure.
     """
     global _SAVED_GC_THRESHOLDS, _BOOTSTRAP_FROZE_GC
 
