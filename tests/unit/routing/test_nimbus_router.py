@@ -468,6 +468,25 @@ async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monk
         await router.stop()
 
 
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_a_failing_engine_loses_the_callers_pin(mode, monkeypatch):
+    monkeypatch.setattr("routing.routers.AFFINITY_ENABLED", True)
+    process = _Process(answer_with=_ServerError("engine down"))
+    router = await _nimbus(process, _Cloud())
+    options = RoutingRequestOptions(affinity_key="caller")
+
+    if mode == "stream":
+        routing = _routing(await _stream(router, routing_options=options))
+    else:
+        routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+            "_routing"
+        ]
+
+    assert process.calls == 1
+    assert routing["endpoint_id"] == CLOUD_ID
+    assert ("caller", MODEL) not in router._fixed._affinity
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_partial_cloud_start_retires_tasks_and_can_retry(monkeypatch, cancel):
     router = build_router(
