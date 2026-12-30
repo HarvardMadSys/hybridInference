@@ -1152,12 +1152,7 @@ class AnthropicStreamModelRenamer:
 
         joined_data = b"\n".join(data_parts)
         is_non_metadata = self._started_renamed and sse_event_name in _NON_METADATA_SSE_EVENTS
-        if (
-            is_non_metadata
-            and b"error" not in joined_data
-            and b"\\u0065" not in joined_data
-            and b"\\u0045" not in joined_data
-        ):
+        if is_non_metadata and b"error" not in joined_data and b"\\u" not in joined_data:
             return None
 
         try:

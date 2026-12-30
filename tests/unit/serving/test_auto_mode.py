@@ -389,6 +389,24 @@ def test_renamer_handles_json_escaped_types_and_preserves_escaped_deltas():
     assert "glm-5.3-flash" not in parsed_full_esc[0]["error"]["message"]
     assert "auto-intelligence" in parsed_full_esc[0]["error"]["message"]
 
+    # Escaped "e\u0072ror" disguised under event: ping after message_start is still concealed.
+    ping_escaped_err = (
+        b"event: ping\n"
+        b'data: {"type":"e\\u0072ror","e\\u0072ror":{"type":"api_e\\u0072ror",'
+        b'"message":"Model glm-5.3-flash unavailable"}}\n\n'
+    )
+    out_ping_err = renamer.feed(ping_escaped_err)
+    parsed_ping_err = [json.loads(m.data) for m in SSEParser().feed(out_ping_err) if m.data]
+    assert "glm-5.3-flash" not in parsed_ping_err[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_ping_err[0]["error"]["message"]
+    # Ordinary content_block_delta carrying \uXXXX remains byte-for-byte unchanged.
+    unicode_delta = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"glm-5.3-flash \\u4e2d"}}\n\n'
+    )
+    assert renamer.feed(unicode_delta) == unicode_delta
+
     # 10,000-deep event: ping carrying \u4e2d after message_start passes through untouched.
     deep_ping = (
         b'event: ping\ndata: {"type":"ping","padding":'
