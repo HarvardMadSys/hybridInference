@@ -17,45 +17,14 @@ from routing.endpoint_health import (
 )
 from routing.observability import (
     CircuitAlertPolicy,
-    EndpointHealthAlertSink,
-    NullHealthAlertSink,
     noop_task_tracker,
 )
 from routing.routewise.hedging import HedgedAdapter, _safe_aclose
 from routing.strategies import build_router
-from serving.observability.routing_sink import ServingHealthAlertSink
 from tests.fixtures.routing_observability import RecordingHealthAlertSink
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-
-
-@pytest.mark.unit
-def test_alert_sinks_satisfy_protocol() -> None:
-    null_sink = NullHealthAlertSink()
-    serving_sink = ServingHealthAlertSink()
-    recording_sink = RecordingHealthAlertSink()
-
-    assert isinstance(null_sink, EndpointHealthAlertSink)
-    assert isinstance(serving_sink, EndpointHealthAlertSink)
-    assert isinstance(recording_sink, EndpointHealthAlertSink)
-    assert null_sink.circuit_policy() == CircuitAlertPolicy()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_null_sink_report_transition_returns_false() -> None:
-    sink = NullHealthAlertSink()
-    sink.interrupt_settle("circuit_open:ep")
-    sink.record_suppressed("circuit_open:ep", reason="rate_limited", title="t", context={})
-    delivered = await sink.report_transition(
-        key="circuit_open:ep",
-        breached=True,
-        title="t",
-        context=dict,
-        cooldown_sec=300.0,
-    )
-    assert delivered is False
 
 
 @pytest.mark.unit

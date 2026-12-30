@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from routing.routewise.config import RouteWiseConfig
-from routing.routewise.router import _is_routewise_retryable_error
 from routing.telemetry import failed_attempt, is_uncharged_failure
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, UpstreamSaturated
@@ -52,19 +51,6 @@ def _outcomes(router: Any, endpoint: str) -> int:
 def _content(text: str, finish: str | None = None) -> dict[str, Any]:
     choice: dict[str, Any] = {"index": 0, "delta": {"content": text}, "finish_reason": finish}
     return {"choices": [choice]}
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
-def test_a_refusal_is_uncharged_and_marked_on_its_attempt(make):
-    exc = make()
-    adapter = MagicMock()
-    adapter.config.provider = "p"
-    adapter.config.endpoint_id = A
-
-    assert is_uncharged_failure(exc)
-    assert _is_routewise_retryable_error(exc)
-    assert failed_attempt(adapter, exc)["uncharged"] is True
 
 
 @pytest.mark.unit

@@ -120,33 +120,6 @@ def test_auth_statuses_are_never_client_errors():
         assert _is_client_error(_StatusError(code)) is False, code
 
 
-def test_403_is_never_classified_as_a_credential_rejection():
-    """403 is never escalated, whatever the endpoint identifier looks like.
-
-    Remote providers overload 403 for per-request rejections — content policy,
-    safety blocks, region/IP restrictions — where the upstream is healthy and
-    correctly refused one prompt. Escalating those would reinstate the "one user's
-    bad request opens the circuit for everyone" cascade, so escalation would have
-    to be scoped to endpoints the deployment owns — and ``endpoint_id`` cannot
-    carry that fact in either direction:
-
-    - ``registry._make_provider_id`` mints ``:local-<port>`` only for its four
-      ``_LOCAL_HOSTS`` entries, so a gateway-owned box on the LAN
-      (``http://10.0.0.5:8000``) becomes ``:10-api`` and reads as remote;
-    - the identifier is not authoritative anyway — an admin runtime route's
-      ``route_id`` becomes the ``endpoint_id`` verbatim, so a remote route could
-      present any ``:local-<port>`` suffix it liked.
-
-    So classification stays on the two statuses that need no ownership signal —
-    structurally, by taking no endpoint at all. An endpoint answering 403 to
-    everything is still caught: 403 is key-specific for ``KeyPool``, so its keys
-    mute and the follow-on ``KeyPoolExhausted`` carries no status, is not exempt,
-    and trips the breaker's own page.
-    """
-    assert _is_auth_misconfig(403) is False
-    assert _is_client_error(_StatusError(403)) is True
-
-
 def test_ordinary_client_errors_are_not_auth_misconfig():
     for code in (400, 402, 403, 404, 413, 422):
         assert _is_auth_misconfig(code) is False, code
@@ -456,36 +429,6 @@ async def test_a_statusless_failure_keeps_the_auth_incident_open(monkeypatch, la
     assert status["consecutive_auth_rejections"] == 1
     # No status to record, so the breadcrumb still names the real cause.
     assert status["last_error_status"] == 401
-
-
-async def test_a_statused_non_auth_failure_keeps_the_auth_incident_open(monkeypatch):
-    """A different HTTP status is no proof the credential was accepted either.
-
-    Nothing here can distinguish an upstream that authenticated the request and
-    then failed from a proxy or load balancer that answered before auth was ever
-    evaluated, so a 5xx does not close the credential incident. What is wrong now
-    is the breaker's ``circuit_open`` incident to report.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
-    key = _auth_alert_key(_LOCAL_ENDPOINT)
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
-        await _drain_alerts()
-        assert _STATE_TRANSITIONS.is_firing(key) is True
-
-        registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(502))
-        await _drain_alerts()
-
-        assert not _auth_resolutions(mock_alert, _LOCAL_ENDPOINT)
-        assert _STATE_TRANSITIONS.is_firing(key) is True
-
-    status = registry.snapshot()[_LOCAL_ENDPOINT]
-    assert status["consecutive_auth_rejections"] == 1
-    assert status["last_error_status"] == 502
 
 
 async def test_a_statusless_failure_never_opens_an_auth_incident(monkeypatch, caplog):

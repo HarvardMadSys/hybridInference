@@ -79,6 +79,7 @@ async def test_undelivered_page_does_not_mute_the_outage(monkeypatch):
     cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
     await _drain_alert_tasks()
     assert cb._alert_suppressed_until == 0.0
+    assert cb._usage_limit_alerted_at is None  # nor does it start the four-hour floor
     assert cb._alert_in_flight_generation is None
 
 
@@ -185,19 +186,6 @@ async def test_plan_usage_gap_does_not_mute_an_unrelated_outage(monkeypatch):
     cb.on_failure(reason="stream_exception", detail="HTTP 502 bad gateway")
     await _drain_alert_tasks()
     assert len(sink.firing_transitions()) == 2
-
-
-async def test_undelivered_page_does_not_start_the_min_gap(monkeypatch):
-    # The floor is evidence-based like the mute: a page that never went out must
-    # not buy four hours of silence.
-    _trip_env(monkeypatch)
-    sink = RecordingHealthAlertSink(deliver_result=False)
-    cb = _CircuitBreaker(provider="minimax-m3:minimax-api", alert_sink=sink)
-
-    cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-    cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-    await _drain_alert_tasks()
-    assert cb._usage_limit_alerted_at is None
 
 
 async def test_min_gap_clock_is_not_wall_clock(monkeypatch):

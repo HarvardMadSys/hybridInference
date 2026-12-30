@@ -307,13 +307,17 @@ class TestHedgedAdapterNonStreaming:
         hedged = HedgedAdapter(
             primary=primary,
             backup=backup,
-            hedge_threshold_sec=0.01,
+            hedge_threshold_sec=60.0,
             event_sink=sink,
         )
 
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
+        # The backup starts at once, not when the threshold passes.
+        result = await asyncio.wait_for(
+            hedged.chat_completion([{"role": "user", "content": "hi"}]), timeout=5
+        )
 
         assert result["source"] == "backup"
+        assert hedged.config.provider == "good-backup"
         assert sink.failures == [("test:fail-primary", "RuntimeError")]
 
     @pytest.mark.asyncio
@@ -707,61 +711,6 @@ class TestHedgedAdapterStreaming:
         )
         assert content == "from-backup"
         assert released == ["backup"]
-
-    @pytest.mark.asyncio
-    async def test_stream_losing_backup_releases_after_cancellation_finishes(self):
-        """A losing backup keeps its reservation until its stream is closed."""
-        sink = _FakeEventSink()
-        backup_started = asyncio.Event()
-        backup_cancelled = asyncio.Event()
-        release_saw_cancellation: list[bool] = []
-
-        primary = _make_fake_adapter(provider="primary")
-
-        async def _primary_stream(
-            *args: Any, **kwargs: Any
-        ) -> AsyncGenerator[dict[str, Any] | str, None]:
-            await backup_started.wait()
-            yield {"choices": [{"delta": {"content": "primary"}}]}
-
-        primary.stream_chat_completion = _primary_stream
-        backup = _make_fake_adapter(provider="backup")
-
-        async def _backup_stream(
-            *args: Any, **kwargs: Any
-        ) -> AsyncGenerator[dict[str, Any] | str, None]:
-            backup_started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                backup_cancelled.set()
-            if False:
-                yield "unreachable"
-
-        backup.stream_chat_completion = _backup_stream
-        dispatch = CheckpointBackupDispatch(
-            backup=backup,
-            elapsed_sec=0.0,
-            release=lambda: release_saw_cancellation.append(backup_cancelled.is_set()),
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            event_sink=sink,
-            hedge_checkpoints_sec=(0.0,),
-            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
-        )
-
-        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        first = await asyncio.wait_for(stream.__anext__(), timeout=0.2)
-        assert isinstance(first, dict) and first["choices"][0]["delta"]["content"] == "primary"
-        cleanup_task = hedged._stream_backup_cleanup_task
-        assert cleanup_task is not None
-        await cleanup_task
-        assert backup_cancelled.is_set()
-        assert release_saw_cancellation == [True]
-
-        await stream.aclose()
-        assert release_saw_cancellation == [True]
 
     @pytest.mark.asyncio
     async def test_stream_losing_backup_releases_capacity_when_close_is_cancelled(self):
@@ -1855,49 +1804,6 @@ class TestToolCallsWinnerDetection:
             "test:hidden-think-primary"
         ]
         assert sink.failures == []
-
-
-# ===========================================================================
-# TestNonStreamingFailFastBackup
-# ===========================================================================
-
-
-@pytest.mark.unit
-class TestNonStreamingFailFastBackup:
-    """Verify primary failure triggers immediate backup (no h* delay)."""
-
-    @pytest.mark.asyncio
-    async def test_primary_fail_does_not_wait_h_star(self):
-        """When primary fails, backup runs immediately, not after h* seconds."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fail-primary",
-            chat_error=RuntimeError("primary failed"),
-        )
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=60.0,  # Very long delay
-            event_sink=sink,
-        )
-        import time as _time
-
-        start = _time.monotonic()
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        elapsed = _time.monotonic() - start
-
-        assert result["source"] == "backup"
-        # Must not wait 60s for backup; should complete in well under 1s.
-        assert elapsed < 2.0, f"Expected fast failover, took {elapsed:.2f}s"
-        assert ("test:fail-primary", "RuntimeError") in sink.failures
-        assert "test:good-backup" in sink.successes
-        # Config should be swapped to backup (winner attribution).
-        assert hedged.config.provider == "good-backup"
 
 
 # ===========================================================================

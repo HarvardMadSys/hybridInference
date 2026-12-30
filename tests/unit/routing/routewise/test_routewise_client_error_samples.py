@@ -20,7 +20,6 @@ from typing import Any
 
 import pytest
 
-from routing.endpoint_health import is_client_error_status
 from routing.routers import RoutingObservation
 from serving.servers.routers.completions_logging import CompletionsLogger
 from tests.fixtures.routewise import _make_router_with_two_api
@@ -61,19 +60,13 @@ def _outcomes(router: Any) -> int:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("status", _ENDPOINT_FAULTS)
-def test_other_statuses_do_not(status):
-    assert not is_client_error_status(status)
-
-
 # ---------------------------------------------------------------------------
 # Live observations
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [None, 401, 429, 503])
+@pytest.mark.parametrize("status", _ENDPOINT_FAULTS)
 def test_an_endpoint_fault_is_still_a_penalty_sample(status):
     router, _a, _b = _make_router_with_two_api()
 

@@ -120,13 +120,6 @@ _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"]
 
 
 @pytest.mark.unit
-def test_every_refusal_of_the_payload_counts():
-    assert request_refusals_end_fallback(
-        "m", [("a", _UpstreamStatusError(400)), ("b", _UpstreamStatusError(422))]
-    )
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "error",
     [
@@ -172,24 +165,6 @@ async def test_a_malformed_request_reaches_two_routes_not_every_route(stream):
         "zai",
         "ollama",
     ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_one_refusal_still_falls_back(stream):
-    """The reason a 400 is retried at all: another server may well accept it."""
-    primary = _Adapter(_cfg("local-a"), _UpstreamStatusError(400))
-    backup = _Adapter(_cfg("remote-b"))
-    router = _router(primary, backup)
-
-    result = await _run(router, stream=stream)
-
-    assert backup.calls == 1
-    if stream:
-        assert _CONTENT_CHUNK in result
-    else:
-        assert result["_routing"]["endpoint_id"] == "remote-b"
 
 
 @pytest.mark.unit

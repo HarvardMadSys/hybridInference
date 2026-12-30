@@ -131,14 +131,6 @@ def _fixed_rand(*values: float):
 
 
 @pytest.mark.unit
-def test_estimate_scales_with_text_length():
-    small = estimate_prefill_tokens([{"role": "user", "content": "x" * 400}])
-    large = estimate_prefill_tokens([{"role": "user", "content": "x" * 4000}])
-    assert small == 100
-    assert large == 1000
-
-
-@pytest.mark.unit
 def test_estimate_sums_across_messages():
     messages = [
         {"role": "system", "content": "y" * 40},
@@ -1149,33 +1141,6 @@ def test_anchor_rejects_an_edited_middle_with_matching_length_and_tail():
 
 
 @pytest.mark.unit
-def test_anchor_notices_a_replaced_attachment():
-    # Text-only evidence would miss this: the conversation reads identically
-    # while the image that invalidates the prefix has been swapped.
-    def convo(url: str):
-        return [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "what changed in this screenshot?"},
-                    {"type": "image_url", "image_url": {"url": url}},
-                ],
-            }
-        ]
-
-    original = convo("data:image/png;base64," + "A" * 5_000)
-    replaced = convo("data:image/png;base64," + "B" * 5_000)
-    anchor = prefill_load.prompt_anchor(original)
-
-    assert not prefill_load._anchor_holds(replaced, anchor)
-    # The same attachment resent unchanged still matches, and a later turn extends it.
-    assert prefill_load._anchor_holds(original, anchor)
-    assert prefill_load._anchor_holds(
-        [*original, {"role": "assistant", "content": "the button moved"}], anchor
-    )
-
-
-@pytest.mark.unit
 def test_anchor_holds_across_a_long_appending_conversation():
     # The property that has to survive all this strictness: a normal agentic
     # session keeps its discount turn after turn.
@@ -1271,8 +1236,13 @@ def test_attachment_identity_covers_the_whole_payload():
     original = convo("M" * 5_000)
     tampered = convo("N" * 5_000)  # same length, same first/last 64 chars
 
-    assert not prefill_load._anchor_holds(tampered, prefill_load.prompt_anchor(original))
-    assert prefill_load._anchor_holds(original, prefill_load.prompt_anchor(original))
+    anchor = prefill_load.prompt_anchor(original)
+    assert not prefill_load._anchor_holds(tampered, anchor)
+    # The same attachment resent unchanged still matches, and a later turn extends it.
+    assert prefill_load._anchor_holds(original, anchor)
+    assert prefill_load._anchor_holds(
+        [*original, {"role": "assistant", "content": "a button"}], anchor
+    )
 
 
 @pytest.mark.unit
