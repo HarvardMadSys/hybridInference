@@ -838,6 +838,15 @@ def test_text_that_only_looks_like_media_is_kept_whole():
         {"type": "document", "source": {"type": "content", "content": stream}},
         {"type": "redacted_thinking", "data": "A" * 2000},
         {"type": "custom", "data": stream},
+        {"type": "custom", "format": "csv", "data": "a,b\n" * 500},
+        {"type": "file", "file": {"file_data": "plain words " * 200}},
+        {"type": "file", "file": {"file_data": "data:text/plain," + "words " * 400}},
+        {"type": "function_call", "arguments": {"out": url + "\nresult: 42"}},
+        {"type": "tool_result", "tool_use_id": "t4", "content": [url + "\nresult: 42"]},
+        {
+            "type": "code_execution_tool_result",
+            "content": {"type": "code_execution_result", "stdout": url + "\nresult: 42"},
+        },
     ]
     messages = [{"role": "user", "content": content}, {"role": "tool", "content": stream}]
     assert json.loads(runner_module._prompt_text(messages)) == messages

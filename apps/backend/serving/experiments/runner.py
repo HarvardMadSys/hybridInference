@@ -1211,6 +1211,7 @@ def _status_of(log_data: Mapping[str, Any]) -> int | None:
 _MIN_OMITTED_MEDIA_CHARS = 1024
 #: The start of a base64 data URL, up to its data.
 _BASE64_DATA_URL = re.compile(r"data:[^,\s]{0,256};base64,", re.IGNORECASE)
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*={0,2}")
 #: How deep a content part is followed for its media (a tool result's image is four deep).
 _MAX_PART_DEPTH = 8
 
@@ -1226,20 +1227,25 @@ def _media_marker(node: dict[str, Any] | list[Any], key: Any, value: str) -> str
     """What stands for *value*, held by *node* under *key*, or None when it is not inline media.
 
     Media is a base64 data URL, or bare base64 where a part is defined to hold
-    it: a file's ``file_data``, a base64 source and an audio part's ``data``.
+    it: a file's ``file_data``, a base64 source and an audio part's ``data``. It
+    is base64 to its end: a string that goes on in words is text, and is kept.
     """
     if len(value) < _MIN_OMITTED_MEDIA_CHARS or key in ("text", "content"):
         return None
-    omitted = f"[omitted: {len(value)} chars]"
-    if url := _BASE64_DATA_URL.match(value):
-        return url.group() + omitted
-    if key == "file_data" or (
-        key == "data"
-        and isinstance(node, dict)
-        and (node.get("type") == "base64" or "format" in node)
+    url = _BASE64_DATA_URL.match(value)
+    if url is None and not (
+        key == "file_data"
+        or (
+            key == "data"
+            and isinstance(node, dict)
+            and (node.get("type") == "base64" or "format" in node)
+        )
     ):
-        return omitted
-    return None
+        return None
+    prefix = url.group() if url else ""
+    if not _BASE64.fullmatch(value, len(prefix)):
+        return None
+    return f"{prefix}[omitted: {len(value)} chars]"
 
 
 def _without_inline_media(node: Any, depth: int = 0) -> Any:
