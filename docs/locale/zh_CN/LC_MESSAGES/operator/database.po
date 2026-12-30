@@ -729,6 +729,18 @@ msgid "`metadata.payload_truncated` marks a row that was cut."
 msgstr "`metadata.payload_truncated` 标记被截断的行。"
 
 #: ../operator/database.md:156
+msgid ""
+"An image, audio clip or file sent inline is stored once, in the row of "
+"the turn that sent it. Clients send it again with every later turn; those"
+" rows keep a marker instead, such as `data:image/png;base64,[omitted: "
+"183204 chars, …]`, and `metadata.media_omitted` counts them. If a "
+"conversation began outside this gateway, no row holds its older media."
+msgstr ""
+"以内联方式发送的图片、音频或文件只存储一次，保存在发送它的那一轮请求的行中。客户端在之后的每一轮都会重新发送它；那些行只保留一个标记，例如 "
+"`data:image/png;base64,[omitted: 183204 chars, …]`，并由 "
+"`metadata.media_omitted` 记录数量。如果对话不是从本网关开始的，较早的媒体不会保存在任何行中。"
+
+#: ../operator/database.md:156
 msgid "Which session a request belongs to"
 msgstr "请求属于哪个会话"
 

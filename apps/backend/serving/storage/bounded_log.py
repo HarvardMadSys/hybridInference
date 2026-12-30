@@ -12,10 +12,12 @@ fields, holding at most :data:`REJECTED_LOG_MAX_CHARS` characters each, with
 Any other row -- served, cut off by the client (499), or failed (5xx) -- keeps
 the conversation it carried, which is what the request was billed for and what
 the stored prompts are read for, up to :data:`LOGGED_CONTENT_MAX_CHARS`: more
-text than any context window takes, so a real request is stored whole. The rest
-of its body is a different matter. The gateway ignores a field no request
-schema declares, so it costs nothing to send one, and a cheap request carrying
-an ignored 32 MiB field used to store all of it. Those fields now share
+text than any context window takes, so a real request is stored whole, but for
+the inline media of its earlier turns, which the rows of those turns hold
+(:mod:`serving.storage.repeated_media`). The rest of its body is a different
+matter. The gateway ignores a field no request schema declares, so it costs
+nothing to send one, and a cheap request carrying an ignored 32 MiB field used
+to store all of it. Those fields now share
 :data:`LOGGED_FIELDS_MAX_CHARS`: each is kept whole while they fit, smallest
 first, and dropped when it does not.
 
@@ -39,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from serving.protocols.request_limits import number_chars
 from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
+from serving.storage.repeated_media import omit_repeated_media
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
@@ -439,6 +442,32 @@ def served_chat_body(body: Any, *, messages: Any, tools: Any) -> tuple[Any, bool
     }, cut or fields_cut
 
 
+def _without_repeated_media(log_data: dict[str, Any]) -> dict[str, Any]:
+    """*log_data* without the inline media its conversation's earlier rows hold.
+
+    The prompt column and the body's ``messages`` change alike, so that the
+    dedup still finds them equal. ``metadata.media_omitted`` counts what the
+    prompt left out. *log_data* itself when there is none.
+    """
+    prompt = log_data.get("prompt")
+    messages, omitted = omit_repeated_media(prompt)
+    if not omitted:
+        return log_data
+    out = {
+        **log_data,
+        "prompt": messages,
+        "metadata": {**(log_data.get("metadata") or {}), "media_omitted": omitted},
+    }
+    payload = out.get("request_payload")
+    if isinstance(payload, dict) and "messages" in payload:
+        sent = payload["messages"]
+        out["request_payload"] = {
+            **payload,
+            "messages": messages if sent is prompt else omit_repeated_media(sent)[0],
+        }
+    return out
+
+
 def _bound_served(log_data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     out = dict(log_data)
     cut = False
@@ -500,13 +529,16 @@ def bound_log_payload(log_data: dict[str, Any]) -> dict[str, Any]:
     The body leaves out ``messages`` when the row has a prompt, which holds
     them: the convention of :mod:`serving.storage.payload_dedup`.
 
-    For any other row, a copy whose conversation is held to
-    :data:`LOGGED_CONTENT_MAX_CHARS` and whose other body fields share
+    For any other row, a copy without the inline media of the conversation's
+    earlier turns (``metadata.media_omitted`` counts it), whose conversation is
+    held to :data:`LOGGED_CONTENT_MAX_CHARS` and whose other body fields share
     :data:`LOGGED_FIELDS_MAX_CHARS`, kept whole or dropped; and *log_data*
-    itself when nothing was over. ``metadata.payload_truncated`` marks a row
-    from which anything was cut. The caller's dicts are not modified.
+    itself when there was no such media and nothing was over.
+    ``metadata.payload_truncated`` marks a row from which anything was cut. The
+    caller's dicts are not modified.
     """
     if not is_client_rejection(log_data.get("status_code")):
+        log_data = _without_repeated_media(log_data)
         out, cut = _bound_served(log_data)
         if not cut:
             return log_data
