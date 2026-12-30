@@ -116,10 +116,8 @@ def _target(behaviour: str) -> tuple[Upstream, asyncio.Event | None]:
     return Upstream(model_config("candidate"), text="B answer"), None
 
 
-@pytest.mark.parametrize(
-    ("behaviour", "stream"),
-    [("answers", False), ("answers", True), ("hangs", False), ("hangs", True), ("fails", False)],
-)
+@pytest.mark.parametrize("behaviour", ["answers", "hangs", "fails"])
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
 async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_does(
     surface, stream, behaviour
