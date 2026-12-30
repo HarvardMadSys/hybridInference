@@ -447,9 +447,10 @@ async def test_execute_messages_passthrough_spy_causes_zero_recursion(
         app=app,
         services=batch_services,
         user_ctx=_batch_owner(),
-        body=_batch_body(),
+        body=_batch_body(max_tokens=32),
         batch_id="batch-passthrough-spy",
         target="messages",
+        protocol_profile="2023-06-01",
     )
     assert res_batch.status_code == 200
     assert [tag for tag, _ in spy_calls] == ["execution"]
