@@ -384,3 +384,28 @@ async def test_reusable_timeout_task_hop_cancels_active_task_not_creator():
         assert current is not None and current.cancelling() == 0
     finally:
         timer.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_queue_drain_ready_stops_before_exception_or_sentinel_and_wakes_putter():
+    """drain_ready pops ready data items, stops before Exception/sentinel, and frees queue space."""
+    sentinel = object()
+    err = RuntimeError("mid-stream boom")
+    queue = StreamQueue(max_items=4)
+    for item in ("c1", "c2", err, sentinel):
+        await queue.put(item)
+    assert queue.full()
+
+    # Blocked putter waiting for space in the full queue.
+    putter = asyncio.create_task(queue.put("after"))
+    await asyncio.sleep(0)
+    assert not putter.done()
+
+    drained = queue.drain_ready(max_items=8, stop_at=(sentinel,))
+    assert drained == ["c1", "c2"]
+    await asyncio.wait_for(putter, timeout=1.0)
+    assert await queue.get() is err
+    assert queue.drain_ready(max_items=8, stop_at=(sentinel,)) == []
+    assert await queue.get() is sentinel
+    assert queue.drain_ready(max_items=8, stop_at=(sentinel,)) == ["after"]
+    assert queue._bytes == 0

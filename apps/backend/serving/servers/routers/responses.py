@@ -433,7 +433,7 @@ async def execute_responses(
             frames = None
             chat_stream = None
             if isinstance(outcome, ChatStream):
-                frames = outcome.chunks()
+                frames = outcome.chunk_batches()
                 chat_stream = outcome
             return ResponsesStream(
                 _response_events(
@@ -522,12 +522,17 @@ async def _response_events(
     try:
         if frames is not None:
             async for chunk in frames:
-                for event in translator.feed(chunk):
-                    yield event.encode()
+                raw = (
+                    translator.feed_batch_bytes(chunk)
+                    if isinstance(chunk, list)
+                    else translator.feed_bytes(chunk)
+                )
+                if raw:
+                    yield raw
         # Build the terminal events, then persist *before* emitting them so a
         # client that issues GET / previous_response_id immediately after
         # ``response.completed`` cannot race the store write and 404.
-        closing = list(translator.finalize())
+        closing = translator.finalize_bytes()
         finished = True
         if (
             store
@@ -545,8 +550,8 @@ async def _response_events(
                 model=model,
             )
         persisted = True
-        for event in closing:
-            yield event.encode()
+        if closing:
+            yield closing
     finally:
         # These events own *frames*. Leaving the loop above -- the client gone,
         # the request cancelled, an error -- does not close it, and its close

@@ -448,6 +448,19 @@ class StreamSession:
         # How the caller answers a failure routing refused before sending
         # anything (see ``refusal``); crosses to it the same way.
         self._refusal: RoutingRefusal | None = None
+        # Optional post-commit ready-frame coalescing hooks activated by
+        # ``ChatStream.frames_bytes()`` / ``ChatStream.chunk_batches()`` after
+        # ``prime()`` has verified the opening frame.
+        self._wire_coalesce_formatter: Callable[[Any], bytes | None] | None = None
+        self._batch_ready_chunks = False
+
+    def enable_wire_coalescing(self, formatter: Callable[[Any], bytes | None]) -> None:
+        """Coalesce already-queued steady-state chunks into single wire ``bytes`` yields."""
+        self._wire_coalesce_formatter = formatter
+
+    def enable_chunk_batching(self) -> None:
+        """Yield lists of already-queued steady-state ``StreamChunk`` items per drain."""
+        self._batch_ready_chunks = True
 
     # -- public surface ------------------------------------------------------
 
@@ -610,6 +623,131 @@ class StreamSession:
                 reader_task = asyncio.create_task(
                     pump_stream(adapter_chunks, chunk_queue, end=_SENTINEL)
                 )
+
+            def _step_chunk(chunk: Any) -> StreamChunk | None:
+                nonlocal last_client_yield
+                self._chunk_count += 1
+                self._adopt_provider_from_ctx()
+
+                if debug_enabled and (self._chunk_count <= 10 or self._chunk_count % 10 == 0):
+                    logger.debug(
+                        f"Chunk {self._chunk_count} received from adapter: {repr(chunk)[:200]}"
+                    )
+
+                # Structured JSON chunks: sanitize, accumulate state, forward.
+                if isinstance(chunk, dict):
+                    result = sanitize_chunk(chunk, serializer_mode)
+
+                    if result.usage_data:
+                        self._usage_data = result.usage_data
+                        if debug_enabled:
+                            logger.debug(
+                                f"Extracted usage from chunk "
+                                f"{self._chunk_count}: {self._usage_data}"
+                            )
+                    if result.routing_info:
+                        # A fallback-flagged block that names a new target
+                        # opens a new upstream attempt (see the TTFT restart
+                        # below), so it replaces the last attempt's keys;
+                        # trailing strategy summary chunks (such as RouteWise's
+                        # decision block, which repeats fallback=True without
+                        # provider/endpoint_id) merge onto the current attempt.
+                        opens_new_attempt = bool(
+                            result.routing_info.get("fallback")
+                            and (
+                                "provider" in result.routing_info
+                                or "endpoint_id" in result.routing_info
+                            )
+                        )
+                        incoming_ep = result.routing_info.get("endpoint_id")
+                        prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+                        merged_adapter_routing = (
+                            dict(result.routing_info)
+                            if opens_new_attempt
+                            else {**(self._adapter_routing or {}), **result.routing_info}
+                        )
+                        if (
+                            not opens_new_attempt
+                            and incoming_ep is not None
+                            and prev_ep is not None
+                            and incoming_ep != prev_ep
+                            and "pricing" not in result.routing_info
+                        ):
+                            merged_adapter_routing.pop("pricing", None)
+                        self._adapter_routing = merged_adapter_routing
+                        self._upstream_named = True
+                        self._routing = merge_adapter_routing(self._routing, result.routing_info)
+                        if opens_new_attempt:
+                            # A fallback-flagged routing chunk marks the
+                            # start of a new upstream attempt: restart the
+                            # TTFT clock so ttft_ms measures this attempt
+                            # instead of including the failed attempts'
+                            # latency. latency_ms keeps total wall time
+                            # from request entry.
+                            self._ttft.restart(time.time())
+                        if debug_enabled:
+                            logger.debug(
+                                f"Extracted routing from chunk "
+                                f"{self._chunk_count}: {result.routing_info}"
+                            )
+
+                    self._record_ttft_from_delta(chunk)
+                    self._accumulate_state_from_chunk(chunk)
+
+                    # Strict mode: reasoning-only chunks are not
+                    # forwarded; emit keepalive when client idle
+                    # long enough so proxies don't drop the connection.
+                    if not result.should_forward:
+                        now = time.monotonic()
+                        if now - last_client_yield >= _KEEPALIVE_INTERVAL:
+                            last_client_yield = now
+                            if not self._yielded_first_chunk:
+                                return _commit()
+                            if debug_enabled:
+                                logger.debug(
+                                    f"Sending keepalive instead of "
+                                    f"reasoning chunk {self._chunk_count} "
+                                    f"for model={self._model}"
+                                )
+                            return ": keepalive\n\n"
+                        return None
+
+                    out_json = result.chunk_json or chunk
+                    stamp_completion_id(out_json, self._completion_id)
+                    if self._response_model is not None:
+                        # Upstream chunks pass through with their own
+                        # fields; an aggregator names its provider in one.
+                        out_json.pop("provider", None)
+                        if "model" in out_json:
+                            out_json["model"] = self._response_model
+                    if isinstance(out_json.get("usage"), dict):
+                        # What the client is told matches what is billed
+                        # (token_utils.usage_count), with the totals a
+                        # client's usage model requires. A new dict: the
+                        # captured usage billing reads keeps "not reported".
+                        # It also states what the stream is charged for
+                        # this usage, and the caller's quota after it.
+                        out_json["usage"] = with_billing(
+                            sanitize_usage(out_json["usage"], complete=True),
+                            cost=self._quoted_charge(),
+                            check=self._spend_before_this_charge(),
+                        )
+                    if debug_enabled:
+                        logger.debug(
+                            f"Yielding sanitized chunk {self._chunk_count} "
+                            f"to client: {repr(out_json)[:150]}"
+                        )
+                    last_client_yield = time.monotonic()
+                    return out_json
+
+                # Non-JSON or [DONE] chunks pass through verbatim.
+                if debug_enabled:
+                    logger.debug(
+                        f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
+                    )
+                last_client_yield = time.monotonic()
+                return chunk
+
             keepalive_timer = ReusableTimeout()
             try:
                 while True:
@@ -638,135 +776,79 @@ class StreamSession:
                     if isinstance(item, Exception):
                         raise item
 
-                    chunk = item
-                    self._chunk_count += 1
-                    self._adopt_provider_from_ctx()
-
-                    if debug_enabled and (self._chunk_count <= 10 or self._chunk_count % 10 == 0):
-                        logger.debug(
-                            f"Chunk {self._chunk_count} received from adapter: {repr(chunk)[:200]}"
-                        )
-
-                    # Structured JSON chunks: sanitize, accumulate state, forward.
-                    if isinstance(chunk, dict):
-                        result = sanitize_chunk(chunk, serializer_mode)
-
-                        if result.usage_data:
-                            self._usage_data = result.usage_data
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Extracted usage from chunk "
-                                    f"{self._chunk_count}: {self._usage_data}"
-                                )
-                        if result.routing_info:
-                            # A fallback-flagged block that names a new target
-                            # opens a new upstream attempt (see the TTFT restart
-                            # below), so it replaces the last attempt's keys;
-                            # trailing strategy summary chunks (such as RouteWise's
-                            # decision block, which repeats fallback=True without
-                            # provider/endpoint_id) merge onto the current attempt.
-                            opens_new_attempt = bool(
-                                result.routing_info.get("fallback")
-                                and (
-                                    "provider" in result.routing_info
-                                    or "endpoint_id" in result.routing_info
-                                )
-                            )
-                            incoming_ep = result.routing_info.get("endpoint_id")
-                            prev_ep = (self._adapter_routing or {}).get("endpoint_id")
-                            merged_adapter_routing = (
-                                dict(result.routing_info)
-                                if opens_new_attempt
-                                else {**(self._adapter_routing or {}), **result.routing_info}
-                            )
-                            if (
-                                not opens_new_attempt
-                                and incoming_ep is not None
-                                and prev_ep is not None
-                                and incoming_ep != prev_ep
-                                and "pricing" not in result.routing_info
-                            ):
-                                merged_adapter_routing.pop("pricing", None)
-                            self._adapter_routing = merged_adapter_routing
-                            self._upstream_named = True
-                            self._routing = merge_adapter_routing(
-                                self._routing, result.routing_info
-                            )
-                            if opens_new_attempt:
-                                # A fallback-flagged routing chunk marks the
-                                # start of a new upstream attempt: restart the
-                                # TTFT clock so ttft_ms measures this attempt
-                                # instead of including the failed attempts'
-                                # latency. latency_ms keeps total wall time
-                                # from request entry.
-                                self._ttft.restart(time.time())
-                            if debug_enabled:
-                                logger.debug(
-                                    f"Extracted routing from chunk "
-                                    f"{self._chunk_count}: {result.routing_info}"
-                                )
-
-                        self._record_ttft_from_delta(chunk)
-                        self._accumulate_state_from_chunk(chunk)
-
-                        # Strict mode: reasoning-only chunks are not
-                        # forwarded; emit keepalive when client idle
-                        # long enough so proxies don't drop the connection.
-                        if not result.should_forward:
-                            now = time.monotonic()
-                            if now - last_client_yield >= _KEEPALIVE_INTERVAL:
-                                if not self._yielded_first_chunk:
-                                    yield _commit()
-                                else:
-                                    if debug_enabled:
-                                        logger.debug(
-                                            f"Sending keepalive instead of "
-                                            f"reasoning chunk {self._chunk_count} "
-                                            f"for model={self._model}"
-                                        )
-                                    yield ": keepalive\n\n"
-                                last_client_yield = now
+                    was_committed = self._yielded_first_chunk
+                    out = _step_chunk(item)
+                    if out is None:
+                        continue
+                    if not was_committed:
+                        if not self._yielded_first_chunk:
+                            # Yield the opening role chunk first as a raw dict so
+                            # ChatStream.prime() inspects it before wire formatting.
+                            yield _commit()
+                        else:
+                            # Reasoning-only keepalive expired before first chunk:
+                            # ``out`` is already the committing role chunk.
+                            yield out
                             continue
 
-                        out_json = result.chunk_json or chunk
-                        stamp_completion_id(out_json, self._completion_id)
-                        if self._response_model is not None:
-                            # Upstream chunks pass through with their own
-                            # fields; an aggregator names its provider in one.
-                            out_json.pop("provider", None)
-                            if "model" in out_json:
-                                out_json["model"] = self._response_model
-                        if isinstance(out_json.get("usage"), dict):
-                            # What the client is told matches what is billed
-                            # (token_utils.usage_count), with the totals a
-                            # client's usage model requires. A new dict: the
-                            # captured usage billing reads keeps "not reported".
-                            # It also states what the stream is charged for
-                            # this usage, and the caller's quota after it.
-                            out_json["usage"] = with_billing(
-                                sanitize_usage(out_json["usage"], complete=True),
-                                cost=self._quoted_charge(),
-                                check=self._spend_before_this_charge(),
-                            )
-                        if debug_enabled:
-                            logger.debug(
-                                f"Yielding sanitized chunk {self._chunk_count} "
-                                f"to client: {repr(out_json)[:150]}"
-                            )
-                        if not self._yielded_first_chunk:
-                            yield _commit()
-                        yield out_json
-                        last_client_yield = time.monotonic()
+                    wire_fmt = self._wire_coalesce_formatter
+                    if wire_fmt is not None:
+                        if chunk_queue.empty():
+                            single = wire_fmt(out)
+                            if single:
+                                yield single
+                            continue
+                        extra = chunk_queue.drain_ready(max_items=31, stop_sentinel=_SENTINEL)
+                        if not extra:
+                            single = wire_fmt(out)
+                            if single:
+                                yield single
+                            continue
+                        buf = bytearray()
+                        try:
+                            raw = wire_fmt(out)
+                            if raw:
+                                buf.extend(raw)
+                            for extra_item in extra:
+                                extra_out = _step_chunk(extra_item)
+                                if extra_out is not None:
+                                    raw = wire_fmt(extra_out)
+                                    if raw:
+                                        buf.extend(raw)
+                                    if len(buf) >= 65536:
+                                        yield bytes(buf)
+                                        buf.clear()
+                        except Exception:
+                            if buf:
+                                yield bytes(buf)
+                            raise
+                        if buf:
+                            yield bytes(buf)
                         continue
 
-                    # Non-JSON or [DONE] chunks pass through verbatim.
-                    if debug_enabled:
-                        logger.debug(
-                            f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
-                        )
-                    if not self._yielded_first_chunk:
-                        yield _commit()
-                    yield chunk
+                    if self._batch_ready_chunks:
+                        if chunk_queue.empty():
+                            yield out
+                            continue
+                        extra = chunk_queue.drain_ready(max_items=31, stop_sentinel=_SENTINEL)
+                        if not extra:
+                            yield out
+                            continue
+                        batch: list[StreamChunk] = [out]
+                        try:
+                            for extra_item in extra:
+                                extra_out = _step_chunk(extra_item)
+                                if extra_out is not None:
+                                    batch.append(extra_out)
+                        except Exception:
+                            if batch:
+                                yield batch
+                            raise
+                        if batch:
+                            yield batch
+                        continue
+
+                    yield out
             finally:
                 keepalive_timer.close()
                 reader_task.cancel()

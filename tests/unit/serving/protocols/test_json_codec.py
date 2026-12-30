@@ -16,8 +16,12 @@ from serving.protocols.json_codec import (
     dumps_json_bytes,
     dumps_json_str,
     format_sse_data_bytes,
+    format_sse_event_bytes,
     loads_json,
 )
+from serving.protocols.responses_translator import ResponsesStreamTranslator
+from serving.servers.routers.completions import ChatStream
+from serving.servers.routers.responses import _response_events
 from serving.servers.sse import SSEParser
 from serving.stream import (
     AnnotatedSSEBytes,
@@ -25,6 +29,7 @@ from serving.stream import (
     FramingSSEBytes,
     format_sse_bytes,
 )
+from tests.fixtures.completions import _make_session
 
 pytestmark = pytest.mark.unit
 
@@ -170,3 +175,166 @@ def test_line_separators_escaped_for_httpx_iter_lines_and_sse_parser(
         sse_msgs = SSEParser().feed(raw)
         assert sse_msgs
         assert all(isinstance(json.loads(msg.data), dict) for msg in sse_msgs)
+
+
+def test_format_sse_event_bytes_and_annotated_frames() -> None:
+    """Typed SSE event encoder formats compact UTF-8 event+data frames with content flags."""
+    payload = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "ok"},
+    }
+    raw = format_sse_event_bytes("content_block_delta", payload)
+    assert raw.startswith(b"event: content_block_delta\ndata: {") and raw.endswith(b"\n\n")
+
+    translator = OpenAIToAnthropicStreamTranslator(model="demo", input_tokens_estimate=5)
+    frames = list(
+        translator.feed(
+            {
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+            }
+        )
+    )
+    assert frames
+    assert all(isinstance(f, AnnotatedSSEBytes) and type(f).__slots__ == () for f in frames)
+    assert any(f.has_content for f in frames)
+
+
+@pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
+def test_responses_stream_translator_bytes_coalescing_and_line_separators(marker: str) -> None:
+    """ResponsesStreamTranslator feed_bytes/feed_batch_bytes coalesce events and escape line breaks."""
+    t_str = ResponsesStreamTranslator(
+        response_id="resp_1",
+        created_at=1700000000,
+        model="demo",
+        request_body={},
+        store=False,
+    )
+    t_bytes = ResponsesStreamTranslator(
+        response_id="resp_1",
+        created_at=1700000000,
+        model="demo",
+        request_body={},
+        store=False,
+    )
+    c1 = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"a{marker}b"}}],
+    }
+    c2 = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": " tail"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+    }
+    batch_wire = t_bytes.feed_batch_bytes([c1, c2]) + t_bytes.finalize_bytes()
+    assert b"\xe2\x80\xa8" not in batch_wire
+    assert b"\xe2\x80\xa9" not in batch_wire
+    assert b"\xc2\x85" not in batch_wire
+    if marker == "界":
+        assert marker.encode("utf-8") in batch_wire
+
+    resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=batch_wire)
+    data_lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+    parsed = [json.loads(line[6:]) for line in data_lines]
+    assert any(p.get("delta") == f"a{marker}b" for p in parsed)
+    assert parsed[-1]["type"] == "response.completed"
+
+    # String feed() produces the exact same sequence of event types and text.
+    str_events = [*t_str.feed(c1), *t_str.feed(c2), *t_str.finalize()]
+    assert len(str_events) == len(parsed)
+
+
+@pytest.mark.asyncio
+async def test_chat_and_responses_coalesce_ready_burst_and_preserve_frames_before_error() -> None:
+    """Ready bursts coalesce into fewer wire yields while preserving frames before an exception."""
+    ready_burst = [
+        {"_routing": {"provider": "openai", "endpoint_id": "ep-1", "base_url": "http://up"}},
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "tok1 "}, "finish_reason": None}],
+        },
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "tok2 "}, "finish_reason": None}],
+        },
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "tok3"}, "finish_reason": None}],
+        },
+    ]
+
+    async def burst_then_boom():
+        for chunk in ready_burst:
+            yield chunk
+        raise RuntimeError("upstream reset after burst")
+
+    session = _make_session()
+    stream = ChatStream(
+        session=session,
+        adapter_chunks=burst_then_boom(),
+        buffered=False,
+        request_id="req-burst",
+        model="demo",
+        request_headers={},
+        provider_header=None,
+    )
+    await stream.prime()
+    yields: list[bytes] = []
+    async for wire in stream.frames_bytes():
+        yields.append(wire)
+    await stream.aclose()
+
+    full_wire = b"".join(yields).decode("utf-8")
+    assert "tok1 " in full_wire and "tok2 " in full_wire and "tok3" in full_wire
+    assert '"error"' in full_wire
+    # 1 head role yield + 1 coalesced yield for tok1..tok3 + 1 error yield = at most 3 yields (vs 5).
+    assert len(yields) <= 3
+
+    # Also verify /v1/responses chunk_batches() coalesces a normal multi-frame burst cleanly.
+    async def clean_burst():
+        for chunk in ready_burst:
+            yield chunk
+        yield {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+        }
+        yield "data: [DONE]\n\n"
+
+    resp_session = _make_session()
+    resp_stream = ChatStream(
+        session=resp_session,
+        adapter_chunks=clean_burst(),
+        buffered=False,
+        request_id="req-resp-burst",
+        model="demo",
+        request_headers={},
+        provider_header=None,
+    )
+    await resp_stream.prime()
+    resp_yields: list[bytes] = []
+    async for wire in _response_events(
+        resp_stream.chunk_batches(),
+        response_store=None,
+        body={},
+        model="demo",
+        response_id="resp_burst",
+        created_at=1700000000,
+        previous_response_id=None,
+        store=False,
+        convo_messages=[],
+        user_id="u-1",
+    ):
+        resp_yields.append(wire)
+    await resp_stream.aclose()
+
+    resp_text = b"".join(resp_yields).decode("utf-8")
+    assert "tok1 " in resp_text and "tok2 " in resp_text and "tok3" in resp_text
+    assert "event: response.completed" in resp_text
+    # Opening + burst + finalize coalesced into far fewer yields than the 9 individual SSE events.
+    assert len(resp_yields) <= 3

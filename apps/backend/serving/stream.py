@@ -104,6 +104,7 @@ class StreamText:
 #: rest of a generation that may run for an hour.
 STREAM_QUEUE_MAX_ITEMS = 256
 STREAM_QUEUE_MAX_BYTES = 1 << 20
+_NO_STOP_SENTINEL = object()
 
 
 class StreamQueue(asyncio.Queue):
@@ -179,6 +180,84 @@ class StreamQueue(asyncio.Queue):
                 self._approx_count -= 1
         return item
 
+    def drain_ready(
+        self,
+        *,
+        max_items: int = 32,
+        stop_at: tuple[object, ...] = (),
+        stop_sentinel: object = _NO_STOP_SENTINEL,
+    ) -> list[Any]:
+        """Pop up to *max_items* already-queued normal items without blocking.
+
+        Stops before ``BaseException`` items, *stop_sentinel*, or any sentinel
+        in *stop_at*, leaving them at the head of the queue for normal
+        control-flow handling.
+        """
+        q = self._queue
+        if not q:
+            return []
+        items: list[Any] = []
+        while q and len(items) < max_items:
+            nxt = q[0]
+            if (
+                isinstance(nxt, BaseException)
+                or nxt is stop_sentinel
+                or (stop_at and any(nxt is s for s in stop_at))
+            ):
+                break
+            items.append(self.get_nowait())
+        return items
+
+
+_FAST_CHUNK_KEYS = frozenset({"id", "object", "created", "model", "choices", "system_fingerprint"})
+_FAST_CHOICE_KEYS = frozenset({"index", "delta", "finish_reason", "logprobs"})
+_FAST_DELTA_KEYS = frozenset({"role", "content", "reasoning_content", "reasoning", "thinking"})
+
+
+def _fast_chat_chunk_upper_bound(item: dict[str, Any]) -> int | None:
+    """Fast O(1) upper bound for standard 1-choice scalar-delta OpenAI chunks."""
+    if len(item) > 6 or not (item.keys() <= _FAST_CHUNK_KEYS):
+        return None
+    created = item.get("created")
+    if created is not None and (
+        type(created) is not int or created < -1_000_000_000_000 or created > 1_000_000_000_000
+    ):
+        return None
+    choices = item.get("choices")
+    if type(choices) is not list or len(choices) != 1:
+        return None
+    choice = choices[0]
+    if type(choice) is not dict or len(choice) > 4 or not (choice.keys() <= _FAST_CHOICE_KEYS):
+        return None
+    if choice.get("logprobs") is not None:
+        return None
+    idx = choice.get("index")
+    if idx is not None and (type(idx) is not int or idx < 0 or idx > 1_000_000):
+        return None
+    delta = choice.get("delta")
+    if type(delta) is not dict or len(delta) > 5 or not (delta.keys() <= _FAST_DELTA_KEYS):
+        return None
+
+    # Fixed JSON framing, keys, quotes, colons, spaces, and SSE "data: ...\n\n" <= 264 bytes.
+    total = 264
+    for s in (
+        item.get("id"),
+        item.get("object"),
+        item.get("model"),
+        item.get("system_fingerprint"),
+        choice.get("finish_reason"),
+    ):
+        if s is not None:
+            if type(s) is not str:
+                return None
+            total += (6 * len(s)) if s.isascii() else (12 * len(s))
+    for s in delta.values():
+        if s is not None:
+            if type(s) is not str:
+                return None
+            total += (6 * len(s)) if s.isascii() else (12 * len(s))
+    return total
+
 
 def _json_scalar_upper_bound(val: object) -> int:
     """Return a guaranteed upper bound on ``len(json.dumps(val))`` for a scalar."""
@@ -203,6 +282,10 @@ def _stream_chunk_upper_bound(item: object) -> int:
     integers beyond ``sys.get_int_max_str_digits()`` cannot raise.
     """
     if isinstance(item, dict):
+        if type(item) is dict:
+            fast = _fast_chat_chunk_upper_bound(item)
+            if fast is not None:
+                return fast
         # 8 bytes for the "data: " prefix and "\n\n" SSE terminator.
         total = 8
         stack: list[object] = [item]

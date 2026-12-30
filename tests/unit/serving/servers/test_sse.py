@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from serving.servers.sse import SSEParser, WholeEvents
+from serving.servers.sse import SSEMessage, SSEParser, WholeEvents
 
 
 @pytest.mark.unit
@@ -331,3 +331,24 @@ def test_sse_parser_resolve_trailing_cr_emits_only_completed_frames():
     assert discard.feed(b"data: " + b"x" * 32 + b"\r\r") == []
     assert discard.resolve_trailing_cr() == []
     assert discard.feed(b'data: {"ok":true}\n\n') == [SSEMessage(data='{"ok":true}')]
+
+
+def test_sse_parser_utf8_fastpath_recovers_cleanly_after_split_multibyte_and_invalid_bytes():
+    """Clean UTF-8 chunks use direct decode and seamlessly recover across split/invalid bytes."""
+    parser = SSEParser()
+    emoji_frame = 'data: {"text":"你好🚀世界"}\n\n'.encode()
+    # 'data: {"text":"' is 15 ASCII bytes; offsets 16 and 22 slice straight through '你' and '🚀'.
+    pieces = [emoji_frame[:16], emoji_frame[16:22], emoji_frame[22:]]
+    out: list[SSEMessage] = []
+    for idx, piece in enumerate(pieces):
+        out.extend(parser.feed(piece))
+        if idx < 2:
+            assert parser.has_incomplete_utf8 is True
+    assert parser.has_incomplete_utf8 is False
+    assert out == [SSEMessage(data='{"text":"你好🚀世界"}')]
+
+    # Invalid byte produces U+FFFD and resets dirty state for subsequent clean chunks.
+    corrupt = parser.feed(b'data: {"bad":"\xff"}\n\n')
+    assert corrupt == [SSEMessage(data='{"bad":"\ufffd"}')]
+    assert parser.has_incomplete_utf8 is False
+    assert parser.feed(b'data: {"next":"clean"}\n\n') == [SSEMessage(data='{"next":"clean"}')]
