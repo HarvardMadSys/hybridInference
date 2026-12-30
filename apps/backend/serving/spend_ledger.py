@@ -788,7 +788,17 @@ class SpendLedger:
         )
 
     def _organization_extra_parts(self, check: SpendCheck) -> tuple[Decimal, Money]:
-        """Exact ``Decimal`` counted costs and in-flight reservations for *check*'s organization."""
+        """What to add to the month of *check*'s organization, for this gate.
+
+        Everything the organization's members have in this process that the
+        organization's counter did not show the gate: their costs not yet
+        confirmed written and those confirmed since the counter was read, as
+        an exact ``Decimal``, and what their requests in flight reserve. The
+        reservations are a running total, as a project's are. The costs are
+        kept by account, so they are summed for the members a gate here has
+        seen: one pass over what is unwritten and what has just landed,
+        however many members there are.
+        """
         zero = get_accounting_policy().zero
         organization_id = check.organization_id
         if organization_id is None:
@@ -817,20 +827,6 @@ class SpendLedger:
                             counted += cost
         reserved = self._reserved_organizations.get(organization_id)
         return counted, (reserved[0] if reserved is not None else zero)
-
-    def _organization_extra(self, check: SpendCheck) -> Money:
-        """What to add to the month of *check*'s organization, for this gate.
-
-        Everything the organization's members have in this process that the
-        organization's counter did not show the gate: their costs not yet
-        confirmed written, those confirmed since the counter was read, and
-        what their requests in flight reserve. The reservations are a running
-        total, as a project's are. The costs are kept by account, so they are
-        summed for the members a gate here has seen: one pass over what is
-        unwritten and what has just landed, however many members there are.
-        """
-        counted, reserved = self._organization_extra_parts(check)
-        return get_accounting_policy().number(counted) + reserved
 
     def _forget_landed(self, now: float) -> None:
         while self._landed and self._landed[0][0] < now - LANDED_WINDOW_SECONDS:
