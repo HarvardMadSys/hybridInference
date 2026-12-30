@@ -682,14 +682,16 @@ async def test_messages_small_budget_reroute_target_republish_keeps_adapter_and_
     fast_v1_adapter.messages = _fast_v1_messages  # type: ignore[method-assign]
     fast_v2_adapter.messages = _fast_v2_messages  # type: ignore[method-assign]
 
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", "fast-small")
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_THRESHOLD", 64)
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_FLOOR", 512)
+    from serving.surfaces.messages import preparation as messages_preparation
+
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", "fast-small")
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_THRESHOLD", 64)
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_FLOOR", 512)
 
     async def _always_reroute() -> bool:
         return True
 
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", _always_reroute)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", _always_reroute)
 
     orig_access = runtime_checkout.model_access_denial
 

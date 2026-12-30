@@ -30,7 +30,7 @@ from fastapi.responses import JSONResponse
 from routing.backends import CloudBackend
 from routing.backends_leaf import LEAF_EXECUTOR_PARAM
 from routing.endpoint_health import failure_may_lose_prefix_cache
-from routing.endpoints import endpoint_id_for_adapter, is_lab_route
+from routing.endpoints import endpoint_id_for_adapter
 from routing.nimbus import NimbusRouter
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import (
@@ -53,7 +53,6 @@ from serving import spend_ledger
 from serving.accounting import get_accounting_policy
 from serving.adapters import dispatch_watch
 from serving.adapters.anthropic import UnconfirmedStreamStart, unbilled_work_refusal
-from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
     INPUT_SEED_SINK_KEY,
@@ -89,21 +88,12 @@ from serving.auto_mode import (
     apply_to_anthropic_body,
     auto_mode_for,
     hide_served_model,
-    served_model_names,
     session_key,
     strip_foreign_thinking,
 )
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
-from serving.config.batch_routes import (
-    BatchRoutesPaused,
-    batch_endpoint_scope,
-    batch_lab_routes,
-    batch_route_paused_message,
-    batch_route_refusal,
-    batch_scope_paused,
-)
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -117,10 +107,20 @@ from serving.exceptions import (
 from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.http import UpstreamPayloadTooLarge
-from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
+from serving.protocols.anthropic import token_count as _anthropic_token_count
+from serving.protocols.anthropic.token_count import (
+    _ESTIMATE_CHAR_CAP,  # noqa: F401
+    COUNT_TOKENS_MAX_CHARS,  # noqa: F401
+    _bounded_text_tokens,
+    _count_request_tokens,  # noqa: F401
+    _estimate_request_input_tokens,
+    _shape_error,  # noqa: F401
+    _text_block_problem,  # noqa: F401
+    _unreadable_document_message,
+)
 from serving.protocols.capabilities import ProtocolCapabilityGate
 from serving.protocols.reasoning import (
     InvalidReasoning,
@@ -128,15 +128,9 @@ from serving.protocols.reasoning import (
     parse_reasoning,
 )
 from serving.protocols.request_limits import TooManyValues, messages_limit_problem
-from serving.protocols.text_completions import (
-    NOT_A_CHAT_MODEL,
-    NotAChatModel,
-    chat_refusal,
-    completion_model,
-)
 from serving.quota import next_utc_midnight
 from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
-from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
+from serving.routing_runtime.reasoning import ReasoningRefusal, unavailable
 from serving.schemas import message_modalities
 from serving.servers.auth import (
     verify_api_key,
@@ -174,6 +168,29 @@ from serving.servers.surface_http import (
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.surfaces.messages import preparation as _messages_preparation
+from serving.surfaces.messages.models import (
+    PreparedMessagesRequest,  # noqa: F401
+    snapshot_locked_body,
+)
+from serving.surfaces.messages.preparation import (
+    _extract_forwarded_headers,  # noqa: F401
+    _is_reasoning_model,  # noqa: F401
+    _is_tool_safety_check,
+    _load_small_call_reroute,  # noqa: F401
+    _maybe_reroute_small_reasoning_call,  # noqa: F401
+    _MessageReasoning,  # noqa: F401
+    _modality_problem,  # noqa: F401
+    _pick_adapter_for_role,
+    _pick_dispatch_adapter,  # noqa: F401
+    _prompt_tokens,
+    _reroute_enabled,  # noqa: F401
+    _resolve,
+    _small_reasoning_call,  # noqa: F401
+    may_reroute_small_call,  # noqa: F401
+    prefill_inputs,  # noqa: F401
+    prepare_messages_request,
+)
 from serving.surfaces.messages.routewise_gate import (
     NESTED_TOO_DEEPLY as _NESTED_TOO_DEEPLY,
     RouteWiseGateRefusal,
@@ -184,7 +201,7 @@ from serving.surfaces.messages.routewise_gate import (
     openai_response_format_from_output_config as _openai_response_format_from_output_config,  # noqa: F401
     ordered_candidates_for_role as _ordered_candidates_for_role,
     prepare_openai_body_for_adapter as _prepare_openai_body_for_adapter,
-    requested_effort as _requested_effort,
+    requested_effort as _requested_effort,  # noqa: F401
     sanitize_for_openai_backend as _sanitize_for_openai_backend,
     undeclared_mapped_effort as _undeclared_mapped_effort,
     validate_and_narrow_for_routewise,
@@ -193,8 +210,8 @@ from serving.utils import context as req_ctx
 from serving.utils.errors import is_caller_error_status
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
-from serving.utils.session_identity import consume_session_fields, session_identity
-from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
+from serving.utils.session_identity import session_identity
+from serving.utils.synthetic_probe import probe_marker_in
 from serving.utils.token_utils import (
     optional_token_count,
     usage_count,
@@ -202,9 +219,8 @@ from serving.utils.token_utils import (
 )
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
-    estimate_text_tokens,
+    estimate_text_tokens,  # noqa: F401
     run_tokenization,
-    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -213,7 +229,6 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
-        Iterable,
         Mapping,
     )
 
@@ -693,39 +708,6 @@ async def anthropic_aware_validation_exception_handler(
         status_code=422,
         content=_build_error_response(message, code=422, typ="validation_error"),
     )
-
-
-def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
-    """Return (messages, tools) for prefill accounting on an Anthropic body.
-
-    Anthropic carries the system prompt beside ``messages`` rather than inside
-    it, and for a coding agent that block is the largest fixed part of the
-    prompt -- omitting it would size every request short and, worse, leave the
-    conversation identity blind to the one field that distinguishes two agents.
-    It is prepended as a system message so the estimator, fingerprint and anchor
-    see the prompt in the order the upstream will.
-    """
-    system = body.get("system")
-    messages = [m for m in (body.get("messages") or []) if isinstance(m, dict)]
-    if system:
-        messages = [{"role": "system", "content": system}, *messages]
-    return messages, body.get("tools")
-
-
-def _prompt_tokens(body: dict[str, Any], adapter) -> int:
-    """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
-
-    The inputs prefill accounting sizes (``prefill_inputs``), plus the
-    structured-output schema in ``output_config.format`` for a native Anthropic
-    adapter, which is forwarded the body as it is. An OpenAI-backed one never
-    sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
-    """
-    messages, tools = prefill_inputs(body)
-    output_format = None
-    output_config = body.get("output_config")
-    if adapter.native_format != "openai" and isinstance(output_config, dict):
-        output_format = output_config.get("format")
-    return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
 
 
 # --- Nimbus models -----------------------------------------------------------
@@ -1596,620 +1578,6 @@ async def _unless_spilled(dispatch: Awaitable[Any], spill: _Spill | None) -> Any
         return _SPILLED
 
 
-# --- Model resolution ------------------------------------------------------
-
-
-def _pick_dispatch_adapter(
-    model_id: str,
-    canonical: str,
-    router_exec,
-    user_role: str,
-    size_prompt: Callable[[Any], int] | None = None,
-    *,
-    requirement: AdapterRequirement | None = None,
-    batch_routes_only: bool = False,
-    lab_routes: bool = False,
-    endpoint_scope: frozenset[str] | None = None,
-    modalities: frozenset[str] = frozenset(),
-):
-    """Return the route adapter this request may actually be dispatched to.
-
-    This surface forwards an Anthropic-native body, which FixedRouter has no
-    method for, so it picks its own adapter rather than calling into the router.
-    Picking blind meant it ignored both of the router's admission rules: an
-    admin-disabled provider still served traffic here, and an open circuit was
-    still chosen while a healthy sibling on the same route sat idle. There is no
-    fallback on this handler -- a dispatch failure is what the client gets -- so
-    a bad pick is terminal.
-
-    ``eligible_adapters`` applies those rules, in route order; the key-tier
-    preference then chooses among the survivors. Admission comes first because it
-    is a hard rule -- a disabled or tripped provider is not a candidate no matter
-    whose keys it holds -- while the tier check only expresses a preference.
-    Taking a survivor in route order also keeps the existing preference instead
-    of introducing the router's weighted selection, which would redistribute
-    traffic on this surface.
-
-    Selection only *queries* admission: ``eligible_adapters`` filters on
-    ``allow_request``, which is pure, so an open circuit or an endpoint already
-    carrying a half-open probe drops out here without anything being claimed.
-    The claim itself is taken in the handler, next to ``_begin_prefill`` and for
-    the same reason -- the reroute below this can resolve a different model and
-    discard this adapter, and a probe spent on an endpoint nothing is sent to is
-    a recovery window burned for nothing.
-
-    ``size_prompt`` sizes the request for the model's offload route, which a
-    prompt over its max input may not be sent (``eligible_adapters``).
-    ``requirement`` narrows the candidates of a batch item to the adapters that
-    serve it as written (:class:`MessagesConstraints`); None for online traffic.
-    ``batch_routes_only`` narrows them to the routes batch work may use
-    (``serving.config.batch_routes``); a model with none refuses the item, and
-    one whose only batch routes are lab routes switched off answers 503 caused
-    by ``BatchRoutesPaused``, so the batch worker gives the item back.
-    ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
-    ``modalities`` is the request's non-text media: only a route that accepts it
-    is a candidate, since another one's adapter drops the media; a native route,
-    which forwards them, stands in when none declares it. Without either the
-    answer is ``/v1/chat/completions``': a 400 when no enabled route of the
-    model takes the media, a 503 when one does but cannot serve now.
-    """
-    lab_routes = lab_routes and batch_routes_only
-    scope = (
-        batch_endpoint_scope(router_exec, canonical, lab_routes=lab_routes)
-        if batch_routes_only
-        else None
-    )
-    if scope is not None and not scope:
-        if batch_scope_paused(router_exec, canonical, lab_routes=lab_routes):
-            raise HTTPException(503, batch_route_paused_message(model_id)) from BatchRoutesPaused(
-                model_id
-            )
-        raise HTTPException(400, batch_route_refusal(model_id))
-    if endpoint_scope is not None:
-        scope = endpoint_scope if scope is None else CanonicalEndpointIds(scope & endpoint_scope)
-    eligible = router_exec.eligible_adapters(
-        canonical, size_prompt=size_prompt, endpoint_scope=scope, batch=lab_routes
-    )
-    if endpoint_scope is not None and not eligible:
-        raise unavailable()
-    if requirement is not None and eligible:
-        # A batch item may only go to an adapter that serves it as written
-        # (serving/batch/targets.py): never one that would drop a parameter.
-        eligible = [entry for entry in eligible if requirement.problem(entry[0]) is None]
-        if not eligible:
-            route = router_exec.routes.get(canonical)
-            capable = route is not None and any(
-                requirement.problem(entry[0]) is None
-                for entry in route.adapters
-                if scope is None or endpoint_id_for_adapter(entry[0]) in scope
-            )
-            if not capable:
-                raise HTTPException(
-                    400, f"Model '{model_id}' cannot serve this batch request as written"
-                )
-            raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
-    if modalities:
-        capable = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
-        # A native route forwards the body with its media, so one that does not
-        # declare them still serves the request when no other route can.
-        eligible = capable or [e for e in eligible if e[0].native_format != "openai"]
-        if not eligible:
-            problem = _modality_problem(
-                model_id, canonical, router_exec, modalities, batch=batch_routes_only
-            )
-            if problem is not None:
-                raise HTTPException(400, problem) from UnsupportedInputModalityError(
-                    problem, model_id=canonical, modalities=modalities
-                )
-    if not eligible:
-        # Every provider for this model is admin-disabled, has an open circuit,
-        # or is already being probed. Same disposition the chat path gives
-        # AllCircuitsOpenError: 503, which this surface renders as
-        # overloaded_error so the client backs off instead of treating it as a
-        # permanent failure.
-        raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
-    adapter, _weight = _pick_adapter_for_role(eligible, user_role)
-    return adapter
-
-
-def _modality_problem(
-    model_id: str, canonical: str, router_exec, modalities: frozenset[str], *, batch: bool
-) -> str | None:
-    """Why no route of the model can take the media, or None when one may again by itself.
-
-    A batch item counts lab routes, and waits for a muted route rather than
-    failing, as it does on the chat surface.
-    """
-    supported: set[str] = set()
-    for adapter, _weight in router_exec.routes[canonical].adapters:
-        if not batch and is_lab_route(adapter):
-            continue
-        if adapter.native_format != "openai":
-            # It takes any media, declared or not (_pick_dispatch_adapter), once
-            # it serves again.
-            return None
-        supported.update(adapter.config.input_modalities or ["text"])
-    unsupported = sorted(modalities - supported)
-    if unsupported:
-        return f"Model '{model_id}' does not support {unsupported[0]} input"
-    if not batch and not router_exec.accepts_input_modalities(canonical, modalities):
-        return unsupported_modality_message(model_id, modalities)
-    return None
-
-
-async def _resolve(
-    model_id: str,
-    router_exec,
-    user_ctx: dict | None,
-    model_visibility_resolver=None,
-    *,
-    for_dispatch: bool = True,
-    size_prompt: Callable[[Any], int] | None = None,
-    requirement: AdapterRequirement | None = None,
-    batch_routes_only: bool = False,
-    lab_routes: bool = False,
-    dispatch: MessagesDispatch | None = None,
-    effective_required_role: str | None = None,
-    execution: BoundRequestExecution | None = None,
-    reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
-    modalities: frozenset[str] = frozenset(),
-):
-    """Return (canonical_model_id, route, adapter).
-
-    With ``for_dispatch`` (the default) the returned adapter is one the request
-    may actually be sent to: admin-disabled providers and open circuits are
-    skipped, and a 503 is raised once none are left. Callers that only need the
-    visibility check pass ``for_dispatch=False`` -- count_tokens answers locally
-    and never reaches an upstream, so a provider outage must not stop it.
-    ``size_prompt`` returns the request's estimated prompt tokens as a given
-    adapter would be sent them, for an offload route with a max input
-    (``_pick_dispatch_adapter``). ``requirement``, ``batch_routes_only`` and
-    ``lab_routes`` narrow the candidates of a batch item, and ``modalities``
-    those of a request with media (``_pick_dispatch_adapter``).
-    An experiment's shadow is sent to its ``dispatch``'s adapter, after the same
-    checks of the model it asked for, and none of the route's is picked.
-    """
-    canonical = resolve_anthropic_alias(model_id)
-    route = execution.route if execution is not None else router_exec.routes.get(canonical)
-    if route is None:
-        req_ctx.mark_model_not_found()
-        raise HTTPException(404, model_not_found_detail(model_id, canonical, user_ctx=user_ctx))
-    # The same answer for every reason the caller may not use the model. The
-    # check reads the canonical id off the route: the alias map above covers
-    # Anthropic's display names only, a registry alias is a route-table key of
-    # its own, and the visibility override, the denylist and a grant's list
-    # all name the canonical id (serving/model_access.py).
-    denial = (
-        await execution.check_access(user_ctx, visibility_resolver=model_visibility_resolver)
-        if execution is not None
-        else await model_access_denial(
-            route,
-            canonical,
-            user_ctx,
-            visibility_resolver=model_visibility_resolver,
-            effective_required_role=effective_required_role,
-        )
-    )
-    if denial is not None:
-        req_ctx.mark_model_not_found()
-        raise HTTPException(404, model_not_found_detail(model_id, canonical, user_ctx=user_ctx))
-    if not route.adapters:
-        raise HTTPException(404, f"Model '{model_id}' has no adapters")
-    if completion_model(route):
-        # No chat template: a Messages request, or a count of one, could only
-        # be refused by every engine of the model. A string detail, which the
-        # Messages error envelope keeps (safe_detail_text).
-        raise HTTPException(400, chat_refusal("v1/messages")) from NotAChatModel(canonical)
-    if not for_dispatch:
-        adapter, _ = route.adapters[0]
-        return canonical, route, adapter
-    endpoint_scope = reasoning_scope_for(route) if reasoning_scope_for else None
-    if dispatch is not None:
-        adapter = dispatch.adapter
-        if endpoint_scope is not None and endpoint_id_for_adapter(adapter) not in endpoint_scope:
-            raise unavailable()
-    else:
-        user_role = (user_ctx or {}).get("role", "free")
-        adapter = _pick_dispatch_adapter(
-            model_id,
-            canonical,
-            router_exec,
-            user_role,
-            size_prompt,
-            requirement=requirement,
-            batch_routes_only=batch_routes_only,
-            lab_routes=lab_routes,
-            endpoint_scope=endpoint_scope,
-            modalities=modalities,
-        )
-    require_source_pricing(adapter.config)
-    return (
-        canonical,
-        route,
-        adapter,
-    )
-
-
-def _pick_adapter_for_role(adapters, user_role: str):
-    """Return the first of ``adapters`` that holds a key *user_role* may spend.
-
-    This surface commits to one adapter up front instead of walking the router's
-    fallback chain, so a first adapter whose keys are all reserved above the
-    caller would turn an otherwise routable request into a hard 429 — even with a
-    perfectly usable second provider on the route. Preferring a serviceable
-    adapter keeps tier reservation from costing availability here.
-
-    ``adapters`` is the already-admitted candidate list (see
-    ``_pick_dispatch_adapter``), so key tiers only ever reorder providers this
-    request was allowed to use in the first place.
-
-    Falls back to the first candidate when none can serve the role, so the
-    resulting error is the same one the caller would have seen before: the
-    request is genuinely unservable, and the adapter raises the key-pool error
-    the handler already maps (429, or 503 when the pool holds no key at all).
-    """
-    for entry in adapters:
-        candidate = entry[0]
-        has_capacity = getattr(candidate, "has_capacity_for_role", None)
-        # Adapters without a key pool (or predating the check) are always eligible.
-        if not callable(has_capacity) or has_capacity(user_role):
-            return entry
-    return adapters[0]
-
-
-# --- Small-budget reasoning-call reroute -----------------------------------
-#
-# Agent harnesses (notably Claude Code) issue many tiny auxiliary calls --
-# conversation-title generation, topic detection, auto-compaction summaries --
-# with a very small ``max_tokens``. When such a call is routed to a *reasoning*
-# model, the model spends the entire budget on hidden chain-of-thought and is
-# truncated at ``max_tokens`` before emitting any visible content. The client
-# gets back ``content: []`` with ``stop_reason: "max_tokens"`` -- no usable
-# output -- while we still bill the full (often large) prompt, and the harness
-# typically retries, multiplying the waste.
-#
-# These calls are rerouted to a fast non-reasoning model with an output budget
-# large enough to actually answer. The reroute is best-effort: if the target is
-# unavailable (not configured, or not visible to the caller) the request is left
-# on its original model rather than failed. Set the threshold setting to 0 to
-# disable entirely.
-_SMALL_MAXTOK_REROUTE_TARGET: str | None = "qwen3.6-35b"
-_SMALL_MAXTOK_THRESHOLD = 64
-_SMALL_MAXTOK_FLOOR = 512
-
-
-def _load_small_call_reroute() -> None:
-    """Read the ``SMALL_MAXTOK_REASONING_*`` settings."""
-    global _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR
-    target = config_value("SMALL_MAXTOK_REASONING_TARGET", "qwen3.6-35b")
-    try:
-        threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
-    except (TypeError, ValueError):
-        threshold = 64
-    try:
-        floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
-    except (TypeError, ValueError):
-        floor = 512
-    _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR = (
-        target,
-        threshold,
-        floor,
-    )
-
-
-_load_small_call_reroute()
-on_change(_load_small_call_reroute)
-# A model is treated as "reasoning" when it advertises a thinking/reasoning knob.
-_REASONING_PARAMS = ("thinking", "reasoning_effort")
-
-# Runtime kill-switch / opt-in. The reroute changes which model serves a class of
-# requests, so it is gated on an admin-toggleable runtime setting (default off).
-_REROUTE_SETTING_KEY = "reasoning_small_call_reroute_enabled"
-
-# Tool-permission / safety-check calls are deliberately EXCLUDED from the reroute:
-# the model that adjudicates "is this action safe to run?" must stay the model the
-# caller's agent chose, never silently swapped underneath them. Claude Code's
-# permission classifier ships a fixed preamble as its sole user turn; these phrases
-# are distinctive to it and do not appear in ordinary coding prompts. When a small
-# call carries this signature it is left on its original model. Matched
-# case-insensitively.
-_TOOL_SAFETY_SIGNATURES = (
-    "the specific action under review",
-    "must not lower your block threshold",
-)
-
-
-async def _reroute_enabled() -> bool:
-    """Return whether the small-budget reroute is enabled (admin runtime toggle).
-
-    Read defensively: if the runtime-settings singleton is not initialized (e.g.
-    in unit tests) or the lookup fails, fall back to the registry default.
-    """
-    from serving.config.runtime_settings import (
-        RUNTIME_SETTINGS_REGISTRY,
-        get_runtime_settings_instance,
-    )
-
-    default = bool(RUNTIME_SETTINGS_REGISTRY[_REROUTE_SETTING_KEY]["default"])
-    try:
-        return await get_runtime_settings_instance().get_bool(_REROUTE_SETTING_KEY)
-    except Exception:
-        return default
-
-
-def _is_reasoning_model(adapter) -> bool:
-    """True when the adapter's model advertises a thinking/reasoning parameter."""
-    cfg = getattr(adapter, "config", None)
-    params = getattr(cfg, "supported_params", None) or ()
-    return any(p in params for p in _REASONING_PARAMS)
-
-
-def _is_tool_safety_check(body: dict[str, Any]) -> bool:
-    """True when the request is Claude Code's tool-permission/safety classifier.
-
-    The classifier carries its preamble in the system prompt and/or the first user
-    turn; only those are scanned (and only their heads) to keep this cheap.
-    """
-
-    def text_of(block: dict[str, Any]) -> str:
-        # Only a block typed "text" has had its text checked (_shape_error).
-        text = block.get("text")
-        return text if isinstance(text, str) else ""
-
-    parts: list[str] = []
-    sysval = body.get("system")
-    if isinstance(sysval, str):
-        parts.append(sysval[:4000])
-    elif isinstance(sysval, list):
-        parts.append(" ".join(text_of(b) for b in sysval if isinstance(b, dict))[:4000])
-    for msg in body.get("messages", []) or []:
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            content = msg.get("content")
-            if isinstance(content, str):
-                parts.append(content[:4000])
-            elif isinstance(content, list):
-                parts.append(
-                    " ".join(
-                        text_of(b)
-                        for b in content
-                        if isinstance(b, dict) and b.get("type") == "text"
-                    )[:4000]
-                )
-            break  # the classifier prompt is the first user turn
-    blob = " ".join(parts).lower()
-    return any(sig in blob for sig in _TOOL_SAFETY_SIGNATURES)
-
-
-def _small_reasoning_call(canonical: str, adapters: Iterable[Any], body: Mapping[str, Any]) -> bool:
-    """Whether the reroute's in-memory gates take a call aimed at one of *adapters*.
-
-    A budget of at most :data:`_SMALL_MAXTOK_THRESHOLD` tokens, on a model
-    other than the reroute's target, served by a reasoning model, and not a
-    tool-safety check.
-    """
-    max_tokens = body.get("max_tokens")
-    return (
-        _SMALL_MAXTOK_THRESHOLD > 0
-        and isinstance(max_tokens, int)
-        and max_tokens <= _SMALL_MAXTOK_THRESHOLD
-        and canonical != _SMALL_MAXTOK_REROUTE_TARGET
-        and any(_is_reasoning_model(adapter) for adapter in adapters)
-        and not _is_tool_safety_check(body)
-    )
-
-
-async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, Any]) -> bool:
-    """Whether the small-budget reroute could serve this request on another model.
-
-    For an experiment's copy point (``serving.experiments``), whose shadow
-    would not serve the model the user's request ended up on. Read before the
-    request picks its adapter, so any reasoning model among the route's
-    adapters counts, and only while the reroute is switched on. Whether the
-    target is configured and open to the caller is not read, so this can say
-    yes for a request the reroute then leaves alone.
-
-    Args:
-        canonical: The model the request names, aliases resolved
-            (``resolve_anthropic_alias``).
-        route: That model's route.
-        body: The request body; not changed.
-    """
-    adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
-    if not _small_reasoning_call(canonical, adapters, body):
-        return False
-    try:
-        if parse_reasoning(body, "messages").is_explicit:
-            return False
-    except InvalidReasoning:
-        return False
-    return await _reroute_enabled()
-
-
-@dataclass
-class _MessageReasoning:
-    """A public choice and its endpoint scope for one candidate binding."""
-
-    resolved: ResolvedReasoning | None = None
-    scope: CanonicalEndpointIds | None = None
-
-    def select(
-        self,
-        route: Any,
-        body: dict[str, Any],
-        intent: ReasoningIntent,
-        *,
-        batch: bool = False,
-        existing: frozenset[str] | None = None,
-    ) -> CanonicalEndpointIds | None:
-        """Resolve only after the candidate's visibility has been checked."""
-        policy = policy_for(route)
-        if policy is None:
-            return None
-        self.resolved = policy.resolve(intent, candidate=_requested_effort(body))
-        if self.resolved is not None:
-            # Preserve a paused batch's empty range across any switch edits.
-            self.scope = (
-                CanonicalEndpointIds()
-                if existing is not None and not existing
-                else policy.scope(
-                    self.resolved,
-                    route,
-                    modalities=message_modalities(body),
-                    existing=existing,
-                    batch=batch,
-                )
-            )
-        return self.scope
-
-
-async def _maybe_reroute_small_reasoning_call(
-    canonical: str,
-    route,
-    adapter,
-    body: dict[str, Any],
-    router_exec,
-    user_ctx: dict | None,
-    model_visibility_resolver,
-    request_id: str,
-    *,
-    pin_model: bool = False,
-    execution: BoundRequestExecution | None = None,
-    reasoning: _MessageReasoning | None = None,
-    intent: ReasoningIntent = ReasoningIntent(),
-):
-    """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model.
-
-    Returns a possibly-updated ``(canonical, route, adapter)``. When a reroute
-    applies, ``body["model"]`` and ``body["max_tokens"]`` are mutated in place.
-    Any failure to resolve the target leaves everything unchanged. ``pin_model``
-    (a batch item, or an experiment's shadow) leaves the request on its model.
-    When *execution* is supplied, target validation and binding swap run
-    atomically via :meth:`BoundRequestExecution.try_rebind`.
-    """
-    max_tokens = body.get("max_tokens")
-    if pin_model:
-        # A batch item runs on the model it was admitted for, never another.
-        return canonical, route, adapter
-    # Cheap, in-memory gates first (so ordinary traffic never reads the toggle):
-    # only tiny budgets, aimed at a reasoning model, that are NOT tool-safety
-    # checks. Safety verdicts are always left on the caller's chosen model.
-    if not _small_reasoning_call(canonical, (adapter,), body):
-        return canonical, route, adapter
-    # Master switch (admin runtime toggle), checked only once the cheap gates pass.
-    if not await _reroute_enabled():
-        return canonical, route, adapter
-
-    if execution is not None:
-        if _SMALL_MAXTOK_REROUTE_TARGET is None:
-            return canonical, route, adapter
-
-        # Resolve into a separate result. A refused or cancelled rebind
-        # must leave the original model's public level and scope intact.
-        target = _MessageReasoning()
-
-        async def _validate_target(cand_exec: BoundRequestExecution) -> tuple[str, Any, Any]:
-            assert _SMALL_MAXTOK_REROUTE_TARGET is not None
-            return await _resolve(
-                _SMALL_MAXTOK_REROUTE_TARGET,
-                cand_exec.effective_router_exec,
-                user_ctx,
-                model_visibility_resolver,
-                size_prompt=lambda a: _prompt_tokens(body, a),
-                execution=cand_exec,
-                reasoning_scope_for=lambda route: target.select(route, body, intent),
-                modalities=message_modalities(body),
-            )
-
-        def _commit_target(_rebound: BoundRequestExecution, resolved: tuple[str, Any, Any]) -> None:
-            new_canon, _new_rt, _new_adp = resolved
-            if reasoning is not None:
-                reasoning.resolved, reasoning.scope = target.resolved, target.scope
-            body["model"] = new_canon
-            body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
-
-        rebound, resolved = await execution.try_rebind(
-            _SMALL_MAXTOK_REROUTE_TARGET,
-            validator=_validate_target,
-            on_commit=_commit_target,
-            alias_normalizer=resolve_anthropic_alias,
-            recoverable_exceptions=(HTTPException, ReasoningRefusal),
-        )
-        if not rebound or resolved is None:
-            return canonical, route, adapter
-        new_canonical, new_route, new_adapter = resolved
-        logger.info(
-            f"[{request_id}] Rerouted small-budget reasoning call: {canonical} "
-            f"(max_tokens={max_tokens}) -> {new_canonical} (max_tokens={body['max_tokens']})"
-        )
-        return new_canonical, new_route, new_adapter
-
-    try:
-        new_canonical, new_route, new_adapter = await _resolve(
-            _SMALL_MAXTOK_REROUTE_TARGET,
-            router_exec,
-            user_ctx,
-            model_visibility_resolver,
-            size_prompt=lambda adapter: _prompt_tokens(body, adapter),
-            modalities=message_modalities(body),
-        )
-    except HTTPException:
-        # Target not configured, not visible to this caller, unable to take the
-        # request's media, or currently unservable (every provider disabled /
-        # circuit open) -- leave the request on its original model rather than
-        # failing it.
-        return canonical, route, adapter
-    body["model"] = new_canonical
-    body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
-    logger.info(
-        f"[{request_id}] Rerouted small-budget reasoning call: {canonical} "
-        f"(max_tokens={max_tokens}) -> {new_canonical} (max_tokens={body['max_tokens']})"
-    )
-    return new_canonical, new_route, new_adapter
-
-
-# --- Inbound header forwarding to upstream ---------------------------------
-
-_FORWARDED_HEADERS = ("anthropic-beta",)
-
-
-def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    """Extract allowlisted Anthropic headers from the inbound request to forward upstream.
-
-    *headers* are the request's, looked up as Starlette's ``Headers`` are.
-
-    Only headers in ``_FORWARDED_HEADERS`` are forwarded; auth-related headers
-    (``x-api-key``, ``authorization``) are never forwarded because the adapter
-    injects its own upstream credentials.
-    """
-    out: dict[str, str] = {}
-    for k in _FORWARDED_HEADERS:
-        v = headers.get(k)
-        if v:
-            out[k] = v
-    return out
-
-
-# --- Reasoning effort -------------------------------------------------------
-#
-# Claude Code sends its `--effort` choice as `output_config.effort`, the shape
-# the Anthropic surface defines. Until this existed the facade did not merely
-# fail to forward it -- it did not know the field by name, so the value went out
-# with the sanitizer's silent bulk drop and did not even reach the dropped-field
-# warning. The knob existed on the CLI, resolved to nothing here, and reported
-# nothing: the worst of the three possible behaviours.
-#
-# Every OpenAI-compatible model that can honour it takes `reasoning_effort`
-# instead, and the adapter already forwards that name when the model's
-# `supported_params` lists it (openai_compat). What was missing is the
-# translation and, more importantly, the domain check: the accepted values are
-# per-model (glm-5.3 takes low/high/max and has no medium), so a value this
-# model never declared is dropped here, and logged, rather than sent upstream
-# to become a 400 nobody can trace back to a CLI flag. One level is lowered
-# instead of dropped: `xhigh` becomes `high`, because the model's default may be
-# less than either. Both lines are INFO: they are the documented outcome, and a
-# client can repeat them on every request.
-
-
 # --- DB logging (fire-and-forget) ------------------------------------------
 
 
@@ -2557,54 +1925,6 @@ def _finalize_response_acc(acc: dict | None) -> dict | None:
         if isinstance(block, dict):
             _finalize_block(block)
     return acc
-
-
-# Above this many characters, estimate with a cheap char heuristic instead of
-# tiktoken. Usage recovery runs in the streaming teardown path; coding agents
-# send very large contexts, and a full tiktoken encode of hundreds of KB would
-# block the event loop. ~400K chars is well past any real prompt's token cap.
-_ESTIMATE_CHAR_CAP = 400_000
-
-
-def _bounded_text_tokens(text: str) -> int:
-    """:func:`estimate_text_tokens` with a size cap for the teardown path."""
-    if len(text) > _ESTIMATE_CHAR_CAP:
-        return max(1, len(text) // 4)
-    return estimate_text_tokens(text)
-
-
-def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> int:
-    """Estimate prompt tokens from a stored Anthropic request payload.
-
-    Folds the top-level ``system`` prompt into the message list (Anthropic keeps
-    it separate from ``messages``) and adds a coarse estimate for tool schemas,
-    since coding agents send large tool definitions. Used only as a fallback
-    when the upstream never reported usage (see :func:`_resolve_stream_usage`).
-
-    Runs on the event loop as the stream is torn down -- a client leaving
-    mid-prefill is an ordinary turn of a coding agent -- so it tokenizes at most
-    :data:`~serving.utils.tokens.INLINE_ESTIMATE_MAX_CHARS` characters: exact
-    for a prompt within that, sampled within a few percent beyond it.
-    """
-    if not isinstance(request_payload, dict):
-        return 0
-    messages = request_payload.get("messages")
-    est_messages: list[dict[str, Any]] = list(messages) if isinstance(messages, list) else []
-    system = request_payload.get("system")
-    if system:
-        # ``system`` is a string or a list of content blocks; both shapes are
-        # handled by the content estimator via a synthetic system message.
-        est_messages = [{"role": "system", "content": system}, *est_messages]
-    tool_texts: tuple[str, ...] = ()
-    tools = request_payload.get("tools")
-    if isinstance(tools, list) and tools:
-        with contextlib.suppress(TypeError, ValueError):
-            tool_texts = (json.dumps(tools, ensure_ascii=False),)
-    # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
-    # base64 text.
-    return estimate_prompt_tokens_bounded(
-        est_messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
-    )
 
 
 def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
@@ -3157,88 +2477,6 @@ class _MessagesSSEParser:
         return events
 
 
-def _shape_error(body: dict[str, Any]) -> str | None:
-    """Name a field whose JSON type the dispatch cannot take, or return None.
-
-    Preparing the dispatch reads ``messages`` as a list of objects and
-    ``metadata`` as an object, after the endpoint's dispatch claim is taken.
-    Anything else raised ``AttributeError`` there: a 500 for the client's
-    mistake, and on a half-open endpoint a probe claim held until it timed out.
-    Checked with the required fields instead, so it is a 400 before any claim.
-
-    The adapter clamps ``max_tokens``, ``temperature`` and ``top_p`` with
-    ``min()``/``max()`` and reads each entry of a non-empty ``tools`` as an
-    object, also after the claim. A value of another JSON type raised there,
-    and that failure was counted by the endpoint's circuit breaker: three such
-    requests from one caller opened it for every user of the model. Only what
-    raised is refused; an empty ``tools`` was skipped, and still is.
-
-    The same went for a text block whose ``text`` is not a string, in a message
-    or in ``system``: the translation for an OpenAI-backed route joins those
-    values into one string (``_text_block_problem``). The translation now
-    answers anything it cannot read as a 400 the breaker exempts
-    (``UntranslatableRequest``), but a stream is committed by then and could
-    only say so in-band, so the shape it was seen with is refused here.
-
-    ``model`` is looked up as a name before any of this, so another type raised
-    there. The token count reads the same fields and asks here too: what
-    ``/v1/messages`` refuses, it does not count.
-    """
-    model = body.get("model")
-    if model is not None and not isinstance(model, str):
-        return "Invalid field: model must be a string"
-    messages = body.get("messages")
-    if not isinstance(messages, list):
-        return "Invalid field: messages must be an array"
-    for index, message in enumerate(messages):
-        if not isinstance(message, dict):
-            return f"Invalid field: messages[{index}] must be an object"
-        if problem := _text_block_problem(message.get("content"), f"messages[{index}].content"):
-            return problem
-    if problem := _text_block_problem(body.get("system"), "system"):
-        return problem
-    metadata = body.get("metadata")
-    if metadata is not None and not isinstance(metadata, dict):
-        return "Invalid field: metadata must be an object"
-    for name in ("max_tokens", "temperature", "top_p"):
-        value = body.get(name)
-        if value is not None and not isinstance(value, (int, float)):
-            return f"Invalid field: {name} must be a number"
-    tools = body.get("tools")
-    if tools:
-        if not isinstance(tools, list):
-            return "Invalid field: tools must be an array"
-        for index, tool in enumerate(tools):
-            if not isinstance(tool, dict):
-                return f"Invalid field: tools[{index}] must be an object"
-    return None
-
-
-def _text_block_problem(blocks: Any, where: str) -> str | None:
-    """Name a text block in ``blocks`` whose ``text`` the translation cannot join, or None.
-
-    The translation joins the ``text`` of a list's text blocks into one string
-    and drops an empty value first, so what raised is a non-empty value that is
-    not a string; nothing else is refused (see :func:`_shape_error`).
-    """
-    if not isinstance(blocks, list):
-        return None
-    for index, block in enumerate(blocks):
-        if isinstance(block, dict) and block.get("type") == "text":
-            text = block.get("text")
-            if text and not isinstance(text, str):
-                return f"Invalid field: {where}[{index}].text must be a string"
-    return None
-
-
-def _unreadable_document_message(model_id: str) -> str:
-    """The 400 for a document an OpenAI-compatible model has no text of."""
-    return (
-        f"Model '{model_id}' reads documents as text only, not from a PDF, URL or file source: "
-        "send the document's text instead"
-    )
-
-
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
 
 #: The body of a request that was not valid JSON. ``execute_messages`` answers
@@ -3783,7 +3021,7 @@ async def _execute_messages_entry(
         return _messages_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
@@ -3851,7 +3089,7 @@ async def _execute_messages_entry(
 
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prompt_messages, prompt_tools = prefill_inputs(body)
+        prompt_messages, prompt_tools = _messages_preparation.prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
@@ -3903,7 +3141,7 @@ async def _execute_messages_entry(
             model_id,
             router_exec=router_exec,
             app_services=services.app_services,
-            alias_normalizer=resolve_anthropic_alias,
+            alias_normalizer=_messages_preparation.resolve_anthropic_alias,
         )
 
     async with execution:
@@ -3952,213 +3190,50 @@ async def _execute_messages_bound(
     affinity_key: str,
 ) -> MessagesOutcome:
     user_ctx = ctx.user_ctx
-    router_exec = services.router
     log_store = services.log_store
     op_store = services.op_store
-    model_visibility_resolver = services.visibility
     completions_logger = services.completions_logger
 
+    prepared_outcome = await prepare_messages_request(
+        execution,
+        body=body,
+        model_id=model_id,
+        intent=intent,
+        auto_selection=auto_selection,
+        client_request=client_request,
+        ctx=ctx,
+        services=services,
+        constraints=constraints,
+        carry=carry,
+        request_id=request_id,
+        start=start,
+        error_factory=_messages_error,
+        log_rejection_fn=_log_rejection,
+        copy_body=_copy_of,
+    )
+    if not isinstance(prepared_outcome, tuple):
+        return prepared_outcome
+    prepared, _route, adapter = prepared_outcome
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
 
-    reasoning = _MessageReasoning()
-    use_lab = constraints.batch_routes_only and (
-        bound_bundle.strategy == "fixed"
-        and type(bound_bundle.router) is type(effective_router_exec)
-        if bound_bundle is not None
-        else batch_lab_routes(
-            effective_router_exec,
-            getattr(services.app_services, "model_router_registry", None),
-            resolve_anthropic_alias(model_id),
-        )
-    )
-
-    def _reasoning_scope(route):
-        reasoning.select(
-            route,
-            body,
-            intent,
-            batch=constraints.batch_routes_only,
-            existing=batch_endpoint_scope(
-                effective_router_exec, resolve_anthropic_alias(model_id), lab_routes=use_lab
-            )
-            if constraints.batch_routes_only
-            else None,
-        )
-        if services.dispatch is not None and reasoning.resolved is not None:
-            reasoning.resolved, reasoning.scope = services.dispatch.bind_reasoning(
-                reasoning.resolved, message_modalities(body)
-            )
-        return reasoning.scope
-
-    try:
-        canonical, _route, adapter = await _resolve(
-            model_id,
-            effective_router_exec,
-            user_ctx,
-            model_visibility_resolver,
-            # Sized before dispatch rewrites the body, which only strips
-            # Anthropic-only fields from it, and only when the model's offload
-            # route has a max input to hold it to.
-            size_prompt=lambda adapter: _prompt_tokens(body, adapter),
-            requirement=constraints.adapter_requirement,
-            batch_routes_only=constraints.batch_routes_only,
-            # A batch item's lab routes, for a model the shared FixedRouter
-            # routes (serving.config.batch_routes).
-            lab_routes=use_lab,
-            reasoning_scope_for=_reasoning_scope,
-            dispatch=services.dispatch,
-            effective_required_role=execution.effective_required_role,
-            execution=execution,
-            modalities=message_modalities(body),
-        )
-    except (HTTPException, ReasoningRefusal) as exc:
-        if isinstance(exc, ReasoningRefusal):
-            return _messages_error(exc.status, exc.messages_detail)
-        if isinstance(exc.__cause__, BatchRoutesPaused):
-            # Not an answer for the caller: the batch worker gives the item
-            # back to wait for a lab machine (serving.batch.dispatch).
-            raise
-        if carry is not None:
-            # A second pass: the first one logs the failure (_SpillCarry).
-            return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
-        _log_rejection(  # its row is written after the 4xx is sent
-            ctx,
-            services,
-            status_code=exc.status_code,
-            error_code=(
-                NOT_A_CHAT_MODEL
-                if isinstance(exc.__cause__, NotAChatModel)
-                else "unsupported_modality"
-                if isinstance(exc.__cause__, UnsupportedInputModalityError)
-                else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
-            ),
-            reason=str(exc.detail),
-            # The full context, not a {user_id, role} projection: the
-            # rejection log's probe-trust check also reads
-            # ``authenticated`` and the agent-grant fields, and a slimmed
-            # dict would make a trusted monitor's rejection log as
-            # ordinary traffic. The log itself persists only the fields
-            # it selects.
-            user=user_ctx,
-            model_id=model_id,
-            prompt=body.get("messages") or "",
-        )
-        # _resolve raises developer-authored contract text ("Model 'x' not
-        # found", "No provider is currently available ..."), which is kept --
-        # that message is the whole answer for the client. safe_detail_text
-        # only draws the line at a non-string detail. The rejection log above
-        # keeps the raw detail server-side either way.
-        return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
-
-    # The request's one snapshot, what the client sent: logged as the body, and
-    # the source of the logged messages further down. An auto request took it
-    # before selection rewrote the body.
-    request_payload_for_log = client_request if client_request is not None else _copy_of(body)
-    if request_payload_for_log is None:
-        return _messages_error(400, _NESTED_TOO_DEEPLY)
-
-    # Which session this request belongs to. This is the surface Claude Code
-    # uses, and it sends no ``X-Session-ID``: it packs the run into
-    # ``metadata.user_id`` instead (see serving/utils/session_identity.py). Read
-    # that idiom or every request of a session logs session_id = NULL, and
-    # nothing downstream can put one session's rows back together. Resolved from
-    # the pristine copy above rather than ``body``, which dispatch rewrites from
-    # here on; recorded into the log metadata further down.
-    declared_session = session_identity(ctx.origin.headers, request_payload_for_log)
-    req_ctx.update(
-        {
-            req_ctx.CLIENT_SESSION: (
-                declared_session.session_id if declared_session is not None else None
-            )
-        }
-    )
-    # The body declarations are for the gateway, not for any provider:
-    # Anthropic's Messages metadata admits ``user_id`` alone, and the native path
-    # forwards this body verbatim, so leaving one in would turn a labelled
-    # request into an upstream 400. Consumed here -- after the log copy has
-    # preserved it, and before the OpenAI sanitizer reports dropped fields, so
-    # it is neither reported as dropped nor sent.
-    consume_session_fields(body)
-
-    body["model"] = canonical
-
-    # Reroute tiny-budget calls aimed at a reasoning model to a fast model so the
-    # request returns usable content instead of an empty max_tokens stop. Mutates
-    # body["model"]/["max_tokens"] in place; request_payload_for_log above keeps
-    # the original client request intact. On a Nimbus cloud-spill second pass
-    # (carry is not None), the target model and rewrite are already locked.
-    if carry is not None:
-        resolved, reasoning_scope = reasoning.resolved, reasoning.scope
-        reroute_info = carry.reroute_info
-    else:
-        _orig_model, _orig_max_tokens = canonical, body.get("max_tokens")
-        canonical, _route, adapter = await _maybe_reroute_small_reasoning_call(
-            canonical,
-            _route,
-            adapter,
-            body,
-            router_exec,
-            user_ctx,
-            model_visibility_resolver,
-            request_id,
-            # A shadow is served where its experiment sends it. A request the
-            # reroute would take is not sampled (``may_reroute_small_call``).
-            pin_model=constraints.pin_model or services.dispatch is not None,
-            execution=execution,
-            reasoning=reasoning,
-            intent=intent,
-        )
-        resolved, reasoning_scope = reasoning.resolved, reasoning.scope
-        bound_bundle = execution.bundle
-        effective_router_exec = execution.effective_router_exec
-        reroute_info = (
-            {
-                "from": _orig_model,
-                "to": canonical,
-                "reason": "small_max_tokens_reasoning",
-                "orig_max_tokens": _orig_max_tokens,
-                "new_max_tokens": body.get("max_tokens"),
-            }
-            if canonical != _orig_model
-            else None
-        )
-    if auto_selection is not None and reroute_info is not None:
-        # The reroute's target serves the request now; keep it from the caller too.
-        hide_served_model(auto_selection, *(entry[0].config for entry in _route.adapters))
-
-    # Capture whether the body originally carried reasoning_effort before
-    # injecting resolved.level, so a pristine post-rewrite snapshot can be
-    # taken lazily only for Nimbus/RouteWise without adding a second _copy_of
-    # on ordinary FixedRouter turns.
-    _had_reasoning_effort = "reasoning_effort" in body
-    _orig_reasoning_effort = body.get("reasoning_effort")
-
-    # Auto selection (and the small-budget reroute above) happen after the
-    # concurrency dependency admitted the virtual model. Count the request on
-    # the final concrete canonical model for the remainder of its lifetime.
-    if resolved is not None:
-        body["reasoning_effort"] = resolved.level
-    route_model = route_canonical_model_id(_route, canonical)
-    ctx.admission.retarget(route_model)
-    # ``api_logs.served_model_id``. A shadow goes where its experiment sends it,
-    # which only the experiment's runner knows, so its row leaves this unset.
-    served_model_id = route_model if ctx.shadow is None else None
-
-    forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
-    asked_model_for_gate = auto_selection.requested if auto_selection is not None else model_id
-    foreign_thinking_stripped = bool(auto_selection is not None and auto_selection.switches > 0)
-
-    def _snapshot_locked_body() -> dict[str, Any] | None:
-        snap = _copy_of(body)
-        if snap is None:
-            return None
-        if resolved is not None:
-            if _had_reasoning_effort:
-                snap["reasoning_effort"] = _orig_reasoning_effort
-            else:
-                snap.pop("reasoning_effort", None)
-        return snap
+    canonical = prepared.canonical
+    resolved = prepared.resolved_reasoning
+    reasoning_scope = prepared.reasoning_scope
+    served_model_id = prepared.served_model_id
+    request_payload_for_log = prepared.request_payload_for_log
+    messages_for_log = prepared.messages_for_log
+    params_for_log = prepared.params_for_log
+    declared_session = prepared.declared_session
+    forwarded_headers = prepared.forwarded_headers
+    asked_model = prepared.asked_model
+    asked_model_for_gate = prepared.asked_model_for_gate
+    foreign_thinking_stripped = prepared.foreign_thinking_stripped
+    is_synthetic_probe = prepared.is_synthetic_probe
+    caller_role_for_gate = prepared.caller_role_for_gate
+    model_role_exempt = prepared.model_role_exempt
+    reroute_info = prepared.reroute_info
+    all_served_names = prepared.all_served_names
 
     def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
         """Refuse a nimbus model's request no route its router allows may take."""
@@ -4189,7 +3264,7 @@ async def _execute_messages_bound(
         # An experiment's shadow: its target's admission process is told what
         # its experiment says (MessagesDispatch), and a decline is the shadow's
         # answer, with no second pass to the user's cloud routes.
-        plan_messages, plan_tools = prefill_inputs(body)
+        plan_messages, plan_tools = _messages_preparation.prefill_inputs(body)
         shadow_oai_fmt, shadow_native_fmt = _effective_structured_formats(body)
         is_openai_shadow = getattr(adapter, "native_format", "openai") == "openai"
         shadow_fmt = shadow_oai_fmt if is_openai_shadow else shadow_native_fmt
@@ -4203,11 +3278,6 @@ async def _execute_messages_bound(
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
         )
-    is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
-    from serving.reserved_models import is_model_reserved_for as _is_reserved_for
-
-    caller_role_for_gate = (user_ctx or {}).get("role") or "free"
-    model_role_exempt = bool(_is_reserved_for(route_model, user_ctx))
     security_gate = execution.security_gate
     dispatcher: _RoutedMessagesDispatcher | None = None
     observation_router: RouteWiseRouter | None = None
@@ -4225,7 +3295,13 @@ async def _execute_messages_bound(
         return _messages_error(refusal.status, refusal.detail)
 
     if nimbus is not None:
-        locked_body = _snapshot_locked_body()
+        locked_body = snapshot_locked_body(
+            body,
+            prepared.resolved_reasoning,
+            prepared.had_reasoning_effort,
+            prepared.orig_reasoning_effort,
+            _copy_of,
+        )
         if locked_body is None:
             return _messages_error(400, _NESTED_TOO_DEEPLY)
         enabled_adapters = _enabled_adapters_for(effective_router_exec, canonical, _route)
@@ -4254,7 +3330,7 @@ async def _execute_messages_bound(
                 cap_decision.refusal.error_code,
             )
         gated_scope = cap_decision.endpoint_scope
-        plan_messages, plan_tools = prefill_inputs(locked_body)
+        plan_messages, plan_tools = _messages_preparation.prefill_inputs(locked_body)
         openai_output_fmt, native_output_fmt = _effective_structured_formats(locked_body)
         base_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
         openai_plan_tokens = (
@@ -4473,7 +3549,13 @@ async def _execute_messages_bound(
             else _routewise_router(services, canonical)
         )
         if top_rw is not None:
-            locked_body = _snapshot_locked_body()
+            locked_body = snapshot_locked_body(
+                body,
+                prepared.resolved_reasoning,
+                prepared.had_reasoning_effort,
+                prepared.orig_reasoning_effort,
+                _copy_of,
+            )
             if locked_body is None:
                 return _messages_error(400, _NESTED_TOO_DEEPLY)
             enabled_adapters = _enabled_adapters_for(effective_router_exec, canonical, _route)
@@ -4723,14 +3805,6 @@ async def _execute_messages_bound(
         # From here this pass logs its own outcome (_SpillCarry).
         carry.dispatched = True
 
-    # The messages the client sent, for the log. Dispatch rewrites the body's in
-    # place from here on (_sanitize_for_openai_backend strips cache_control
-    # blocks, strip_foreign_thinking drops thinking), so the log reads them from
-    # the one snapshot taken above: nothing between it and here touches
-    # ``messages``, and a second deep copy of the conversation cost as much as
-    # the first. Both are read-only from here on.
-    messages_for_log = request_payload_for_log.get("messages")
-
     # After the log snapshot, which keeps what the client sent, and after the
     # reroute, so it is the serving adapter's format that decides.
     # For routed pools (dispatcher is not None), per-hop preparation runs inside
@@ -4786,7 +3860,7 @@ async def _execute_messages_bound(
         if dispatcher is not None and getattr(adapter, "native_format", "openai") == "openai"
         else body
     )
-    prefill_messages, prefill_tools = prefill_inputs(prefill_source)
+    prefill_messages, prefill_tools = _messages_preparation.prefill_inputs(prefill_source)
     prefill_tokens = _prompt_tokens(prefill_source, adapter)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
@@ -4904,20 +3978,6 @@ async def _execute_messages_bound(
     # ``ledger_attribution`` says why the insert timestamp is not enough.
     metadata.update(ledger_attribution(user_ctx, started_at=start))
 
-    params_for_log: dict[str, Any] = {"surface": "anthropic_messages"}
-    for k in ("temperature", "top_p", "max_tokens", "stop_sequences", "stream"):
-        if k in body:
-            params_for_log[k] = body[k]
-    if body.get("tools"):
-        params_for_log["tools"] = request_payload_for_log["tools"]
-        params_for_log["tool_count"] = len(body["tools"])
-
-    # The model a routing refusal names: the one the caller asked for, so an
-    # auto request's auto model rather than the model serving it. Named outright
-    # because the stream builds its error events later, where the request scope
-    # that conceals the served model may be gone.
-    asked_model = auto_selection.requested if auto_selection is not None else model_id
-
     def _dispatch_unavailable() -> MessagesError:
         refusal = no_route_refusal(asked_model, request_id, reasoning=resolved is not None)
         message = f"{refusal.code}: {refusal.message}" if refusal.code else refusal.message
@@ -4950,15 +4010,6 @@ async def _execute_messages_bound(
             finally:
                 if messages_stream is not None:
                     messages_stream.release_stream_lease()
-
-        all_served_names: frozenset[str] = frozenset()
-        if auto_selection is not None:
-            served_cfgs = [entry[0].config for entry in _route.adapters]
-            if adapter is not None and getattr(adapter, "config", None) is not None:
-                served_cfgs.append(adapter.config)
-            all_served_names = frozenset(auto_selection.served_names) | served_model_names(
-                served_cfgs, canonical
-            )
 
         async def _run_messages_stream_gen():
             if auto_selection is not None:
@@ -6126,7 +5177,7 @@ async def anthropic_count_tokens(
         return _anthropic_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _anthropic_error(400, shape_error)
 
@@ -6155,7 +5206,7 @@ async def anthropic_count_tokens(
                 model_id,
                 router_exec=router_exec,
                 app_services=app_services,
-                alias_normalizer=resolve_anthropic_alias,
+                alias_normalizer=_messages_preparation.resolve_anthropic_alias,
             ) as count_execution:
                 _canonical, route, _adapter = await _resolve(
                     model_id,
@@ -6178,47 +5229,12 @@ async def anthropic_count_tokens(
         return _anthropic_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
 
     try:
-        input_tokens = await run_tokenization(_count_request_tokens, body)
+        input_tokens = await run_tokenization(_anthropic_token_count._count_request_tokens, body)
     except Exception:
         logger.exception("count_tokens estimation failed")
         return _anthropic_error(500, "Failed to count tokens")
 
     return JSONResponse(content={"input_tokens": int(input_tokens)})
-
-
-#: Most text one count_tokens request tokenizes: about two million characters,
-#: well past any model's context window and some 150 ms of the tokenizer pool.
-#: A request within it is counted exactly as before; a larger one is sampled
-#: (:func:`serving.utils.tokens.estimate_texts_tokens_bounded`).
-COUNT_TOKENS_MAX_CHARS = 2_000_000
-
-
-def _count_request_tokens(body: dict[str, Any]) -> int:
-    """The ``input_tokens`` count_tokens reports for an Anthropic request body.
-
-    The messages as translated for an OpenAI-backed upstream, with the
-    reasoning that carries earlier turns' thinking (#2137) and the tool calls
-    of earlier turns, plus the tool schemas, which are billed as input,
-    approximated by their serialized size.
-    Runs in the tokenizer pool, on a body no other code is using.
-    """
-    from serving.adapters.anthropic_translator import anthropic_request_to_openai
-
-    oai_messages, oai_params = anthropic_request_to_openai(body)
-    for message in oai_messages:
-        for call in message.get("tool_calls", ()):
-            # Decoded: the translation escapes a character outside ASCII, which
-            # would count a Chinese one as several tokens.
-            call["function"]["arguments"] = json.loads(call["function"]["arguments"])
-    tools = oai_params.get("tools")
-    return estimate_prompt_tokens_bounded(
-        oai_messages,
-        max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=(
-            *tool_and_reasoning_texts(oai_messages),
-            *([json.dumps(tools, ensure_ascii=False)] if tools else []),
-        ),
-    )
 
 
 def _ledger_value(user_ctx: dict[str, Any], name: str) -> Any:

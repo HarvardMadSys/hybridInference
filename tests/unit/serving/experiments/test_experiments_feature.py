@@ -61,13 +61,13 @@ from serving.experiments.research_policy import is_research_id
 from serving.schemas_admin import ExperimentWorkerStatus
 from serving.servers import deps, restart
 from serving.servers.routers import (
-    anthropic_messages,
     completions_stream,
     experiment_control,
     research,
     site_config,
 )
 from serving.servers.routers.admin import experiments as admin_experiments
+from serving.surfaces.messages import preparation as messages_preparation
 from serving.utils import context as req_ctx
 from tests.fixtures import experiments as experiments_fixtures
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
@@ -398,7 +398,7 @@ async def test_messages_may_reroute_small_call_race_drops_cleanly(monkeypatch, r
         leases_acquired.append(lease)
         return True, lease
 
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", slow_reroute_enabled)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", slow_reroute_enabled)
     monkeypatch.setattr(runner_module, "acquire_shadow_target_lease", track_lease)
 
     # A reasoning model with small max_tokens causes may_reroute_small_call to await _reroute_enabled.

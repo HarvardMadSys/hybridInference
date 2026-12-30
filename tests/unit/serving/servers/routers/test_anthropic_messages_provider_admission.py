@@ -458,9 +458,11 @@ async def test_a_batch_item_waits_for_a_muted_image_route(anthropic_compat_route
         for entry in anthropic_compat_router.routes[DUAL_MODEL].adapters
     )
 
+    from serving.surfaces.messages import preparation as messages_preparation
+
     with pytest.MonkeyPatch.context() as patch, pytest.raises(HTTPException) as raised:
-        patch.setattr(anthropic_messages, "batch_endpoint_scope", lambda *_a, **_k: batch_scope)
-        anthropic_messages._pick_dispatch_adapter(
+        patch.setattr(messages_preparation, "batch_endpoint_scope", lambda *_a, **_k: batch_scope)
+        messages_preparation._pick_dispatch_adapter(
             DUAL_MODEL,
             DUAL_MODEL,
             anthropic_compat_router,
