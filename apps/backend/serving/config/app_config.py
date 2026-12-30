@@ -2322,6 +2322,9 @@ async def update(
         expected_version: Store nothing unless the source is still at this
             version (the console's ``If-Match``). ``None``, the older
             clients' form, keeps last-write-wins.
+        before_commit: Awaited inside the transaction, after the writes; an
+            error rolls them back.
+        on_commit: Called once the transaction has committed.
 
     Returns:
         One change per stored value or flag, for the audit log, each carrying
