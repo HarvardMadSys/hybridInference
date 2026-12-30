@@ -837,9 +837,11 @@ def test_fast_chat_route_dependency_and_override_real_http_framing(
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         port = sock.getsockname()[1]
-        server = uvicorn.Server(
-            uvicorn.Config(app, http="h11", lifespan="off", log_level="critical")
-        )
+        config = uvicorn.Config(app, http="h11", lifespan="off", log_level="critical")
+        # Import uvicorn's protocol modules here: read from a slow disk, they
+        # used up the time the wait below gives the server to start.
+        config.load()
+        server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
         thread.start()
         try:
