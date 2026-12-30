@@ -2283,6 +2283,8 @@ class OperationalStore(ABC):
         The link replaces the handle's earlier one and the account's earlier one
         for the application, under the lock :meth:`create_application_account`
         takes, and comes before the account made for the handle, which stays.
+        If the application had the account made for another handle, that handle
+        no longer stands for it: an account has one handle in an application.
         Returns the account the handle stood for before, or ``None``.
         """
 

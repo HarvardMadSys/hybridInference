@@ -49,6 +49,7 @@ from serving.storage import user_usage_rollup
 from serving.storage.application_bindings import (
     disconnect_application,
     lock_application_accounts,
+    retire_made_account,
 )
 from serving.storage.audit_schema import (
     SELECT_COLUMNS as AUDIT_SELECT_COLUMNS,
@@ -4526,6 +4527,10 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn, conn.transaction():
             await lock_application_accounts(conn, application)
             before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
+            # One handle an account: also when it was made for another one.
+            await retire_made_account(
+                conn, application=application, user_id=user_id, keep_handle=handle_hash
+            )
             await conn.execute(
                 "DELETE FROM application_account_links "
                 "WHERE application = $1 AND (handle_hash = $2 OR user_id = $3)",
