@@ -733,6 +733,45 @@ describe('PlaygroundPage', () => {
     stream.end();
   });
 
+  it('draws a long reasoning phase less often than once a frame', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+    try {
+      const stream = controlledStream();
+      mockChats(stream.response);
+      render(<PlaygroundPage />);
+      await sendPrompt();
+      const conversation = screen.getByRole('region', { name: 'Conversation' });
+      const think = (text: string) =>
+        act(async () =>
+          stream.push(frame({ choices: [{ index: 0, delta: { reasoning_content: text } }] })),
+        );
+      const nextFrame = (at: number) => {
+        clock.mockReturnValue(at);
+        act(() => frames.splice(0).forEach((callback) => callback(at)));
+      };
+
+      await think('x'.repeat(5000));
+      nextFrame(10_100);
+      fireEvent.click(screen.getByRole('button', { name: /^Thinking/ }));
+      expect(conversation).toHaveTextContent('xxx');
+
+      // 5,000 characters are drawn every 100 ms.
+      await think('later thought');
+      nextFrame(10_116);
+      expect(conversation).not.toHaveTextContent('later thought');
+      nextFrame(10_300);
+      expect(conversation).toHaveTextContent('later thought');
+      await act(async () => stream.end());
+    } finally {
+      clock.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('never lets an old Undo overwrite a newer conversation', async () => {
     mockChats(
       sseResponse([contentFrame('first answer'), 'data: [DONE]\n\n']),

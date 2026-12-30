@@ -673,7 +673,7 @@ export default function PlaygroundPage() {
     routing: RoutingInfo | null;
     toolCalls: ToolCallDelta[];
     raf: number | null;
-    /** Characters of the reply so far, and when it was last drawn. */
+    /** Characters of the reply and its reasoning so far, and when it was last drawn. */
     length: number;
     drawnAt: number;
   }
@@ -1100,6 +1100,7 @@ export default function PlaygroundPage() {
               }
               if (event.reasoning) {
                 turn.reasoning += event.reasoning;
+                turn.length += event.reasoning.length;
                 scheduleFlush(turnSessionId, turn);
               }
               if (event.toolCalls?.length) {
