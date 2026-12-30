@@ -1065,6 +1065,57 @@ async def test_failed_publish_does_not_undo_a_newer_strategy_write(workers, monk
     assert _live_strategy(reader) == "routewise"
 
 
+async def test_the_first_resource_route_of_a_nimbus_model_with_routewise_can_be_edited(
+    workers, missing_hosts, monkeypatch
+):
+    """The route a runtime model is built from follows its remote pool, as its other routes do."""
+    (worker, _), store, _ = workers
+    monkeypatch.setattr(provider_routes, "_verify_provider_route", AsyncMock())
+    await store.add_provider_key(
+        provider="featherless", api_key="featherless-fixture-key", label=None, created_by=None
+    )
+    first = f"{MODEL}:first"
+    base_url = provider_routes._target_for_provider("featherless").default_base_url
+    await store.upsert_provider_route_candidate(
+        MODEL,
+        first,
+        "concurrency",
+        "featherless",
+        None,
+        base_url,
+        None,
+        MODEL,
+        None,
+        4,
+        1.0,
+        {"prompt": "0", "completion": "0"},
+        None,
+        None,
+        deployment_type="provider_api",
+    )
+    await store.delete_provider_route_candidate_with_config(MODEL, f"{MODEL}:local-9001")
+    await store.set_setting(f"model_router_strategy:{MODEL}", "routewise", "str", None)
+    await dynamic_keys.reconcile_db_keys(store)
+    assert await worker.routing_sync.refresh()
+    async with _client(worker, provider_routes.router) as client:
+        saved = await _save(client, remote="routewise")
+        assert saved.status_code == 200, saved.text
+        assert _live_strategy(worker) == "nimbus"
+        assert _live_route(worker).raw_adapters[0][2] == first
+
+        edited = await client.patch(
+            f"/admin/routing/provider-route-candidates/{MODEL}/{first}",
+            json={
+                "upstream_provider": "featherless",
+                "base_url": base_url,
+                "provider_model_id": "renamed-upstream",
+            },
+        )
+
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["provider_model_id"] == "renamed-upstream"
+
+
 async def test_strategy_patch_drops_deleted_canary_from_live_router(workers, missing_hosts):
     (reader, writer), store, _ = workers
     await _add_canary(store, weight=1.0)
