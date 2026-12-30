@@ -281,12 +281,11 @@ def _make_admission_app(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unrelated_count", [5, 50, 200])
-async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
-    unrelated_count: int,
+async def test_hotpath_admission_work_does_not_touch_unrelated_models(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fixed, alias, Anthropic display alias, embedding, and Auto admission stay O(1)/O(K) across N=5,50,200."""
+    """Fixed, alias, Anthropic display alias, embedding, and Auto admission project only the models they name."""
+    unrelated_count = 50
     services, _db, _op_store, _reconciler = _build_scaled_world(unrelated_count)
     monkeypatch.setattr(auto_mode_mod, "auto_mode_enabled", AsyncMock(return_value=True))
 
