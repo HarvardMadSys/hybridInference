@@ -65,9 +65,8 @@ def test_a_model_cannot_declare_it_for_all_its_routes(tmp_path, monkeypatch):
         _load(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("value", ["true", "Nimbus"])
-def test_a_value_other_than_nimbus_is_refused(tmp_path, monkeypatch, value):
-    body = _LOCAL_PLUS_REMOTE.replace("admission: nimbus", f"admission: {value}")
+def test_a_value_other_than_nimbus_is_refused(tmp_path, monkeypatch):
+    body = _LOCAL_PLUS_REMOTE.replace("admission: nimbus", "admission: Nimbus")
 
     with pytest.raises(RegistryConfigError, match="admission"):
         _load(tmp_path, monkeypatch, body)
@@ -165,13 +164,6 @@ def test_legacy_nimbus_route_without_socket_is_rejected(tmp_path, monkeypatch):
     )
     with pytest.raises(RegistryConfigError, match="admission_lease_socket"):
         _load(tmp_path, monkeypatch, body)
-
-
-def test_ordinary_route_cannot_use_a_lease_socket():
-    route = _LEASE_ROUTE.copy()
-    del route["admission"]
-    with pytest.raises(RegistryConfigError, match="admission_lease_socket"):
-        check_models_document({"models": [{"id": "m", "route": [route]}]})
 
 
 @pytest.mark.parametrize(

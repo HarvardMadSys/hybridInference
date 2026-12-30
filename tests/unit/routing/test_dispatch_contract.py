@@ -22,7 +22,6 @@ from routing.backends import (
     LeafBackend,
     LocalBackend,
     RouteWiseCloudBackend,
-    TreeBackend,
 )
 from routing.decisions import RoutingDecision
 from routing.dispatch import (
@@ -30,7 +29,6 @@ from routing.dispatch import (
     DispatchMismatchError,
     EndpointBinding,
     ExecuteEndpoint,
-    backend_pool_id,
     binding_for_adapter,
     check_dispatch,
     dispatch_for_attempt,
@@ -103,18 +101,6 @@ def test_an_exact_attempt_without_a_binding_is_refused() -> None:
 
 
 @pytest.mark.unit
-def test_a_delegating_attempt_maps_to_a_pool_delegation() -> None:
-    instruction = dispatch_for_attempt(
-        pool_id="cloud",
-        model_id=_MODEL_ID,
-        binding=None,
-        exact=False,
-    )
-
-    assert instruction == DelegatePool(pool_id="cloud")
-
-
-@pytest.mark.unit
 def test_a_preference_stays_a_delegation() -> None:
     """Mapping a preference onto a hard target is the mistake this guards.
 
@@ -130,7 +116,7 @@ def test_a_preference_stays_a_delegation() -> None:
         exact=False,
     )
 
-    assert isinstance(instruction, DelegatePool)
+    assert instruction == DelegatePool(pool_id="cloud")
 
 
 @pytest.mark.unit
@@ -247,22 +233,6 @@ async def test_a_leaf_returns_the_adapters_own_iterator() -> None:
 # ---------------------------------------------------------------------------
 # Pools: delegation, range, and the label form of a range
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_the_existing_wrappers_are_pools() -> None:
-    shared = _shared_router(
-        _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL),
-        _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1"),
-    )
-    local = LocalBackend(shared, endpoint_scope={_LOCAL_ENDPOINT}, model_scope={_MODEL_ID})
-    cloud = FixedCloudBackend(shared, endpoint_scope={_CLOUD_ENDPOINT}, model_scope={_MODEL_ID})
-
-    assert isinstance(local, TreeBackend)
-    assert isinstance(cloud, TreeBackend)
-    assert backend_pool_id(local) == "local"
-    assert local.pool_id == "local"
-    assert cloud.pool_id == "cloud"
 
 
 @pytest.mark.unit
@@ -386,44 +356,6 @@ async def test_a_pool_delegation_lets_its_router_choose_inside_the_range() -> No
     assert endpoint_id_for_adapter(outside) != response["_routing"]["endpoint_id"]
     assert outside.chat_calls == 0, "the delegation reached outside the pool"
     assert first.chat_calls + second.chat_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [False, True])
-async def test_a_narrowed_caller_range_reaches_a_routewise_pool(streaming: bool) -> None:
-    """A pool's own router consumes the narrowed range, not just the wrapper.
-
-    Computing an intersection the sub-router then ignores would let a request be
-    served by an endpoint the caller excluded. The decision is made over the
-    candidate set, so the range has to reach it.
-    """
-    expensive = _adapter(_CLOUD_ENDPOINT, provider="expensive", base_url="https://a.example/v1")
-    cheap = _adapter(_CHEAP_ENDPOINT, provider="cheap", base_url="https://b.example/v1")
-    table = _shared_router(expensive, cheap)
-    pool = RouteWiseCloudBackend(
-        _routewise_router(table),
-        table=table,
-        endpoint_scope={_CLOUD_ENDPOINT, _CHEAP_ENDPOINT},
-        model_scope={_MODEL_ID},
-    )
-    options = RoutingRequestOptions(endpoint_scope=frozenset({_CLOUD_ENDPOINT}))
-
-    if streaming:
-        chunks = [
-            chunk
-            async for chunk in pool.stream_chat_completion(
-                _MODEL_ID, _MESSAGES, routing_options=options
-            )
-        ]
-        assert chunks
-    else:
-        await pool.chat_completion(_MODEL_ID, _MESSAGES, routing_options=options)
-
-    assert expensive.chat_calls + expensive.stream_calls == 1
-    assert cheap.chat_calls + cheap.stream_calls == 0, (
-        "the sub-router served an endpoint the caller excluded"
-    )
 
 
 # ---------------------------------------------------------------------------

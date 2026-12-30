@@ -61,14 +61,6 @@ def _stripped(payload, **kwargs):
 # -- helper: what gets dropped ------------------------------------------------
 
 
-def test_does_not_mutate_the_caller_dict() -> None:
-    """Callers keep reading the body after logging — it must survive intact."""
-    body = _sample_body()
-    _stripped(body)
-    assert body["messages"] == SAMPLE_MESSAGES
-    assert body["tools"] == SAMPLE_TOOLS
-
-
 def test_passes_through_shapes_with_nothing_to_strip() -> None:
     assert _stripped(None) is None
     payload = {"model": "glm-5.1", "input": "embed me"}

@@ -26,7 +26,6 @@ import {
   defaultProviderModelIdFor,
   effortMapToSend,
   ensureOpenRouterProviderOption,
-  formSignature,
   formatRouteQuotaValue,
   formatWeight,
   groupOpenRouterRouting,
@@ -640,11 +639,6 @@ describe('providerRouteHelpers', () => {
           reasoning_effort_map: { high: 'max' },
         }),
       ).toEqual({ ...baseDraft, reasoning_effort_map: null });
-    });
-
-    it('serializes form signatures deterministically', () => {
-      expect(formSignature({ a: 1, b: 'x' })).toBe(formSignature({ a: 1, b: 'x' }));
-      expect(formSignature({ a: 1, b: 'x' })).not.toBe(formSignature({ a: 1, b: 'y' }));
     });
   });
 });

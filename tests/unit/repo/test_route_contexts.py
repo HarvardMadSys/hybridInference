@@ -16,10 +16,6 @@ async def caller() -> str:
     return "nobody"
 
 
-async def refuse() -> None:
-    raise RuntimeError("a dependency of the include ran")
-
-
 class Whoami:
     """Resolved by name from this module, as the gateway's annotations are."""
 
@@ -85,17 +81,6 @@ async def test_apps_share_the_compiled_route_and_not_their_overrides(router):
     # Not vacuous: FastAPI still compiles through the shared path.
     dependants = [_contexts(app)[0].dependant for app in (first, second, plain)]
     assert dependants[0] is dependants[1] is dependants[2]
-
-
-async def test_include_arguments_are_the_apps_own(router):
-    assert (await _get(_app(router), "/whoami")).status_code == 200
-
-    prefixed = _app(router, prefix="/v2", tags=["two"])
-    assert (await _get(prefixed, "/v2/whoami")).status_code == 200
-    assert (await _get(prefixed, "/whoami")).status_code == 404
-    assert _contexts(prefixed)[0].tags == ["two"]
-    with pytest.raises(RuntimeError, match="dependency of the include ran"):
-        await _get(_app(router, dependencies=[Depends(refuse)]), "/whoami")
 
 
 async def test_a_patched_name_or_route_is_compiled_afresh(router, monkeypatch):

@@ -23,7 +23,6 @@ vi.mock('recharts', () => ({
     yAxes.push(props);
     return null;
   },
-  ZAxis: () => null,
 }));
 
 vi.mock('@/lib/api/admin', async () => {

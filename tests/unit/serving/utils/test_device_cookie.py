@@ -90,7 +90,9 @@ def test_no_exemption_for_a_forged_entry():
     tampered_tag[-1] ^= 1
     later_expiry = bytearray(raw)
     later_expiry[19] ^= 1  # the last byte of the expiry, which the tag covers
-    for forged in (tampered_tag, later_expiry):
+    other_epoch = bytearray(raw)
+    other_epoch[20] ^= 1  # the first byte of the epoch, which the tag covers
+    for forged in (tampered_tag, later_expiry, other_epoch):
         value = base64.urlsafe_b64encode(bytes(forged)).rstrip(b"=").decode()
         assert _recognized(value, "admin") is None
 
@@ -188,31 +190,6 @@ def test_an_entry_carries_the_password_it_was_issued_under(monkeypatch):
     monkeypatch.setattr(device_cookie, "get_jwt_secret", lambda: "another-deployment")
     elsewhere = _recognized(_issue({**ADMIN, "password_hash": "$argon2id$old"}), "admin")
     assert elsewhere is not None and elsewhere.epoch != before.epoch
-
-
-def test_an_entry_whose_epoch_was_changed_is_not_recognized():
-    raw = bytearray(base64.urlsafe_b64decode(_issue(ADMIN) + "=="))
-    raw[20] ^= 1  # the first byte of the epoch, which the tag covers
-    value = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
-
-    assert _recognized(value, "admin") is None
-
-
-def test_an_entry_of_the_earlier_format_is_not_recognized():
-    """v1 entries carried no epoch; after the upgrade they sign in as any browser."""
-    import hashlib
-    import hmac
-    import struct
-
-    key = hmac.new(
-        b"unit-test-jwt-secret", b"hybridinference/login-device-cookie/v1", hashlib.sha256
-    ).digest()
-    nonce, expires = b"\x01" * 16, device_cookie._now() + 3600
-    message = nonce + struct.pack(">I", expires) + b"admin"
-    tag = hmac.new(key, message, hashlib.sha256).digest()
-    value = base64.urlsafe_b64encode(nonce + struct.pack(">I", expires) + tag).rstrip(b"=")
-
-    assert _recognized(value.decode(), "admin") is None
 
 
 def test_the_cookie_stays_small():

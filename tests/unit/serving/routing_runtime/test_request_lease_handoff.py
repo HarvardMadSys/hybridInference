@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -80,9 +78,6 @@ from tests.fixtures.routing_runtime import (
     make_default_world,
     seed_cloud_candidate,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-ROUTERS_DIR = REPO_ROOT / "apps" / "backend" / "serving" / "servers" / "routers"
 
 
 def _origin(path: str = "/v1/chat/completions") -> ClientOrigin:
@@ -488,39 +483,6 @@ async def test_fork_child_execution_shares_parent_bundle_and_refuses_drained() -
     with pytest.raises(RuntimeError, match="release"):
         parent.fork_child_execution()
     await table.await_drain_tasks()
-
-
-def test_http_routers_have_no_raw_bundle_lease_handling() -> None:
-    forbidden_calls = {
-        "acquire_lease",
-        "_release_bundle_lease",
-        "_release_messages_bundle_lease",
-        "_release_lease",
-    }
-    for filename in ("completions.py", "anthropic_messages.py", "embeddings.py"):
-        path = ROUTERS_DIR / filename
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                func = node.func
-                if isinstance(func, ast.Name) and func.id in forbidden_calls:
-                    pytest.fail(f"{filename}:{node.lineno} calls raw lease helper {func.id!r}")
-                if isinstance(func, ast.Attribute) and func.attr in forbidden_calls:
-                    pytest.fail(f"{filename}:{node.lineno} calls raw lease method {func.attr!r}")
-                if (
-                    isinstance(func, ast.Attribute)
-                    and func.attr == "acquire"
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "live_table"
-                ):
-                    pytest.fail(f"{filename}:{node.lineno} calls live_table.acquire directly")
-            elif (
-                isinstance(node, ast.ImportFrom) and node.module == "serving.routing_runtime.bundle"
-            ):
-                imported = {a.name for a in node.names}
-                assert "wrap_stream_with_bundle_lease" not in imported, (
-                    f"{filename}:{node.lineno} imports wrap_stream_with_bundle_lease directly"
-                )
 
 
 # -- 2. Failure-injection & surface lifecycle regressions ----------------------

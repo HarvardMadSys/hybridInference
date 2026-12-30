@@ -53,11 +53,8 @@ def test_models_are_clamped_and_never_widened() -> None:
     assert grants.clamp_models(["b", "z"], visible=visible) == ["b"]
     assert grants.clamp_models(None, visible=visible) == visible
     assert grants.clamp_models([], visible=visible) == []
-
-
-def test_clamped_models_keep_registry_order() -> None:
-    """Stable output, so a grant does not change shape between mints."""
-    assert grants.clamp_models(["c", "a"], visible=["a", "b", "c"]) == ["a", "c"]
+    # In the registry's order, so a grant does not change shape between mints.
+    assert grants.clamp_models(["c", "a"], visible=visible) == ["a", "c"]
 
 
 def test_a_grant_token_round_trips_and_rejects_tampering() -> None:

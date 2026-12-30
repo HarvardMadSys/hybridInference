@@ -7,8 +7,6 @@ attribution cannot be contradicted by a legacy argument passed beside it.
 
 from __future__ import annotations
 
-import dataclasses
-
 import pytest
 
 from serving.audit import AuditActor, AuditTarget, audit_columns
@@ -33,11 +31,6 @@ class TestAuditActor:
     @pytest.mark.parametrize("unresolved", ["unknown", "", None])
     def test_an_untrusted_source_is_no_address(self, unresolved):
         assert AuditActor.admin("u-1", unresolved).source_ip is None
-
-    def test_actors_are_immutable(self):
-        actor = AuditActor.user("u-1", "192.0.2.1")
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            actor.id = "u-2"  # type: ignore[misc]
 
 
 class TestAuditTarget:

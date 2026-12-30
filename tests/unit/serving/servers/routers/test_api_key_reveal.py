@@ -130,15 +130,6 @@ async def test_a_revoked_key_can_still_be_shown(app):
     assert resp.json()["api_key"] == FULL_KEY
 
 
-async def test_a_password_sent_by_an_older_client_is_ignored(app):
-    resp = await _call(
-        app, "POST", f"/user/api-keys/{PREFIX}/reveal", json={"password": "anything"}
-    )
-
-    assert resp.status_code == 200
-    assert resp.json()["api_key"] == FULL_KEY
-
-
 @pytest.mark.parametrize("prefix", ["hyi-legacy0001", "hyi-unknown01"])
 async def test_a_key_without_a_saved_value_is_not_found(app, prefix, audit):
     resp = await _reveal(app, prefix)

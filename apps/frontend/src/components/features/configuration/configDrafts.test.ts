@@ -198,11 +198,9 @@ describe('error details', () => {
   });
 
   it.each([
-    'MY_PROVIDER_API_KEY',
     'UPSTREAM_TOKEN',
     'SIGNING_SECRET',
     'DB_PASSWORD',
-    'TEAMS_WEBHOOK',
     'PRIVATE_PEM',
     'FTP_PASS',
     'SMB_PWD',

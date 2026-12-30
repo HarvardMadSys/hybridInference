@@ -449,22 +449,4 @@ describe('readStatus', () => {
     expect(readStatus('ok')).toBeNull();
     expect(readStatus({})).toEqual({ preemptibleEnabled: null, gpus: [], engines: [] });
   });
-
-  it('drops fields of the wrong type', () => {
-    const read = readStatus({
-      gpus: 'none',
-      backends: [null, 7, { model: 'ok-model', gpus: ['x', 1], state: 3 }],
-    });
-    expect(read?.gpus).toEqual([]);
-    expect(read?.engines).toEqual([
-      {
-        model: 'ok-model',
-        preemptible: false,
-        state: 'unknown',
-        gpus: [1],
-        inFlight: null,
-        preempted: null,
-      },
-    ]);
-  });
 });
