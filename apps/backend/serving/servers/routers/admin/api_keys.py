@@ -340,6 +340,8 @@ async def get_api_key_detail(
         notes=row["notes"],
         metadata=row["metadata"],
         usage=usage,
+        account_keys_suspended=row.get("account_keys_suspended", False),
+        account_keys_expire_at=row.get("account_keys_expire_at"),
         **primary_amounts(row),
     )
 
@@ -368,10 +370,11 @@ async def update_api_key(
     at the exchange and for an application account). Its owner can still
     rename the keys and change their limits. ``status: active`` lifts a
     suspension, and an ``expires_at`` still ahead, or ``expires_at: null``, an
-    expiry. Revoked keys hold neither, so an account whose keys are all
-    revoked, by its owner too, starts afresh: an expiry binds new keys only
-    while a key carries it. Only a suspension, of the keys or of the account,
-    is a cut-off its owner cannot undo.
+    expiry. Both are recorded for the account, so revoking its keys lifts
+    neither, whether its owner revokes them, or archives their project, or its
+    organization does. Only an administrator does, here or with ``DELETE``. The
+    two fields, alone, are therefore also accepted for an account whose keys are
+    all revoked while it is under either; anything else there is 409.
 
     Requires: Authorization: Bearer {ADMIN_TOKEN}
     """
@@ -388,8 +391,12 @@ async def update_api_key(
         raise HTTPException(404, f"User '{user_id}' not found")
     # ``get_key_detail`` prefers a live key, so a revoked row means the user has
     # none -- and ``update_key`` never writes a revoked row. Answering 200 and
-    # auditing the change would report an update that did not happen.
-    if existing.get("status") == "revoked":
+    # auditing the change would report an update that did not happen. A
+    # suspension or expiry the account still carries is no key's: with every key
+    # revoked, this is where it is lifted or changed.
+    held = existing.get("account_keys_suspended") or existing.get("account_keys_expire_at")
+    terms_only = payload_dict.keys() <= {"status", "expires_at"}
+    if existing.get("status") == "revoked" and not (held and terms_only):
         raise HTTPException(409, f"API key for user '{user_id}' is revoked; nothing to update")
 
     await op_store.update_key(user_id, **payload_dict)
@@ -420,6 +427,9 @@ async def revoke_api_key(
 ) -> RevokeAPIKeyResponse:
     """Revoke or delete an API key.
 
+    Releases the account as well: a suspension or expiry set on its keys
+    (``PATCH``) is lifted with them, also when its keys were all revoked before.
+
     Query Parameters:
     - hard_delete: If true, permanently delete from database (irreversible)
                    If false (default), set status='revoked' (soft delete)
@@ -442,8 +452,9 @@ async def revoke_api_key(
     else:
         action_type = "revoke_key"
         response_action = "revoked"
-        # Revoked keys hold nothing: the account may make a new key, unless
-        # it is suspended.
+        # The suspension and expiry of the account's keys went with them
+        # (``revoke_key``): the account may make a new key, unless it is
+        # suspended itself.
         message = (
             f"API key for user '{user_id}' has been revoked. The user can still create "
             "a new key unless the account is suspended."

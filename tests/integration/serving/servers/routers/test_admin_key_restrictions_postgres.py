@@ -16,6 +16,7 @@ import asyncio
 import base64
 import hashlib
 import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,7 @@ import pytest_asyncio
 from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.audit import AuditActor
 from serving.config.settings import get_settings
 from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
@@ -36,7 +38,7 @@ from serving.utils.key_exchange_rate_limit import reset_key_exchange_rate_limit_
 from tests.fixtures.auth_helpers import login_and_get_auth_headers, seed_test_user
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -127,6 +129,7 @@ class Account:
     issue: Callable[[], Awaitable[tuple[int, str | None]]]
     #: The owner's session, for an account that signs in.
     headers: dict[str, str] | None = None
+    password: str | None = None
 
 
 async def _signed_in(gw: Gateway, email: str) -> tuple[dict[str, Any], dict[str, str]]:
@@ -148,7 +151,9 @@ async def _console_account(gw: Gateway) -> Account:
         response = await gw.client.post("/user/api-keys", headers=headers, json={"name": "next"})
         return response.status_code, response.json().get("api_key")
 
-    return await _started(user["id"], issue, headers)
+    account = await _started(user["id"], issue, headers)
+    account.password = user["password"]
+    return account
 
 
 async def _authorized_account(gw: Gateway) -> Account:
@@ -635,3 +640,231 @@ async def test_no_service_account_key_is_given_a_new_secret_once_its_key_expiry_
     assert missing.status_code == 404, missing.text
     assert (named.status_code, _message(named)) == (409, AccountKeysExpiredError.MESSAGE)
     assert await _keys(gateway, user_id) == before
+
+
+# --- the restriction is the account's, not its key rows' ---------------------
+#
+# Each way below revokes the account's keys without an administrator lifting
+# what they put on them. The restriction used to live on those rows only, so the
+# next key was free of it.
+
+
+async def _revoke_every_key(gw: Gateway, account: Account) -> None:
+    """The owner revokes each of the account's active keys in the console."""
+    for prefix in await gw.pool.fetch(
+        "SELECT key_prefix FROM api_keys WHERE user_id = $1 AND status = 'active'", account.user_id
+    ):
+        response = await gw.client.delete(
+            f"/user/api-keys/{prefix['key_prefix']}", headers=account.headers
+        )
+        assert (response.status_code, response.json()["status"]) == (200, "revoked")
+
+
+async def _archive_the_only_project_with_a_key(gw: Gateway, account: Account) -> None:
+    project = await gw.client.post("/user/projects", headers=account.headers, json={"name": "Side"})
+    assert project.status_code == 201, project.text
+    project_id = project.json()["id"]
+    await gw.pool.execute(
+        "UPDATE api_keys SET project_id = $2 WHERE user_id = $1", account.user_id, project_id
+    )
+    archived = await gw.client.post(f"/user/projects/{project_id}/archive", headers=account.headers)
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["keys_revoked"] == 1
+
+
+_ORG_ADMIN = AuditActor.user("u-restrict-org-admin", "192.0.2.20")
+
+
+@asynccontextmanager
+async def _organization_of(gw: Gateway, user_id: str) -> AsyncIterator[str]:
+    """An organization with *user_id* as its member, gone afterwards."""
+    organization_id = f"o-restrict-{secrets.token_hex(4)}"
+    created = await gw.store.create_organization(
+        organization_id=organization_id, name=organization_id, actor=_ORG_ADMIN
+    )
+    assert created == ("created", 0)
+    try:
+        # Not through a connection, whose members lose their passwords.
+        await gw.pool.execute(
+            "INSERT INTO org_memberships (organization_id, user_id) VALUES ($1, $2)",
+            organization_id,
+            user_id,
+        )
+        yield organization_id
+    finally:
+        await gw.pool.execute("DELETE FROM orgs WHERE id = $1", organization_id)
+
+
+async def _organization_revokes_the_key(gw: Gateway, account: Account) -> None:
+    key_id = await gw.pool.fetchval(
+        "SELECT id FROM api_keys WHERE user_id = $1 AND status = 'active'", account.user_id
+    )
+    async with _organization_of(gw, account.user_id) as organization_id:
+        outcome, _ = await gw.store.revoke_organization_member_key(
+            organization_id, account.user_id, key_id, actor=_ORG_ADMIN
+        )
+    assert outcome == "updated"
+
+
+async def _organization_removes_and_restores(gw: Gateway, account: Account) -> None:
+    async with _organization_of(gw, account.user_id) as organization_id:
+        for change in (
+            gw.store.remove_organization_member,
+            gw.store.restore_organization_member,
+        ):
+            assert await change(organization_id, account.user_id, actor=_ORG_ADMIN) == "updated"
+
+
+async def _account_suspended_and_reactivated(gw: Gateway, account: Account) -> None:
+    for status in ("suspended", "active"):
+        response = await gw.client.patch(
+            f"/admin/users/{account.user_id}", headers=ADMIN, json={"status": status}
+        )
+        assert response.status_code == 200, response.text
+
+
+#: The ways to lose every key that leave an administrator's restriction standing.
+_REVOCATIONS = {
+    "owner": _revoke_every_key,
+    "archive": _archive_the_only_project_with_a_key,
+    "organization-key": _organization_revokes_the_key,
+    "organization-removal": _organization_removes_and_restores,
+    "account-suspension": _account_suspended_and_reactivated,
+}
+
+
+async def _next_key(gw: Gateway, account: Account) -> tuple[int, dict[str, Any]]:
+    """Ask for one more key in the console, signed in anew: a removal ends the session."""
+    email = await gw.pool.fetchval("SELECT email FROM users WHERE id = $1", account.user_id)
+    headers = await login_and_get_auth_headers(gw.client, email=email, password=account.password)
+    response = await gw.client.post("/user/api-keys", headers=headers, json={"name": "next"})
+    return response.status_code, response.json()
+
+
+@pytest.mark.parametrize("way", list(_REVOCATIONS))
+async def test_revoking_every_key_leaves_an_expiry_still_ahead(gateway: Gateway, way: str):
+    """The key made next expires when an administrator said the account's keys do."""
+    account = await _console_account(gateway)
+    deadline = datetime.now(UTC) + timedelta(days=1)
+    await _restrict(gateway, account.user_id, expires_at=deadline.isoformat())
+
+    await _REVOCATIONS[way](gateway, account)
+    assert not await _serves(gateway, account.first_key)
+    status, body = await _next_key(gateway, account)
+
+    assert status == 201, body
+    assert await _expiry(gateway, body["api_key"]) == deadline
+
+
+@pytest.mark.parametrize("way", list(_REVOCATIONS))
+async def test_revoking_every_key_does_not_lift_an_expiry_that_has_passed(
+    gateway: Gateway, way: str
+):
+    account = await _console_account(gateway)
+    await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
+
+    await _REVOCATIONS[way](gateway, account)
+    before = await _keys(gateway, account.user_id)
+    status, body = await _next_key(gateway, account)
+
+    assert status == 409, body
+    assert body["error"]["message"] == AccountKeysExpiredError.MESSAGE
+    assert await _keys(gateway, account.user_id) == before
+
+
+# The owner, the archive of a project and an organization's revoke of one key
+# leave suspended keys alone, so only these two revoke them.
+@pytest.mark.parametrize("way", ["organization-removal", "account-suspension"])
+async def test_a_suspended_account_comes_back_with_its_keys_still_suspended(
+    gateway: Gateway, way: str
+):
+    """An organization administrator could lift a platform administrator's suspension this way."""
+    account = await _console_account(gateway)
+    await _restrict(gateway, account.user_id, status="suspended")
+
+    await _REVOCATIONS[way](gateway, account)
+    status, body = await _next_key(gateway, account)
+
+    assert status == 409, body
+    assert body["error"]["message"] == AccountKeysSuspendedError.MESSAGE
+
+
+@pytest.mark.parametrize("lift", ["edit", "revoke", "hard-delete"])
+@pytest.mark.parametrize("hold", ["suspended", "expired"])
+async def test_an_administrator_releases_an_account_that_has_only_revoked_keys(
+    gateway: Gateway, hold: str, lift: str
+):
+    """With no key left to write to, the restriction itself is what is lifted."""
+    account = await _console_account(gateway)
+    fields = {"status": "suspended"} if hold == "suspended" else {"expires_at": _passed()}
+    await gateway.store.update_key(account.user_id, **fields)
+    await _organization_removes_and_restores(gateway, account)
+    path = f"/admin/api-keys/{account.user_id}"
+    shown = (await gateway.client.get(path, headers=ADMIN)).json()
+    assert shown["status"] == "revoked"
+    assert shown["account_keys_suspended"] is (hold == "suspended")
+    assert (shown["account_keys_expire_at"] is not None) is (hold == "expired")
+
+    if lift == "edit":
+        await _restrict(
+            gateway,
+            account.user_id,
+            **({"status": "active"} if hold == "suspended" else {"expires_at": None}),
+        )
+    else:
+        released = await gateway.client.delete(
+            path, headers=ADMIN, params={"hard_delete": lift == "hard-delete"}
+        )
+        assert released.status_code == 200, released.text
+    status, body = await _next_key(gateway, account)
+
+    assert status == 201, body
+    assert await _expiry(gateway, body["api_key"]) is None
+    assert await _serves(gateway, body["api_key"])
+    # The revoked key stays revoked.
+    assert not await _serves(gateway, account.first_key)
+
+
+async def test_lifting_one_restriction_leaves_the_other(gateway: Gateway):
+    account = await _console_account(gateway)
+    deadline = datetime.now(UTC) + timedelta(days=1)
+    await _restrict(gateway, account.user_id, status="suspended", expires_at=deadline.isoformat())
+    await _organization_removes_and_restores(gateway, account)
+
+    await _restrict(gateway, account.user_id, status="active")
+    status, body = await _next_key(gateway, account)
+
+    assert status == 201, body
+    assert await _expiry(gateway, body["api_key"]) == deadline
+
+
+async def test_only_a_restriction_is_written_to_an_account_without_a_live_key(gateway: Gateway):
+    """A field that belongs to a key is refused as before, and so is a new restriction."""
+    account = await _console_account(gateway)
+    path = f"/admin/api-keys/{account.user_id}"
+    await _revoke_every_key(gateway, account)
+    unrestricted = await gateway.client.patch(path, headers=ADMIN, json={"status": "active"})
+    assert unrestricted.status_code == 409, unrestricted.text
+
+    await gateway.store.update_key(account.user_id, expires_at=_passed())
+    mixed = await gateway.client.patch(
+        path, headers=ADMIN, json={"expires_at": None, "notes": "back"}
+    )
+    status, _ = await _next_key(gateway, account)
+
+    assert (mixed.status_code, status) == (409, 409)
+
+
+async def test_the_last_revoked_key_of_a_restricted_account_is_not_removed(gateway: Gateway):
+    """With no key row left, the administrator's routes would not find the account to release it."""
+    account = await _console_account(gateway)
+    await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
+    path = f"/user/api-keys/{account.first_key[:12]}"
+    await _revoke_every_key(gateway, account)
+
+    kept = await gateway.client.delete(path, headers=account.headers)
+    await _restrict(gateway, account.user_id, expires_at=None)
+    removed = await gateway.client.delete(path, headers=account.headers)
+
+    assert kept.status_code == 409, kept.text
+    assert (removed.status_code, removed.json()["status"]) == (200, "deleted")

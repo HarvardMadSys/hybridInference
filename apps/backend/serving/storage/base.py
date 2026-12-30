@@ -1343,12 +1343,13 @@ class OperationalStore(ABC):
         ``name`` labels the key for its owner. ``max_active_keys`` caps the
         account's active keys, checked atomically with the insert.
 
-        The status and expiry :meth:`update_key` wrote to the account's
-        unrevoked keys are the account's, and bind the new key too, checked
-        atomically with the insert: no key is made while one of them is
-        suspended or once the soonest of their expiries has passed, and the
-        new key expires no later than that, whatever ``expires_at`` asked. The
-        returned row carries the ``expires_at`` the key got.
+        The status and expiry :meth:`update_key` set on the account's keys are
+        the account's, and bind the new key too, checked atomically with the
+        insert: no key is made while they are suspended or once the soonest of
+        their expiries has passed, and the new key expires no later than that,
+        whatever ``expires_at`` asked. They stand when those keys are revoked,
+        until :meth:`update_key` or :meth:`revoke_key` lifts them. The returned
+        row carries the ``expires_at`` the key got.
 
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
@@ -1356,10 +1357,10 @@ class OperationalStore(ABC):
                 revokes every key, so none is made after it.
             KeyOwnerDeletedError: The account is deleted, likewise (a
                 :class:`KeyOwnerSuspendedError`).
-            AccountKeysSuspendedError: One of the account's unrevoked keys is
-                suspended (a :class:`KeyOwnerSuspendedError`).
-            AccountKeysExpiredError: The soonest expiry of the account's
-                unrevoked keys has passed.
+            AccountKeysSuspendedError: The account's keys are suspended (a
+                :class:`KeyOwnerSuspendedError`).
+            AccountKeysExpiredError: The soonest expiry set on the account's
+                keys has passed.
         """
 
     @abstractmethod
@@ -1372,11 +1373,11 @@ class OperationalStore(ABC):
 
     @abstractmethod
     async def has_suspended_key(self, user_id: str) -> bool:
-        """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
+        """Whether *user_id*'s keys are suspended, so the account gets no new key."""
 
     @abstractmethod
     async def has_expired_key(self, user_id: str) -> bool:
-        """Whether one of *user_id*'s unrevoked keys has expired, so the account gets no new key."""
+        """Whether the expiry of *user_id*'s keys has passed, so the account gets no new key."""
 
     @abstractmethod
     async def list_account_keys(self, account_id: str) -> list[Row]:
@@ -1510,7 +1511,8 @@ class OperationalStore(ABC):
     ) -> AccountKeyDeleteResult:
         """Revoke an active key or remove a revoked one under the account's key lock.
 
-        Keep the last key if it carries stricter limits than a new key would inherit.
+        Keep the last key if it carries stricter limits than a new key would
+        inherit, or while the account's keys are suspended or have an expiry.
         """
 
     @abstractmethod
@@ -1533,18 +1535,16 @@ class OperationalStore(ABC):
         has no such active key.
 
         A new secret is bound as a new key is (:meth:`create_key`): no key is
-        rotated while one of the account's unrevoked keys is suspended or once
-        the soonest of their expiries has passed, and the rotated key takes
-        that expiry when it comes before its own. Which key is meant is settled
+        rotated while the account's keys are suspended or once the soonest of
+        their expiries has passed, and the rotated key takes that expiry when it comes before its own. Which key is meant is settled
         first, so an account without it gets None whatever its other keys are.
 
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
-            AccountKeysSuspendedError: One of the account's unrevoked keys is
-                suspended.
-            AccountKeysExpiredError: The soonest expiry of the account's
-                unrevoked keys has passed.
+            AccountKeysSuspendedError: The account's keys are suspended.
+            AccountKeysExpiredError: The soonest expiry set on the account's
+                keys has passed.
         """
 
     @abstractmethod
@@ -1568,12 +1568,17 @@ class OperationalStore(ABC):
         Account-level: the quota in particular must stay identical on each of
         the account's live keys (see :meth:`create_key`). The status and
         expiry written here bind the keys the account gets later as well
-        (:meth:`create_key`, :meth:`rotate_key`).
+        (:meth:`create_key`, :meth:`rotate_key`), also once every key it holds
+        now is revoked, and are written for an account with no unrevoked key.
         """
 
     @abstractmethod
     async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
-        """Soft-revoke (status='revoked') or hard-delete the key."""
+        """Soft-revoke (status='revoked') or hard-delete the account's keys, as an administrator.
+
+        Lifts the suspension and expiry :meth:`update_key` set on them. No other
+        revoke does: not the owner's, nor an organization's.
+        """
 
     @abstractmethod
     async def get_active_key_by_account(self, account_id: str) -> Row | None:

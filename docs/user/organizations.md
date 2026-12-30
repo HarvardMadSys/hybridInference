@@ -86,7 +86,8 @@ You can only take away what the operator allows, never add.
   models the operator allows, which are the ones you can turn off. For
   protected accounts it returns 409.
 - **API keys.** You can revoke a member's key, as its owner can. It stays
-  revoked; the member can create another. `key_id` is the key's `id` in the
+  revoked; the member can create another, unless the operator suspended the
+  account's keys or their expiry has passed. `key_id` is the key's `id` in the
   panel, which lists keys the account had as a member, not keys revoked before
   it joined.
 
@@ -95,7 +96,8 @@ You can only take away what the operator allows, never add.
 Removing a member suspends the account, as **Admin → Users** does: no more
 sign-in, including SSO, sessions end and API keys are revoked. Usage history
 stays. Restoring reactivates the account, but the member has to create new
-keys.
+keys. A suspension or expiry the operator set on the account's keys still
+applies to them.
 
 You can restore only members your organization removed, and never a platform
 administrator. If the operator

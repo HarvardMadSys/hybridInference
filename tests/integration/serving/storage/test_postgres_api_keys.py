@@ -1040,6 +1040,44 @@ async def test_a_new_key_takes_the_earliest_expiry_among_the_accounts_keys(keys)
     assert (await _expiries(pool, uid))["earliest-new"] == now + timedelta(days=1)
 
 
+async def test_an_expiry_put_off_replaces_a_sooner_one_no_live_key_carries(keys):
+    """What the administrator says is recorded, not only what it changed on the keys.
+
+    The account's live key has no expiry, as one the previous release made
+    beside a recorded expiry may not: nothing on its row is put off.
+    """
+    store, pool = keys
+    uid = "u-admkey-putoff"
+    await _user(store, uid)
+    await _key(pool, uid, "putoff-old", "active")
+    now = datetime.now(UTC)
+    await store.update_key(uid, expires_at=now + timedelta(days=1))
+    await store.delete_account_key(
+        uid, f"{_PREFIX}-putoff-old", new_key_daily_quota_usd=Decimal("1")
+    )
+    await _key(pool, uid, "putoff-beside", "active")
+
+    await store.update_key(uid, expires_at=now + timedelta(days=9))
+    await _create(store, uid, "putoff-new", inherit_account_quota=True)
+
+    assert (await _expiries(pool, uid))["putoff-new"] == now + timedelta(days=9)
+
+
+async def test_restricting_an_accounts_keys_leaves_its_monthly_quota(keys):
+    """Its quota may be on its keys alone, with no record: the restriction makes none."""
+    store, pool = keys
+    uid = "u-admkey-quota-kept"
+    await _user(store, uid)
+    await _key(pool, uid, "quotakept-old", "active")
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE api_keys SET quota_monthly_cost_usd = 7 WHERE user_id = $1", uid)
+
+    await store.update_key(uid, expires_at=datetime.now(UTC) + timedelta(days=1))
+
+    context = await store.get_auth_context_with_spend("hash-quotakept-old")
+    assert context["quota_monthly_cost_usd"] == 7
+
+
 async def test_no_key_is_given_a_new_secret_while_the_accounts_keys_are_suspended(keys):
     """Nor one made beside the suspended keys before this release refused that."""
     store, pool = keys

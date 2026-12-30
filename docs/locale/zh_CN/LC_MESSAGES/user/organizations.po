@@ -402,11 +402,12 @@ msgstr ""
 #: ../user/organizations.md:88
 msgid ""
 "**API keys.** You can revoke a member's key, as its owner can. It stays "
-"revoked; the member can create another. `key_id` is the key's `id` in the"
+"revoked; the member can create another, unless the operator suspended the "
+"account's keys or their expiry has passed. `key_id` is the key's `id` in the"
 " panel, which lists keys the account had as a member, not keys revoked "
 "before it joined."
 msgstr ""
-"**API key**。你可以作废成员的 key，和 key 的主人一样。作废的 key 不会恢复；成员可以新建一把。`key_id` "
+"**API key**。你可以作废成员的 key，和 key 的主人一样。作废的 key 不会恢复；成员可以新建一把，除非运营方停用了该账号的 key 或它们已过期。`key_id` "
 "是面板中那把 key 的 `id`，面板列出账号作为成员期间拥有的 key，不列出它加入之前就已作废的 key。"
 
 #: ../user/organizations.md:93
@@ -418,10 +419,11 @@ msgid ""
 "Removing a member suspends the account, as **Admin → Users** does: no "
 "more sign-in, including SSO, sessions end and API keys are revoked. Usage"
 " history stays. Restoring reactivates the account, but the member has to "
-"create new keys."
+"create new keys. A suspension or expiry the operator set on the account's "
+"keys still applies to them."
 msgstr ""
 "移除成员会停用这个账号，和 **Admin → Users** 一样：不能再登录（包括 SSO），会话结束，API key "
-"被作废。用量历史会保留。恢复会让账号重新可用，但成员需要新建 key。"
+"被作废。用量历史会保留。恢复会让账号重新可用，但成员需要新建 key。运营方为该账号的 key 设置的停用或过期时间对新 key 仍然有效。"
 
 #: ../user/organizations.md:100
 msgid ""

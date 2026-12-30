@@ -455,10 +455,11 @@ msgstr "只有列表中的回调才会收到 code 或取消结果，授权确认
 msgid ""
 "While an administrator has suspended an account's API keys or their "
 "expiry has passed (`PATCH /admin/api-keys/{user_id}`), neither flow "
-"issues a key, and new keys never outlive that expiry."
+"issues a key, and new keys never outlive that expiry. Revoking the keys "
+"lifts neither; only an administrator does."
 msgstr ""
 "当管理员停用了一个账号的 API key 或它们已过期（`PATCH /admin/api-keys/{user_id}`）时，两种流程都不会签发"
-" key，新 key 也不会晚于该过期时间。"
+" key，新 key 也不会晚于该过期时间。作废这些 key 不会解除停用或过期时间；只有管理员可以解除。"
 
 #: ../user/api-key-authorization.md:147
 msgid ""

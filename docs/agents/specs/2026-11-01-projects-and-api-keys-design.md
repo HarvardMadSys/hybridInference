@@ -24,12 +24,16 @@ The hierarchy is **account → project → API key**.
   transaction. A daily quota left NULL in the record is unset, and the
   presented key's copy applies. The status and expiry an administrator sets
   on its keys (`PATCH /admin/api-keys/{user_id}`, written to every unrevoked
-  key) are the account's as well: while one of its unrevoked keys is
-  suspended, or once the soonest of their expiries has passed, no key is added
-  to the account or rotated, and a new or rotated key expires no later than
-  that expiry. The owner cannot revoke a suspended key, by archiving its
-  project either, so only an administrator lifts a suspension. Revoked keys
-  hold neither.
+  key, which is what the auth lookup checks) are the account's as well, and
+  `account_key_terms` records them: while its keys are suspended, or once the
+  soonest of their expiries has passed, no key is added to the account or
+  rotated, and a new or rotated key expires no later than that expiry. Only a
+  platform administrator lifts either, by resuming or extending the keys or by
+  revoking them for the account (`DELETE /admin/api-keys/{user_id}`). Any other
+  revoke leaves them standing: the owner's, archiving a project, an
+  organization's, and a suspension or removal of the account that is later
+  undone. The owner cannot revoke a suspended key, by archiving its project
+  either. A revoked key's own status and expiry say nothing.
 
 Each limit level is optional. The effective limit is the minimum over all
 levels, so lowering a parent never rewrites its children. Model access narrows
@@ -52,6 +56,7 @@ teams arrive (P3), a team can own projects next to accounts.
 | `projects` | `user_id` (owner), `name`, `is_default`, `status` (`active` / `archived`), `budget_daily_usd`, `budget_monthly_usd`, `max_concurrent_requests`, `allowed_models`, `settings` JSONB (unused until P3) |
 | `api_keys` | `project_id`, `name`, `allowed_models`, `budget_daily_usd`, `budget_monthly_usd`, `revoked_at`, plus the account quota copies |
 | `account_quotas` | The account's daily and monthly quota |
+| `account_key_terms` | The suspension and expiry an administrator set on the account's keys. A trigger on `api_keys` records what any release writes there |
 | `user_daily_cost` | Account spend per day |
 | `api_key_daily_cost` | Key spend per day (`key_id`, `day`, `user_id`) |
 | `spend_counters` | Project spend, scope id = project id, period `d:YYYY-MM-DD` or `m:YYYY-MM` (UTC) |
@@ -170,7 +175,7 @@ lock re-checks only the rows in its snapshot, so a key inserted meanwhile keeps
 its old quota or status. So every write that adds a key or changes all of an
 account's keys (create, rotate, admin update and revoke, suspension, deletion)
 takes a transaction-scoped advisory lock on the account first. A create or
-rotation reads the account's key status and expiry after taking it, so an
+rotation reads the recorded key suspension and expiry after taking it, so an
 administrator's update that held the lock binds the new key or secret. Whether
 that expiry has passed is judged by the clock at that read, not at the start of
 the transaction, which may precede the wait. A rotation first settles which key
@@ -195,17 +200,15 @@ shared lock table.
 - **Key expiry.** Several store checks treat `status = 'active'` as live and
   ignore `expires_at`: the key ceiling count, the listing and
   `get_active_key_by_account`. The auth lookup does check expiry. Only an
-  administrator can set `expires_at`, and a key added to or rotated on the
-  account takes the soonest expiry of its unrevoked keys (section 1). Once that
+  administrator can set `expires_at`, on every key (`PATCH`) or on one it mints,
+  and a key added to or rotated on the account takes the soonest one recorded
+  for it (section 1). Once that
   expiry has passed, none is: the key would be expired from the start, listed as
   active while the auth lookup refuses it, so an administrator extends or clears
   the expiry first. An expired key is still `active`, and its owner may revoke
-  any active key. Revoked keys keep no expiry, so an owner who revokes every key
-  that carries one can then add a key without it. The cut-off an owner cannot
-  undo is a suspension, of the keys or of the account. If expiry becomes a
-  product feature, those checks need `status = 'active' AND (expires_at IS NULL
-  OR expires_at > NOW())`, and the account's expiry a record of its own, as its
-  quota has.
+  any active key, which leaves the expiry standing. If expiry becomes a product
+  feature, those checks need `status = 'active' AND (expires_at IS NULL OR
+  expires_at > NOW())`.
 
 ## 8. P3: teams and project policies (draft)
 

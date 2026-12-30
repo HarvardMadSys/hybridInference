@@ -305,6 +305,10 @@ class APIKeyDetailResponse(MoneyResponse):  # type: ignore[no-any-unimported]
     metadata: dict[str, Any] | None
     usage: APIKeyDetailUsage
 
+    # What the account's next key is held to, also when every key is revoked.
+    account_keys_suspended: bool = False
+    account_keys_expire_at: datetime | None = None
+
     quota_daily_cost: Decimal | None = None
     quota_monthly_cost: Decimal | None = None
 

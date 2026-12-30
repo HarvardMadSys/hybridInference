@@ -186,7 +186,8 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
   redirects only to an address the gateway built.
 - While an administrator has suspended an account's API keys or their expiry
   has passed (`PATCH /admin/api-keys/{user_id}`), neither flow issues a key,
-  and new keys never outlive that expiry.
+  and new keys never outlive that expiry. Revoking the keys lifts neither;
+  only an administrator does.
 - Failed exchanges, and requests with a wrong secret, are rate-limited per
   client address, each with its own count. The limit never refuses a valid
   code.

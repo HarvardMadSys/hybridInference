@@ -199,9 +199,10 @@ class AccountKeysSuspendedError(KeyOwnerSuspendedError):
     """An administrator suspended the account's API keys, so it gets no new one.
 
     The status an administrator sets on an account's keys is the account's
-    (``update_key``): until they are resumed or revoked, no key is added to the
-    account, none of its keys is given a new secret, and its owner revokes none
-    of the suspended ones, by archiving their project either.
+    (``update_key``): until an administrator resumes or revokes them, no key is
+    added to the account, none of its keys is given a new secret, and its owner
+    revokes none of the suspended ones, by archiving their project either. An
+    organization that removes and restores the account does not lift it.
     """
 
     MESSAGE = (
@@ -216,8 +217,9 @@ class AccountKeysExpiredError(UserFacingError):
     That expiry is the account's (``update_key``), and a key the account gets
     later expires no later than it. Once it has passed, a key added to the
     account, or one given a new secret, would be expired from the start, so
-    none is until an administrator extends the account's keys. The account
-    itself is not suspended.
+    none is until an administrator extends the account's keys, or revokes them.
+    Its owner may still revoke an expired key, which leaves the expiry standing.
+    The account itself is not suspended.
     """
 
     #: What a route answers with. Fixed text, as for :class:`KeyOwnerSuspendedError`.

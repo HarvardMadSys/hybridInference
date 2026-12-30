@@ -988,16 +988,20 @@ async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
 
 
 #: What an administrator's writes to an account's keys (``update_key``) leave
-#: for the next key the account gets, from its unrevoked keys: whether one is
-#: suspended, whether the soonest of their expiries has passed, and the earlier
-#: of ``$2`` and that expiry (``LEAST`` and ``MIN`` skip NULL, so a key without
-#: an expiry lifts nothing). ``clock_timestamp()``, not ``NOW()``: the
+#: for the next key the account gets: whether the keys are suspended, whether
+#: their expiry has passed, and the earlier of ``$2`` and that expiry
+#: (``LEAST`` and ``MIN`` skip NULL, so a row without an expiry lifts nothing).
+#: ``account_key_terms`` records both, for the account, so they outlive the keys
+#: they were set on. The unrevoked keys are read beside it for an id with no
+#: account row, which has no record. ``clock_timestamp()``, not ``NOW()``: the
 #: transaction may have started long before it got the account lock.
 _ACCOUNT_KEY_TERMS_SQL = (
-    "SELECT COALESCE(bool_or(status = 'suspended'), FALSE) AS suspended, "
+    "SELECT COALESCE(bool_or(suspended), FALSE) AS suspended, "
     "COALESCE(MIN(expires_at) <= clock_timestamp(), FALSE) AS expired, "
     "LEAST($2::timestamptz, MIN(expires_at)) AS expires_at "
-    "FROM api_keys WHERE user_id = $1 AND status <> 'revoked'"
+    "FROM (SELECT suspended, expires_at FROM account_key_terms WHERE user_id = $1 "
+    "UNION ALL SELECT status = 'suspended', expires_at FROM api_keys "
+    "WHERE user_id = $1 AND status <> 'revoked') terms"
 )
 
 
@@ -1007,12 +1011,14 @@ async def _account_key_expiry(
     """The expiry of a key *account_id* gets now, or why it gets none.
 
     ``update_key`` writes ``status`` and ``expires_at`` to every unrevoked key
-    of the account, as the account's. A key added afterwards, or given a new
-    secret, keeps to them: none while one of those keys is suspended, none
-    that outlives the soonest of their expiries, and none at all once that
-    expiry has passed, as it would be expired from the start. Revoked keys
-    hold nothing. Read under the account lock (:func:`_lock_account_keys`),
-    so an update that held it has committed.
+    of the account, as the account's, and to the account's own record. A key
+    added afterwards, or given a new secret, keeps to them: none while the keys
+    are suspended, none that outlives the soonest of their expiries, and none
+    at all once that expiry has passed, as it would be expired from the start.
+    Only an administrator lifts them, by resuming or extending the keys
+    (``update_key``) or by revoking them all (``revoke_key``); no other revoke
+    does. A revoked key's own columns say nothing. Read under the account lock
+    (:func:`_lock_account_keys`), so an update that held it has committed.
 
     Args:
         conn: The caller's connection, in the transaction that holds the lock.
@@ -1024,9 +1030,9 @@ async def _account_key_expiry(
         has one.
 
     Raises:
-        AccountKeysSuspendedError: One of the account's unrevoked keys is suspended.
-        AccountKeysExpiredError: The soonest expiry of the account's unrevoked
-            keys has passed.
+        AccountKeysSuspendedError: The account's keys are suspended.
+        AccountKeysExpiredError: The soonest expiry set on the account's keys has
+            passed.
     """
     terms = await conn.fetchrow(_ACCOUNT_KEY_TERMS_SQL, account_id, expires_at)
     if terms["suspended"]:
@@ -1034,6 +1040,46 @@ async def _account_key_expiry(
     if terms["expired"]:
         raise AccountKeysExpiredError
     return terms["expires_at"]
+
+
+async def _set_account_key_terms(
+    conn: asyncpg.Connection, account_id: str, fields: Mapping[str, Any]
+) -> None:
+    """Record the ``status`` and ``expires_at`` an administrator gives an account's keys.
+
+    The ``record_account_key_terms`` trigger keeps ``account_key_terms`` as the
+    key rows are written; this is what the administrator said, and holds when
+    the keys differed or there was none to write. A column that *fields* leaves
+    out is unchanged. ``revoked`` releases the account (:func:`_release_account_keys`).
+    """
+    if fields.get("status") == "revoked":
+        await _release_account_keys(conn, account_id)
+        return
+    values: dict[str, Any] = {}
+    if "status" in fields:
+        values["suspended"] = fields["status"] == "suspended"
+    if "expires_at" in fields:
+        values["expires_at"] = fields["expires_at"]
+    if not values:
+        return
+    columns = list(values)
+    await conn.execute(
+        f"INSERT INTO account_key_terms (user_id, {', '.join(columns)}) "
+        f"SELECT id, {', '.join(f'${i}' for i in range(2, len(columns) + 2))} "
+        "FROM users WHERE id = $1 ON CONFLICT (user_id) DO UPDATE SET "
+        f"{', '.join(f'{c} = EXCLUDED.{c}' for c in columns)}, updated_at = NOW()",
+        account_id,
+        *values.values(),
+    )
+
+
+async def _release_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
+    """Forget the suspension and expiry recorded for *account_id*'s keys.
+
+    Only for an administrator's own revoke of the keys, after which the account
+    may make new ones. Every other revoke leaves the record as it is.
+    """
+    await conn.execute("DELETE FROM account_key_terms WHERE user_id = $1", account_id)
 
 
 async def _lock_all_account_keys(conn: asyncpg.Connection) -> None:
@@ -1307,10 +1353,10 @@ async def _insert_key(
     if owner_status == "deleted":
         raise KeyOwnerDeletedError
     # The status and expiry an administrator set on the account's keys are the
-    # account's (``update_key``). Suspended keys are not active ones, so the
-    # ceiling below would not stop a key that undoes their suspension, and a
-    # key its owner makes asks for no expiry: refused here, or held to theirs,
-    # and refused once theirs has passed.
+    # account's (``update_key``), whatever became of those keys. Suspended keys
+    # are not active ones, so the ceiling below would not stop a key that undoes
+    # their suspension, and a key its owner makes asks for no expiry: refused
+    # here, or held to theirs, and refused once theirs has passed.
     expires_at = await _account_key_expiry(conn, user_id, expires_at)
     if max_active_keys is not None:
         active = await conn.fetchval(
@@ -1879,7 +1925,9 @@ class PostgresOperationalStore(
 
         A suspension made here is the platform's. If an organization removed
         this member earlier, the mark of that removal goes, so the
-        organization cannot undo this suspension as its own.
+        organization cannot undo this suspension as its own. What
+        :meth:`update_key` set on the account's keys stays with the account,
+        and still binds the keys it makes once it is active again.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await self._suspend_user_on(conn, user_id, **fields)
@@ -3012,10 +3060,11 @@ class PostgresOperationalStore(
         the user is set to them in the same transaction.
 
         ``max_active_keys`` caps the account's active keys. The status and
-        expiry ``update_key`` wrote to the account's unrevoked keys bind the new
-        one too (:func:`_account_key_expiry`): none is made while one of them is
-        suspended or once the soonest of their expiries has passed, and the new
-        key expires no later than that, whatever ``expires_at`` asked.
+        expiry ``update_key`` set for the account's keys bind the new one too
+        (:func:`_account_key_expiry`), revoked as those keys may be since: none
+        is made while they are suspended or once the soonest of their expiries
+        has passed, and the new key expires no later than that, whatever
+        ``expires_at`` asked.
         Everything runs under the account lock (:func:`_lock_account_keys`), so
         two concurrent creates cannot both pass a cap of one remaining slot,
         and a quota, status or expiry written to the account meanwhile reaches
@@ -3030,10 +3079,10 @@ class PostgresOperationalStore(
                 revokes every key, so none is made after it.
             KeyOwnerDeletedError: The account is deleted, likewise (a
                 :class:`KeyOwnerSuspendedError`).
-            AccountKeysSuspendedError: One of the account's unrevoked keys is
-                suspended (a :class:`KeyOwnerSuspendedError`).
-            AccountKeysExpiredError: The soonest expiry of the account's
-                unrevoked keys has passed.
+            AccountKeysSuspendedError: The account's keys are suspended (a
+                :class:`KeyOwnerSuspendedError`).
+            AccountKeysExpiredError: The soonest expiry set on the account's
+                keys has passed.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             return await _insert_key(
@@ -3067,31 +3116,23 @@ class PostgresOperationalStore(
         return int(count or 0)
 
     async def has_suspended_key(self, user_id: str) -> bool:
-        """Whether one of *user_id*'s keys is suspended, so the account gets no new key."""
-        async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM api_keys "
-                    "WHERE user_id = $1 AND status = 'suspended')",
-                    user_id,
-                )
-            )
+        """Whether *user_id*'s keys are suspended, so the account gets no new key.
 
-    async def has_expired_key(self, user_id: str) -> bool:
-        """Whether one of *user_id*'s unrevoked keys has expired, so the account gets no new key.
-
-        An early answer, read without the account lock. A key that is made is
-        held to the same test under it (:func:`_account_key_expiry`): one of
-        the keys has expired exactly when the soonest of their expiries has.
+        An early answer, read without the account lock, from what a key that is
+        made is held to under it (:func:`_account_key_expiry`).
         """
         async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM api_keys "
-                    "WHERE user_id = $1 AND status <> 'revoked' AND expires_at <= NOW())",
-                    user_id,
-                )
-            )
+            terms = await conn.fetchrow(_ACCOUNT_KEY_TERMS_SQL, user_id, None)
+        return bool(terms["suspended"])
+
+    async def has_expired_key(self, user_id: str) -> bool:
+        """Whether the expiry of *user_id*'s keys has passed, so the account gets no new key.
+
+        An early answer, as :meth:`has_suspended_key` gives one.
+        """
+        async with self._pool.acquire() as conn:
+            terms = await conn.fetchrow(_ACCOUNT_KEY_TERMS_SQL, user_id, None)
+        return bool(terms["expired"])
 
     async def list_account_keys(self, account_id: str) -> list[Row]:
         """Every key the account owns, live first then newest, for its own console.
@@ -3281,8 +3322,8 @@ class PostgresOperationalStore(
 
         Not while the project holds a suspended key. Its suspension is the
         account's (``update_key``) and keeps the account from new keys
-        (:func:`_account_key_expiry`), so it is not its owner's to lift:
-        ``DELETE /user/api-keys`` does not revoke a suspended key, and
+        (:func:`_account_key_expiry`), so its keys are not its owner's to
+        revoke: ``DELETE /user/api-keys`` does not revoke a suspended key, and
         archiving its project does not either.
 
         Raises:
@@ -3480,6 +3521,9 @@ class PostgresOperationalStore(
 
             # A revoked key can still carry an administrator's limits for the
             # next key. Do not discard them while there is no other live key.
+            # Nor the last key of an account whose keys are suspended or have
+            # an expiry: the administrator's routes find the account by it, to
+            # lift that.
             deleted = await conn.fetchrow(
                 """
                 DELETE FROM api_keys AS k
@@ -3492,6 +3536,11 @@ class PostgresOperationalStore(
                     OR (
                       k.quota_monthly_cost_usd IS NULL
                       AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
+                      AND NOT EXISTS (
+                        SELECT 1 FROM account_key_terms AS t
+                        WHERE t.user_id = k.user_id
+                          AND (t.suspended OR t.expires_at IS NOT NULL)
+                      )
                     )
                   )
                 RETURNING k.user_id
@@ -3524,9 +3573,9 @@ class PostgresOperationalStore(
         secret stops authenticating with the commit.
 
         A new secret is a new credential, so the status and expiry
-        ``update_key`` wrote to the account's unrevoked keys bind it as they
-        bind a new key (:func:`_account_key_expiry`): no key is rotated while
-        one of them is suspended or once the soonest of their expiries has
+        ``update_key`` set for the account's keys bind it as they bind a new
+        key (:func:`_account_key_expiry`): no key is rotated while the keys are
+        suspended or once the soonest of their expiries has
         passed, and the rotated key keeps its expiry unless one of theirs comes
         sooner, which it then takes. A key made beside them before new keys
         kept to them does not keep a new secret past them.
@@ -3544,10 +3593,9 @@ class PostgresOperationalStore(
         Raises:
             AmbiguousAPIKeyError: *key_prefix* is None and the account holds
                 several active keys.
-            AccountKeysSuspendedError: One of the account's unrevoked keys is
-                suspended.
-            AccountKeysExpiredError: The soonest expiry of the account's
-                unrevoked keys has passed.
+            AccountKeysSuspendedError: The account's keys are suspended.
+            AccountKeysExpiredError: The soonest expiry set on the account's
+                keys has passed.
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, account_id)
@@ -3641,16 +3689,23 @@ class PostgresOperationalStore(
         A user accumulates rows over time (revoke + re-create leaves the
         revoked row behind), so prefer the live key: active first, then
         suspended, then revoked, newest first within each status.
+
+        ``account_keys_suspended`` and ``account_keys_expire_at`` are what the
+        account's next key is held to (``account_key_terms``), also when every
+        key is revoked.
         """
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT user_id, user_name, key_prefix, status, "
-                "quota_daily_cost_usd, quota_monthly_cost_usd, "
-                "quota_daily_cost_amount, quota_monthly_cost_amount, accounting_currency, "
-                "created_at, last_used_at, expires_at, notes, metadata "
-                "FROM api_keys WHERE user_id = $1 "
-                "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'suspended' THEN 1 ELSE 2 END, "
-                "created_at DESC "
+                "SELECT k.user_id, k.user_name, k.key_prefix, k.status, "
+                "k.quota_daily_cost_usd, k.quota_monthly_cost_usd, "
+                "k.quota_daily_cost_amount, k.quota_monthly_cost_amount, k.accounting_currency, "
+                "k.created_at, k.last_used_at, k.expires_at, k.notes, k.metadata, "
+                "COALESCE(t.suspended, FALSE) AS account_keys_suspended, "
+                "t.expires_at AS account_keys_expire_at "
+                "FROM api_keys k LEFT JOIN account_key_terms t ON t.user_id = k.user_id "
+                "WHERE k.user_id = $1 "
+                "ORDER BY CASE k.status WHEN 'active' THEN 0 WHEN 'suspended' THEN 1 ELSE 2 END, "
+                "k.created_at DESC "
                 "LIMIT 1",
                 user_id,
             )
@@ -3677,7 +3732,11 @@ class PostgresOperationalStore(
         account quota identical on each of them (see :func:`_sync_account_quota`).
         The status and expiry also bind the keys the account gets later
         (:func:`_account_key_expiry`): none while its keys are suspended or
-        once their expiry has passed, and none that outlives that expiry.
+        once their expiry has passed, and none that outlives that expiry. They
+        are recorded for the account (``account_key_terms``) in the same
+        transaction, so revoking the keys does not lift them; written here
+        again, they are lifted or changed for an account whose keys are all
+        revoked too.
 
         Revoked rows are never touched: a user keeps old revoked rows after
         regenerating a key, and updating them would silently resurrect dead
@@ -3726,6 +3785,7 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             await conn.execute(sql, *params)
+            await _set_account_key_terms(conn, user_id, fields)
             quota = {
                 name: fields[name]
                 for name in (
@@ -3740,9 +3800,14 @@ class PostgresOperationalStore(
                 await _set_account_quota(conn, user_id, **quota)
 
     async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
-        """Soft-revoke (status='revoked') or hard-delete every key of *user_id*."""
+        """Soft-revoke (status='revoked') or hard-delete every key of *user_id*.
+
+        An administrator's act, and the one revoke that also lifts the
+        suspension and expiry recorded for the account's keys.
+        """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
+            await _release_account_keys(conn, user_id)
             if hard_delete:
                 await conn.execute("DELETE FROM api_keys WHERE user_id = $1", user_id)
                 await conn.execute("DELETE FROM api_key_daily_cost WHERE user_id = $1", user_id)
