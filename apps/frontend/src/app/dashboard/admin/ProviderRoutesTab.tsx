@@ -163,12 +163,30 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const routesShown = useRef(0);
   const weightsShown = useRef(0);
   const latestLoad = useRef(0);
-  const readSettled = useCallback(async <T,>(read: () => Promise<T>) => {
+  const pendingReads = useRef(new Map<number, boolean>());
+  const readSettled = useCallback(async <T,>(read: () => Promise<T>, fullLoad = false) => {
+    let retriedFailure = false;
     for (;;) {
       const before = localChanges.current;
       const order = ++reads.current;
-      const answer = await read();
-      if (localChanges.current === before) return { answer, order };
+      pendingReads.current.set(order, fullLoad);
+      try {
+        const answer = await read();
+        if (localChanges.current === before) return { answer, order };
+      } catch (error) {
+        // A write still needs a fresh read if the one it overtook failed:
+        // older loads may already have stepped aside. Recover at most once.
+        if (localChanges.current === before || retriedFailure) throw error;
+        retriedFailure = true;
+      } finally {
+        pendingReads.current.delete(order);
+      }
+      // A failed read covers nothing. Yield only to a newer answer on screen
+      // or a pending read of the same data. Weights alone cannot refresh routes.
+      if (order < (fullLoad ? routesShown.current : weightsShown.current)) return null;
+      for (const [newer, includesRoutes] of pendingReads.current) {
+        if (newer > order && (!fullLoad || includesRoutes)) return null;
+      }
     }
   }, []);
   const showWeights = useCallback((weights: RouteWeight[], order: number) => {
@@ -202,10 +220,15 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     const load = ++latestLoad.current;
     setLoading(true);
     try {
+      const result = await readSettled(
+        () => Promise.all([listProviderRoutes(), listRouteWeights()]),
+        true,
+      );
+      if (!result) return;
       const {
         answer: [resp, loadedWeights],
         order,
-      } = await readSettled(() => Promise.all([listProviderRoutes(), listRouteWeights()]));
+      } = result;
       showWeights(loadedWeights, order);
       if (order < routesShown.current) return;
       routesShown.current = order;
@@ -406,7 +429,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const refreshAfterRouteChange = useCallback(() => {
     void readSettled(listRouteWeights)
-      .then(({ answer, order }) => showWeights(answer, order))
+      .then((result) => {
+        if (result) showWeights(result.answer, result.order);
+      })
       .catch(() => undefined);
     void loadOffloadRoutes();
   }, [loadOffloadRoutes, readSettled, showWeights]);
