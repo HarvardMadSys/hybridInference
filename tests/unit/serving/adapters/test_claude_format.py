@@ -18,6 +18,7 @@ import pytest
 
 from serving.adapters import claude_format as fmt
 from serving.adapters.base import ModelConfig
+from serving.protocols.structured_output import requested_format, with_instruction
 
 
 def _tool_call(call_id: str, name: str, args: str = "{}") -> dict[str, Any]:
@@ -412,3 +413,11 @@ def test_a_json_schema_is_described_in_the_system_prompt(messages, params, befor
     else:
         assert system.startswith(before + "Respond with")
     assert json.dumps(schema, separators=(",", ":")) in system
+
+
+def test_a_retry_that_describes_the_format_is_not_told_it_again():
+    params = {"response_format": {"type": "json_object"}}
+    messages = with_instruction([{"role": "user", "content": "hi"}], requested_format(params))
+    config = ModelConfig(id="c", name="c", provider="claude", base_url="https://mock")
+
+    assert "system" not in fmt.chat_fields(config, messages, params, {})

@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.http import mask_sent_keys
-from serving.protocols.structured_output import instruction_text, requested_format
+from serving.protocols.structured_output import (
+    has_instruction,
+    instruction_text,
+    requested_format,
+)
 from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
 
@@ -249,7 +253,7 @@ def chat_fields(
     system = params.get("system") or extract_system(messages)
     # Not forwarded, so the model is told the shape in the prompt instead.
     wanted = requested_format(params)
-    if wanted is not None:
+    if wanted is not None and not has_instruction(messages, wanted):
         instruction = instruction_text(wanted)
         if isinstance(system, list):
             system = [*system, {"type": "text", "text": instruction}]
