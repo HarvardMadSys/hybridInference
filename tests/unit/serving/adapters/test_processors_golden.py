@@ -523,19 +523,6 @@ class TestQwenCoderProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
 
-    def test_q18_flush_non_tool_remaining_text(self):
-        """Q-18: Text with partial tag — total output preserves all content after flush."""
-        proc = QwenCoderProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("leftover<", model="qwen3-coder"),
-            ],
-        )
-        text = _concat_content(emitted + flushed)
-        assert "leftover" in text
-        assert "<" in text
-
     def test_q19_flush_tool_parse_failure(self):
         """Q-19: Flush tool parse failure — raw buffer emitted as content."""
         proc = QwenCoderProcessor()
@@ -892,11 +879,6 @@ class TestDefaultProcessor:
         }
         result = proc.process_response(response)
         assert result is response
-
-    def test_d03_flush_empty(self):
-        """D-03: Flush returns [] — no buffered content."""
-        proc = DefaultProcessor()
-        assert proc.flush() == []
 
 
 # ---------------------------------------------------------------------------

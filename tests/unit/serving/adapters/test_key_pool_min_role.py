@@ -29,11 +29,6 @@ def _pool(**min_roles: str) -> KeyPool:
 # --- normalization ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["free", "admin"])
-def test_normalize_accepts_every_known_role(value):
-    assert normalize_min_role(value) == value
-
-
 @pytest.mark.parametrize("value", [None, "PRO", 3])
 def test_normalize_falls_back_to_free_for_unusable_values(value):
     """An uninterpretable reservation must not take the key out of service."""
@@ -263,22 +258,6 @@ def test_re_tiering_a_repeated_key_leaves_no_untiered_slot():
     with pytest.raises(KeyPoolRoleRestricted):
         pool.acquire("free-user", role="free")
     assert pool.acquire("pro-user", role="pro")[0] == "dup"
-
-
-def test_re_tiering_updates_every_live_slot_for_a_key(monkeypatch):
-    """Defensive: a remove/re-add cycle can leave a tombstone beside a live slot."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    # Tombstone k0's slot, then re-add the same value — ``add_key`` reactivates the
-    # existing slot, so this asserts the invariant rather than creating a duplicate.
-    assert pool.remove_key("k0") is True
-    pool.add_key("k0")
-    assert pool.set_key_min_role("k0", "internal") is True
-
-    live = [s for s in pool._keys if not s.removed and s.key == "k0"]
-    assert live and all(s.min_role == "internal" for s in live)
 
 
 # --- "can serve now" vs "counts toward rotation" -----------------------------

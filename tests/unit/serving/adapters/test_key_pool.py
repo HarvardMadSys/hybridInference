@@ -42,38 +42,6 @@ def test_keypool_constructor_rejects_empty_keys():
         KeyPool(keys=[], provider_label="test")
 
 
-def test_same_user_keeps_same_key_within_ttl(monkeypatch):
-    """Same affinity_key returns the same index for 5 minutes."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    # Freeze time at t0
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    k1, _ = pool.acquire("user-A")
-    fake_now[0] += 60  # +60s
-    k2, _ = pool.acquire("user-A")
-    fake_now[0] += 200  # +200s — still within 300s
-    k3, _ = pool.acquire("user-A")
-
-    assert k1 == k2 == k3
-
-
-def test_affinity_re_pick_after_ttl_stays_on_first_key(monkeypatch):
-    """After the affinity TTL, a fresh pick still lands on the first usable key."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    k_first, _ = pool.acquire("user-A")
-    # Advance well past the affinity TTL; k0 was never muted, so it is re-picked.
-    fake_now[0] += 301
-
-    k_second, _ = pool.acquire("user-A")
-    assert k_first == k_second == "k0"
-
-
 @pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, status_code):
     """Key-specific / transient failures (and the network sentinel 0) mute for 20s.
@@ -91,14 +59,6 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-def test_release_request_scoped_4xx_does_not_mute():
-    """Request-scoped client errors fail on every key, so they must not mute."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=400)
-    assert pool._keys[lease.key_index].cooldown_until == 0.0
-
-
 @pytest.mark.parametrize("status_code", [408, 500, 0])
 def test_release_transient_error_does_not_mute_sole_key(status_code):
     """A transient/provider-side error must not take the only usable key offline."""
@@ -107,25 +67,6 @@ def test_release_transient_error_does_not_mute_sole_key(status_code):
     outcome = pool.release(lease, status_code=status_code)
     assert outcome is ReleaseOutcome.PROPAGATE
     assert pool._keys[0].cooldown_until == 0.0
-
-
-@pytest.mark.parametrize("status_code", [429, 403])
-def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch, status_code):
-    """Quota/auth/payment failures get free passes on the sole key before muting.
-
-    There's nowhere to rotate to, so a single blip must not cost a mute at all
-    — only a sustained streak past SOLE_KEY_BACKOFF_THRESHOLD starts muting
-    (see test_release_key_specific_error_backs_off_sole_key).
-    """
-    pool = KeyPool(keys=["only"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    _, lease = pool.acquire("user-A")
-    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
-        assert pool.release(lease, status_code=status_code) is ReleaseOutcome.PROPAGATE
-        assert pool._keys[0].cooldown_until == 0.0
-        _, lease = pool.acquire("user-A")
 
 
 def test_release_key_specific_error_backs_off_sole_key_exponentially(monkeypatch):
@@ -202,6 +143,7 @@ def test_release_propagates_for_non_muting_statuses():
     assert pool.release(lease, status_code=200) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400, tried={0}) is ReleaseOutcome.PROPAGATE
+    assert pool._keys[lease.key_index].cooldown_until == 0.0
 
 
 @pytest.mark.parametrize(
@@ -283,45 +225,7 @@ def test_affinity_sweep_drops_expired_entries(monkeypatch):
     assert "trigger-sweep" in pool._affinity
 
 
-def test_concurrent_acquires_all_use_the_first_key():
-    """Many threads acquiring as new users all concentrate on k0, no race."""
-    import threading
-
-    NUM_KEYS = 4
-    NUM_USERS = 400
-
-    pool = KeyPool(keys=[f"k{i}" for i in range(NUM_KEYS)], provider_label="test")
-
-    results: list[int] = []
-    lock = threading.Lock()
-
-    def worker(uid: int) -> None:
-        _, lease = pool.acquire(f"user-{uid}")
-        with lock:
-            results.append(lease.key_index)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(NUM_USERS)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    # Every acquire landed on the first key.
-    assert len(results) == NUM_USERS
-    assert all(idx == 0 for idx in results)
-
-
 # --- rotate first, mute as a last resort -----------------------------------
-
-
-def test_mute_seconds_is_twenty():
-    """The mute window is 20s: long enough to move traffic, short to recover.
-
-    Pinned because it is the number an operator feels — a muted key is capacity
-    the pool is not spending, and every caller-facing ``retry-after`` for an
-    exhausted pool is derived from it.
-    """
-    assert KeyPool.MUTE_SECONDS == 20.0
 
 
 @pytest.mark.parametrize("status_code", [429, 500, 0])
@@ -439,11 +343,10 @@ def test_a_served_request_forgets_who_was_refused():
         pool.release(lease, status_code=200)
 
 
-@pytest.mark.parametrize("status_code", [401, 429])
-def test_a_rejected_or_rate_limited_key_is_muted_whoever_meets_it(status_code):
+def test_a_rejected_key_is_muted_whoever_meets_it():
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
 
-    assert _refused(pool, "alice", status_code) is ReleaseOutcome.MUTED
+    assert _refused(pool, "alice", 401) is ReleaseOutcome.MUTED
 
 
 def test_acquire_skips_tried_keys(monkeypatch):

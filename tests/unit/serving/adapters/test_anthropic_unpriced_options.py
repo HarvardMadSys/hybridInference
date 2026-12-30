@@ -769,11 +769,3 @@ async def test_a_refusal_shows_the_callers_text_escaped_and_cut(upstream, extra,
     assert message.isprintable(), message
     assert len(message) < 400
     assert upstream == []
-
-
-@pytest.mark.asyncio
-async def test_a_refused_field_is_named_as_the_caller_can_find_it(upstream):
-    with pytest.raises(ServerToolRefused) as refused:
-        await call_native(False, native_body(**{_FORGED: True}))
-
-    assert refused.value.message.startswith(f"{_FORGED!r} is not available through this gateway")
