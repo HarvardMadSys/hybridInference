@@ -28,7 +28,7 @@ from serving.routing_runtime import (
     specs as runtime_specs,
 )
 from serving.routing_runtime.errors import BaseUrlNotResolvedError
-from serving.routing_runtime.refresh import _reload_effective_route_state
+from serving.routing_runtime.refresh import _reload_resolver
 from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
@@ -1319,7 +1319,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
     await store.upsert_weight_override(MODEL, CANARY, 1.0, None)
     assert await reader.routing_sync.refresh()
     resolver = reader.weight_override_resolver
-    await _reload_effective_route_state(resolver, reader.model_router_registry)
+    await _reload_resolver(resolver)
     ready, release = asyncio.Event(), asyncio.Event()
     original = store.list_all_weight_overrides
 
@@ -1333,9 +1333,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
     monkeypatch.setattr(store, "list_all_weight_overrides", load)
     async with _client(reader) as a, _client(writer) as b:
         before = await _snapshot(a)
-        poll = asyncio.create_task(
-            _reload_effective_route_state(resolver, reader.model_router_registry)
-        )
+        poll = asyncio.create_task(_reload_resolver(resolver))
         try:
             await asyncio.wait_for(ready.wait(), timeout=5)
             await store.upsert_weight_override(MODEL, CANARY, 1 / 99, None)
@@ -1347,7 +1345,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
             release.set()
             await poll
         assert await _snapshot(b) == before
-        await _reload_effective_route_state(resolver, reader.model_router_registry)
+        await _reload_resolver(resolver)
         assert resolver.get_snapshot_for_model(MODEL)[CANARY] == pytest.approx(1 / 99)
 
 

@@ -649,7 +649,7 @@ async def _compile_runtime_candidate_entries(
                     pinned_provider=pinned_or_provider,
                 )
                 retry_set = getattr(ctx.services, "routing_retry_models", None)
-                if isinstance(retry_set, set):
+                if isinstance(retry_set, set) and or_fetch_error.retryable:
                     retry_set.add(ctx.model_id)
             ep_spec = EndpointSpec(
                 model_id=ctx.model_id,
@@ -861,7 +861,7 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
                     pinned_provider=pinned_or_provider,
                 )
                 retry_set = getattr(ctx.services, "routing_retry_models", None)
-                if isinstance(retry_set, set):
+                if isinstance(retry_set, set) and or_fetch_error.retryable:
                     retry_set.add(ctx.model_id)
             resolved_dep, resolved_inf = resolve_deployment_classification(
                 row.get("deployment_type")
