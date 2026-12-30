@@ -892,7 +892,8 @@ async def test_equivalence_429_concurrency_and_quota(monkeypatch: pytest.MonkeyP
         for app in (fast_app, native_app):
             app.state.services.user_concurrency_limiter.release("user-free")
 
-    # 2. Daily spend quota exceeded -> 429
+    # 2. Daily spend quota exceeded -> 429, with one time to midnight for both.
+    monkeypatch.setattr("serving.quota.seconds_until_utc_midnight", lambda *_: 3600)
     fast_app, native_app = _build_app_pair()
     fast_resp, native_resp = await _run_dual(
         monkeypatch,
@@ -903,6 +904,7 @@ async def test_equivalence_429_concurrency_and_quota(monkeypatch: pytest.MonkeyP
     )
     _assert_equivalent(fast_resp, native_resp)
     assert fast_resp.status_code == 429
+    assert fast_resp.headers["retry-after"] == "3600"
 
 
 @pytest.mark.asyncio
