@@ -111,6 +111,25 @@ def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(required)
 
 
+def file_reference_index(content: Any) -> int | None:
+    """Return the index of the first content part that names a file by ``file_id``, or None.
+
+    The id is on the part (``input_file``, ``input_image``) or on an object it
+    holds (``file``, or the ``source`` of an Anthropic block). A bare part not
+    wrapped in a list is index 0.
+    """
+    parts = content if isinstance(content, list) else [content]
+    for index, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        if part.get("file_id") is not None:
+            return index
+        for held in part.values():
+            if isinstance(held, dict) and held.get("file_id") is not None:
+                return index
+    return None
+
+
 class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
     """Single chat message with role and content.
 
@@ -138,6 +157,23 @@ class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
 
     # Ignore unknown extra fields to be permissive with client payloads
     model_config = ConfigDict(extra="ignore")
+
+    @field_validator("content")
+    @classmethod
+    def _no_file_reference(cls, value: Any) -> Any:
+        """Refuse a file named by ``file_id``.
+
+        The gateway holds no file a chat request may use (``/v1/files`` is for
+        batches only), and a provider's file ids belong to the account the
+        gateway calls it with, which callers cannot upload to.
+        """
+        index = file_reference_index(value)
+        if index is not None:
+            raise ValueError(
+                f"part {index} names a file by file_id, which is not supported; "
+                "send the file's content in the request instead"
+            )
+        return value
 
 
 class ResponseFormat(BaseModel):  # type: ignore[no-any-unimported]
