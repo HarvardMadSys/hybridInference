@@ -144,6 +144,8 @@ def test_an_empty_stream_completion_is_not_a_latency_failure():
             prompt_tokens=12,
             completion_tokens=1,
             success=False,
+            status_code=None,
+            uncharged=False,
         )
 
     assert router._latency_profiles[A].total_count(time.time()) == before

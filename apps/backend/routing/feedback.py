@@ -3,8 +3,8 @@
 Routing owns which execution attempts produce learning samples, how duplicate
 or terminal failures are collapsed, and how strategy metadata reaches
 :class:`~routing.routers.RoutingObservation`. Keeping this module free of
-``serving`` and HTTP framework types lets both live serving surfaces and
-headless replay harnesses emit identical feedback.
+direct ``serving`` and HTTP framework imports lets both live serving surfaces
+and headless replay harnesses emit identical feedback.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from routing.routers import RoutingObservation
 
 _UNKNOWN_ENDPOINT = "unknown"
+_UNSET: Any = object()
 
 
 class ObservationSink(Protocol):
@@ -78,7 +79,16 @@ class FailedAttemptOutcome:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class RoutingExecutionOutcome:
-    """Normalized execution outcome of one routed request across its attempts."""
+    """Normalized execution outcome of one routed request across its attempts.
+
+    When ``success`` is ``False``, callers must explicitly pass ``status_code``
+    (an HTTP status integer or ``None`` when no HTTP status applies) and
+    ``uncharged`` (``True`` when no endpoint is charged with the failure).
+    Requiring explicit terminal attribution prevents offline replay callers
+    from silently defaulting ``KeyPoolExhausted`` (``uncharged=True``) or client
+    ``4xx`` (``status_code=400``) failures into penalizable endpoint errors when
+    a matching trailing ``failed_attempts`` record is deduplicated.
+    """
 
     model_id: str
     ttft_ms: float | None
@@ -93,8 +103,30 @@ class RoutingExecutionOutcome:
     cached_tokens: int | None = None
     strategy_metadata: Mapping[str, Any] = field(default_factory=dict)
     failed_attempts: Sequence[FailedAttemptOutcome] = ()
-    status_code: int | None = None
-    uncharged: bool = False
+    status_code: int | None = _UNSET
+    uncharged: bool = _UNSET
+
+    def __post_init__(self) -> None:
+        """Validate explicit failure attribution on failed outcomes."""
+        if not self.success:
+            missing: list[str] = []
+            if self.status_code is _UNSET:
+                missing.append("status_code")
+            if self.uncharged is _UNSET:
+                missing.append("uncharged")
+            if missing:
+                fields = ", ".join(missing)
+                raise ValueError(
+                    "Failed RoutingExecutionOutcome requires explicit terminal "
+                    f"failure attribution ({fields})"
+                )
+            if not isinstance(self.uncharged, bool):
+                raise TypeError("Failed RoutingExecutionOutcome 'uncharged' must be a bool")
+        else:
+            if self.status_code is _UNSET:
+                object.__setattr__(self, "status_code", None)
+            if self.uncharged is _UNSET:
+                object.__setattr__(self, "uncharged", False)
 
     def resolved_endpoint_id(self) -> str:
         """Resolve terminal observation key using ``endpoint_id > base_url > provider > 'unknown'``."""
@@ -127,10 +159,15 @@ def outcome_from_routing_metadata(
     completion_tokens: int,
     success: bool,
     cached_tokens: int | None = None,
-    status_code: int | None = None,
-    uncharged: bool = False,
+    status_code: int | None = _UNSET,
+    uncharged: bool = _UNSET,
 ) -> RoutingExecutionOutcome:
-    """Construct a :class:`RoutingExecutionOutcome` from a router ``_routing`` mapping."""
+    """Construct a :class:`RoutingExecutionOutcome` from a router ``_routing`` mapping.
+
+    When ``success`` is ``False``, ``status_code`` and ``uncharged`` must be
+    supplied explicitly rather than defaulted or inferred from
+    ``failed_attempts``.
+    """
     if routing is None:
         return RoutingExecutionOutcome(
             model_id=model_id,

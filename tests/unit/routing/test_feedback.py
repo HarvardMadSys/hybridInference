@@ -84,6 +84,8 @@ def test_endpoint_resolution_precedence_applies_to_terminal_and_failed_attempts(
         prompt_tokens=10,
         completion_tokens=0,
         success=False,
+        status_code=None,
+        uncharged=False,
     )
     (single_obs,) = build_routing_observations(terminal_only)
     assert single_obs.endpoint_id == expected
@@ -245,6 +247,7 @@ def test_terminal_failure_drops_matching_trailing_failed_attempt_only_when_faile
         completion_tokens=0,
         success=False,
         status_code=502,
+        uncharged=False,
     )
     observed = [
         (obs.endpoint_id, obs.success, obs.terminal, obs.status_code)
@@ -301,6 +304,7 @@ def test_terminal_failure_keeps_trailing_failed_attempt_when_endpoint_differs() 
         completion_tokens=0,
         success=False,
         status_code=503,
+        uncharged=False,
     )
     observed = [
         (obs.endpoint_id, obs.terminal, obs.status_code)
@@ -480,6 +484,7 @@ def test_headless_feedback_drives_routewise_learning_without_double_penalty() ->
             completion_tokens=0,
             success=False,
             status_code=502,
+            uncharged=False,
         ),
     )
 
@@ -488,3 +493,196 @@ def test_headless_feedback_drives_routewise_learning_without_double_penalty() ->
     profile_b = router._latency_profiles[endpoint_b]
     assert (profile_a.total_count(later), profile_a.sample_count(later)) == (1, 0)
     assert (profile_b.total_count(later), profile_b.sample_count(later)) == (1, 0)
+
+
+@pytest.mark.unit
+def test_failed_outcome_requires_explicit_terminal_attribution_without_inheriting_attempts() -> (
+    None
+):
+    routing = {
+        "endpoint_id": "m:a",
+        "failed_attempts": [
+            {
+                "endpoint_id": "m:a",
+                "error_type": "BadRequestError",
+                "error": "invalid schema",
+                "status_code": 400,
+                "uncharged": True,
+            }
+        ],
+    }
+
+    with pytest.raises(ValueError, match="status_code, uncharged"):
+        outcome_from_routing_metadata(
+            model_id="m",
+            routing=routing,
+            request_id="req-missing-both",
+            ttft_ms=None,
+            total_latency_ms=10.0,
+            prompt_tokens=20,
+            completion_tokens=0,
+            success=False,
+        )
+
+    with pytest.raises(ValueError, match="uncharged"):
+        outcome_from_routing_metadata(
+            model_id="m",
+            routing=routing,
+            request_id="req-missing-uncharged",
+            ttft_ms=None,
+            total_latency_ms=10.0,
+            prompt_tokens=20,
+            completion_tokens=0,
+            success=False,
+            status_code=400,
+        )
+
+    with pytest.raises(ValueError, match="status_code"):
+        RoutingExecutionOutcome(
+            model_id="m",
+            request_id="req-missing-status",
+            endpoint_id="m:a",
+            ttft_ms=None,
+            total_latency_ms=10.0,
+            prompt_tokens=20,
+            completion_tokens=0,
+            success=False,
+            uncharged=False,
+        )
+
+    with pytest.raises(TypeError, match="bool"):
+        RoutingExecutionOutcome(
+            model_id="m",
+            request_id="req-bad-uncharged",
+            endpoint_id="m:a",
+            ttft_ms=None,
+            total_latency_ms=10.0,
+            prompt_tokens=20,
+            completion_tokens=0,
+            success=False,
+            status_code=400,
+            uncharged=1,  # type: ignore[arg-type]
+        )
+
+    # Explicit terminal attribution wins; matching endpoint_id does not silently
+    # inherit status_code or uncharged from failed_attempts[-1].
+    explicit = outcome_from_routing_metadata(
+        model_id="m",
+        routing=routing,
+        request_id="req-explicit",
+        ttft_ms=None,
+        total_latency_ms=10.0,
+        prompt_tokens=20,
+        completion_tokens=0,
+        success=False,
+        status_code=503,
+        uncharged=False,
+    )
+    (obs,) = build_routing_observations(explicit)
+    assert (obs.endpoint_id, obs.terminal, obs.status_code, obs.uncharged) == (
+        "m:a",
+        True,
+        503,
+        False,
+    )
+
+
+@pytest.mark.unit
+def test_replay_terminal_key_pool_exhausted_requires_explicit_uncharged_and_skips_penalty() -> None:
+    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=11))
+    endpoint_a = "test-model:api-a"
+    exc_routing = {
+        "provider": "openai",
+        "endpoint_id": endpoint_a,
+        "failed_attempts": [
+            {
+                "provider": "openai",
+                "endpoint_id": endpoint_a,
+                "error_type": "KeyPoolExhausted",
+                "error": "every key muted",
+                "status_code": 429,
+                "uncharged": True,
+            }
+        ],
+    }
+
+    with pytest.raises(ValueError, match="status_code, uncharged"):
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=exc_routing,
+            request_id="req-keypool-missing",
+            ttft_ms=None,
+            total_latency_ms=2.0,
+            prompt_tokens=50,
+            completion_tokens=0,
+            success=False,
+        )
+
+    emitted = record_routing_feedback(
+        router,
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=exc_routing,
+            request_id="req-keypool-ok",
+            ttft_ms=None,
+            total_latency_ms=2.0,
+            prompt_tokens=50,
+            completion_tokens=0,
+            success=False,
+            status_code=429,
+            uncharged=True,
+        ),
+    )
+    assert len(emitted) == 1
+    assert (emitted[0].terminal, emitted[0].status_code, emitted[0].uncharged) == (True, 429, True)
+    assert router._latency_profiles[endpoint_a].total_count(time.time()) == 0
+
+
+@pytest.mark.unit
+def test_replay_terminal_http_400_requires_explicit_status_and_skips_penalty() -> None:
+    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=13))
+    endpoint_a = "test-model:api-a"
+    exc_routing = {
+        "provider": "openai",
+        "endpoint_id": endpoint_a,
+        "failed_attempts": [
+            {
+                "provider": "openai",
+                "endpoint_id": endpoint_a,
+                "error_type": "BadRequestError",
+                "error": "unsupported parameter",
+                "status_code": 400,
+            }
+        ],
+    }
+
+    with pytest.raises(ValueError, match="status_code, uncharged"):
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=exc_routing,
+            request_id="req-400-missing",
+            ttft_ms=None,
+            total_latency_ms=15.0,
+            prompt_tokens=50,
+            completion_tokens=0,
+            success=False,
+        )
+
+    emitted = record_routing_feedback(
+        router,
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=exc_routing,
+            request_id="req-400-ok",
+            ttft_ms=None,
+            total_latency_ms=15.0,
+            prompt_tokens=50,
+            completion_tokens=0,
+            success=False,
+            status_code=400,
+            uncharged=False,
+        ),
+    )
+    assert len(emitted) == 1
+    assert (emitted[0].terminal, emitted[0].status_code, emitted[0].uncharged) == (True, 400, False)
+    assert router._latency_profiles[endpoint_a].total_count(time.time()) == 0

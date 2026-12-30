@@ -536,8 +536,12 @@ if app_config is not None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_routing_feedback_module_imports_zero_serving_or_http_modules() -> None:
-    """``routing.feedback`` must stay pure domain code with zero ``serving`` imports."""
+def test_routing_feedback_module_has_no_direct_serving_or_http_imports() -> None:
+    """``routing.feedback`` must add no direct ``serving`` or HTTP framework imports.
+
+    Upper serving-layer transitive exclusion is verified separately in
+    ``test_routing_imports_load_no_upper_serving_layers_or_config_listeners_in_clean_subprocess``.
+    """
     feedback_path = ROUTING_DIR / "feedback.py"
     assert feedback_path.is_file(), "expected apps/backend/routing/feedback.py"
     violations = [
@@ -548,5 +552,6 @@ def test_routing_feedback_module_imports_zero_serving_or_http_modules() -> None:
         or target.split(".", 1)[0] in FORBIDDEN_HTTP_PACKAGES
     ]
     assert not violations, (
-        "routing/feedback.py must not import serving or HTTP modules:\n" + "\n".join(violations)
+        "routing/feedback.py must not directly import serving or HTTP modules:\n"
+        + "\n".join(violations)
     )

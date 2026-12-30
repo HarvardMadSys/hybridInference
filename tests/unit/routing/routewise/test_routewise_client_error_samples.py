@@ -225,6 +225,6 @@ def test_a_malformed_recorded_status_reads_as_none(raw):
         "failed_attempts": [{"endpoint_id": "m:a", "error_type": "E", "status_code": raw}],
     }
 
-    first, _terminal = _record(routing, success=False)
+    first, _terminal = _record(routing, success=False, status_code=None, uncharged=False)
 
     assert first.status_code is None
