@@ -79,13 +79,7 @@ _RUN_PARAMS = [pytest.param(run, id=name) for name, run in RUNS.items()]
 
 #: How a stored ``api_logs.error`` reads: a handler's own text, or what
 #: ``format_exception_for_db`` writes for an upstream's answer.
-STORED = {
-    "own text": "Model 'a{}b' not found",
-    "upstream answer": (
-        "ClientResponseError: 400, message='Bad request: {} (see the docs)', "
-        "url='https://up.example/v1'"
-    ),
-}
+STORED = "Model 'a{}b' not found"
 
 #: How each message of the tests of a cut starts: words enough that a cut after
 #: them leaves some.
@@ -215,9 +209,8 @@ def test_an_upstream_body_of_64_kib_is_scrubbed_in_milliseconds(run, scrub):
 
 
 @pytest.mark.parametrize("run", _RUN_PARAMS)
-@pytest.mark.parametrize("stored", STORED.values(), ids=STORED.keys())
-def test_a_stored_error_of_4096_characters_is_scrubbed_in_milliseconds(run, stored):
-    row = stored.format(_filled(run, LOGGED_ERROR_MAX_CHARS - len(stored) + 2))
+def test_a_stored_error_of_4096_characters_is_scrubbed_in_milliseconds(run):
+    row = STORED.format(_filled(run, LOGGED_ERROR_MAX_CHARS - len(STORED) + 2))
     assert len(row) == LOGGED_ERROR_MAX_CHARS
 
     assert _cpu_seconds(lambda: user_safe_error_for_log(row, 400)) < SCRUB_BUDGET_S

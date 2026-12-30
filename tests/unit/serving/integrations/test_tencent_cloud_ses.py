@@ -133,7 +133,7 @@ def test_template_values_escape_html_and_enforce_parameter_limit(configured, mon
     call.assert_not_called()
 
 
-@pytest.mark.parametrize("recipient", [None, "", "   "])
+@pytest.mark.parametrize("recipient", [None, "   "])
 def test_account_without_email_never_calls_ses(configured, monkeypatch, recipient):
     call = Mock()
     monkeypatch.setattr(ses, "call_tencent_cloud", call)

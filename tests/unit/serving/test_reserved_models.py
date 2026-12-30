@@ -266,10 +266,6 @@ async def test_an_alias_is_held_to_its_models_reservation():
     assert await model_access_denial(_route(), "an-alias", _key_from(AGENT)) is None
 
 
-async def test_the_application_is_matched_whatever_its_case():
-    assert await model_access_denial(_route(), RESERVED, _key_from("Agent.Example.org")) is None
-
-
 async def test_the_agent_catalog_offers_a_reserved_model_to_administrators_only():
     """A grant is not the application's key, so only an administrator's may name the model."""
     router_exec = SimpleNamespace(

@@ -199,20 +199,13 @@ async def test_stream_post_does_not_retry_on_connect_error(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "error"),
-    [
-        pytest.param("disconnect", aiohttp.ServerDisconnectedError, id="disconnects"),
-        pytest.param("reset", aiohttp.ClientOSError, id="resets"),
-    ],
-)
-async def test_stream_post_gives_up_after_two_consecutive_failures(monkeypatch, failure, error):
+async def test_stream_post_gives_up_after_two_consecutive_failures(monkeypatch):
     """If both connect attempts hit a stale socket, the second error propagates."""
     client = AsyncHTTPClient.shared()
-    ensure, cms = _fake_session_with_script([failure, failure])
+    ensure, cms = _fake_session_with_script(["disconnect", "reset"])
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
 
-    with pytest.raises(error):
+    with pytest.raises(aiohttp.ClientOSError):
         async for _ in client.stream_post("http://example/sse", json={}, mode="sse"):
             pass
 

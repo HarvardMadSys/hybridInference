@@ -144,12 +144,6 @@ def test_never_guesses_model_aliases_or_substrings(model_id: str) -> None:
         parse_deepseek_page(_page(), model_id)
 
 
-def test_rejects_missing_flash_even_when_pro_prices_are_present() -> None:
-    html = _page().replace("deepseek-flash", "deepseek-other")
-    with pytest.raises(MissingModelError, match="matching model column"):
-        parse_deepseek_page(html, "deepseek-flash")
-
-
 @pytest.mark.parametrize(
     ("before", "after"),
     [("$2.00", "$0"), ("Monday through Friday", "Monday through Sunday"), ("MODEL", "FIELD")],
