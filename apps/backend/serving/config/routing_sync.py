@@ -206,6 +206,7 @@ class RoutingSynchronizer:
                 # registered after it may be of a provider the snapshot does not
                 # show yet, and is judged by the next refresh instead.
                 keyless_mark = dynamic_keys.keyless_registration_mark()
+                key_changes = dynamic_keys.admin_key_change_marks()
                 provider_fence_mark = reconciler.security_gate.provider_fence_mark()
                 async with (
                     self.pool.acquire() as conn,
@@ -233,6 +234,7 @@ class RoutingSynchronizer:
                             epoch=checked.epoch,
                             read_fence_mark=provider_fence_mark,
                             keyless_registered_by=keyless_mark,
+                            admin_key_changes=key_changes,
                         )
                         if ROUTEWISE_DEFAULTS in scope:
                             if ROUTEWISE_DEFAULTS in self._known_canonical_models():
@@ -355,6 +357,7 @@ class RoutingSynchronizer:
         epoch: str,
         read_fence_mark: int = 0,
         keyless_registered_by: int | None = None,
+        admin_key_changes: dict[str, int] | None = None,
     ) -> tuple[set[str], set[str], Any | None]:
         """Read provider definitions, disabled providers, and tighten keys inside the snapshot tx."""
         from serving.adapters import dynamic_keys, provider_registry
@@ -410,6 +413,7 @@ class RoutingSynchronizer:
                     keyless_registered_by=keyless_registered_by,
                     epoch=epoch,
                     provider_revision=provider_rev,
+                    admin_key_changes=admin_key_changes,
                 )
                 cache_bound = getattr(reconciler, "cache_bound_db_keys", None)
                 if callable(cache_bound):
@@ -541,6 +545,11 @@ class RoutingSynchronizer:
                 await dynamic_keys.reconcile_db_keys(
                     op_store, keyless_registered_by=keyless_registered_by
                 )
+        except dynamic_keys.ProviderKeysChangedError as exc:
+            # Read again whatever the counters say: the ones this refresh read
+            # may include the change already.
+            deferred.add(PROVIDERS)
+            logger.info("%s; the next refresh applies them", exc)
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Provider key refresh failed; retrying", exc_info=True)
