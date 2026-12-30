@@ -204,23 +204,6 @@ async def test_user_filter_providers_union_logged_and_routable(admin_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        pytest.param("GET", "/admin/users/providers", None, id="filter-providers"),
-        pytest.param("GET", "/admin/audit-log", None, id="audit-log"),
-        pytest.param("POST", "/admin/users/u1/delete", {"reason": "test"}, id="delete"),
-        pytest.param("POST", "/admin/users/u1/resume", {"reason": "test"}, id="resume"),
-        pytest.param("POST", "/admin/users/u1/hard-delete", {"confirm": True}, id="hard-delete"),
-    ],
-)
-async def test_user_routes_require_admin_auth(admin_client, method, path, body):
-    client, _op_store, _log_store, _log = admin_client
-    response = await client.request(method, path, json=body)
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_list_users_rejects_an_unknown_value(admin_client):
     client, op_store, _log_store, _log = admin_client
 
@@ -298,24 +281,6 @@ def _audit_row(
 
 
 @pytest.mark.asyncio
-async def test_list_audit_log_success(admin_client):
-    """GET /admin/audit-log returns entries."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.list_audit_log.return_value = (
-        2,
-        [_audit_row(action="approve_user"), _audit_row(action="reject_user")],
-    )
-
-    response = await client.get("/admin/audit-log", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["total"] == 2
-    assert len(data["entries"]) == 2
-    assert data["entries"][0]["action"] == "approve_user"
-
-
-@pytest.mark.asyncio
 async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admin_client):
     """New rows carry actor, source and typed target; legacy rows read as not recorded.
 
@@ -346,6 +311,7 @@ async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admi
     response = await client.get("/admin/audit-log", headers=AUTH)
 
     assert response.status_code == 200
+    assert response.json()["total"] == 2
     new_entry, old_entry = response.json()["entries"]
     assert new_entry["actor_type"] == "admin"
     assert new_entry["actor_id"] == "u-admin"
@@ -363,7 +329,6 @@ async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admi
     ("query", "limit", "offset"),
     [
         ("", 50, 0),
-        ("?limit=1000&offset=5", 1000, 5),
         (f"?limit={10**20}&offset={10**20}", 1000, 2**63 - 1),
         ("?limit=-1&offset=-1", 0, 0),
     ],
@@ -407,16 +372,6 @@ async def test_list_audit_actions_returns_recorded_actions(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_list_audit_actions_requires_admin(admin_client):
-    client, op_store, _log_store, _log = admin_client
-
-    response = await client.get("/admin/audit-log/actions")
-
-    assert response.status_code in (401, 403)
-    op_store.list_audit_actions.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_list_audit_log_jsonb_string_parsing(admin_client):
     """Audit log handles JSONB returned as string (asyncpg edge case)."""
     client, op_store, _log_store, _log = admin_client
@@ -434,26 +389,6 @@ async def test_list_audit_log_jsonb_string_parsing(admin_client):
 # ========================================================================
 # Feature 3: Delete User
 # ========================================================================
-
-
-@pytest.mark.asyncio
-async def test_delete_user_from_suspended(admin_client):
-    """Suspended users can be deleted."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.get_user_by_id.return_value = {
-        "id": "u1",
-        "email": "bob@example.com",
-        "status": "suspended",
-    }
-
-    response = await client.post(
-        "/admin/users/u1/delete",
-        headers=AUTH,
-        json={"reason": "Policy violation"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "deleted"
 
 
 # Each lifecycle action's request body and the store write it must not reach.
@@ -525,15 +460,17 @@ async def test_delete_user_key_cleanup_covers_legacy_user_id(admin_client):
     op_store.get_user_by_id.return_value = {
         "id": "u1",
         "email": "alice@example.com",
-        "status": "active",
+        "status": "suspended",
     }
 
-    await client.post(
+    response = await client.post(
         "/admin/users/u1/delete",
         headers=AUTH,
         json={"reason": "cleanup"},
     )
 
+    assert response.status_code == 200
+    assert response.json()["status"] == "deleted"
     op_store.delete_user.assert_awaited_once()
     call_kwargs = op_store.delete_user.await_args.kwargs
     assert call_kwargs["email"] == "alice@example.com"
@@ -1318,8 +1255,15 @@ async def test_reject_a_pending_user_records_and_tells_them_why(admin_client, se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["approve", "reject"])
-@pytest.mark.parametrize("status", ["active", "suspended", "rejected", "deleted"])
+@pytest.mark.parametrize(
+    ("status", "decision"),
+    [
+        ("active", "approve"),
+        ("suspended", "reject"),
+        ("rejected", "approve"),
+        ("deleted", "reject"),
+    ],
+)
 async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, decision, status):
     client, op_store, _log_store, log_action = admin_client
     op_store.get_user_by_id.return_value = _user_row(status=status)
@@ -1599,25 +1543,6 @@ async def test_bulk_turn_averages_are_returned_per_user(admin_client):
         "u1": {"avg_turns": 6.5, "avg_user_turns": 3.0},
         "u2": {"avg_turns": None, "avg_user_turns": None},
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/admin/users/turn-averages?user_ids=u1",
-    ],
-)
-async def test_user_analytics_are_admin_only(admin_client, path):
-    client, _op_store, log_store, _log = admin_client
-    log_store.get_bulk_user_turn_averages = AsyncMock(return_value={})
-
-    anonymous = await client.get(path)
-    wrong = await client.get(path, headers={"Authorization": "Bearer not-the-admin"})
-
-    assert anonymous.status_code == 401
-    assert wrong.status_code in (401, 403)
-    log_store.get_bulk_user_turn_averages.assert_not_awaited()
 
 
 # ========================================================================
@@ -1980,16 +1905,6 @@ async def test_batch_approve_refuses_a_bad_list_and_writes_nothing(admin_client,
 
 
 @pytest.mark.asyncio
-async def test_batch_approve_requires_admin(admin_client):
-    client, op_store, _log_store, _log = admin_client
-
-    resp = await client.post("/admin/users/batch-approve", json={"user_ids": ["u1"]})
-
-    assert resp.status_code in (401, 403)
-    op_store.approve_users.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [True, False], ids=["email-on", "email-off"])
 async def test_batch_approve_emails_each_approved_user_off_the_event_loop(
     admin_client, monkeypatch, enabled
@@ -2131,9 +2046,13 @@ def _given_back(role: str, listed: bool) -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(_CASE, AGAINST_AN_ADMINISTRATOR)
 async def test_the_admin_token_cannot_act_against_an_administrator(
-    admin_client, method, path, body, status, write
+    admin_client, refused_confirmations, method, path, body, status, write
 ):
-    """Who administers the deployment is not the admin token's to change."""
+    """Who administers the deployment is not the admin token's to change.
+
+    A refusal is recorded against the account: permanently deleting an account
+    erases the audit rows whose target it is.
+    """
     client, op_store, log_store, log_action = admin_client
     op_store.get_user_by_id.return_value = _user_row(status=status, role="admin")
 
@@ -2142,6 +2061,10 @@ async def test_the_admin_token_cannot_act_against_an_administrator(
 
         assert response.status_code == 403, response.text
         assert "admin token cannot confirm" in response.json()["detail"]
+    refusals = [call.kwargs for call in refused_confirmations.await_args_list]
+    assert [(refused["action"], refused["target"]) for refused in refusals] == [
+        ("confirmation.refused", AuditTarget.user("u1"))
+    ] * 2
     getattr(op_store, write).assert_not_awaited()
     log_store.hard_delete_user_data.assert_not_awaited()
     log_action.assert_not_awaited()
@@ -2149,10 +2072,9 @@ async def test_the_admin_token_cannot_act_against_an_administrator(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "path", "body", "status"),
-    [pytest.param(*case.values[:4], id=case.id) for case in AGAINST_AN_ADMINISTRATOR]
-    + [
-        pytest.param("post", path, body, "active", id=path.rsplit("/", 1)[-1])
+    ("path", "body"),
+    [
+        pytest.param(path, body, id=path.rsplit("/", 1)[-1])
         for path, body in (
             ("/admin/api-keys", {"user_id": "u1"}),
             ("/admin/service-accounts/u1/rotate-key", {}),
@@ -2163,17 +2085,17 @@ async def test_the_admin_token_cannot_act_against_an_administrator(
     ],
 )
 async def test_a_refusal_that_names_an_account_is_recorded_against_it(
-    admin_client, refused_confirmations, method, path, body, status
+    admin_client, refused_confirmations, path, body
 ):
-    """Permanently deleting an account erases the audit rows whose target it is."""
+    """An action on an account through a route not in ``AGAINST_AN_ADMINISTRATOR``."""
     client, op_store, _log_store, _log_action = admin_client
-    op_store.get_user_by_id.return_value = _user_row(status=status, role="admin") | {
+    op_store.get_user_by_id.return_value = _user_row(status="active", role="admin") | {
         "is_service_account": True,
         "phone": "+15550100",
     }
     op_store.list_user_identities.return_value = [{"id": "ident-1"}]
 
-    response = await client.request(method, path, headers=AUTH, json=body)
+    response = await client.post(path, headers=AUTH, json=body)
 
     assert response.status_code == 403, response.text
     [refused] = [call.kwargs for call in refused_confirmations.await_args_list]

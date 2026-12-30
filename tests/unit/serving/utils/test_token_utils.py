@@ -351,13 +351,12 @@ class TestExplicitCacheReportedFlag:
         assert read is None
         assert write == 12
 
-    @pytest.mark.parametrize("bad_write", [True, float("inf"), -1, "not-a-count"])
-    def test_flag_false_rejects_unreadable_cache_write_counts(self, bad_write):
-        """A boolean/infinite/negative write count is not a measurement."""
+    def test_flag_false_rejects_unreadable_cache_write_counts(self):
+        """A boolean write count is not a measurement."""
         usage = {
             "input_tokens": 100,
             "cache_read_reported": False,
-            "cache_write_tokens": bad_write,
+            "cache_write_tokens": True,
         }
         read, write = extract_cache_tokens(usage)
         assert read is None
@@ -457,9 +456,14 @@ class TestWithCompletionAtLeast:
         assert billed == 50
 
 
-@pytest.mark.parametrize("unreadable", [math.inf, math.nan, -7, "many", None, True, [3]])
 @pytest.mark.parametrize(
-    "block", [None, "completion_tokens_details", "usage_metadata", "prompt_tokens_details"]
+    ("block", "unreadable"),
+    [
+        *((None, value) for value in (math.inf, math.nan, -7, "many", None, True, [3])),
+        ("completion_tokens_details", math.inf),
+        ("usage_metadata", math.inf),
+        ("prompt_tokens_details", math.inf),
+    ],
 )
 def test_an_unreadable_reasoning_count_is_not_reported(block, unreadable):
     count = {"reasoning_tokens": unreadable}

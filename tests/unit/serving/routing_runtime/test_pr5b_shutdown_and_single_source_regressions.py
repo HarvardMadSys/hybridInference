@@ -1624,9 +1624,9 @@ async def test_fixed_leased_stream_close_after_routing_chunk_preserves_context_w
 
 
 @pytest.mark.asyncio
-async def test_fixed_leased_stream_backpressure_pump_cancel_preserves_context_without_stream_exception() -> (
-    None
-):
+async def test_fixed_leased_stream_backpressure_pump_cancel_preserves_context_without_stream_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Cancelling pump_stream while blocked on a full StreamQueue(maxsize=1) must close the real
     FixedRouter leased stream in the same task context, never raising different-Context ValueError
     or recording a false stream_exception / fallback attempt.
@@ -1695,6 +1695,8 @@ async def test_fixed_leased_stream_backpressure_pump_cancel_preserves_context_wi
     live_table.publish(bundle)
     services = AppServices(router=FixedRouter(), live_routing_table=live_table)
 
+    # The weighted draw picks the first route; by weight alone one run in 101 picked the second.
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
     execution = checkout_model("fixed-bp-m", router_exec=services.router, app_services=services)
     queue: StreamQueue = StreamQueue(max_items=1)
     sentinel = object()

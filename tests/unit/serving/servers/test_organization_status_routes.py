@@ -219,6 +219,33 @@ def test_a_route_that_is_covered_by_nothing_is_found() -> None:
     assert unclassified(app) == ["GET /v1/new-surface"]
 
 
+def test_every_admin_route_admits_only_an_administrator() -> None:
+    """One check for all of ``/admin``, in place of a request without a credential for each route.
+
+    What the dependency refuses, and that a refusal runs no handler, is tested
+    where it is defined and in ``test_admin_routing_and_errors.py``.
+    """
+    from serving.servers.app import create_app
+
+    admitted_otherwise = {
+        f"{method} {route.path}"
+        for route in _routes(create_app().routes)
+        if route.path.startswith("/admin/") and deps.verify_admin_access not in _dependencies(route)
+        for method in route.methods or ()
+    }
+
+    # A page of alert history also takes a reader token, and the download of an
+    # export takes its own short-lived link: each has its own tests.
+    assert admitted_otherwise == {
+        "GET /admin/alert-history/status",
+        "GET /admin/alert-history/events",
+        "GET /admin/alert-history/episodes/{episode_id}",
+        "GET /admin/alert-history/source-incidents/{source}/{incident_id}",
+        "GET /admin/alert-history/request-evidence/{request_id}",
+        "GET /admin/export/requests/download",
+    }
+
+
 def test_a_wrapper_calls_what_it_wraps() -> None:
     for wrapper, called in WRAP.items():
         assert f"{called}(" in inspect.getsource(wrapper), wrapper.__qualname__

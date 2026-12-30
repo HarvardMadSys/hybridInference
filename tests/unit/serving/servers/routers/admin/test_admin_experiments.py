@@ -427,32 +427,6 @@ def _audited(api: _Api) -> dict[str, Any]:
 # -- the list and access ------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        ("GET", PATH, None),
-        ("GET", f"{PATH}/settings", None),
-        ("PATCH", f"{PATH}/settings", {"enabled": False}),
-        ("GET", f"{PATH}/cand", None),
-        ("PUT", f"{PATH}/cand", _body()),
-        ("POST", f"{PATH}/cand/stop", None),
-        ("DELETE", f"{PATH}/cand", None),
-        ("GET", f"{PATH}/cand/summary", None),
-        ("GET", f"{PATH}/cand/pairs", None),
-        ("GET", f"{PATH}/cand/pair?shadow_request_id=r-1", None),
-    ],
-)
-async def test_every_endpoint_needs_an_administrator(api, method, path, body):
-    api.seed(_experiment())
-
-    response = await api.client.request(method, path, json=body)
-
-    assert response.status_code == 401
-    api.op_store.compare_and_set_setting.assert_not_awaited()
-    api.op_store.delete_setting.assert_not_awaited()
-    api.audit.assert_not_awaited()
-
-
 async def test_only_a_registered_deployment_names_the_research_source(api, monkeypatch):
     from serving.servers.routers.admin import experiments
 

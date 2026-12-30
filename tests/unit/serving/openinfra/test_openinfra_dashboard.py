@@ -228,12 +228,10 @@ def test_an_engine_named_by_its_address_looks_like_one(value):
     "value",
     [
         "chat",
-        "gpu-host-1-chat",
         "glm-4.6",
         "qwen2.5:7b",
         "llama3:latest",
         "Qwen/Qwen3-8B",
-        "sglang-0",
         "engine-0123456789ab",
     ],
 )

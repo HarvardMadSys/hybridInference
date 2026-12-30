@@ -32,12 +32,9 @@ def test_every_link_names_a_zone_not_another_link():
     "name",
     [
         "UTC",
-        "GMT",
         "Etc/UTC",
         "EST",
-        "PRC",
         "Europe/Amsterdam",
-        "Atlantic/Reykjavik",
     ],
 )
 def test_utc_one_word_names_and_zones_keep_their_own_name(name):

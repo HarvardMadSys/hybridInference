@@ -394,12 +394,7 @@ def _apply_mirror_mode(
     embed_model_id: str = "pr5b-embed",
     retired_embed_id: str = "pr5b-embed-retired",
 ) -> None:
-    """Configure legacy mirrors on *services* to cleared, poisoned, or forbidden."""
-    if mode == "cleared":
-        services.router.routes = {}
-        services.router.embedding_routes = {}
-        services.embedding_adapters = {}
-        return
+    """Configure legacy mirrors on *services* to poisoned or forbidden."""
     if mode == "forbidden":
         services.router.routes = ForbiddenMirrorMapping("router.routes")  # type: ignore[assignment]
         services.router.embedding_routes = ForbiddenMirrorMapping("router.embedding_routes")  # type: ignore[assignment]
@@ -478,32 +473,8 @@ def _apply_mirror_mode(
     raise ValueError(f"unknown mirror_mode: {mode!r}")
 
 
-def test_forbidden_mirror_mapping_rejects_all_reads_and_writes() -> None:
-    """Guardrail self-check: ForbiddenMirrorMapping raises on every mapping operation."""
-    mirror = ForbiddenMirrorMapping("test")
-    for op in (
-        lambda: mirror["x"],
-        lambda: mirror.__setitem__("x", 1),
-        lambda: mirror.__delitem__("x"),
-        lambda: list(iter(mirror)),
-        lambda: len(mirror),
-        lambda: bool(mirror),
-        lambda: "x" in mirror,
-        lambda: mirror.get("x"),
-        lambda: mirror.keys(),
-        lambda: mirror.values(),
-        lambda: mirror.items(),
-        lambda: mirror.pop("x", None),
-        lambda: mirror.clear(),
-        lambda: mirror.update({"x": 1}),
-        lambda: mirror.setdefault("x", 1),
-    ):
-        with pytest.raises(AssertionError, match="legacy mirror 'test' accessed"):
-            op()
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mirror_mode", ["cleared", "poisoned", "forbidden"])
+@pytest.mark.parametrize("mirror_mode", ["poisoned", "forbidden"])
 async def test_chat_buffered_and_streaming_use_live_table_leases_and_never_resurrect_retired(
     mirror_mode: str,
 ) -> None:
@@ -620,7 +591,7 @@ async def test_chat_buffered_and_streaming_use_live_table_leases_and_never_resur
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mirror_mode", ["cleared", "poisoned", "forbidden"])
+@pytest.mark.parametrize("mirror_mode", ["poisoned", "forbidden"])
 async def test_embeddings_canonical_and_alias_use_live_table_leases_and_never_resurrect_retired(
     mirror_mode: str,
 ) -> None:

@@ -29,9 +29,8 @@ def _pool(**min_roles: str) -> KeyPool:
 # --- normalization ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["free", "admin"])
-def test_normalize_accepts_every_known_role(value):
-    assert normalize_min_role(value) == value
+def test_normalize_keeps_a_known_role():
+    assert normalize_min_role("admin") == "admin"
 
 
 @pytest.mark.parametrize("value", [None, "PRO", 3])

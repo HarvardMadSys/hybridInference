@@ -759,8 +759,10 @@ async def test_custom_content_type_preserved_on_201_and_omitted_on_205_fast_and_
             assert "content-length" not in resp.headers
 
 
-@pytest.mark.parametrize("mode", ["dependency", "override"])
-@pytest.mark.parametrize("status", [201, 204, 205])
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [("dependency", 201), ("override", 201), ("dependency", 204), ("override", 205)],
+)
 def test_fast_chat_route_native_dependency_and_override_paths_normalize_ct_and_bodyless(
     monkeypatch,
     mode: str,
@@ -848,8 +850,9 @@ def test_fast_chat_route_native_dependency_and_override_paths_normalize_ct_and_b
         assert resp.headers.get_list("content-length") == []
 
 
-@pytest.mark.parametrize("mode", ["dependency", "override"])
-@pytest.mark.parametrize("status", [201, 204, 205])
+@pytest.mark.parametrize(
+    ("mode", "status"), [("dependency", 201), ("override", 204), ("dependency", 205)]
+)
 def test_fast_chat_route_dependency_and_override_real_http_framing(
     monkeypatch,
     mode: str,

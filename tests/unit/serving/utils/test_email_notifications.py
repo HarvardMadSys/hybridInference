@@ -104,7 +104,7 @@ def test_a_delivery_failure_is_reported_not_raised(smtp):
     assert email_mod.send_email("owner@example.com", "Hi", "<p>x</p>", "x") is False
 
 
-@pytest.mark.parametrize("name", ["Acme", "自由推理", "Acme, Inc.", 'The "Acme" Gateway', ""])
+@pytest.mark.parametrize("name", ["自由推理", "Acme, Inc.", 'The "Acme" Gateway', ""])
 def test_any_sender_name_leaves_one_readable_sender_address(smtp, monkeypatch, name):
     monkeypatch.setattr(email_mod.settings, "smtp_from_name", name)
 

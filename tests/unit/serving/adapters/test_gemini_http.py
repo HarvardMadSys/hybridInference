@@ -292,9 +292,16 @@ async def test_an_answer_gemini_ended_without_content_is_empty_and_billed(
 
 
 @pytest.mark.parametrize(
-    "reason", ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"]
+    ("mode", "reason"),
+    [
+        ("chat", "SAFETY"),
+        ("chat", "RECITATION"),
+        ("chat", "BLOCKLIST"),
+        ("chat", "PROHIBITED_CONTENT"),
+        ("chat", "SPII"),
+        ("stream", "SAFETY"),
+    ],
 )
-@pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_a_filtered_answer_says_so(upstream, mode, reason):
     reply = {"candidates": [_candidate([], finish=reason)]}
     if mode == "chat":

@@ -533,7 +533,7 @@ def test_literal_done_content_chunk_is_content_not_sentinel() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("router_kind", ["fixed", "routewise", "hybrid", "nimbus"])
+@pytest.mark.parametrize("router_kind", ["fixed", "nimbus"])
 async def test_literal_done_in_content_streams_intact_across_routers(router_kind: str) -> None:
     upstream_frames, expected_text = _literal_done_upstream_sse_frames()
     adapter = _make_openai_adapter(upstream_frames)

@@ -264,18 +264,6 @@ def _machine(body: dict[str, Any], machine_id: str) -> dict[str, Any]:
     return next(machine for machine in body["machines"] if machine["id"] == machine_id)
 
 
-async def test_every_endpoint_needs_an_administrator(lab):
-    client, *_ = lab
-    for method, path, payload in [
-        ("GET", URL, None),
-        ("PATCH", URL, {"enabled": True}),
-        ("PUT", f"{URL}/lab-a", {"enabled": True}),
-        ("DELETE", f"{URL}/lab-a", None),
-    ]:
-        response = await client.request(method, path, json=payload)
-        assert response.status_code == 401, (method, path)
-
-
 async def test_switching_a_machine_on_takes_both_switches_and_tells_its_proxy(lab, proxy):
     client, store, router, resolver, audit, _services = lab
     put = await client.put(

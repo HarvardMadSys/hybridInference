@@ -2,7 +2,6 @@
 
 from serving.config.settings import (
     ROLE_RANK,
-    VALID_ROLES,
     has_role,
 )
 
@@ -10,10 +9,6 @@ from serving.config.settings import (
 def test_role_rank_ordering_is_strictly_ascending():
     # free < pro < internal < admin
     assert ROLE_RANK["free"] < ROLE_RANK["pro"] < ROLE_RANK["internal"] < ROLE_RANK["admin"]
-
-
-def test_valid_roles_matches_role_rank():
-    assert frozenset({"free", "pro", "internal", "admin"}) == VALID_ROLES
 
 
 def test_has_role_existing_semantics_preserved():

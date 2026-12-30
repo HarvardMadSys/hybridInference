@@ -268,7 +268,6 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
     assert not set(_PARAMS) - {"temperature"} & set(received)
 
 
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("tool", "named"),
     [
@@ -278,11 +277,11 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
         ({"name": "f"}, "None"),
     ],
 )
-async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named, stream):
+async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha])
 
-    response = await _post(app, stream=stream, tools=[*_PARAMS["tools"], tool])
+    response = await _post(app, stream=True, tools=[*_PARAMS["tools"], tool])
 
     assert response.status_code == 400
     assert f"tools.1: tool type {named} is not supported" in response.json()["error"]["message"]
@@ -355,13 +354,16 @@ async def test_logprob_token_ids_a_route_would_drop_are_a_400_before_any_adapter
 
 
 @pytest.mark.parametrize(
-    "make_other",
+    ("make_other", "stream"),
     [
-        pytest.param(lambda: RecordingAdapter("beta", declares=("logprobs",)), id="undeclared"),
-        pytest.param(lambda: _NativeAdapter("beta"), id="declared-on-an-adapter-that-drops-it"),
+        pytest.param(
+            lambda: RecordingAdapter("beta", declares=("logprobs",)), False, id="undeclared"
+        ),
+        pytest.param(
+            lambda: _NativeAdapter("beta"), True, id="declared-on-an-adapter-that-drops-it"
+        ),
     ],
 )
-@pytest.mark.parametrize("stream", [False, True])
 async def test_one_route_that_would_drop_logprob_token_ids_refuses_them(
     monkeypatch, make_other, stream
 ):

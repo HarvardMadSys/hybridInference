@@ -133,15 +133,16 @@ def test_strip_null_bytes_keeps_what_it_kept() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize(
-    ("params", "stored"),
+    ("params", "stored", "batch"),
     [
-        ({"stream": 1}, (None, None, True)),
-        ({"stream": "yes"}, (None, None, True)),
-        ({"stream": 0}, (None, None, False)),
-        ({"stream": False, "temperature": 1, "top_p": 0.5}, (1.0, 0.5, False)),
-        ({"temperature": 10**309, "top_p": float("inf")}, (None, None, None)),
+        ({"stream": 1}, (None, None, True), False),
+        ({"stream": "yes"}, (None, None, True), False),
+        ({"stream": 0}, (None, None, False), False),
+        ({"stream": False, "temperature": 1, "top_p": 0.5}, (1.0, 0.5, False), False),
+        ({"temperature": 10**309, "top_p": float("inf")}, (None, None, None), False),
+        ({"stream": 1}, (None, None, True), True),
+        ({"temperature": 10**309, "top_p": float("inf")}, (None, None, None), True),
     ],
 )
 async def test_sampling_parameters_reach_the_row_as_its_columns_take_them(

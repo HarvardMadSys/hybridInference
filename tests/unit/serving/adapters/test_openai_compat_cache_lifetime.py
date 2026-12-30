@@ -18,8 +18,6 @@ from serving.adapters.openai_compat import OpenAICompatAdapter
 
 pytestmark = pytest.mark.unit
 
-STREAMS = pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-
 HOUR = {"type": "ephemeral", "ttl": "1h"}
 QUESTION = {"role": "user", "content": "hi"}
 
@@ -90,7 +88,6 @@ async def _send(
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("messages", "tools", "images", "where"),
     [
@@ -144,11 +141,9 @@ async def _send(
         ),
     ],
 )
-async def test_another_lifetime_is_refused_before_anything_is_sent(
-    messages, tools, images, where, stream
-):
+async def test_another_lifetime_is_refused_before_anything_is_sent(messages, tools, images, where):
     with pytest.raises(ServerToolRefused) as refused:
-        await _send(messages, tools, stream=stream, images=images)
+        await _send(messages, tools, images=images)
 
     assert refused.value.status == 400
     assert refused.value.message == (
@@ -158,11 +153,21 @@ async def test_another_lifetime_is_refused_before_anything_is_sent(
 
 
 @pytest.mark.asyncio
-@STREAMS
+async def test_a_stream_with_another_lifetime_is_refused_too():
+    with pytest.raises(ServerToolRefused, match=r"`tools\.0\.cache_control\.ttl` '1h'"):
+        await _send([QUESTION], [_tool(cache_control=HOUR)], stream=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "marker",
-    [{"type": "ephemeral"}, {"type": "ephemeral", "ttl": "5m"}, {"type": "ephemeral", "ttl": None}],
-    ids=["no-ttl", "five-minutes", "null-ttl"],
+    ("marker", "stream"),
+    [
+        ({"type": "ephemeral"}, False),
+        ({"type": "ephemeral", "ttl": "5m"}, False),
+        ({"type": "ephemeral", "ttl": None}, False),
+        ({"type": "ephemeral"}, True),
+    ],
+    ids=["no-ttl", "five-minutes", "null-ttl", "no-ttl-stream"],
 )
 async def test_the_priced_lifetime_is_forwarded_as_sent(marker, stream):
     messages = [{"role": "user", "content": [_part(marker)]}]

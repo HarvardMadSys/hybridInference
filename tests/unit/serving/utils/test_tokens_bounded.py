@@ -266,8 +266,13 @@ _TEXT_ELSEWHERE = {
 }
 
 
-@pytest.mark.parametrize("text", ["alpha beta gamma " * 600, "解析器一次读一个词。" * 300])
-@pytest.mark.parametrize("place", list(_TEXT_ELSEWHERE))
+@pytest.mark.parametrize(
+    ("place", "text"),
+    [
+        *((place, "alpha beta gamma " * 600) for place in _TEXT_ELSEWHERE),
+        ("tool_use", "解析器一次读一个词。" * 300),
+    ],
+)
 def test_text_outside_the_content_is_counted_once(place: str, text: str) -> None:
     message = _TEXT_ELSEWHERE[place](text)
     estimate = estimate_prompt_tokens_bounded(

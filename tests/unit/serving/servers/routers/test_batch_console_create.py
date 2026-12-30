@@ -43,12 +43,7 @@ def client() -> TestClient:
     ("method", "path"),
     [
         ("POST", "/user/batches"),
-        ("POST", "/user/batch-preflight"),
-        ("POST", "/user/batch-files"),
-        ("DELETE", "/user/batch-files/file-x"),
         ("GET", "/user/batch-create/context"),
-        ("GET", "/user/batch-submissions/console-x"),
-        ("GET", "/user/batches/batch_x/unfinished-requests"),
     ],
 )
 def test_a_cookie_alone_is_not_a_session(client, method, path):

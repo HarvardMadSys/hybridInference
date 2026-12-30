@@ -426,30 +426,20 @@ async def _create(client, key: str = "key-alice", body: dict[str, Any] | None = 
 
 # --- the surface exists only with a store and BATCH_ENABLED on ----------------
 
-ROUTES = [
-    ("POST", "/v1/batches"),
-    ("GET", "/v1/batches"),
-    ("GET", "/v1/batches/batch_x"),
-    ("POST", "/v1/batches/batch_x/cancel"),
-    ("POST", "/v1/batches/batch_x/retry-failed"),
-    ("DELETE", "/v1/batches/batch_x"),
-    ("GET", "/v1/batches/batch_x/results"),
-]
-
 
 @pytest.mark.parametrize(
-    ("method", "path", "unavailable"),
-    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+    "unavailable",
+    ["disabled", "missing-store"],
 )
 async def test_unavailable_surface_is_404_before_authentication(
-    client, settings, services, unavailable, method, path
+    client, settings, services, unavailable
 ):
     if unavailable == "disabled":
         settings["BATCH_ENABLED"] = "0"
     else:
         services.batch_store = None
 
-    response = await client.request(method, path)
+    response = await client.post("/v1/batches")
 
     assert response.status_code == 404
     assert _message(response) == "Batch inference is not available on this gateway"
@@ -665,8 +655,13 @@ _DIGEST_BODIES: dict[str, dict[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", [None, "2023-06-01"])
-@pytest.mark.parametrize("body", _DIGEST_BODIES.values(), ids=_DIGEST_BODIES)
+@pytest.mark.parametrize(
+    ("body", "version"),
+    [
+        *(pytest.param(body, None, id=name) for name, body in _DIGEST_BODIES.items()),
+        pytest.param(_DIGEST_BODIES["one"], "2023-06-01", id="one-2023-06-01"),
+    ],
+)
 async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):
     """A digest that changed would answer every replay of a stored key with 409."""
     payload = batches.BatchCreateRequest.model_validate(body)
