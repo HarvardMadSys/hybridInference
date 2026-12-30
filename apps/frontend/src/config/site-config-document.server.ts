@@ -176,6 +176,9 @@ const featuresSchema = z
     // The other way round: organizations are on, and the gateway sends this
     // key only when the deployment turns them off.
     organizations: z.boolean().nullable().optional(),
+    // Opt-in again: the gateway sends this key only when the deployment turns
+    // experiments on (`features.experiments`).
+    experiments: z.boolean().nullable().optional(),
   })
   .strict();
 
@@ -259,6 +262,7 @@ const versionedSiteConfigDocumentSchema = z
     distribution: distributionSchema,
     site: siteSchema,
     features: featuresSchema,
+    experiments_policy: z.object({ default_on: z.boolean(), enabled: z.boolean() }).optional(),
     // Parse branding independently: a deployment without a branding document
     // sends null and keeps the build-time branding.
     branding: z.unknown().nullable(),
@@ -353,6 +357,10 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
   }
 
   const document = parsed.data;
+  // During a rollback the new console can temporarily talk to an old gateway.
+  // Once a gateway reports a policy, it wins over the console's environment.
+  const experimentsDefaultOn =
+    document.experiments_policy?.default_on ?? process.env.HI_EXPERIMENTS_DEFAULT_ON === '1';
   const branding = resolveBranding(
     document.branding,
     document.distribution.display_name,
@@ -364,6 +372,7 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
 
   return {
     branding,
+    experimentsDefaultOn,
     accounting: document.accounting,
     ...(document.features.research_consent && document.consent_terms
       ? { consentTerms: document.consent_terms }
@@ -393,6 +402,11 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       organizations: document.features.organizations !== false,
       // Opt-in: research terms need an explicit true.
       researchConsent: document.features.research_consent === true,
+      // A previous gateway cannot advertise the new deployment policy.
+      experiments:
+        document.experiments_policy?.enabled ??
+        document.features.experiments ??
+        experimentsDefaultOn,
     },
     setup: { required: document.setup.required },
     joinCodesEnabled: document.join_codes_enabled,
