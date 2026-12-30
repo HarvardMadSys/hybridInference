@@ -1007,9 +1007,9 @@ async def delete_api_key(
 ) -> APIKeyDeleteResponse:
     """Revoke an active key or remove a revoked key owned by the current user.
 
-    A revoked key is not removed (409) while it holds the account's quota for
-    the next key -- the account has no unrevoked key -- and that quota is
-    tighter than a new key's.
+    A revoked key is not removed (409) while it alone holds the account's quota
+    for the next key -- the account has no unrevoked key and does not record
+    that quota itself -- and the quota is tighter than a new key's.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1041,7 +1041,11 @@ async def delete_api_key(
     await log_admin_action(
         op_store,
         action=action,
-        details={"actor": "user", "key_prefix": key_prefix},
+        details={
+            "actor": "user",
+            "key_prefix": key_prefix,
+            **({"disconnected_application": True} if result.disconnected_application else {}),
+        },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(account_id),
     )

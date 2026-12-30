@@ -509,6 +509,18 @@ export async function resetPassword(
   return jsonOrThrow(resp);
 }
 
+/** Give an account an application made its first password; the name it signs in with. */
+export async function openAccount(token: string, password: string): Promise<string> {
+  const resp = await safeFetch(`${API_BASE}/auth/open-account`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    // The page asks only after every confirmation about the terms was checked.
+    body: JSON.stringify({ token, password, accepted_tos: true }),
+    credentials: 'include',
+  });
+  return (await jsonOrThrow<{ login_name: string }>(resp)).login_name;
+}
+
 export async function resendVerification(email: string): Promise<{ message: string }> {
   const resp = await safeFetch(`${API_BASE}/auth/resend-verification`, {
     method: 'POST',

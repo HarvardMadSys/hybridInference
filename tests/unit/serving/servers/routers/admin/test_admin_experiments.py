@@ -823,6 +823,24 @@ async def test_a_route_users_never_reach_is_a_target(console_admin):
     assert item["effective_max_in_flight"] == 4
 
 
+async def test_the_cap_in_effect_is_never_above_the_global_one(console_admin):
+    async def caps() -> list[int]:
+        one = await console_admin.client.get(f"{PATH}/cand", headers=ADMIN_TOKEN)
+        every = await console_admin.client.get(PATH, headers=ADMIN_TOKEN)
+        items = [one.json(), every.json()["experiments"][0]]
+        assert [item["caps"]["max_in_flight"] for item in items] == [64, 64]
+        return [item["effective_max_in_flight"] for item in items]
+
+    console_admin.seed(_experiment("cand", caps=ExperimentCaps(max_in_flight=64)))
+    assert await caps() == [8, 8]
+
+    console_admin.rows["experiments_max_in_flight"] = {
+        "key": "experiments_max_in_flight",
+        "value": "32",
+    }
+    assert await caps() == [32, 32]
+
+
 async def test_what_a_target_warns_about(api, monkeypatch):
     api.store.persist_text = False
     api.route(MODEL, "candidate").config.pricing = {"prompt": "0", "completion": "0"}
@@ -1228,8 +1246,9 @@ async def test_each_experiment_shows_what_its_copies_cost_today(api):
 def _empty_summary(since: datetime, until: datetime, bucket_seconds: int) -> dict[str, Any]:
     """What the store answers for a window with one bucket and nothing compared."""
     bucket = defaultdict(int, start=since)
-    for key in ("primary_latency_p50", "shadow_latency_p50", "primary_ttft_p50", "shadow_ttft_p50"):
-        bucket[key] = None
+    for measure in ("latency", "ttft", "decode_tps"):
+        for arm in ("primary", "shadow"):
+            bucket[f"{arm}_{measure}_p50"] = None
     return _summary(
         defaultdict(lambda: None),
         declines=[{"reason": "in_flight_cap", "count": 3}],

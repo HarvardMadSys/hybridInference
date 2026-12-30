@@ -90,6 +90,7 @@ from serving.servers.auth import (
     enforce_daily_quota,
     verify_batch_management_identity,
 )
+from serving.servers.concurrency import UserConcurrencyLimiter, intake_slot
 from serving.servers.deps import (
     get_batch_file_store,
     get_batch_store,
@@ -97,6 +98,7 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
     get_services,
+    get_user_concurrency_limiter,
 )
 from serving.servers.routers.files import (
     audit_other_owner,
@@ -122,6 +124,8 @@ from serving.storage.batch_store import (
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from fastapi.responses import StreamingResponse
 
     from serving.batch.config import BatchConfig
@@ -588,7 +592,21 @@ async def _key_names_a_batch(store: Any, owner: str, key: str) -> bool:
     return False
 
 
-@router.post("/v1/batches", response_model=BatchObject)
+async def _hold_create_slot(
+    request: Request,
+    user_ctx: dict = Depends(verify_batch_management_identity),
+    limiter: UserConcurrencyLimiter | None = Depends(get_user_concurrency_limiter),
+) -> AsyncIterator[None]:
+    """Hold one of the caller's create slots while the body is in memory.
+
+    The body is read whole, and the caps on batches count only the stored ones,
+    so without this a caller could have any number of bodies arriving at once.
+    """
+    async with intake_slot(request, user_ctx, limiter, batch_create=True):
+        yield
+
+
+@router.post("/v1/batches", response_model=BatchObject, dependencies=[Depends(_hold_create_slot)])
 async def create_batch(
     request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),

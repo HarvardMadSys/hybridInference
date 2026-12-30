@@ -36,6 +36,9 @@ make bench ARGS="--suite mixed-smoke --output $out"
 out=$(mktemp -d)/protocol-smoke
 make bench ARGS="--suite protocol-smoke --output $out"
 
+# Full HTTP routing smoke across Fixed, Composable Hybrid, RouteWise (probes + hedge), and Nimbus UDS x W=1,2
+out=$(mktemp -d)/routes
+make bench ARGS="--suite routing-smoke --workers 1,2 --output $out"
 # Compare two versioned report directories (rejects mismatched configs by default)
 uv run python -m benchmark.compare "$out_base" "$out_candidate"
 ```
@@ -321,6 +324,126 @@ uv run python -m benchmark.compare "$out/chat-100k" "$out/messages-100k" --allow
   `--store-full-content` enabled to verify reconciled `has_content` flags and
   basic latency visibility; treat those single-sample numbers as smoke
   observations rather than statistical overhead conclusions.
+
+### Routing evaluation (`--suite routing-smoke` / `--router fixed|hybrid|routewise|nimbus`)
+
+Evaluate real HTTP end-to-end routing paths over mixed Chat or Messages traffic using
+multi-endpoint alias-tagged Go Mocks (`--endpoints-file`), real `LiveRoutingTable`
+runtime introspection (`--routing-probe` -> `/__bench__/routing`), per-endpoint
+billing reconciliation, and an independent-process Nimbus UDS lease simulator
+(`benchmark/routing/nimbus_sim.py` speaking `llm_nimbus.server.leases`):
+
+```sh
+# Dry-run plan for routing-smoke across W=1,2 (no DB or services started)
+make bench ARGS="--suite routing-smoke --workers 1,2 --plan-only"
+
+# Real Linux HTTP routing-smoke: Fixed, paired Composable Hybrid, RouteWise (probes + fallback + hedge),
+# and Nimbus UDS (100% admit, deterministic ~50% EngineDeclined -> cloud, forced tool_choice bypass) x W=1,2
+out=$(mktemp -d)/routes
+make bench ARGS="--suite routing-smoke --workers 1,2 --cpu-plan $CPU_PLAN --db private-tmpfs --output $out"
+
+# Single-strategy RouteWise scale-up (8 or 16 candidates, hedge disabled or enabled)
+out=$(mktemp -d)/rw-16
+make bench ARGS="--scenario mixed --router routewise --routewise-candidates 16 --routing-profile differentiated --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+
+out=$(mktemp -d)/rw-hedge
+make bench ARGS="--scenario mixed --router routewise --routewise-candidates 2 --routewise-hedge --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+
+# Paired Fixed vs Composable Hybrid comparison on identical self_hosted + provider_api endpoints
+out=$(mktemp -d)/pair
+make bench ARGS="--scenario mixed --router fixed --routing-profile equalized --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out/fixed"
+make bench ARGS="--scenario mixed --router hybrid --routing-profile equalized --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out/hybrid"
+
+# Standalone Nimbus UDS path checks (admit_all | decline_50 | tool_bypass)
+out=$(mktemp -d)/nimbus
+make bench ARGS="--scenario mixed --router nimbus --nimbus-mode decline_50 --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+```
+
+- **Environment dependencies (Linux)**: `uv` + synced Python `.venv` (includes
+  `llm-nimbus[client]` and `llm-routewise`), Go toolchain (or matching
+  `--engine-bin` / `BENCH_ENGINE_BIN`), Docker for `private-tmpfs`/`private-disk`
+  PostgreSQL 15, `taskset` when using a pinned `--cpu-plan` (which must include a
+  dedicated `"nimbus"` CPU entry whenever Nimbus or `routing-smoke` runs), and a
+  writable temp directory whose path fits Unix domain socket limits (`< 108` bytes).
+- **Suite scope (`routing-smoke`)**: Runs 11 non-duplicated cases per worker
+  count — 5 equalized overhead baselines (`fixed_single_equalized`,
+  `fixed_paired_equalized`, `hybrid_paired_equalized`, `routewise_c*_equalized`,
+  `nimbus_admit_all_equalized`) plus 6 differentiated behavioral cases
+  (`fixed_paired_differentiated`, `hybrid_paired_differentiated`,
+  `routewise_c*_fallback`, `routewise_c*_hedge`, `nimbus_decline_50_differentiated`,
+  `nimbus_tool_bypass_differentiated`). Passing `--routing-profile equalized`
+  runs only the 5 equalized cases; conflicting flags (e.g., `--routewise-hedge`
+  with `--routing-profile equalized` or `--suite routing-smoke`) are rejected at
+  preflight.
+- **Evidence-only assertions & billing**: Every worker binds `(worker_id, pid,
+  generation)`, exact `(endpoint_id, deployment_type)` candidate sets,
+  per-alias normalized weights (Fixed/Hybrid), and expected `local_scope` /
+  `cloud_scope` alias sets (Hybrid/Nimbus) from `LiveRoutingTable` to verify the
+  actual router class (`FixedRouter`, `HybridRouter`, `RouteWiseRouter`, or
+  `NimbusRouter`). Missing evidence yields `verified=null` (`missing_evidence`),
+  blocks `delivery_pass`, paired comparability, and `compare_runs`, and causes
+  the CLI to exit non-zero (`1`). Mock endpoints tag frames with
+  `{src:<alias>}[%06d]` so Go, `reconcile_trial`, and `evaluate_routing_case`
+  detect frame splicing, missing or invalid/overwritten leg timings (`0 <=
+  first_content_us <= end_us` on every multi-attempt `200/ok` leg, valid `0`
+  preserved, `received_unix_us` and `end_us` on every multi-attempt leg,
+  cross-leg ordering, non-hedge retry timing integrity), per-`bench_id`
+  `failed_attempts` (`endpoint_id`/`status_code`) attribution against actual
+  Mock upstream errors, price independently from the actual winning leg (using
+  exact integer USD/1M synthetic prices to avoid binary-float half-micro-USD
+  quantization drift against PostgreSQL `round()`), and enforce terminal-attempt
+  `200/ok` on non-hedge routing. When all long streams are multi-attempt
+  (`added_ttft_ms.count == 0`), reports and `compare_runs` mark Added TTFT as
+  `unpaired` (`null`).
+- **Probes, hedging, per-worker attribution & Nimbus**: RouteWise active probes
+  (`is_probe=true`) are excluded from business amplification; pre-window
+  `run_probe_once` results are validated per worker and endpoint separately from
+  post-window coverage (`probe_coverage.pre_window` vs `probe_coverage.post_window`).
+  Per-worker RouteWise commits must cover that worker's `worker_index`-attributed
+  Mock business legs (`commits >= business_attempts`), and hedged runs verify
+  per-`bench_id` 2-leg overlap, provider/winner alignment, zero splicing,
+  per-alias cancellation counts (`endpoint_cancel_hits`) with cancelled-only
+  loser cancel latency (`loser_cancel_ms_avg`), and commit/terminal-release
+  parity. Nimbus verifies 1-to-1 per-`bench_id`
+  `lease_id`/`rid` uniqueness, `Complete` release on succeeded requests,
+  `Acquire == 0` on forced `tool_choice` bypass, and explicit
+  `disconnected_leaked_leases` detection.
+- **Known boundaries**:
+  - `HybridRouter` and shared `FixedRouter` still differ in affinity updates,
+    primary-claim re-selection, and fallback circuit timing (`AGENTS.md` §6.2);
+    benchmark results do not authorize changing routing defaults.
+  - `benchmark/routing/nimbus_sim.py` uses a synthetic character tokenizer
+    (`tokenizer_mode="chars"`, `tokenizer_capacity_valid=false`)
+    and deterministic `bench_id`-based `decline_50`; do not use it for real
+    tokenizer capacity claims.
+  - The matrix and forced tool bypass use Chat. Single Nimbus admission
+    trials also support Messages with OpenAI-compatible upstreams.
+
+#### Messages through Nimbus and cloud RouteWise
+
+Run the same workload per worker count against a private PostgreSQL instance.
+The simulator declines alternating IDs. Each declined request must have a cloud
+attempt, an offload reason and a RouteWise decision matching its logged endpoint.
+Each worker must release all reservations. This fixture exercises translated
+Messages traffic. Native Anthropic endpoints are outside its scope.
+
+```sh
+out=$(mktemp -d)
+args="--suite mixed-smoke --router nimbus --nimbus-mode decline_50 --nimbus-cloud routewise --protocol messages --workers 1,2"
+make bench ARGS="$args --output $out/baseline"
+make bench ARGS="$args --frames-per-flush 4 --output $out/grouped"
+make bench ARGS="$args --frames-per-flush 4 --profile-cpu --output $out/diagnostic"
+```
+
+The default mock flushes every SSE event. A group size of 2–64 keeps the first
+token separate and sends each following group at its last event's deadline.
+The final partial group is flushed too. See `routing.sse_writes` for content
+events and application flushes. TCP and HTTP may split or combine writes.
+
+Use `--profile-cpu` only for diagnosis. Each worker records event-loop thread
+CPU and the top 20 cProfile functions by elapsed self time from routing reset
+through drain in `routing.cpu_profile_by_worker`. Self time can include waits.
+Run performance comparisons with profiling off.
 
 ## Streaming capacity (legacy entrypoint)
 

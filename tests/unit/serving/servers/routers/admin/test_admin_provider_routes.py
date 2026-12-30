@@ -1273,6 +1273,37 @@ async def test_patch_provider_route_strategy_does_not_persist_when_apply_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_saved_strategy_whose_exclusions_cannot_be_read_is_audited_and_retried(
+    admin_client,
+):
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    services = client.app.state.services
+    services.disabled_provider_resolver = SimpleNamespace(
+        load_all=AsyncMock(side_effect=RuntimeError("database unavailable"))
+    )
+    services.routing_retry_models.clear()
+
+    response = await client.patch(
+        "/admin/routing/provider-route-strategies/minimax-fast",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"].startswith(
+        "Configuration was saved, but live routing refresh failed and is queued for retry: "
+    )
+    op_store.set_setting.assert_awaited_once()
+    assert services.routing_retry_models == {"minimax-fast"}
+    [audited] = [
+        call.kwargs
+        for call in provider_routes.log_admin_action.await_args_list
+        if call.kwargs["action"] == "routing.provider_routes.strategy.update"
+    ]
+    assert audited["details"]["strategy"] == "routewise"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_strategy_patches_serialize_persistence_and_live_publish(
     admin_client,
     monkeypatch,

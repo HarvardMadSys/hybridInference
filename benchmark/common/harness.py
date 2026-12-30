@@ -531,6 +531,8 @@ def _start_gateway(
         cmd.extend(["--request-pool", str(args.request_pool)])
     if getattr(args, "request_probe", None):
         cmd.extend(["--request-probe", args.request_probe])
+    if getattr(args, "routing_probe", False):
+        cmd.append("--routing-probe")
     log_name = "gateway.log" if worker_id == "w0" else f"gateway_{worker_id}.log"
     log_path = tmpdir / log_name
     with log_path.open("w", encoding="utf-8") as fh:

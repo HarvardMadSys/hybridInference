@@ -227,7 +227,7 @@ can delete it.
 | `rate` | | The share of the source's requests sampled, above `0` and at most `1` |
 | `sample_by`, `salt` | `conversation`, a new salt | What a sample is: a whole `conversation`, every request of a `caller`, or each `request`. Lowering the rate keeps a subset of the samples, and experiments sharing a salt sample the same requests |
 | `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
-| `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
+| `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64, and never more than `experiments_max_in_flight` allows), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
 | `priority` | `lowest` | `lowest` sends shadows at the lowest upstream priority, `faithful` at the user's |
 | `store_text` | `false` | Keep the prompt and both answers; see [Results](#results) |
 | `state` | `stopped` | `running` or `stopped` |
@@ -241,7 +241,7 @@ Settings page:
 | Setting | Default | Meaning |
 |---|---|---|
 | `experiments_enabled` | off | The kill switch. Off, nothing runs in shadow; experiments and results are kept |
-| `experiments_max_in_flight` | `8` | Shadows one process runs at once, across every experiment (at most 256) |
+| `experiments_max_in_flight` | `8` | Shadows one process runs at once, across every experiment (at most 256). It also bounds each experiment's own `max_in_flight` |
 | `experiments_retention_days` | `30` | Days a result is kept (at most 365) |
 
 A deployment holds at most 50 experiments, stopped and research ones included,
@@ -406,7 +406,7 @@ A sample the gateway doesn't run is declined, and its row says why:
 | `prompt_not_editable` | A prompt variant's request has no place for its change: no user message, or a part of the prompt of a shape no API takes |
 | `backoff` | The target is backing off: a shadow to it timed out, failed to connect or lost its connection, reported an error in its stream, got 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a shadow that succeeds ends it |
 | `daily_budget`, `daily_requests` | The experiment reached a daily cap |
-| `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process, of this experiment, or to this shared-capacity target |
+| `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process (`experiments_max_in_flight`), of this experiment, or to this shared-capacity target |
 
 A shadow that ran ends with one of these statuses:
 
@@ -512,12 +512,20 @@ the experiment's creation at the earliest), for every version or one:
 
 - a 2×2 table of outcomes and each arm's success rate, with the paired
   difference and its 95% confidence interval;
-- for latency, time to first token, completion tokens, answer length and cost:
-  each arm's mean, median, 90th and 99th percentiles, over the samples both
-  arms answered, and the paired difference with its 95% confidence interval;
+- for latency, time to first token, throughput, completion tokens, answer
+  length and cost: each arm's mean, median, 90th and 99th percentiles, over the
+  samples both arms answered, and the paired difference with its 95% confidence
+  interval;
 - identical answers, the shadows' cost, declines by reason, shadow statuses,
   breakdowns by API, stream mode and endpoint, and a time series;
 - the versions with results in the window, and their counts.
+
+Throughput (`decode_tps`) is the output speed once an answer has begun: the
+tokens after the first, over the time after the first token. Like the Decode
+column under **Admin → Requests**, it covers streamed requests with at least 2
+seconds of output and 8 tokens, since shorter ones give implausible speeds. A
+sample counts only when both arms qualify, so throughput has fewer pairs than
+the other measurements.
 
 A summary is cached for 20 seconds, each process computes one at a time, and
 one whose query runs past 15 seconds returns `503`.

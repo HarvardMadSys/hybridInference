@@ -359,12 +359,16 @@ class CachedOperationalStore(OperationalStore):
 
     # -- user writes (invalidate user cache) ---------------------------------
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, and its auth entries if a field they carry changed."""
-        await self._store.update_user_fields(user_id, **fields)
+        updated = await self._store.update_user_fields(user_id, from_status=from_status, **fields)
+        # Also when nothing was written: the status the caller read may be a cached one.
         await self._cache.delete(self._user_key(user_id))
         if fields.keys() & {"role", "status", "max_concurrent_requests"}:
             await self.invalidate_user_auth_caches(user_id)
+        return updated
 
     async def promote_listed_account(
         self,
@@ -388,12 +392,15 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return promoted
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, its sessions and its keys' auth entries."""
-        await self._store.suspend_user(user_id, **fields)
+        suspended = await self._store.suspend_user(user_id, from_status=from_status, **fields)
         await self._cache.delete(self._user_key(user_id))
         await self._forget_sessions(user_id)
         await self.invalidate_user_auth_caches(user_id)
+        return suspended
 
     async def update_user_last_login(self, user_id: str) -> None:
         """Delegate then invalidate user cache."""
@@ -1261,9 +1268,13 @@ class CachedOperationalStore(OperationalStore):
         finally:
             await self._cache.delete(self._user_key(user_id))
 
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Delegate, then forget the reset account's cached user row and session liveness."""
-        redemption = await self._store.redeem_reset_token(token_hash, password_hash=password_hash)
+        redemption = await self._store.redeem_reset_token(
+            token_hash, password_hash=password_hash, unopened=unopened
+        )
         if redemption.user_id is not None:
             await self._cache.delete(self._user_key(redemption.user_id))
             await self._forget_sessions(redemption.user_id)
@@ -1291,13 +1302,16 @@ class CachedOperationalStore(OperationalStore):
 
     application_account_user = _forward(OperationalStore.application_account_user)
     create_application_account = _forward(OperationalStore.create_application_account)
+    unopened_application_account = _forward(OperationalStore.unopened_application_account)
+    link_application_account = _forward(OperationalStore.link_application_account)
+    unlink_application_account = _forward(OperationalStore.unlink_application_account)
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
         """Delegate then invalidate auth caches: a revoked key must stop at once."""
         revoked = await self._store.revoke_older_application_keys(
-            user_id=user_id, application=application, newer_than=newer_than
+            user_id=user_id, application=application, newer_than=newer_than, oldest=oldest
         )
         if revoked:
             await self.invalidate_user_auth_caches(user_id)

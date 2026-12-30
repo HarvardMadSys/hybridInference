@@ -258,6 +258,8 @@ REQUEST_SCOPED_KEYS = (
     BATCH_MORE_QUEUED,
 )
 
+_REQUEST_SCOPED_KEYS_SET: frozenset[str] = frozenset(REQUEST_SCOPED_KEYS)
+
 
 def get() -> dict[str, Any]:
     """Return the current request-scoped context dict (empty if unset)."""
@@ -350,8 +352,10 @@ def reset_request_scope(**seed: Any) -> None:
     back afterwards, so a key the middleware always sets stays present.
     """
     current_value = _ctx.get()
-    current = current_value if current_value is not None else {}
-    values = {k: v for k, v in current.items() if k not in REQUEST_SCOPED_KEYS}
+    if not current_value:
+        _ctx.set(dict(seed))
+        return
+    values = {k: v for k, v in current_value.items() if k not in _REQUEST_SCOPED_KEYS_SET}
     values.update(seed)
     _ctx.set(values)
 

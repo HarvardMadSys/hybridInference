@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 import pytest_asyncio
@@ -90,6 +92,15 @@ async def _key(
             json.dumps(metadata) if metadata is not None else None,
             f"hyi-{uuid.uuid4().hex[:8]}",
         )
+
+
+async def _revoke(store: PostgresOperationalStore, user_id: str, key_id: int) -> bool:
+    """Revoke the key as its owner does; whether that disconnected an application."""
+    async with store._pool.acquire() as conn:
+        prefix = await conn.fetchval("SELECT key_prefix FROM api_keys WHERE id = $1", key_id)
+    result = await store.delete_account_key(user_id, prefix, new_key_daily_quota_usd=Decimal(5))
+    assert result.status == "revoked"
+    return result.disconnected_application
 
 
 async def test_a_made_account_is_active_and_nobody_signs_in_to_it(store) -> None:
@@ -232,3 +243,147 @@ async def test_only_the_applications_older_keys_are_revoked(store) -> None:
         )
         == 0
     )
+
+
+async def test_a_link_comes_before_the_account_made_and_moves(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
+
+    async def link(application: str, digest: str) -> str | None:
+        return await store.link_application_account(
+            application=application, handle_hash=digest, user_id=owned
+        )
+
+    async def user(application: str, digest: str) -> str | None:
+        return await store.application_account_user(application=application, handle_hash=digest)
+
+    assert await link(APP, HANDLE) == made
+    assert await user(APP, HANDLE) == owned
+    assert await _make(store, HANDLE) == (owned, False)
+    # An account can be linked to several applications, by one handle in each.
+    assert await link(OTHER_APP, HANDLE) is None
+    assert await link(APP, OTHER_HANDLE) is None
+    assert await user(APP, OTHER_HANDLE) == owned
+    assert await user(OTHER_APP, HANDLE) == owned
+    assert await user(APP, HANDLE) == made
+    # The link leaves with the account.
+    async with store._pool.acquire() as conn:
+        await conn.execute("DELETE FROM users WHERE id = $1", owned)
+    assert await user(APP, OTHER_HANDLE) is None
+
+
+async def test_an_account_made_for_one_handle_and_linked_by_another_has_one(store) -> None:
+    """Both handles would else get keys on it, each request revoking the other's."""
+    made, _ = await _make(store, HANDLE)
+
+    await store.link_application_account(application=APP, handle_hash=OTHER_HANDLE, user_id=made)
+
+    assert await store.application_account_user(application=APP, handle_hash=OTHER_HANDLE) == made
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    again, made_again = await _make(store, HANDLE)
+    assert made_again is True
+    assert again != made
+
+
+async def test_an_unlinked_handle_stands_for_the_account_made_for_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
+    await store.link_application_account(application=APP, handle_hash=HANDLE, user_id=owned)
+
+    await store.unlink_application_account(application=APP, handle_hash=HANDLE)
+
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+
+
+async def test_revoking_an_applications_key_disconnects_it(store) -> None:
+    made, _ = await _make(store, HANDLE)
+    await store.link_application_account(application=OTHER_APP, handle_hash=HANDLE, user_id=made)
+    mine = await _key(store, made, None)
+    theirs = await _key(store, made, application_key_metadata(APP))
+
+    other = await _key(store, made, application_key_metadata(APP))
+
+    async def disconnect(key_id: int) -> bool:
+        return await _revoke(store, made, key_id)
+
+    assert await disconnect(mine) is False
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
+    assert await disconnect(theirs) is True
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    # Nor does a key it was given meanwhile outlive the binding.
+    async with store._pool.acquire() as conn:
+        assert await conn.fetchval("SELECT status FROM api_keys WHERE id = $1", other) == "revoked"
+    # Another application's binding is its own.
+    assert await store.application_account_user(application=OTHER_APP, handle_hash=HANDLE) == made
+
+
+async def test_revoking_a_key_gives_no_account_of_the_hour_back(store) -> None:
+    """A user could otherwise open, disconnect and be made another account without end."""
+    made, _ = await _make(store, HANDLE, per_hour=1)
+    key = await _key(store, made, application_key_metadata(APP))
+    assert await _revoke(store, made, key) is True
+
+    with pytest.raises(ApplicationAccountLimitReachedError):
+        await _make(store, HANDLE, per_hour=1)
+
+    # It is disconnected once: a later key for the application ends nothing more.
+    again = await _key(store, made, application_key_metadata(APP))
+    assert await _revoke(store, made, again) is False
+    # With room in the hour, the handle gets another account.
+    another, created = await _make(store, HANDLE, per_hour=2)
+    assert created and another != made
+
+
+async def test_concurrent_links_leave_one_binding(store) -> None:
+    user_id, _ = await _make(store, HANDLE)
+    digests = [handle_hash(f"{n:02d}" * 20) for n in range(6)]
+
+    await asyncio.gather(
+        *(
+            store.link_application_account(application=APP, handle_hash=digest, user_id=user_id)
+            for digest in digests
+        )
+    )
+
+    async with store._pool.acquire() as conn:
+        bound = await conn.fetchval(
+            "SELECT COUNT(*) FROM application_account_links WHERE user_id = $1", user_id
+        )
+    assert bound == 1
+
+
+async def test_an_account_is_unopened_until_someone_can_sign_in_to_it(store) -> None:
+    async def unopened(digest: str = HANDLE) -> str | None:
+        return await store.unopened_application_account(application=APP, handle_hash=digest)
+
+    assert await unopened() is None
+    made, _ = await _make(store, HANDLE)
+    other, _ = await _make(store, OTHER_HANDLE)
+    assert await unopened() == made
+    # A password alone does not close it: nobody could reset it without an email.
+    assert await store.set_user_password(made, "hash")
+    assert await unopened() == made
+    async with store._pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET email = $2 WHERE id = $1", made, f"{made}@example.test"
+        )
+    assert await unopened() is None
+    await store.link_application_account(application=APP, handle_hash=OTHER_HANDLE, user_id=made)
+    assert other
+    assert await unopened(OTHER_HANDLE) is None
+
+
+async def test_an_opening_link_is_spent_only_while_the_account_is_unopened(store) -> None:
+    made, _ = await _make(store, HANDLE)
+
+    async def redeem(number: int) -> str:
+        digest = f"{number:064x}"
+        await store.create_reset_token(
+            token_hash=digest, user_id=made, expires_at=datetime.now(UTC) + timedelta(minutes=5)
+        )
+        return (await store.redeem_reset_token(digest, password_hash="h", unopened=True)).outcome
+
+    assert await redeem(1) == "reset"
+    async with store._pool.acquire() as conn:
+        await conn.execute("UPDATE users SET phone = '+15550100' WHERE id = $1", made)
+    assert await redeem(2) == "invalid"

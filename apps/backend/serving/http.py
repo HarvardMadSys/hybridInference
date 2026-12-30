@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
+import msgspec
 
 # aiohttp's marker for "use the session default timeout". An explicit
 # timeout=None is NOT equivalent: aiohttp treats it as "no timeout at all".
@@ -277,6 +278,9 @@ def stream_timeout(timeout: aiohttp.ClientTimeout | None = None) -> aiohttp.Clie
     return connect_bounded(timeout)
 
 
+_BOUNDED_TIMEOUT_CACHE: tuple[aiohttp.ClientTimeout, aiohttp.ClientTimeout] | None = None
+
+
 def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
     """Return *timeout* with a bounded ``connect`` / ``sock_connect`` where it has none.
 
@@ -285,7 +289,13 @@ def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
     connection, so a black-holed host held a request for as long as the kernel
     retried its SYN, about 127 s per key, before it could fail over.
     """
-    return aiohttp.ClientTimeout(
+    global _BOUNDED_TIMEOUT_CACHE
+    if timeout.connect is not None and timeout.sock_connect is not None:
+        return timeout
+    cached = _BOUNDED_TIMEOUT_CACHE
+    if cached is not None and cached[0] is timeout:
+        return cached[1]
+    bounded = aiohttp.ClientTimeout(
         total=timeout.total,
         connect=STREAM_CONNECT_TIMEOUT_S if timeout.connect is None else timeout.connect,
         sock_read=timeout.sock_read,
@@ -294,6 +304,8 @@ def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
         ),
         ceil_threshold=timeout.ceil_threshold,
     )
+    _BOUNDED_TIMEOUT_CACHE = (timeout, bounded)
+    return bounded
 
 
 async def read_body(resp: Any, limit: int | None = None) -> bytes:
@@ -314,9 +326,31 @@ async def read_body(resp: Any, limit: int | None = None) -> bytes:
         raise UpstreamPayloadTooLarge(
             f"upstream response body of {declared} bytes exceeds the {limit}-byte limit"
         )
-    chunks: list[bytes] = []
+    content = resp.content
+    read_fn = getattr(content, "read", None)
+    at_eof_fn = getattr(content, "at_eof", None)
+    if read_fn is not None and at_eof_fn is not None:
+        first = await read_fn(_READ_CHUNK_BYTES)
+        size = len(first)
+        if size > limit:
+            raise UpstreamPayloadTooLarge(f"upstream response body exceeds the {limit}-byte limit")
+        if not first or at_eof_fn():
+            return first
+        chunks: list[bytes] = [first]
+        while True:
+            chunk = await read_fn(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise UpstreamPayloadTooLarge(
+                    f"upstream response body exceeds the {limit}-byte limit"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    chunks = []
     size = 0
-    async for chunk in resp.content.iter_chunked(_READ_CHUNK_BYTES):
+    async for chunk in content.iter_chunked(_READ_CHUNK_BYTES):
         size += len(chunk)
         if size > limit:
             raise UpstreamPayloadTooLarge(f"upstream response body exceeds the {limit}-byte limit")
@@ -399,8 +433,10 @@ def _may_be_an_error(answer: Any) -> bool:
 async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None) -> Any:
     """Decode a body read with :func:`read_body` as ``resp.json()`` would have.
 
-    The same content-type check (an ``aiohttp.ContentTypeError`` for anything
-    but JSON), ``None`` for an empty body, and the declared charset. A large
+    The same content-type check, ``None`` for an empty body, and the declared
+    charset. Anything but JSON is an ``aiohttp.ContentTypeError``, with status
+    502 rather than the 2xx it arrived with: whoever reads an error's status
+    must see an upstream fault, as for a refused redirect. A large
     body is decoded with :func:`loads_yielding`, so the event loop keeps
     running while it is.
 
@@ -413,15 +449,36 @@ async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None
         raise aiohttp.ContentTypeError(
             resp.request_info,
             resp.history,
-            status=resp.status,
-            message=f"Attempt to decode JSON with unexpected mimetype: {content_type}",
+            status=502,
+            message=(
+                f"upstream answered HTTP {resp.status} with unexpected mimetype: {content_type}"
+            ),
             headers=resp.headers,
         )
     stripped = body.strip()
     if not stripped:
         return None
-    text = stripped.decode(_response_charset(resp))
-    answer = await _loads(text)
+    charset = _response_charset(resp)
+    charset_norm = charset.lower().replace("_", "-")
+    if len(stripped) < YIELDING_DECODE_MIN_CHARS and (
+        charset_norm in ("utf-8", "utf8")
+        or (charset_norm in ("ascii", "us-ascii") and stripped.isascii())
+    ):
+        try:
+            answer = msgspec.json.decode(stripped)
+        except msgspec.DecodeError:
+            text = stripped.decode(charset)
+            answer = await _loads(text)
+        else:
+            if _may_be_an_error(answer):
+                text = stripped.decode(charset)
+                masked = mask_sent_keys(text, headers)
+                if masked != text:
+                    answer = await _loads(masked)
+            return answer
+    else:
+        text = stripped.decode(charset)
+        answer = await _loads(text)
     if _may_be_an_error(answer):
         masked = mask_sent_keys(text, headers)
         if masked != text:
@@ -587,7 +644,7 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
     ``Authorization`` on a redirect to another origin) -- wherever the upstream
     pointed, an address on the gateway's own network included, which nothing
     validated. So no session an adapter reaches the network through follows
-    one (:func:`_refusing_redirects`): the shared session and an admin's probe
+    one (:func:`_wrap_no_redirect_session`): the shared session and an admin's probe
     (:func:`probe_session`) raise this instead.
 
     A ``ClientResponseError`` with status 502: a redirect is no answer the
@@ -608,27 +665,38 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
         self.redirect_status = redirect_status
 
 
-async def _refuse_redirect(
-    _session: aiohttp.ClientSession, _ctx: Any, params: aiohttp.TraceRequestRedirectParams
-) -> None:
-    # Raised before the redirect is followed; aiohttp closes the response, so
-    # its connection is not returned to the pool half read.
-    raise UpstreamRedirectRefused(
-        request_info=params.response.request_info,
-        redirect_status=params.response.status,
-    )
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
-def _refusing_redirects() -> aiohttp.TraceConfig:
-    """Return a trace that raises :class:`UpstreamRedirectRefused` instead of following a redirect.
+def _wrap_no_redirect_session(session: aiohttp.ClientSession) -> aiohttp.ClientSession:
+    """Refuse upstream redirects on *session* without per-request ``TraceConfig`` overhead.
 
-    A session-wide refusal, so it holds for every request made through the
-    session, including those an adapter sends through the session itself
-    rather than through :class:`AsyncHTTPClient`.
+    Raises :class:`UpstreamRedirectRefused` before a redirect is followed, for
+    every request sent through *session* (including adapters calling
+    ``session.post`` directly), while keeping a plain ``ClientSession`` instance
+    and avoiding per-request ``Trace`` / ``aiosignal`` dispatch across all 8
+    aiohttp lifecycle signals.
     """
-    trace = aiohttp.TraceConfig()
-    trace.on_request_redirect.append(_refuse_redirect)
-    return trace
+    orig_request = session._request
+
+    async def _request_no_redirects(
+        method: str, str_or_url: Any, **kwargs: Any
+    ) -> aiohttp.ClientResponse:
+        allow_redirects = kwargs.get("allow_redirects", True)
+        kwargs["allow_redirects"] = False
+        resp = await orig_request(method, str_or_url, **kwargs)
+        if allow_redirects and resp.status in _REDIRECT_STATUSES:
+            req_info = resp.request_info
+            status = resp.status
+            resp.close()
+            raise UpstreamRedirectRefused(
+                request_info=req_info,
+                redirect_status=status,
+            )
+        return resp
+
+    session._request = _request_no_redirects  # type: ignore[method-assign]
+    return session
 
 
 #: The session of the upstream probe the current task is running, if any.
@@ -651,11 +719,12 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     bridge runs in one as well (:mod:`serving.admin.usage_insights_engine`), so
     that none rides a pooled connection.
     """
-    session = aiohttp.ClientSession(
-        timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
-        connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
-        json_serialize_bytes=_dump_json,
-        trace_configs=[_refusing_redirects()],
+    session = _wrap_no_redirect_session(
+        aiohttp.ClientSession(
+            timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
+            connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
+            json_serialize_bytes=_dump_json,
+        )
     )
     token = _PROBE_SESSION.set(session)
     try:
@@ -709,13 +778,12 @@ class AsyncHTTPClient:
                 limit_per_host=0,
                 socket_factory=refuse_metadata_socket,
             )
-            self._session = aiohttp.ClientSession(
-                timeout=timeout,
-                connector=connector,
-                json_serialize_bytes=_dump_json,
-                # Nor is a redirect followed: it would carry the request and
-                # its key to wherever the upstream pointed.
-                trace_configs=[_refusing_redirects()],
+            self._session = _wrap_no_redirect_session(
+                aiohttp.ClientSession(
+                    timeout=timeout,
+                    connector=connector,
+                    json_serialize_bytes=_dump_json,
+                )
             )
         return self._session
 

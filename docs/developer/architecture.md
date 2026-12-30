@@ -305,7 +305,7 @@ The `fixed` router keeps its own `route_table`: it skips routes with weight
 media and open circuits, then draws by weight, avoiding endpoints busy with
 prefill. A 5-minute per-caller affinity keeps a conversation on the endpoint
 holding its prefix cache. Admins can pin a request with
-`X-Route-Pin: <provider-or-endpoint-id>` through the bundle's `pin_router`;
+`X-Route-Pin: <provider-or-endpoint-id>` through the bundle's `route_table`;
 pinned requests never fall back. See
 [How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
 

@@ -66,7 +66,7 @@ from benchmark.common.report import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 
 class _ClusterQueueDepthPoller:
@@ -386,7 +386,10 @@ async def _snapshot_pre_trial_async(
 
 
 async def _snapshot_post_trial_async(
-    db_handle: DatabaseHandle, last_log_id: int
+    db_handle: DatabaseHandle,
+    last_log_id: int,
+    *,
+    include_routing_cols: bool = False,
 ) -> tuple[dict[tuple[str, ...], tuple[int, int]], list[dict[str, Any]], int]:
     import asyncpg
 
@@ -397,13 +400,26 @@ async def _snapshot_post_trial_async(
         password=db_handle.password,
         database=db_handle.db_name,
     )
+    routing_select = (
+        """provider,
+                metadata->>'endpoint_id' AS endpoint_id,
+                metadata->>'offload' AS offload,
+                metadata->>'fallback' AS fallback,
+                metadata->'failed_attempts' AS failed_attempts,
+                metadata->'routewise' AS routewise_meta,
+                metadata->'nimbus' AS nimbus_meta,
+                metadata->>'backend' AS routing_backend,
+                """
+        if include_routing_cols
+        else ""
+    )
     try:
         after = await snapshot_counters(conn, bucketed=True)
         logs = [
             dict(r)
             for r in await conn.fetch(
-                """SELECT request_id, user_id,
-                key_id AS col_key_id,
+                f"""SELECT request_id, user_id,
+                {routing_select}key_id AS col_key_id,
                 project_id AS col_project_id,
                 metadata->>'api_key_id' AS kid,
                 metadata->>'project_id' AS project_id,
@@ -620,6 +636,9 @@ def _run_mixed_engine(
     for key, val in flags.items():
         if val is None or val == "":
             continue
+        if isinstance(val, bool):
+            cmd.append(f"--{key.replace('_', '-')}={'true' if val else 'false'}")
+            continue
         if isinstance(val, list):
             if not val:
                 continue
@@ -643,6 +662,364 @@ def _trial_id_for_combo(combo: dict[str, Any], repeat_index: int) -> str:
     if pat != "smooth" or role in ("smooth_compare", "burst_compare"):
         return f"c{c_val}-rps{r_val}-{pat}-r{repeat_index}"
     return f"c{c_val}-rps{r_val}-r{repeat_index}"
+
+
+def _stop_and_rebase_poller(
+    poller: Any, t0_off: float, exact_dur: float
+) -> tuple[Any, list[Any], dict[str, list[Any]]]:
+    """Stop a cluster poller and rebase its window & timeline timestamps to ``t0_off``."""
+    vals, series_raw = poller.stop(win_start=t0_off, win_end=t0_off + exact_dur)
+    sync_snaps = [(round(ts - t0_off, 4), snap) for ts, snap in poller.synchronized_snapshots()]
+    series = {wid: [(round(ts - t0_off, 4), v) for ts, v in pts] for wid, pts in series_raw.items()}
+    return vals, sync_snaps, series
+
+
+def execute_mixed_trial_cycle(
+    *,
+    spec: RunSpec,
+    allocation: CpuAllocation,
+    engine_bin: Path,
+    cluster: WorkerCluster,
+    mock_url: str,
+    active_db: DatabaseHandle,
+    tmpdir: Path,
+    trial_id: str,
+    trial_prefix: str,
+    repeat_index: int,
+    role: str,
+    long_keys_path: Path,
+    short_keys_path: Path,
+    long_acc_base: int,
+    short_acc_base: int,
+    owners: list[tuple[str, int, str]],
+    long_contract: UsageContract,
+    short_contract: UsageContract,
+    warmup_idle_rss_mb: float | None,
+    idle_rss_by_worker: dict[str, float | None],
+    streams: int,
+    short_rate: int,
+    long_pattern: str,
+    duration_sec: float,
+    effective_probe: str,
+    begin_unix_s: float,
+    before_counters: dict[tuple[str, ...], tuple[int, int]],
+    last_log_id: int,
+    protocol: str | None = None,
+    long_payload_template: Path | None = None,
+    short_payload_template: Path | None = None,
+    short_stages: str | None = None,
+    drain_timeout_sec: float | None = None,
+    allow_short_upstream_stream: bool = False,
+    long_endpoint_contracts: Mapping[str, UsageContract] | None = None,
+    short_endpoint_contracts: Mapping[str, UsageContract] | None = None,
+    alias_to_endpoint_id: Mapping[str, str] | None = None,
+    allow_hedge_winner: bool = False,
+    require_response_plans: bool = True,
+    include_routing_cols: bool = False,
+    use_mock_business_total: bool = False,
+    mixed_budgets: dict[str, Any] | None = None,
+    on_after_engine: Callable[[], Any] | None = None,
+    on_after_drain: Callable[[], tuple[Any, Sequence[str]]] | None = None,
+) -> dict[str, Any]:
+    """Execute one shared Chat Mixed trial: pollers, Go engine, drain, audit, record & timelines."""
+    exp, data, obs = spec.experiment, spec.data, spec.observability
+    mx = spec.traffic.mixed
+    assert mx is not None
+
+    long_rec_path = tmpdir / f"{trial_prefix}-long.json"
+    short_rec_path = tmpdir / f"{trial_prefix}-short.json"
+    mock_ev_path = tmpdir / f"{trial_prefix}-mock.json"
+
+    poller = MultiRssPoller(cluster.pids_by_worker, interval_sec=obs.sample_interval_sec)
+    poller_start_unix_s = time.time()
+    poller.start()
+    q_poller = _ClusterQueueDepthPoller(
+        cluster,
+        interval_sec=obs.sample_interval_sec,
+        expected_accounting_mode=data.accounting_mode,
+        ramp_sec=exp.ramp_sec,
+        duration_sec=duration_sec,
+    )
+    q_poller.start()
+
+    tel_flags: dict[str, Any] = (
+        {"telemetry_url": cluster.urls[0]}
+        if len(cluster.urls) == 1
+        else {"telemetry_urls": cluster.urls}
+    )
+    go_rep = _run_mixed_engine(
+        engine_bin,
+        cluster.urls,
+        mock_url,
+        harness.BENCH_MODEL_ID,
+        load_cpus=allocation.active_roles.get("load", ()),
+        shared_cpus=allocation.shared,
+        protocol=protocol if protocol is not None else spec.traffic.protocol,
+        long_payload_template=long_payload_template,
+        short_payload_template=short_payload_template,
+        long_keys_file=long_keys_path,
+        short_keys_file=short_keys_path,
+        long_account_base=long_acc_base,
+        short_account_base=short_acc_base,
+        prefix=trial_prefix,
+        long_records_file=long_rec_path,
+        short_records_file=short_rec_path,
+        mock_events_file=mock_ev_path,
+        ramp_sec=exp.ramp_sec,
+        duration_sec=duration_sec,
+        drain_timeout_sec=drain_timeout_sec,
+        long_concurrency=streams,
+        long_frames=mx.long_frames,
+        long_ttft_ms=mx.long_ttft_ms,
+        long_frame_interval_ms=mx.long_frame_interval_ms,
+        long_prompt_bytes=mx.long_prompt_bytes,
+        long_pattern=long_pattern,
+        short_rate=short_rate if short_stages is None else 0,
+        short_stages=short_stages,
+        short_frames=mx.short_frames,
+        short_ttft_ms=mx.short_ttft_ms,
+        short_frame_interval_ms=mx.short_frame_interval_ms,
+        short_prompt_bytes=mx.short_prompt_bytes,
+        short_limit=mx.short_in_flight_limit,
+        short_slo_ms=mx.short_slo_ms,
+        short_warm_sec=mx.short_warm_sec if mx.short_warm_sec > 0 else None,
+        allow_short_upstream_stream=True if allow_short_upstream_stream else None,
+        **tel_flags,
+    )
+    after_engine_result = on_after_engine() if on_after_engine is not None else None
+
+    win_start_us = go_rep.get("window_start_unix_us")
+    win_end_us = go_rep.get("window_end_unix_us")
+    if isinstance(win_start_us, int) and win_start_us > 0:
+        t0_unix_s = win_start_us / 1_000_000.0
+        rss_t0_off = max(0.0, t0_unix_s - poller_start_unix_s)
+        q_t0_off = max(0.0, t0_unix_s - q_poller.start_unix_s)
+        exact_win_dur = (
+            (win_end_us - win_start_us) / 1_000_000.0
+            if isinstance(win_end_us, int) and win_end_us > win_start_us
+            else duration_sec
+        )
+    else:
+        rss_t0_off = exp.ramp_sec
+        q_t0_off = exp.ramp_sec
+        exact_win_dur = duration_sec
+
+    rss_by_worker, sync_rss_snaps, rss_series_by_worker = _stop_and_rebase_poller(
+        poller, rss_t0_off, exact_win_dur
+    )
+    queue_samples, sync_q_snaps, queue_series_by_worker = _stop_and_rebase_poller(
+        q_poller, q_t0_off, exact_win_dur
+    )
+
+    reset_tel_by_worker = go_rep.pop("reset_telemetry_by_worker", None)
+    win_tel_by_worker_raw = go_rep.pop("window_telemetry_by_worker", None)
+    for k in ("window_telemetry", "post_drain_telemetry", "post_drain_telemetry_by_worker"):
+        go_rep.pop(k, None)
+    load_timeline = list(go_rep.get("timeline") or [])
+
+    stage_val_errs: list[str] = list(q_poller.validation_errors())
+    expected_reset_seqs: dict[str, int] = {}
+    if isinstance(reset_tel_by_worker, dict) and reset_tel_by_worker:
+        reset_val = validate_worker_snapshots(
+            expected_workers=cluster.expected_roster(),
+            snapshots_by_worker=reset_tel_by_worker,
+            expected_accounting_mode=data.accounting_mode,
+            expected_config_version=spec.routing.config_version,
+            stage="reset",
+            require_config_version=True,
+        )
+        stage_val_errs.extend(reset_val["reasons"])
+        for w in cluster.workers:
+            r_doc = reset_tel_by_worker.get(w.worker_id)
+            seq_val = (
+                r_doc["worker"].get("reset_seq")
+                if isinstance(r_doc, dict) and isinstance(r_doc.get("worker"), dict)
+                else None
+            )
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                expected_reset_seqs[w.worker_id] = seq_val
+            else:
+                stage_val_errs.append(f"reset:missing_worker_reset_seq:{w.worker_id}")
+    else:
+        stage_val_errs.append("reset:missing_reset_telemetry_by_worker")
+
+    win_tels: dict[str, dict[str, Any] | None] = {
+        w.worker_id: (
+            win_tel_by_worker_raw.get(w.worker_id)
+            if isinstance(win_tel_by_worker_raw, dict)
+            and isinstance(win_tel_by_worker_raw.get(w.worker_id), dict)
+            else None
+        )
+        for w in cluster.workers
+    }
+
+    progs, mock_stats, post_tels, backend_drain_s, drain_timed_out, drain_errs = (
+        _wait_cluster_drain(
+            cluster,
+            mock_url,
+            expected_accounting_mode=data.accounting_mode,
+            expected_config_version=spec.routing.config_version,
+            expected_reset_seqs=expected_reset_seqs or None,
+            timeout_sec=45.0,
+        )
+    )
+    stage_val_errs.extend(drain_errs)
+    if drain_timed_out and not any(r.startswith("backend_drain_timed_out") for r in stage_val_errs):
+        stage_val_errs.append(f"backend_drain_timed_out(elapsed={backend_drain_s}s)")
+
+    after_drain_result: Any = None
+    if on_after_drain is not None:
+        after_drain_result, extra_errs = on_after_drain()
+        stage_val_errs.extend(extra_errs)
+
+    samples_by_worker, sample_errs, _ = cluster.samples_all()
+    for wid, err in sample_errs.items():
+        stage_val_errs.append(f"worker_samples_error:{wid}({err})")
+    merged_samples, probe_val_errs = merge_worker_probe_samples(
+        samples_by_worker,
+        expected_workers=cluster.expected_roster(),
+        expected_accounting_mode=data.accounting_mode,
+        window_ms=duration_sec * 1000.0,
+    )
+    stage_val_errs.extend(probe_val_errs)
+
+    after_counters, logs, reservations_after = asyncio.run(
+        _snapshot_post_trial_async(
+            active_db, last_log_id, include_routing_cols=include_routing_cols
+        )
+    )
+    long_rows = (
+        json.loads(long_rec_path.read_text(encoding="utf-8")) if long_rec_path.is_file() else None
+    )
+    short_rows = (
+        json.loads(short_rec_path.read_text(encoding="utf-8")) if short_rec_path.is_file() else None
+    )
+    mock_events_raw = (
+        json.loads(mock_ev_path.read_text(encoding="utf-8")) if mock_ev_path.is_file() else None
+    )
+    mock_events, eff_dropped_events = catchup_mock_events_after_drain(
+        mock_url,
+        mock_events_raw,
+        initial_dropped_events=int(go_rep.get("mock_dropped_events") or 0),
+    )
+    mock_total_override = (
+        int(mock_stats.get("business_requests", mock_stats.get("total_requests", 0)))
+        if use_mock_business_total
+        else None
+    )
+    drain_state = build_cluster_drain_state(
+        expected_worker_ids=[w.worker_id for w in cluster.workers],
+        window_telemetry_by_worker=win_tels,
+        post_drain_telemetry_by_worker=post_tels,
+        progress_by_worker=progs,
+        mock_stats=mock_stats,
+        reservations_after=reservations_after,
+        backend_drain_timed_out=drain_timed_out,
+        mock_dropped_timings=int(go_rep.get("mock_dropped_timings") or 0),
+        mock_dropped_events=eff_dropped_events,
+        mock_total_requests=mock_total_override,
+    )
+
+    audit = reconcile_mixed_trial(
+        long_requests=long_rows,
+        short_requests=short_rows,
+        logs=logs,
+        samples=merged_samples,
+        owners=owners,
+        before_counters=before_counters,
+        after_counters=after_counters,
+        long_contract=long_contract,
+        short_contract=short_contract,
+        long_endpoint_contracts=long_endpoint_contracts,
+        short_endpoint_contracts=short_endpoint_contracts,
+        alias_to_endpoint_id=alias_to_endpoint_id,
+        allow_hedge_winner=allow_hedge_winner,
+        long_prefix=f"{trial_prefix}-L-",
+        short_prefixes=(f"{trial_prefix}-S-", f"{trial_prefix}-SW-"),
+        request_probe=effective_probe,
+        upstream=mock_events,
+        drain_state=drain_state,
+        long_target_ttft_ms=mx.long_ttft_ms,
+        short_target_ttft_ms=mx.short_ttft_ms,
+        require_drain_evidence=True,
+        require_upstream_evidence=True,
+        require_probe_evidence=True,
+        require_response_plans=require_response_plans,
+    )
+
+    worker_ids = [w.worker_id for w in cluster.workers]
+    valid_win_tels = {k: v for k, v in win_tels.items() if isinstance(v, dict)}
+    valid_post_tels = {k: v for k, v in post_tels.items() if isinstance(v, dict)}
+    agg_win = aggregate_worker_telemetry(
+        per_worker_telemetry=valid_win_tels, expected_worker_ids=worker_ids
+    )["combined_telemetry"]
+    agg_post = aggregate_worker_telemetry(
+        per_worker_telemetry=valid_post_tels, expected_worker_ids=worker_ids
+    )["combined_telemetry"]
+
+    trial_rec = build_mixed_trial_record(
+        trial_id=trial_id,
+        repeat_index=repeat_index,
+        role=role,
+        mixed_load=go_rep,
+        telemetry=agg_win,
+        rss={},
+        warmup_idle_rss_mb=warmup_idle_rss_mb,
+        account_contention=mx.account_contention,
+        configured_window_s=duration_sec,
+        window_tolerance_pct=exp.window_tolerance_pct,
+        audit=audit,
+        request_probe=effective_probe,
+        network_drain_s=float(go_rep.get("actual_drain_sec", 0.0)),
+        backend_drain_s=backend_drain_s,
+        post_drain_telemetry=agg_post,
+        queue_depth_samples=queue_samples,
+        workers_telemetry=valid_win_tels,
+        workers_rss=rss_by_worker,
+        workers_rss_timelines=rss_series_by_worker,
+        workers_queue_timelines=queue_series_by_worker,
+        workers_warmup_idle_rss=idle_rss_by_worker,
+        expected_workers=cluster.expected_roster(),
+        expected_accounting_mode=data.accounting_mode,
+        expected_config_version=spec.routing.config_version,
+        worker_validation_errors=list(dict.fromkeys(stage_val_errs)),
+        telemetry_barrier_skew_ms=go_rep.get("telemetry_barrier_skew_ms"),
+        win_start=0.0,
+        win_end=exact_win_dur,
+        synchronized_rss_snapshots=sync_rss_snaps,
+        synchronized_queue_snapshots=sync_q_snaps,
+        expected_reset_seqs=expected_reset_seqs or None,
+        post_drain_workers_telemetry=post_tels,
+        mixed_budgets=mixed_budgets,
+        mock_dropped_events_override=eff_dropped_events,
+    )
+    t_rows, _, _ = rebase_mixed_timelines(
+        load_timeline=load_timeline,
+        rss_timeline=poller.timeline(),
+        probe_timeline=merged_samples.get("timeline") or [],
+        window_start_unix_us=win_start_us if isinstance(win_start_us, int) else None,
+        window_end_unix_us=win_end_us if isinstance(win_end_us, int) else None,
+        poller_start_unix_s=poller_start_unix_s,
+        begin_unix_s=begin_unix_s,
+        fallback_ramp_sec=exp.ramp_sec,
+        fallback_duration_sec=duration_sec,
+    )
+    return {
+        "trial_rec": trial_rec,
+        "timeline_rows": t_rows,
+        "go_rep": go_rep,
+        "audit": audit,
+        "logs": logs,
+        "mock_events": mock_events,
+        "mock_stats": mock_stats,
+        "long_rows": long_rows,
+        "short_rows": short_rows,
+        "win_start_us": win_start_us,
+        "win_end_us": win_end_us,
+        "drain_timed_out": drain_timed_out,
+        "after_engine_result": after_engine_result,
+        "after_drain_result": after_drain_result,
+    }
 
 
 def run_from_spec(
@@ -987,29 +1364,11 @@ def run_from_spec(
                 for rep in range(1, exp.repeats + 1):
                     trial_id = _trial_id_for_combo(combo, rep)
                     trial_prefix = f"m{run_tag}t{c_idx}r{rep}"
-                    long_rec_path = tmpdir / f"{trial_prefix}-long.json"
-                    short_rec_path = tmpdir / f"{trial_prefix}-short.json"
-                    mock_ev_path = tmpdir / f"{trial_prefix}-mock.json"
-
                     trial_dur = float(combo["duration_sec"])
                     before_counters, last_log_id = asyncio.run(_snapshot_pre_trial_async(active_db))
                     t_begin_pre = time.time()
                     cluster.begin_all(expected_accounting_mode=data.accounting_mode)
                     begin_unix_s = (t_begin_pre + time.time()) / 2.0
-
-                    poller = MultiRssPoller(
-                        cluster.pids_by_worker, interval_sec=obs.sample_interval_sec
-                    )
-                    poller_start_unix_s = time.time()
-                    poller.start()
-                    q_poller = _ClusterQueueDepthPoller(
-                        cluster,
-                        interval_sec=obs.sample_interval_sec,
-                        expected_accounting_mode=data.accounting_mode,
-                        ramp_sec=exp.ramp_sec,
-                        duration_sec=trial_dur,
-                    )
-                    q_poller.start()
 
                     stages_objs = [
                         ShortStageSpec(
@@ -1019,293 +1378,53 @@ def run_from_spec(
                         )
                         for s in (combo.get("short_stages") or ())
                     ]
-                    stages_arg = format_short_stages_spec(stages_objs) if stages_objs else None
-                    tel_flags: dict[str, Any] = (
-                        {"telemetry_url": cluster.urls[0]}
-                        if len(cluster.urls) == 1
-                        else {"telemetry_urls": cluster.urls}
-                    )
-
-                    go_rep = _run_mixed_engine(
-                        engine_bin,
-                        cluster.urls,
-                        mock_url,
-                        harness.BENCH_MODEL_ID,
-                        load_cpus=load_cpus,
-                        shared_cpus=allocation.shared,
+                    cycle = execute_mixed_trial_cycle(
+                        spec=spec,
+                        allocation=allocation,
+                        engine_bin=engine_bin,
+                        cluster=cluster,
+                        mock_url=mock_url,
+                        active_db=active_db,
+                        tmpdir=tmpdir,
+                        trial_id=trial_id,
+                        trial_prefix=trial_prefix,
+                        repeat_index=rep,
+                        role=str(combo["role"]),
+                        long_keys_path=long_keys_path,
+                        short_keys_path=short_keys_path,
+                        long_acc_base=long_acc_base,
+                        short_acc_base=short_acc_base,
+                        owners=owners,
+                        long_contract=long_contract,
+                        short_contract=short_contract,
+                        warmup_idle_rss_mb=warmup_idle_rss_mb,
+                        idle_rss_by_worker=idle_rss_by_worker,
+                        streams=int(combo["streams"]),
+                        short_rate=int(combo["rate"]),
+                        long_pattern=str(combo["long_pattern"]),
+                        duration_sec=trial_dur,
+                        effective_probe=effective_probe,
+                        begin_unix_s=begin_unix_s,
+                        before_counters=before_counters,
+                        last_log_id=last_log_id,
                         protocol=traf.protocol,
                         long_payload_template=gw_long_tmpl,
                         short_payload_template=gw_short_tmpl,
-                        long_keys_file=long_keys_path,
-                        short_keys_file=short_keys_path,
-                        long_account_base=long_acc_base,
-                        short_account_base=short_acc_base,
-                        prefix=trial_prefix,
-                        long_records_file=long_rec_path,
-                        short_records_file=short_rec_path,
-                        mock_events_file=mock_ev_path,
-                        ramp_sec=exp.ramp_sec,
-                        duration_sec=trial_dur,
+                        short_stages=format_short_stages_spec(stages_objs) if stages_objs else None,
                         drain_timeout_sec=exp.drain_timeout_sec
                         if exp.drain_timeout_sec > 0
                         else None,
-                        long_concurrency=int(combo["streams"]),
-                        long_frames=mx.long_frames,
-                        long_ttft_ms=mx.long_ttft_ms,
-                        long_frame_interval_ms=mx.long_frame_interval_ms,
-                        long_prompt_bytes=mx.long_prompt_bytes,
-                        long_pattern=str(combo["long_pattern"]),
-                        short_rate=int(combo["rate"]) if stages_arg is None else 0,
-                        short_stages=stages_arg,
-                        short_frames=mx.short_frames,
-                        short_ttft_ms=mx.short_ttft_ms,
-                        short_frame_interval_ms=mx.short_frame_interval_ms,
-                        short_prompt_bytes=mx.short_prompt_bytes,
-                        short_limit=mx.short_in_flight_limit,
-                        short_slo_ms=mx.short_slo_ms,
-                        short_warm_sec=mx.short_warm_sec if mx.short_warm_sec > 0 else None,
-                        **tel_flags,
-                    )
-
-                    win_start_us = go_rep.get("window_start_unix_us")
-                    win_end_us = go_rep.get("window_end_unix_us")
-                    if isinstance(win_start_us, int) and win_start_us > 0:
-                        t0_unix_s = win_start_us / 1_000_000.0
-                        rss_t0_off = max(0.0, t0_unix_s - poller_start_unix_s)
-                        q_t0_off = max(0.0, t0_unix_s - q_poller.start_unix_s)
-                        exact_win_dur = (
-                            (win_end_us - win_start_us) / 1_000_000.0
-                            if isinstance(win_end_us, int) and win_end_us > win_start_us
-                            else trial_dur
-                        )
-                    else:
-                        rss_t0_off = exp.ramp_sec
-                        q_t0_off = exp.ramp_sec
-                        exact_win_dur = trial_dur
-
-                    rss_by_worker, rss_series_raw = poller.stop(
-                        win_start=rss_t0_off, win_end=rss_t0_off + exact_win_dur
-                    )
-                    sync_rss_snaps = [
-                        (round(ts - rss_t0_off, 4), snap)
-                        for ts, snap in poller.synchronized_snapshots()
-                    ]
-                    rss_series_by_worker = {
-                        wid: [(round(ts - rss_t0_off, 4), val) for ts, val in pts]
-                        for wid, pts in rss_series_raw.items()
-                    }
-                    queue_samples, queue_series_raw = q_poller.stop(
-                        win_start=q_t0_off, win_end=q_t0_off + exact_win_dur
-                    )
-                    sync_q_snaps = [
-                        (round(ts - q_t0_off, 4), snap)
-                        for ts, snap in q_poller.synchronized_snapshots()
-                    ]
-                    queue_series_by_worker = {
-                        wid: [(round(ts - q_t0_off, 4), val) for ts, val in pts]
-                        for wid, pts in queue_series_raw.items()
-                    }
-
-                    reset_tel_by_worker = go_rep.pop("reset_telemetry_by_worker", None)
-                    _ = go_rep.pop("window_telemetry", None)
-                    win_tel_by_worker_raw = go_rep.pop("window_telemetry_by_worker", None)
-                    _ = go_rep.pop("post_drain_telemetry", None)
-                    _ = go_rep.pop("post_drain_telemetry_by_worker", None)
-                    load_timeline = list(go_rep.get("timeline") or [])
-
-                    stage_val_errs: list[str] = list(q_poller.validation_errors())
-                    expected_reset_seqs: dict[str, int] = {}
-                    if isinstance(reset_tel_by_worker, dict) and reset_tel_by_worker:
-                        reset_val = validate_worker_snapshots(
-                            expected_workers=cluster.expected_roster(),
-                            snapshots_by_worker=reset_tel_by_worker,
-                            expected_accounting_mode=data.accounting_mode,
-                            expected_config_version=spec.routing.config_version,
-                            stage="reset",
-                            require_config_version=True,
-                        )
-                        stage_val_errs.extend(reset_val["reasons"])
-                        for w in cluster.workers:
-                            r_doc = reset_tel_by_worker.get(w.worker_id)
-                            seq_val = (
-                                r_doc["worker"].get("reset_seq")
-                                if isinstance(r_doc, dict) and isinstance(r_doc.get("worker"), dict)
-                                else None
-                            )
-                            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
-                                expected_reset_seqs[w.worker_id] = seq_val
-                            else:
-                                stage_val_errs.append(
-                                    f"reset:missing_worker_reset_seq:{w.worker_id}"
-                                )
-                    else:
-                        stage_val_errs.append("reset:missing_reset_telemetry_by_worker")
-
-                    win_tels: dict[str, dict[str, Any] | None] = {}
-                    for w in cluster.workers:
-                        v = (
-                            win_tel_by_worker_raw.get(w.worker_id)
-                            if isinstance(win_tel_by_worker_raw, dict)
-                            else None
-                        )
-                        win_tels[w.worker_id] = v if isinstance(v, dict) else None
-
-                    progs, mock_stats, post_tels, backend_drain_s, drain_timed_out, drain_errs = (
-                        _wait_cluster_drain(
-                            cluster,
-                            mock_url,
-                            expected_accounting_mode=data.accounting_mode,
-                            expected_config_version=spec.routing.config_version,
-                            expected_reset_seqs=expected_reset_seqs or None,
-                            timeout_sec=45.0,
-                        )
-                    )
-                    stage_val_errs.extend(drain_errs)
-                    if drain_timed_out and not any(
-                        r.startswith("backend_drain_timed_out") for r in stage_val_errs
-                    ):
-                        stage_val_errs.append(
-                            f"backend_drain_timed_out(elapsed={backend_drain_s}s)"
-                        )
-
-                    samples_by_worker, sample_errs, _ = cluster.samples_all()
-                    for wid, err in sample_errs.items():
-                        stage_val_errs.append(f"worker_samples_error:{wid}({err})")
-                    merged_samples, probe_val_errs = merge_worker_probe_samples(
-                        samples_by_worker,
-                        expected_workers=cluster.expected_roster(),
-                        expected_accounting_mode=data.accounting_mode,
-                        window_ms=trial_dur * 1000.0,
-                    )
-                    stage_val_errs.extend(probe_val_errs)
-
-                    after_counters, logs, reservations_after = asyncio.run(
-                        _snapshot_post_trial_async(active_db, last_log_id)
-                    )
-                    long_rows = (
-                        json.loads(long_rec_path.read_text(encoding="utf-8"))
-                        if long_rec_path.is_file()
-                        else None
-                    )
-                    short_rows = (
-                        json.loads(short_rec_path.read_text(encoding="utf-8"))
-                        if short_rec_path.is_file()
-                        else None
-                    )
-                    mock_events_raw = (
-                        json.loads(mock_ev_path.read_text(encoding="utf-8"))
-                        if mock_ev_path.is_file()
-                        else None
-                    )
-                    # Post-drain catch-up for late-arriving Mock events and dropped_events high-water mark!
-                    mock_events, eff_dropped_events = catchup_mock_events_after_drain(
-                        mock_url,
-                        mock_events_raw,
-                        initial_dropped_events=int(go_rep.get("mock_dropped_events") or 0),
-                    )
-                    drain_state = build_cluster_drain_state(
-                        expected_worker_ids=[w.worker_id for w in cluster.workers],
-                        window_telemetry_by_worker=win_tels,
-                        post_drain_telemetry_by_worker=post_tels,
-                        progress_by_worker=progs,
-                        mock_stats=mock_stats,
-                        reservations_after=reservations_after,
-                        backend_drain_timed_out=drain_timed_out,
-                        mock_dropped_timings=int(go_rep.get("mock_dropped_timings") or 0),
-                        mock_dropped_events=eff_dropped_events,
-                    )
-
-                    audit = reconcile_mixed_trial(
-                        long_requests=long_rows,
-                        short_requests=short_rows,
-                        logs=logs,
-                        samples=merged_samples,
-                        owners=owners,
-                        before_counters=before_counters,
-                        after_counters=after_counters,
-                        long_contract=long_contract,
-                        short_contract=short_contract,
-                        long_prefix=f"{trial_prefix}-L-",
-                        short_prefixes=(f"{trial_prefix}-S-", f"{trial_prefix}-SW-"),
-                        request_probe=effective_probe,
-                        upstream=mock_events,
-                        drain_state=drain_state,
-                        long_target_ttft_ms=mx.long_ttft_ms,
-                        short_target_ttft_ms=mx.short_ttft_ms,
-                        require_drain_evidence=True,
-                        require_upstream_evidence=True,
-                        require_probe_evidence=True,
-                        require_response_plans=True,
-                    )
-
-                    valid_win_tels = {k: v for k, v in win_tels.items() if isinstance(v, dict)}
-                    valid_post_tels = {k: v for k, v in post_tels.items() if isinstance(v, dict)}
-                    agg_win = aggregate_worker_telemetry(
-                        per_worker_telemetry=valid_win_tels,
-                        expected_worker_ids=[w.worker_id for w in cluster.workers],
-                    )["combined_telemetry"]
-                    agg_post = aggregate_worker_telemetry(
-                        per_worker_telemetry=valid_post_tels,
-                        expected_worker_ids=[w.worker_id for w in cluster.workers],
-                    )["combined_telemetry"]
-
-                    trial_rec = build_mixed_trial_record(
-                        trial_id=trial_id,
-                        repeat_index=rep,
-                        role=str(combo["role"]),
-                        mixed_load=go_rep,
-                        telemetry=agg_win,
-                        rss={},
-                        warmup_idle_rss_mb=warmup_idle_rss_mb,
-                        account_contention=mx.account_contention,
-                        configured_window_s=trial_dur,
-                        window_tolerance_pct=exp.window_tolerance_pct,
-                        audit=audit,
-                        request_probe=effective_probe,
-                        network_drain_s=float(go_rep.get("actual_drain_sec", 0.0)),
-                        backend_drain_s=backend_drain_s,
-                        post_drain_telemetry=agg_post,
-                        queue_depth_samples=queue_samples,
-                        workers_telemetry=valid_win_tels,
-                        workers_rss=rss_by_worker,
-                        workers_rss_timelines=rss_series_by_worker,
-                        workers_queue_timelines=queue_series_by_worker,
-                        workers_warmup_idle_rss=idle_rss_by_worker,
-                        expected_workers=cluster.expected_roster(),
-                        expected_accounting_mode=data.accounting_mode,
-                        expected_config_version=spec.routing.config_version,
-                        worker_validation_errors=list(dict.fromkeys(stage_val_errs)),
-                        telemetry_barrier_skew_ms=go_rep.get("telemetry_barrier_skew_ms"),
-                        win_start=0.0,
-                        win_end=exact_win_dur,
-                        synchronized_rss_snapshots=sync_rss_snaps,
-                        synchronized_queue_snapshots=sync_q_snaps,
-                        expected_reset_seqs=expected_reset_seqs or None,
-                        post_drain_workers_telemetry=post_tels,
                         mixed_budgets=mixed_budgets,
-                        mock_dropped_events_override=eff_dropped_events,
                     )
+                    trial_rec = cycle["trial_rec"]
                     trial_rec["mixed"]["account_contention_verified"] = contention_meta
                     unified_trials.append(trial_rec)
-
-                    t_rows, _, _ = rebase_mixed_timelines(
-                        load_timeline=load_timeline,
-                        rss_timeline=poller.timeline(),
-                        probe_timeline=merged_samples.get("timeline") or [],
-                        window_start_unix_us=win_start_us
-                        if isinstance(win_start_us, int)
-                        else None,
-                        window_end_unix_us=win_end_us if isinstance(win_end_us, int) else None,
-                        poller_start_unix_s=poller_start_unix_s,
-                        begin_unix_s=begin_unix_s,
-                        fallback_ramp_sec=exp.ramp_sec,
-                        fallback_duration_sec=trial_dur,
-                    )
-                    timelines[trial_id] = t_rows
+                    timelines[trial_id] = cycle["timeline_rows"]
 
                     # Finding #8: never run subsequent trials on an undrained cluster.
+                    go_rep = cycle["go_rep"]
                     any_drain_timeout = (
-                        bool(drain_timed_out)
+                        bool(cycle["drain_timed_out"])
                         or int((go_rep.get("long") or {}).get("drain_timed_out", 0)) > 0
                         or int((go_rep.get("short") or {}).get("drain_timed_out", 0)) > 0
                     )

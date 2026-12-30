@@ -156,6 +156,22 @@ describe('the consent step', () => {
     expect(navigateToMock).not.toHaveBeenCalled();
   });
 
+  it('says when the application asks for a key, and allows it with the code', async () => {
+    const notice = 'Cloud Agent will create an API key on this account and use its quota.';
+    validQuery();
+    const { unmount } = render(<AuthorizePage />);
+    expect(screen.queryByText(notice)).not.toBeInTheDocument();
+    unmount();
+
+    validQuery({ scope: 'api_key' });
+    render(<AuthorizePage />);
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /continue/i }));
+    await waitFor(() =>
+      expect(createCodeMock).toHaveBeenCalledWith(expect.objectContaining({ scope: 'api_key' })),
+    );
+  });
+
   it('mints a code for exactly the requested scope and forwards code + state', async () => {
     validQuery({ state: 'req-state-1' });
     render(<AuthorizePage />);

@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--suite",
-        choices=("smoke", "throughput-smoke", "mixed-smoke", "protocol-smoke"),
+        choices=("smoke", "throughput-smoke", "mixed-smoke", "protocol-smoke", "routing-smoke"),
         help="Run a versioned preset",
     )
     p.add_argument("--scenario", choices=("streaming", "throughput", "mixed"))
@@ -88,6 +88,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Legacy compatibility alias (maps to --check for streaming or --accounting for throughput)",
     )
     p.add_argument("--router", default="fixed")
+    p.add_argument(
+        "--routing-profile",
+        choices=("equalized", "differentiated"),
+        default=None,
+        help="Routing endpoint latency/price profile (equalized overhead vs differentiated)",
+    )
+    p.add_argument(
+        "--routewise-candidates",
+        type=int,
+        default=None,
+        help="Number of RouteWise candidate endpoints (e.g. 2, 8, 16)",
+    )
+    p.add_argument(
+        "--routewise-hedge",
+        action="store_true",
+        help="Enable RouteWise probability_target hedging over slow primary + fast backup",
+    )
+    p.add_argument(
+        "--nimbus-mode",
+        choices=("admit_all", "decline_50", "tool_bypass"),
+        default=None,
+        help="Nimbus UDS lease simulator mode (admit_all, decline_50, tool_bypass)",
+    )
+    p.add_argument("--nimbus-cloud", choices=("fixed", "routewise"), default="fixed")
+    p.add_argument(
+        "--frames-per-flush",
+        type=int,
+        default=1,
+        help="Group SSE events after the first token in routing trials",
+    )
+    p.add_argument(
+        "--profile-cpu",
+        action="store_true",
+        help="Collect worker event-loop CPU profiles in routing trials",
+    )
     p.add_argument("--protocol", default=None)
     p.add_argument(
         "--input-profile",
@@ -231,13 +266,18 @@ def parse_args_to_run_specs(argv: list[str] | None = None) -> tuple[list[RunSpec
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.workers is None:
-        workers_list: tuple[int, ...] = (2,) if args.suite == "mixed-smoke" else (1,)
+        if args.suite == "routing-smoke":
+            workers_list: tuple[int, ...] = (1, 2)
+        elif args.suite == "mixed-smoke":
+            workers_list = (2,)
+        else:
+            workers_list = (1,)
     else:
         workers_list = _parse_workers_list(args.workers)
     effective_topo = (
         args.topology
         if args.topology is not None
-        else ("ports" if args.suite == "mixed-smoke" else "single")
+        else ("ports" if args.suite in ("mixed-smoke", "routing-smoke") else "single")
     )
     if len(workers_list) > 1 and effective_topo != "ports":
         raise ConfigError(
@@ -300,6 +340,19 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
         else (2 if args.suite == "mixed-smoke" else 1)
     )
 
+    routing = RoutingSpec(
+        router=args.router,
+        profile=args.routing_profile or "differentiated",
+        routewise_candidates=args.routewise_candidates
+        if args.routewise_candidates is not None
+        else 2,
+        routewise_hedge=args.routewise_hedge,
+        nimbus_mode=args.nimbus_mode,
+        nimbus_cloud=args.nimbus_cloud,
+        frames_per_flush=args.frames_per_flush,
+        profile_cpu=args.profile_cpu,
+        explicit_routing=args.routing_profile is not None,
+    )
     if args.suite and args.scenario:
         raise ConfigError("specify either --suite or --scenario, not both")
     if not args.suite and not args.scenario:
@@ -487,7 +540,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
                 deployment=dep,
                 traffic=traf,
                 data=data,
-                routing=RoutingSpec(router=args.router),
+                routing=routing,
                 observability=ObservabilitySpec(
                     request_probe=args.request_probe or base.observability.request_probe,
                     output_dir=args.output,
@@ -683,7 +736,7 @@ def _parse_single_run_spec(argv: list[str] | None = None) -> tuple[RunSpec, bool
             compare_full_content=bool(args.compare_full_content),
             price_per_million="1",
         ),
-        routing=RoutingSpec(router=args.router),
+        routing=routing,
         observability=ObservabilitySpec(
             request_probe=args.request_probe or "detail",
             output_dir=args.output,
@@ -773,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
         print("config error: --output <dir> is required unless --plan-only is set", file=sys.stderr)
         return 2
 
+    routing_failed = False
     for spec, allocation in zip(specs, allocations, strict=True):
         if spec.experiment.scenario == "streaming":
             from benchmark.streaming.run import run_from_spec
@@ -783,9 +837,24 @@ def main(argv: list[str] | None = None) -> int:
 
             run_from_spec(spec, allocation)
         elif spec.experiment.scenario == "mixed":
-            from benchmark.mixed.run import run_from_spec
+            from benchmark.common.config import is_routing_run
 
-            run_from_spec(spec, allocation)
+            is_routing = is_routing_run(spec)
+            if is_routing:
+                from benchmark.routing.run import run_from_spec
+            else:
+                from benchmark.mixed.run import run_from_spec
+
+            bundle = run_from_spec(spec, allocation)
+            if is_routing and isinstance(bundle, dict):
+                v_doc = bundle.get("verdict") if isinstance(bundle.get("verdict"), dict) else {}
+                if (
+                    v_doc.get("valid") is not True
+                    or v_doc.get("delivery_pass") is not True
+                    or v_doc.get("accounted") is not True
+                    or v_doc.get("routing_verified") is not True
+                ):
+                    routing_failed = True
         else:
             print(
                 f"config error: unsupported scenario {spec.experiment.scenario!r}", file=sys.stderr
@@ -922,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         if not all_bundles_passed:
             return 1
 
-    return 0
+    return 1 if routing_failed else 0
 
 
 def _protocol_run_passed(

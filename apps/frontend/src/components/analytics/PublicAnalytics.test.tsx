@@ -283,6 +283,7 @@ describe('PublicAnalytics', () => {
       '/signup',
       '/forgot-password',
       '/reset-password',
+      '/open-account',
       '/verify-email',
       '/authorize',
       '/chat',

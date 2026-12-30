@@ -227,7 +227,8 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
   ([defaults](#model-fields)).
 - Make sure the route asks for stream usage. Without it, the gateway estimates
   a finished stream from its visible text and misses cached and reasoning
-  tokens, and `api_logs` doesn't flag the estimate.
+  tokens, and `api_logs` doesn't flag the estimate. A non-streaming reply
+  without usage is estimated the same way.
   `include_usage_in_stream` is on for `deepseek`, `zai`, `kimi`, `minimax`,
   `vllm` and `sglang`, and OpenRouter always asks. For any other kind, stream
   one request straight to the upstream with
@@ -322,7 +323,7 @@ are in [Route configuration](#route-configuration).
 | `admission` | string | | Route-only. Set `"nimbus"` to require a lease before sending a request directly to SGLang. Set `base_url` to SGLang's `/v1` endpoint and supply `admission_lease_socket`. See [Nimbus admission](routing.md#nimbus-admission) |
 | `admission_lease_socket` | string | | Absolute Unix socket path for the Nimbus process managing this engine. Required and only valid with `admission: "nimbus"` |
 | `route_metadata` | dict | | Free-form metadata for routing strategies |
-| `pricing` | dict | zeros | `prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per 1M tokens; `request` per request; `image` per image |
+| `pricing` | dict | zeros | `prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per 1M tokens. `request` and `image` are shown in the model listings but never charged |
 | `pricing_currency` | string | `USD` | `USD` or `CNY`, for `pricing` and `pricing_schedule`; see [Accounting Currency](accounting.md) |
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |

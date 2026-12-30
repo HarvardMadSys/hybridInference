@@ -179,14 +179,11 @@ interface AccountDraft {
 }
 
 /**
- * The daily quota as the editor holds it, in the detail's own currency. A key
- * without a quota starts from the gateway's 100 USD default; no amount is
- * assumed for another currency.
+ * The daily quota as the editor holds it, in the detail's own currency. Empty
+ * for a key without one, which the gateway holds to its default.
  */
 function savedQuota(detail: UserDetail): string {
-  const amount = moneyAmount(detail, 'quota_daily');
-  if (amount != null) return amount.toString();
-  return moneyCurrency(detail) === 'USD' ? '100' : '';
+  return moneyAmount(detail, 'quota_daily')?.toString() ?? '';
 }
 
 function savedAccount(detail: UserDetail): AccountDraft {
@@ -216,7 +213,15 @@ function quotaError(detail: UserDetail, draft: AccountDraft): string | null {
   return null;
 }
 
-/** The PATCH body for what the draft changes; empty for a no-op. An invalid quota is left out. */
+/** Why a changed concurrency limit cannot be sent, or `null`. Empty is the role's default. */
+function maxConcurrentError(detail: UserDetail, draft: AccountDraft): string | null {
+  if (draft.maxConcurrent === savedAccount(detail).maxConcurrent) return null;
+  const raw = draft.maxConcurrent.trim();
+  if (raw === '' || (Number.isInteger(Number(raw)) && Number(raw) >= 1)) return null;
+  return 'Enter a whole number from 1, or leave it empty.';
+}
+
+/** The PATCH body for what the draft changes; empty for a no-op. An invalid limit is left out. */
 function accountPatch(detail: UserDetail, draft: AccountDraft): UpdateUserData {
   const saved = savedAccount(detail);
   const patch: UpdateUserData = {};
@@ -230,8 +235,9 @@ function accountPatch(detail: UserDetail, draft: AccountDraft): UpdateUserData {
   if (JSON.stringify(nextDisabledModels) !== JSON.stringify(saved.disabledModels)) {
     patch.disabled_models = nextDisabledModels;
   }
-  if (draft.maxConcurrent !== saved.maxConcurrent) {
-    patch.max_concurrent_requests = draft.maxConcurrent === '' ? null : Number(draft.maxConcurrent);
+  if (draft.maxConcurrent !== saved.maxConcurrent && maxConcurrentError(detail, draft) === null) {
+    const raw = draft.maxConcurrent.trim();
+    patch.max_concurrent_requests = raw === '' ? null : Number(raw);
   }
   return patch;
 }
@@ -279,8 +285,14 @@ function AccountSettings({
   const patch = accountPatch(detail, current);
   const changes = countChanges(detail, patch);
   const invalidQuota = quotaError(detail, current);
-  // An invalid quota is still an unsaved change: Save stays enabled and says why it cannot go.
-  const changeCount = changes + (invalidQuota ? 1 : 0);
+  const invalidMaxConcurrent = maxConcurrentError(detail, current);
+  const blocked = invalidQuota
+    ? 'Fix the daily quota before saving.'
+    : invalidMaxConcurrent
+      ? 'Fix the concurrency limit before saving.'
+      : null;
+  // An invalid limit is still an unsaved change: the bar says why it cannot be saved.
+  const changeCount = changes + (invalidQuota ? 1 : 0) + (invalidMaxConcurrent ? 1 : 0);
   useLeaveGuard(changeCount);
 
   const change = (next: Partial<AccountDraft>) => {
@@ -311,11 +323,7 @@ function AccountSettings({
   };
 
   const save = async () => {
-    if (invalidQuota) {
-      setSaveError(`Correct the daily quota before saving: ${invalidQuota}`);
-      return;
-    }
-    if (changes === 0) return;
+    if (blocked || changes === 0) return;
     const pendingPatch = patch;
     setSaveError(null);
     const raisedRole = pendingPatch.role;
@@ -423,12 +431,14 @@ function AccountSettings({
         {detail.has_key && (
           <label className="block">
             <div className="mb-1 text-[11px] font-medium text-gray-500">{quotaLabel(detail)}</div>
+            {/* Text, not a number field: that one reads a typo as empty. */}
             <input
-              type="number"
-              min={0}
+              type="text"
+              inputMode="decimal"
               value={current.quota}
               onChange={(e) => change({ quota: e.target.value })}
               disabled={busy}
+              placeholder="Default"
               aria-invalid={invalidQuota ? true : undefined}
               aria-describedby={invalidQuota ? 'account-quota-error' : undefined}
               className={`${CONTROL} w-28`}
@@ -443,14 +453,21 @@ function AccountSettings({
         <label className="block">
           <div className="mb-1 text-[11px] font-medium text-gray-500">Max concurrent</div>
           <input
-            type="number"
-            min={1}
+            type="text"
+            inputMode="numeric"
             value={current.maxConcurrent}
             onChange={(e) => change({ maxConcurrent: e.target.value })}
             disabled={busy}
             placeholder="Role default"
+            aria-invalid={invalidMaxConcurrent ? true : undefined}
+            aria-describedby={invalidMaxConcurrent ? 'account-concurrency-error' : undefined}
             className={`${CONTROL} w-28`}
           />
+          {invalidMaxConcurrent ? (
+            <p id="account-concurrency-error" className="mt-1 text-[11px] text-red-600">
+              {invalidMaxConcurrent}
+            </p>
+          ) : null}
         </label>
       </div>
 
@@ -532,7 +549,7 @@ function AccountSettings({
         busy={confirmation.savingKey === 'account settings'}
         held={confirmation.busy}
         error={saveError}
-        blocked={invalidQuota ? 'Fix the daily quota before saving.' : null}
+        blocked={blocked}
         inPlace
       />
     </section>

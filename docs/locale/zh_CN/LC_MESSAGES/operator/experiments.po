@@ -675,11 +675,12 @@ msgstr "4、10 美元、无、300 秒"
 
 #: ../operator/experiments.md:12
 msgid ""
-"`max_in_flight` shadows at once per process (at most 64), "
+"`max_in_flight` shadows at once per process (at most 64, and never more "
+"than `experiments_max_in_flight` allows), "
 "`daily_budget_usd` and `daily_requests` per UTC day across processes, "
 "`timeout_s` per shadow (at most 900). `null` lifts a daily cap"
 msgstr ""
-"`max_in_flight`：每个进程同时运行的影子请求数（最多 64）；`daily_budget_usd` 和 "
+"`max_in_flight`：每个进程同时运行的影子请求数（最多 64，且不超过 `experiments_max_in_flight`）；`daily_budget_usd` 和 "
 "`daily_requests`：所有进程合计，按 UTC 自然日计算；`timeout_s`：每个影子请求的超时（最多 900）。`null` "
 "表示取消每日上限"
 
@@ -784,8 +785,10 @@ msgid "`8`"
 msgstr ""
 
 #: ../operator/experiments.md:12
-msgid "Shadows one process runs at once, across every experiment (at most 256)"
-msgstr "一个进程同时运行的影子请求数，所有实验合计（最多 256）"
+msgid ""
+"Shadows one process runs at once, across every experiment (at most 256). "
+"It also bounds each experiment's own `max_in_flight`"
+msgstr "一个进程同时运行的影子请求数，所有实验合计（最多 256）。它也限制每个实验自己的 `max_in_flight`"
 
 #: ../operator/experiments.md:12
 msgid "`experiments_retention_days`"
@@ -1243,9 +1246,10 @@ msgstr ""
 
 #: ../operator/experiments.md:12
 msgid ""
-"Enough shadows are running already: in this process, of this experiment, "
-"or to this shared-capacity target"
-msgstr "已有足够多的影子请求在运行：在本进程中、属于本实验，或发往这个共享容量的目标"
+"Enough shadows are running already: in this process "
+"(`experiments_max_in_flight`), of this experiment, or to this "
+"shared-capacity target"
+msgstr "已有足够多的影子请求在运行：在本进程中（`experiments_max_in_flight`）、属于本实验，或发往这个共享容量的目标"
 
 #: ../operator/experiments.md:297
 msgid "A shadow that ran ends with one of these statuses:"
@@ -1555,12 +1559,12 @@ msgstr "结果的 2×2 表格和每一侧的成功率，以及配对差值和它
 #: ../operator/experiments.md:398
 #, no-python-format
 msgid ""
-"for latency, time to first token, completion tokens, answer length and "
-"cost: each arm's mean, median, 90th and 99th percentiles, over the "
-"samples both arms answered, and the paired difference with its 95% "
+"for latency, time to first token, throughput, completion tokens, answer "
+"length and cost: each arm's mean, median, 90th and 99th percentiles, over"
+" the samples both arms answered, and the paired difference with its 95% "
 "confidence interval;"
 msgstr ""
-"延迟、首 token 时间、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
+"延迟、首 token 时间、吞吐量、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
 "百分位数，以及配对差值和它的 95% 置信区间；"
 
 #: ../operator/experiments.md:401
@@ -1572,6 +1576,18 @@ msgstr "完全相同的回答、影子请求的费用、按原因统计的拒绝
 #: ../operator/experiments.md:403
 msgid "the versions with results in the window, and their counts."
 msgstr "窗口内有结果的版本及其数量。"
+
+#: ../operator/experiments.md:413
+msgid ""
+"Throughput (`decode_tps`) is the output speed once an answer has begun: "
+"the tokens after the first, over the time after the first token. Like the "
+"Decode column under **Admin → Requests**, it covers streamed requests with "
+"at least 2 seconds of output and 8 tokens, since shorter ones give "
+"implausible speeds. A sample counts only when both arms qualify, so "
+"throughput has fewer pairs than the other measurements."
+msgstr ""
+"吞吐量（`decode_tps`）是回答开始之后的输出速度：首个 token 之后的 token 数，除以首个 token 之后的时间。与 **Admin → "
+"Requests** 中的 Decode 列一样，它只统计输出至少持续 2 秒且至少有 8 个 token 的流式请求，因为更短的请求会得出不合理的速度。只有两侧都符合条件时样本才计入，因此吞吐量的配对数少于其他指标。"
 
 #: ../operator/experiments.md:405
 msgid ""

@@ -114,6 +114,8 @@ class AccountKeyDeleteResult(NamedTuple):
 
     status: Literal["revoked", "deleted", "not_found", "holds_account_limits", "invalid_status"]
     key_owner: str | None = None
+    #: Whether revoking the key undid the account's binding to the application it was for.
+    disconnected_application: bool = False
 
 
 class CostIncrement(NamedTuple):
@@ -879,12 +881,17 @@ class OperationalStore(ABC):
     async def update_user_fields(
         self,
         user_id: str,
+        *,
+        from_status: str | None = None,
         **fields: Any,
-    ) -> None:
+    ) -> bool:
         """Update one or more columns on the users table for *user_id*.
 
         Accepted keyword arguments map directly to column names, e.g.
         ``update_user_fields(uid, role="admin", status="active")``.
+
+        With *from_status*, nothing is written unless the account still has
+        that status. Returns whether an account was updated.
         """
 
     @abstractmethod
@@ -914,7 +921,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Suspend *user_id*: status, *fields*, keys and sessions in one transaction.
 
         Sets ``status='suspended'`` together with any other users-table
@@ -923,6 +932,9 @@ class OperationalStore(ABC):
         suspension that committed its status but not the revocations could not
         be retried (suspended -> suspended is not a transition) and would leave
         the old sessions to come back on resume.
+
+        With *from_status*, nothing is written unless the account still has
+        that status, and the answer is then False.
         """
 
     @abstractmethod
@@ -1510,7 +1522,11 @@ class OperationalStore(ABC):
     ) -> AccountKeyDeleteResult:
         """Revoke an active key or remove a revoked one under the account's key lock.
 
-        Keep the last key if it carries stricter limits than a new key would inherit.
+        Revoking the key an application received ends its binding to the account
+        too, in the same transaction: the application's handle then stands for no
+        account here, so it gets no further key on this one.
+
+        Keep the last key if it alone holds stricter limits than a new key would inherit.
         """
 
     @abstractmethod
@@ -2134,7 +2150,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*, all in one transaction.
 
         When the link is live, the account's password becomes *password_hash*,
@@ -2145,6 +2163,9 @@ class OperationalStore(ABC):
         exactly one resets the password, and a failure leaves the link, the
         password and the sessions as they were. A caching layer forgets the
         account's cached user row and session liveness after a reset.
+
+        With *unopened*, only for an account nobody can sign in to yet, as
+        :meth:`unopened_application_account` says; any other answers ``"invalid"``.
         """
 
     # -- identity authorization codes ----------------------------------------
@@ -2159,9 +2180,11 @@ class OperationalStore(ABC):
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         """Insert a one-time cross-service authorization code.
 
+        *scope* is what the owner allowed beside the sign-in, if anything.
         The code is stored hashed: a read of this table must not yield codes
         that can be exchanged.
         """
@@ -2170,7 +2193,7 @@ class OperationalStore(ABC):
     async def consume_identity_auth_code(self, code_hash: str) -> Row | None:
         """Atomically claim an unused, unexpired authorization code.
 
-        Returns ``client_id, redirect_uri, code_challenge, user_id`` on a
+        Returns ``client_id, redirect_uri, code_challenge, user_id, scope`` on a
         successful claim, or ``None`` when the code is unknown, expired, or
         already used — the caller cannot tell those apart, and should not.
 
@@ -2242,10 +2265,38 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The account *application* made for a handle, while nobody signs in to it.
+
+        ``None`` once it has an email, a phone or an identity at a provider, and
+        for a handle that stands for an account its owner linked.
+        """
+
+    @abstractmethod
+    async def link_application_account(
+        self, *, application: str, handle_hash: str, user_id: str
+    ) -> str | None:
+        """Bind *application*'s handle to an account its owner linked.
+
+        The link replaces the handle's earlier one and the account's earlier one
+        for the application, under the lock :meth:`create_application_account`
+        takes, and comes before the account made for the handle, which stays.
+        If the application had the account made for another handle, that handle
+        no longer stands for it: an account has one handle in an application.
+        Returns the account the handle stood for before, or ``None``.
+        """
+
+    @abstractmethod
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+
+    @abstractmethod
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*.
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*.
 
         A key is *application*'s when its metadata names it, as the auth
         lookups read ``key_application``. Under the account lock, so a key
@@ -2304,6 +2355,8 @@ class OperationalStore(ABC):
     @abstractmethod
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
         """Extend a live grant's expiry, returning the updated row.
+
+        A grant that already lives past *expires_at* keeps its expiry.
 
         Returns ``None`` when the grant is unknown, revoked, or already
         expired — a lapsed grant is not resurrected, because the control plane

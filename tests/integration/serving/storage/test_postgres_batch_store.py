@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from serving.batch.renderers import result_line
 from serving.storage import batch_store
 from serving.storage.batch_store import (
     ACTIVE_BATCH_STATUSES,
@@ -628,6 +629,44 @@ async def test_a_late_completion_does_not_write_into_a_batch_being_deleted(pool,
         )
     assert (row["phase"], row["completed_count"]) == ("runnable", 0)
     assert await _statuses(pool, created["id"]) == ["running"]
+
+
+@pytest.mark.parametrize("ending", ["expiry", "finalization", "fail"])
+async def test_a_batch_being_deleted_queues_no_webhook(pool, store, ending):
+    # Its rows stay while a download reads them, or while they go in slices.
+    created = await _create(store, _items(_model(), 1))
+    if ending == "finalization":
+        # What a deletion cut short leaves: the batch, with its items gone.
+        await _execute(pool, "DELETE FROM batch_items WHERE batch_id = $1", created["id"])
+    await _execute(
+        pool,
+        "UPDATE batch_jobs SET delete_requested_at = now(), "
+        "read_lease_until = now() + interval '1 hour', "
+        "expires_at = CASE WHEN $2 THEN now() - interval '1 second' ELSE expires_at END "
+        "WHERE id = $1",
+        created["id"],
+        ending == "expiry",
+    )
+    await _execute(
+        pool,
+        "INSERT INTO batch_webhooks (user_id, url, secret_encrypted) "
+        "VALUES ('alice', 'https://hooks.example/batch', 'whsec_test')",
+    )
+    try:
+        if ending == "fail":
+            assert not await store.fail_batch(
+                created["id"], {"code": "owner_unauthorized", "message": "no"}
+            )
+        else:
+            await store.sweep(retention_days=7)
+
+        async with pool.acquire() as conn:
+            events = await conn.fetchval(
+                "SELECT count(*) FROM batch_webhook_events WHERE batch_id = $1", created["id"]
+            )
+        assert events == 0
+    finally:
+        await _execute(pool, "DELETE FROM batch_webhooks WHERE user_id = 'alice'")
 
 
 async def test_an_error_message_cut_inside_a_surrogate_pair_is_stored(store):
@@ -1441,6 +1480,25 @@ async def test_a_retry_during_cancelling_does_not_resurrect_the_item(pool, store
     assert await _retry(store, first) is False
     assert await _complete(store, second) is False
     assert (await store.get_batch(created["id"]))["status"] == "cancelled"
+
+
+async def test_an_item_cancelled_before_its_retry_keeps_no_earlier_error(pool, store):
+    # Its export line says "batch_cancelled": the message of the attempt that
+    # failed before, a rate limit here, would explain something else.
+    model = _model()
+    created = await _create(store, _items(model, 1))
+    (item,) = await _claim(store, model)
+    assert await _retry(store, item, when=datetime.now(UTC) + timedelta(hours=1))
+
+    await store.cancel_batch(created["id"])
+
+    (row,) = await _rows(pool, created["id"])
+    assert (row["status"], row["error"]) == ("cancelled", None)
+    line = json.loads(result_line(row))
+    assert line["error"] == {
+        "code": "batch_cancelled",
+        "message": "The batch was cancelled before this request ran.",
+    }
 
 
 async def test_a_cancel_racing_a_claim_is_never_lost(pool, store):

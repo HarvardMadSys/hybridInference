@@ -971,6 +971,20 @@ class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
 
+class OpenAccountRequest(BaseModel):
+    """What the user of an account an application made for them gives it first."""
+
+    token: str
+    password: str
+    accepted_tos: bool = False
+
+
+class OpenAccountResponse(BaseModel):
+    """The name the account signs in with until its email is confirmed."""
+
+    login_name: str
+
+
 class ResetPasswordRequest(BaseModel):
     """Reset password request."""
 

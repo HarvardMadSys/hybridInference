@@ -3116,6 +3116,8 @@ class ExperimentItem(BaseModel):
     variant_problem: str | None = None
     warnings: list[str] = Field(default_factory=list)
     shadow_endpoints: list[str] = Field(default_factory=list)
+    #: The most shadows it can run at once in one process: its own cap, the
+    #: shared-capacity one or the global one, whichever is lowest.
     effective_max_in_flight: int
     applied_here: bool
     isolation_breaches: dict[str, int] = Field(default_factory=dict)
@@ -3313,6 +3315,7 @@ class ExperimentBreakdownRow(BaseModel):
     declined: int
     latency_delta_ms: float | None = None
     ttft_delta_ms: float | None = None
+    decode_tps_delta: float | None = None
 
 
 class ExperimentBucket(BaseModel):
@@ -3329,6 +3332,8 @@ class ExperimentBucket(BaseModel):
     shadow_latency_p50: float | None = None
     primary_ttft_p50: float | None = None
     shadow_ttft_p50: float | None = None
+    primary_decode_tps_p50: float | None = None
+    shadow_decode_tps_p50: float | None = None
 
 
 class ExperimentVersionCount(BaseModel):

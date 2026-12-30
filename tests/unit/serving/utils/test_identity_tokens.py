@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import jwt
@@ -202,6 +203,7 @@ class FakeStore:
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         self.codes[code_hash] = {
             "user_id": user_id,
@@ -209,6 +211,7 @@ class FakeStore:
             "redirect_uri": redirect_uri,
             "code_challenge": code_challenge,
             "expires_at": expires_at,
+            "scope": scope,
             "used_at": None,
         }
 
@@ -217,7 +220,8 @@ class FakeStore:
         if row is None or row["used_at"] is not None or row["expires_at"] <= datetime.now(UTC):
             return None
         row["used_at"] = datetime.now(UTC)
-        return {k: row[k] for k in ("user_id", "client_id", "redirect_uri", "code_challenge")}
+        kept = ("user_id", "client_id", "redirect_uri", "code_challenge", "scope")
+        return {k: row[k] for k in kept}
 
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
@@ -676,3 +680,28 @@ def test_a_client_without_callbacks_gets_no_code_and_keeps_its_code(
         ).status_code
         == 200
     )
+
+
+def test_only_a_sign_in_that_allowed_a_key_proves_it(client: TestClient, configured) -> None:
+    def token(**overrides: Any) -> str:
+        code = _request_code(client, **overrides).json()["code"]
+        return _exchange(client, code).json()["access_token"]
+
+    allowing = token(scope="api_key")
+    allowed = partial(
+        identity_tokens.account_allowing_keys, application="agents.staging.freeinference.org"
+    )
+    assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID) == "user_1"
+    assert allowed(allowing, client_id="another") is None
+    assert allowed(allowing[:-8] + "AAAAAAAA", client_id=CLOUD_AGENT_CLIENT_ID) is None
+    assert allowed(token(), client_id=CLOUD_AGENT_CLIENT_ID) is None
+    # Allowed to one application, not to another that shares its client.
+    assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID, application="b.example.org") is None
+    assert _request_code(client, scope="admin").status_code == 422
+
+
+def test_an_application_is_found_by_its_callbacks_host(monkeypatch) -> None:
+    monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, f"{REDIRECT},http://localhost:3000/cb")
+    for application in ("agents.staging.freeinference.org", "localhost", "localhost:3000"):
+        assert identity_tokens.client_of(application) == CLOUD_AGENT_CLIENT_ID
+    assert identity_tokens.client_of("staging.freeinference.org") is None

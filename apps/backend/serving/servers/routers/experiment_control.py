@@ -489,12 +489,12 @@ def _item(
     *,
     check: VariantCheck,
     resolver: ExperimentResolver,
-    enabled: bool,
+    settings: ExperimentSettings,
     spend: Mapping[str, ExperimentSpend] | None,
     now: datetime,
 ) -> ExperimentItem:
     reason = inactive_reason(experiment, now)
-    if reason is None and not enabled:
+    if reason is None and not settings.enabled:
         reason = "experiments_disabled"
     if reason is None and check.problem is not None:
         reason = "variant_unavailable"
@@ -543,7 +543,7 @@ def _item(
         variant_problem=check.problem,
         warnings=list(check.warnings),
         shadow_endpoints=list(check.endpoints),
-        effective_max_in_flight=experiment.effective_max_in_flight,
+        effective_max_in_flight=min(experiment.effective_max_in_flight, settings.max_in_flight),
         applied_here=record is not None and record.experiment == experiment,
         isolation_breaches=isolation.breaches(experiment.experiment_id),
         spend_today=(
@@ -566,7 +566,7 @@ async def describe(services: Any, op_store: Any, experiment: Experiment) -> Expe
             services.router, experiment, inventory, text_storage=store.persist_text
         ),
         resolver=resolver,
-        enabled=settings.enabled,
+        settings=settings,
         spend=await _spend(store, [experiment], now=now),
         now=now,
     )
@@ -672,7 +672,7 @@ async def list_experiments(
                     services.router, experiment, inventory, text_storage=store.persist_text
                 ),
                 resolver=resolver,
-                enabled=settings.enabled,
+                settings=settings,
                 spend=spend,
                 now=now,
             )

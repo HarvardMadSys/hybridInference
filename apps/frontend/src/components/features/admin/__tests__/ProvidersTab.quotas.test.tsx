@@ -299,6 +299,7 @@ describe('Routing → Providers: quotas', () => {
       { label: 'Weekly', used: 0.02, limit: 100, unit: '%', reset_at: null },
       { label: 'Daily', used: 999, limit: 1000, unit: 'requests', reset_at: null },
       { label: 'Monthly', used: 1, limit: 28000, unit: 'credits', reset_at: null },
+      { label: 'Spend', used: 0.04, limit: 10, unit: 'USD', reset_at: null },
       { label: 'Missing', used: null, limit: 100, unit: '%', reset_at: null },
     ];
     vi.mocked(getProviderQuotas).mockResolvedValueOnce({
@@ -311,6 +312,7 @@ describe('Routing → Providers: quotas', () => {
     expect(screen.getByText('5h window')).toBeInTheDocument();
     expect(screen.getByText('1%')).toBeInTheDocument();
     expect(screen.getByText('0.02%')).toBeInTheDocument();
+    expect(screen.getByText(/0\.04 \/ 10 USD/)).toBeInTheDocument();
     expect(screen.getByText('(99.9%)')).toBeInTheDocument();
     expect(screen.getByText('(<0.01%)')).toBeInTheDocument();
     expect(screen.getByText('—')).toBeInTheDocument();
