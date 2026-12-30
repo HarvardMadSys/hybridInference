@@ -313,6 +313,7 @@ async def test_a_custom_tool_or_a_function_without_a_type_reaches_the_adapter(mo
 # --- files -------------------------------------------------------------------
 
 _QUESTION = {"type": "text", "text": "Summarize this."}
+_STORED_IMAGE = {"type": "image", "source": {"type": "file", "file_id": "file-abc"}}
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -329,6 +330,14 @@ _QUESTION = {"type": "text", "text": "Summarize this."}
         pytest.param({"type": "input_image", "file_id": "file-abc"}, id="responses-image"),
         pytest.param(
             {"type": "document", "source": {"type": "file", "file_id": "file-abc"}}, id="messages"
+        ),
+        pytest.param(
+            {"type": "tool_result", "tool_use_id": "t1", "content": [_STORED_IMAGE]},
+            id="tool-result-image",
+        ),
+        pytest.param(
+            {"type": "document", "source": {"type": "content", "content": [_STORED_IMAGE]}},
+            id="document-image",
         ),
     ],
 )
@@ -390,6 +399,28 @@ async def test_an_inline_file_or_text_about_one_reaches_the_adapter(monkeypatch,
         ),
         pytest.param("tool", {"file_id": "abc", "status": "uploaded"}, id="a-tools-result"),
         pytest.param("tool", {"result": {"file_id": "abc"}}, id="nested-in-a-tools-result"),
+        pytest.param(
+            "assistant",
+            [
+                {
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "read",
+                    "input": {"content": [_STORED_IMAGE]},
+                }
+            ],
+            id="a-tools-argument-is-not-a-content-list",
+        ),
+        pytest.param(
+            "user",
+            [{"type": "tool_result", "tool_use_id": "t1", "content": _STORED_IMAGE}],
+            id="a-tools-object-result-is-not-a-content-list",
+        ),
+        pytest.param(
+            "user",
+            [{"type": "tool_result", "tool_use_id": "t1", "content": [{"file_id": "abc"}]}],
+            id="a-tools-record-is-not-a-media-part",
+        ),
     ],
 )
 async def test_a_file_id_in_the_callers_own_data_reaches_the_adapter(monkeypatch, role, content):

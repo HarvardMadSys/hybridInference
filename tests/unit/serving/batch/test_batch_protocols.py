@@ -929,6 +929,27 @@ async def test_chat_with_a_file_named_by_id_is_refused(monkeypatch):
     assert "messages.0.content: part 0 names a file by file_id" in refused.value.message
 
 
+async def test_chat_batch_checks_a_document_inside_a_tool_result(monkeypatch):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "AA=="},
+    }
+    document = {"type": "document", "source": {"type": "content", "content": [image]}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": [document]}
+    body = {"model": "m", "messages": [{"role": "user", "content": [result]}]}
+    ctx = _admission_context(None)
+    assert await targets.admit_item("chat", body, ctx) == "m"
+
+    image["source"] = {"type": "file", "file_id": "file-private"}
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("chat", body, ctx)
+    assert "messages.0.content: part 0 names a file by file_id" in refused.value.message
+
+
 @pytest.mark.parametrize(
     ("target", "extra", "named"),
     [
