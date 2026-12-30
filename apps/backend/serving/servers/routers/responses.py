@@ -381,11 +381,12 @@ async def execute_responses(
     input_messages = responses_input_to_messages(body.get("input"))
     params, dropped_tools = responses_request_to_chat_params(body)
     if dropped_tools:
-        # Each is a short name (_dropped_tool_name), and the warning names a few:
-        # a request may send any number of hosted tools.
+        # Each is a short name (_dropped_tool_name), and the line names a few: a
+        # request may send any number of hosted tools. Not a warning: some clients
+        # send the same hosted tools with every request.
         names = sorted(set(dropped_tools))
         unnamed = len(names) - _LOGGED_DROPPED_TOOL_TYPES
-        logger.warning(
+        logger.info(
             "Dropped unsupported hosted tool types for Responses request: %s%s",
             names[:_LOGGED_DROPPED_TOOL_TYPES],
             f" and {unnamed} more" if unnamed > 0 else "",
