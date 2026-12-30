@@ -206,13 +206,6 @@ BASE_URL_DNS_TIMEOUT_SEC = 5.0
 # How long a rebuild waits before it looks up again a host it could not
 # resolve (_resolve_base_url_host).
 UNRESOLVED_HOST_RETRY_SEC = 60.0
-OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
-OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
-# Adapter attribute holding the stored override row a config route's adapter
-# was built from (see _override_row_key). The adapter does not say which key
-# row it uses, so this is how a reconcile tells that it already serves the row.
-OVERRIDE_ROW_ATTR = "_provider_route_override_row"
-DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 _T = TypeVar("_T")
 
@@ -3774,11 +3767,7 @@ class _RoutePublication:
             reasoning = ModelReasoning(list(policy.supported_efforts), policy)
         else:
             reasoning = model_reasoning(route)
-        raw_overrides = (
-            bundle.capability_overrides
-            if bundle is not None
-            else (getattr(route, "_provider_route_capability_overrides", None) or {})
-        )
+        raw_overrides = bundle.capability_overrides if bundle is not None else {}
         overrides = {str(k): dict(_thaw_value(v)) for k, v in raw_overrides.items()}
         if bundle is not None:
             strategy = bundle.strategy
