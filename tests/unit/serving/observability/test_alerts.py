@@ -968,6 +968,29 @@ class TestARefusedDeliveryIsVisible:
         assert "404" in warnings[0].getMessage()
         assert "circuit_open:zhipu" in warnings[0].getMessage()
 
+    async def test_the_webhook_url_is_never_logged(self, caplog):
+        """The URL is a bearer credential: holding it is permission to post.
+
+        This deployment already leaks it through httpx's own INFO logging, which
+        is being dealt with separately. Adding a second copy — in a line whose
+        whole purpose is to be read by whoever is on call — would make that
+        worse rather than better.
+        """
+        with (
+            patch("serving.observability.alerts.httpx.AsyncClient", _webhook_answering(404)),
+            caplog.at_level(logging.DEBUG, logger="serving.observability.alerts"),
+        ):
+            await _post_to_slack(self.WEBHOOK, "body", dedupe_key="circuit_open:zhipu")
+
+        # Assert the line exists before asserting what it omits: a version of
+        # this module that logs nothing at all would otherwise pass here, and
+        # silence is the defect the class above exists to catch.
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING]
+        # ``caplog.text`` is the *formatted* output, so this covers the
+        # traceback of the ``except`` branch as well as the message itself.
+        assert self.WEBHOOK not in caplog.text
+        assert "sUpErSeCrEtToKeN" not in caplog.text
+
     async def test_a_transport_error_still_names_the_alert_it_lost(self, caplog):
         """The ``except`` branch logged already; what it never said was *which*.
 
